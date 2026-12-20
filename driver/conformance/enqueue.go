@@ -18,13 +18,10 @@ func init() { registerGroup("enqueue", runEnqueue) }
 
 func runEnqueue(group *groupContext) {
 	group.Check("known enqueue time is in the publish and receive window", func(t *testing.T) {
-		name := "enqueue.known"
-		producer := newProducer(t, group, profileDestination(group, name), driver.ProducerConfig{Effective: group.effective})
-		consumer := newConsumer(t, group, profileDestination(group, name), 1)
+		const name = "enqueue.known"
+		producer, consumer := openPair(t, group, name, 1)
 		publishedAt := deferredNow(group)
-		if err := producer.Publish(group.ctx, driver.OutboundMessage{Destination: name}); err != nil {
-			t.Fatal(err)
-		}
+		mustPublish(t, group, producer, name)
 		message := receiveMessage(t, group, consumer)
 		ackMessage(t, group, message)
 		if message.EnqueuedAtSource == driver.EnqueueSourceUnknown {
@@ -42,12 +39,9 @@ func runEnqueue(group *groupContext) {
 	})
 
 	group.Check("unknown enqueue time is paired with an unknown source", func(t *testing.T) {
-		name := "enqueue.unknown"
-		producer := newProducer(t, group, profileDestination(group, name), driver.ProducerConfig{Effective: group.effective})
-		consumer := newConsumer(t, group, profileDestination(group, name), 1)
-		if err := producer.Publish(group.ctx, driver.OutboundMessage{Destination: name}); err != nil {
-			t.Fatal(err)
-		}
+		const name = "enqueue.unknown"
+		producer, consumer := openPair(t, group, name, 1)
+		mustPublish(t, group, producer, name)
 		message := receiveMessage(t, group, consumer)
 		ackMessage(t, group, message)
 		if message.EnqueuedAt.IsZero() && message.EnqueuedAtSource != driver.EnqueueSourceUnknown {
@@ -59,18 +53,16 @@ func runEnqueue(group *groupContext) {
 	})
 
 	group.Check("backlog counts match Lag", func(t *testing.T) {
-		name := "enqueue.backlog-lag"
-		producer := newProducer(t, group, profileDestination(group, name), driver.ProducerConfig{Effective: group.effective})
-		consumer := newConsumer(t, group, profileDestination(group, name), 1)
-		reader, available := backlogReader(t, group, consumer)
-		if !available {
+		const name = "enqueue.backlog-lag"
+		producer, consumer, reader, ok := openBacklogPair(t, group, name)
+		if !ok {
 			return
 		}
 		if err := consumer.Drain(group.ctx); err != nil {
 			t.Fatal(err)
 		}
 		publishCount(t, group, producer, name, 3)
-		waitForLag(t, group, consumer, name, 3)
+		waitForLag(t, group, consumer, name, 3, false)
 		lag, err := consumer.Lag(group.ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -83,8 +75,8 @@ func runEnqueue(group *groupContext) {
 			t.Fatalf("Lag keys=%v, Backlog keys=%v", lag, backlog)
 		}
 		for destination, count := range lag {
-			sample, ok := backlog[destination]
-			if !ok {
+			sample, exists := backlog[destination]
+			if !exists {
 				t.Fatalf("Backlog keys=%v, missing %q", backlog, destination)
 			}
 			if sample.Lag != count {
@@ -94,11 +86,9 @@ func runEnqueue(group *groupContext) {
 	})
 
 	group.Check("backlog head is in the publish window or unknown", func(t *testing.T) {
-		name := "enqueue.head-window"
-		producer := newProducer(t, group, profileDestination(group, name), driver.ProducerConfig{Effective: group.effective})
-		consumer := newConsumer(t, group, profileDestination(group, name), 1)
-		reader, available := backlogReader(t, group, consumer)
-		if !available {
+		const name = "enqueue.head-window"
+		producer, consumer, reader, ok := openBacklogPair(t, group, name)
+		if !ok {
 			return
 		}
 		if err := consumer.Drain(group.ctx); err != nil {
@@ -107,74 +97,38 @@ func runEnqueue(group *groupContext) {
 		publishedAt := deferredNow(group)
 		publishCount(t, group, producer, name, 3)
 		publishedUntil := deferredNow(group)
-		waitForLag(t, group, consumer, name, 3)
-		backlog, err := reader.Backlog(group.ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		sample, ok := backlog[name]
-		if !ok {
-			t.Fatalf("Backlog keys=%v, missing %q", backlog, name)
-		}
-		assertBacklogHead(t, sample, publishedAt, publishedUntil)
+		waitForLag(t, group, consumer, name, 3, false)
+		assertBacklogHead(t, mustBacklogSample(t, group, reader, name), publishedAt, publishedUntil)
 	})
 
 	group.Check("empty destination has an unknown backlog head", func(t *testing.T) {
-		name := "enqueue.empty-head"
-		newProducer(t, group, profileDestination(group, name), driver.ProducerConfig{Effective: group.effective})
-		consumer := newConsumer(t, group, profileDestination(group, name), 1)
-		reader, available := backlogReader(t, group, consumer)
-		if !available {
+		const name = "enqueue.empty-head"
+		_, consumer, reader, ok := openBacklogPair(t, group, name)
+		if !ok {
 			return
 		}
 		if err := consumer.Drain(group.ctx); err != nil {
 			t.Fatal(err)
 		}
-		backlog, err := reader.Backlog(group.ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		sample, ok := backlog[name]
-		if !ok {
-			t.Fatalf("Backlog keys=%v, missing %q", backlog, name)
-		}
+		sample := mustBacklogSample(t, group, reader, name)
 		if sample.Lag != 0 || !sample.HeadEnqueuedAt.IsZero() || sample.HeadSource != driver.EnqueueSourceUnknown {
 			t.Fatalf("Backlog[%q]=%+v, want zero lag and unknown head", name, sample)
 		}
 	})
 
 	group.Check("backlog head does not get younger", func(t *testing.T) {
-		name := "enqueue.head-order"
-		producer := newProducer(t, group, profileDestination(group, name), driver.ProducerConfig{Effective: group.effective})
-		consumer := newConsumer(t, group, profileDestination(group, name), 1)
-		reader, available := backlogReader(t, group, consumer)
-		if !available {
+		const name = "enqueue.head-order"
+		producer, consumer, reader, ok := openBacklogPair(t, group, name)
+		if !ok {
 			return
 		}
 		if err := consumer.Pause(name); err != nil {
 			t.Fatal(err)
 		}
-		waitForStable(t, group, "paused destination before backlog publish", func() (bool, string) {
-			select {
-			case message, ok := <-consumer.Messages():
-				if !ok {
-					return false, "Messages channel closed"
-				}
-				return false, fmt.Sprintf("received destination=%q before publish", message.Destination)
-			default:
-				return true, "no message before publish"
-			}
-		})
+		assertNoDelivery(t, group, consumer, "paused destination before backlog publish")
 		publishDistinctCount(t, group, producer, name, 3)
-		waitForLagAtLeast(t, group, consumer, name, 2)
-		first, err := reader.Backlog(group.ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		firstSample, ok := first[name]
-		if !ok {
-			t.Fatalf("first Backlog keys=%v, missing %q", first, name)
-		}
+		waitForLag(t, group, consumer, name, 2, true)
+		firstSample := mustBacklogSample(t, group, reader, name)
 		if err := consumer.Resume(name); err != nil {
 			t.Fatal(err)
 		}
@@ -200,13 +154,31 @@ func runEnqueue(group *groupContext) {
 			}
 			return secondSample.Lag < firstSample.Lag, fmt.Sprintf("Backlog[%q]=%+v", name, secondSample)
 		})
-		if firstSample.HeadEnqueuedAt.IsZero() || secondSample.HeadEnqueuedAt.IsZero() {
-			return
-		}
-		if secondSample.HeadEnqueuedAt.Before(firstSample.HeadEnqueuedAt) {
+		if !firstSample.HeadEnqueuedAt.IsZero() && !secondSample.HeadEnqueuedAt.IsZero() &&
+			secondSample.HeadEnqueuedAt.Before(firstSample.HeadEnqueuedAt) {
 			t.Fatalf("backlog head moved from %s to younger %s", firstSample.HeadEnqueuedAt, secondSample.HeadEnqueuedAt)
 		}
 	})
+}
+
+func openBacklogPair(t *testing.T, group *groupContext, name string) (driver.Producer, driver.Consumer, driver.BacklogReader, bool) {
+	t.Helper()
+	producer, consumer := openPair(t, group, name, 1)
+	reader, ok := backlogReader(t, group, consumer)
+	return producer, consumer, reader, ok
+}
+
+func mustBacklogSample(t *testing.T, group *groupContext, reader driver.BacklogReader, name string) driver.BacklogSample {
+	t.Helper()
+	backlog, err := reader.Backlog(group.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample, ok := backlog[name]
+	if !ok {
+		t.Fatalf("Backlog keys=%v, missing %q", backlog, name)
+	}
+	return sample
 }
 
 func backlogReader(t *testing.T, group *groupContext, consumer driver.Consumer) (driver.BacklogReader, bool) {
@@ -247,7 +219,7 @@ func (r *profileBacklogReader) Backlog(ctx context.Context) (map[string]driver.B
 	return logical, nil
 }
 
-func waitForLag(t *testing.T, group *groupContext, consumer driver.Consumer, destination string, want int64) {
+func waitForLag(t *testing.T, group *groupContext, consumer driver.Consumer, destination string, want int64, atLeast bool) {
 	t.Helper()
 	waitFor(t, group, fmt.Sprintf("Lag(%q) to reach %d", destination, want), func() (bool, string) {
 		lag, err := consumer.Lag(group.ctx)
@@ -258,34 +230,17 @@ func waitForLag(t *testing.T, group *groupContext, consumer driver.Consumer, des
 		if !ok {
 			return false, fmt.Sprintf("Lag keys=%v, missing %q", lag, destination)
 		}
+		if atLeast {
+			return got >= want, fmt.Sprintf("Lag[%q]=%d", destination, got)
+		}
 		return got == want, fmt.Sprintf("Lag[%q]=%d", destination, got)
-	})
-}
-
-func waitForLagAtLeast(t *testing.T, group *groupContext, consumer driver.Consumer, destination string, want int64) {
-	t.Helper()
-	waitFor(t, group, fmt.Sprintf("Lag(%q) to reach at least %d", destination, want), func() (bool, string) {
-		lag, err := consumer.Lag(group.ctx)
-		if err != nil {
-			return false, err.Error()
-		}
-		got, ok := lag[destination]
-		if !ok {
-			return false, fmt.Sprintf("Lag keys=%v, missing %q", lag, destination)
-		}
-		return got >= want, fmt.Sprintf("Lag[%q]=%d", destination, got)
 	})
 }
 
 func publishDistinctCount(t *testing.T, group *groupContext, producer driver.Producer, destination string, count int) {
 	t.Helper()
 	for i := range count {
-		if err := producer.Publish(group.ctx, driver.OutboundMessage{
-			Destination: destination,
-			Body:        fmt.Appendf(nil, "%s-%d", destination, i),
-		}); err != nil {
-			t.Fatal(err)
-		}
+		mustPublish(t, group, producer, destination, fmt.Appendf(nil, "%s-%d", destination, i)...)
 		if i+1 < count && group.deadline != nil {
 			group.deadline.Advance(time.Second)
 		}

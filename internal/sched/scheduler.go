@@ -117,41 +117,35 @@ func (s *Scheduler) Next() (Item, Promotion, bool) {
 	if len(s.slots) == 0 {
 		return Item{}, Promotion{}, false
 	}
-	if s.promoteOverdue {
-		if promoted := s.mostOverdue(); promoted != nil {
-			depth := promoted.depth()
-			item := promoted.pop()
-			return item, Promotion{LaneID: promoted.spec.ID, Depth: depth}, true
-		}
-	}
 	var selected *slot
 	totalWeight := 0
-	for _, group := range s.slots {
-		if group.empty() {
-			// An empty group forfeits its whole deficit, positive credit and negative
-			// debt alike. A bursty group that refills starts from zero rather than
-			// spending credit or repaying debt from before it drained.
-			group.deficit = 0
-			continue
+	if !s.promoteOverdue {
+		for _, group := range s.slots {
+			if group.empty() {
+				// An empty group forfeits its whole deficit, positive credit and negative
+				// debt alike. A bursty group that refills starts from zero rather than
+				// spending credit or repaying debt from before it drained.
+				group.deficit = 0
+				continue
+			}
+			group.deficit += group.weight
+			totalWeight += group.weight
+			if selected == nil || group.deficit > selected.deficit {
+				selected = group
+			}
 		}
-		group.deficit += group.weight
-		totalWeight += group.weight
-		if selected == nil || group.deficit > selected.deficit {
-			selected = group
+		if selected == nil {
+			return Item{}, Promotion{}, false
 		}
+		selected.deficit -= totalWeight
+		return selected.pop(), Promotion{}, true
 	}
-	if selected == nil {
-		return Item{}, Promotion{}, false
-	}
-	selected.deficit -= totalWeight
-	return selected.pop(), Promotion{}, true
-}
 
-func (s *Scheduler) mostOverdue() *lane {
 	now := s.clock.Now()
-	var selected *lane
-	var selectedOverrun time.Duration
-	for _, group := range s.slots {
+	var promoted *lane
+	var promotedOverrun time.Duration
+	firstPromotedGroup := 0
+	for i, group := range s.slots {
 		groupEmpty := true
 		for _, lane := range group.lanes {
 			if lane.depth() == 0 {
@@ -162,20 +156,48 @@ func (s *Scheduler) mostOverdue() *lane {
 				continue
 			}
 			overrun := now.Sub(lane.oldest().EnqueuedAt) - lane.spec.Budget
-			if overrun < 0 || selected != nil && overrun <= selectedOverrun {
+			if overrun < 0 || promoted != nil && overrun <= promotedOverrun {
 				continue
 			}
-			selected = lane
-			selectedOverrun = overrun
+			if promoted == nil {
+				firstPromotedGroup = i
+			}
+			promoted = lane
+			promotedOverrun = overrun
 		}
 		if groupEmpty {
 			// An empty group forfeits its whole deficit, positive credit and negative
 			// debt alike. A bursty group that refills starts from zero rather than
 			// spending credit or repaying debt from before it drained.
 			group.deficit = 0
+			continue
+		}
+		if promoted == nil {
+			group.deficit += group.weight
+			totalWeight += group.weight
+			if selected == nil || group.deficit > selected.deficit {
+				selected = group
+			}
 		}
 	}
-	return selected
+	if promoted != nil {
+		// Revert speculative deficit increments applied before the first overdue
+		// lane was discovered so deadline promotion leaves non-empty deficits
+		// unchanged while empty groups stay reset to zero.
+		for j := range firstPromotedGroup {
+			if !s.slots[j].empty() {
+				s.slots[j].deficit -= s.slots[j].weight
+			}
+		}
+		depth := promoted.depth()
+		item := promoted.pop()
+		return item, Promotion{LaneID: promoted.spec.ID, Depth: depth}, true
+	}
+	if selected == nil {
+		return Item{}, Promotion{}, false
+	}
+	selected.deficit -= totalWeight
+	return selected.pop(), Promotion{}, true
 }
 
 func (s *slot) empty() bool {

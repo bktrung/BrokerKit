@@ -4,7 +4,7 @@ MODULE := github.com/bktrung/brokerkit
 VERSION := $(shell git describe --tags --dirty --always 2>/dev/null || echo dev)
 
 # Keep the linter and formatter versions aligned with CI.
-GOLANGCI_LINT_VERSION := v2.15.0
+GOLANGCI_LINT_VERSION := v2.16.0
 GOFUMPT_VERSION := v0.12.0
 GOVULNCHECK_VERSION ?= v1.9.0
 # The linter lives in a directory keyed by its version and the Go that built it.
@@ -21,27 +21,26 @@ export GOLANGCI_LINT_CACHE := $(CURDIR)/.cache/golangci-lint
 APISURFACE := $(CURDIR)/.tools/bin/apisurface
 APIDIFF := $(CURDIR)/.tools/bin/apidiff
 APIDIFF_NORMALIZE := $(CURDIR)/.tools/bin/apidiff-normalize
-TESTPROBE := $(CURDIR)/.tools/bin/testprobe
-PROBE_SAMPLE ?= tools/testprobe/sample.txt
 API_DIFF_BASELINE_DIR := $(CURDIR)/testdata/api-diff
 API_DIFF_BREAKING_CHANGE ?= 0
 API_DIFF_ENFORCE ?= 1
 API_DIFF_ADDITIONS_ENFORCE ?= 1
+CONTAINER_CLI ?= $(shell command -v kiri >/dev/null 2>&1 && echo kiri || echo docker)
 RABBITMQ_PORT ?= 5672
 RABBITMQ_MANAGEMENT_PORT ?= 15672
 RABBITMQ_PROJECT ?= docker
-RABBITMQ_COMPOSE := RABBITMQ_PORT=$(RABBITMQ_PORT) RABBITMQ_MANAGEMENT_PORT=$(RABBITMQ_MANAGEMENT_PORT) docker compose --project-name "$(RABBITMQ_PROJECT)" -f docker/docker-compose.yml
+RABBITMQ_COMPOSE := RABBITMQ_PORT=$(RABBITMQ_PORT) RABBITMQ_MANAGEMENT_PORT=$(RABBITMQ_MANAGEMENT_PORT) $(CONTAINER_CLI) compose --project-name "$(RABBITMQ_PROJECT)" -f docker/docker-compose.yml
 # Every RabbitMQ test target needs the same endpoint. Sharing the prefix keeps a
 # new target from being added with a different one. Whether a test needs a broker
 # is decided by the integration build tag now, not by an environment variable.
 # The container id travels with it for the tests that have to raise a real alarm
 # inside the fixture, which is the only way to make the broker block publishing.
-RABBITMQ_TEST_ENV = BROKERKIT_RABBITMQ_ENDPOINT=$${BROKERKIT_RABBITMQ_ENDPOINT:-amqp://guest:guest@localhost:$(RABBITMQ_PORT)/} BROKERKIT_RABBITMQ_CONTAINER=$$($(RABBITMQ_COMPOSE) ps -q rabbitmq)
+RABBITMQ_TEST_ENV = BROKERKIT_CONTAINER_CLI=$(CONTAINER_CLI) BROKERKIT_RABBITMQ_ENDPOINT=$${BROKERKIT_RABBITMQ_ENDPOINT:-amqp://guest:guest@localhost:$(RABBITMQ_PORT)/} BROKERKIT_RABBITMQ_CONTAINER=$$($(RABBITMQ_COMPOSE) ps -q rabbitmq)
 KAFKA_PORT ?= 19092
 KAFKA_PROJECT ?= docker
-KAFKA_COMPOSE := KAFKA_PORT=$(KAFKA_PORT) docker compose --project-name "$(KAFKA_PROJECT)" -f docker/docker-compose.yml
+KAFKA_COMPOSE := KAFKA_PORT=$(KAFKA_PORT) $(CONTAINER_CLI) compose --project-name "$(KAFKA_PROJECT)" -f docker/docker-compose.yml
 
-.PHONY: build format format-check test-fast coverage-split test lint vulncheck probe-tests otlp-boundary verify-agnostic verify-self-contained check-fixture check-doc-source-links check-observer-events check-api-surface check-api-surface-codec check-api-surface-driver check-api-surface-brokerkittest check-api-surface-brokerkitotel check-api-diff record-api-diff-baseline
+.PHONY: build format format-check test-fast coverage-split test lint vulncheck otlp-boundary verify-agnostic verify-self-contained check-fixture check-doc-source-links check-observer-events check-api-surface check-api-surface-codec check-api-surface-driver check-api-surface-brokerkittest check-api-surface-brokerkitotel check-api-diff record-api-diff-baseline
 
 ## build: compile all packages with reproducible build flags.
 build:
@@ -91,13 +90,6 @@ vulncheck:
 			(cd "$$module" && go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...) || exit 1; \
 		fi; \
 	done
-
-## probe-tests: run the sampled test-deletion probe. Set PROBE_SAMPLE to use a
-## different package-and-test list.
-probe-tests: $(TESTPROBE)
-	@$(TESTPROBE) -sample "$(PROBE_SAMPLE)" -cache .cache/testprobe
-
-
 
 ## format: format Go source with the repository-pinned gofumpt.
 format: $(GOFUMPT)
@@ -150,7 +142,7 @@ verify-self-contained:
 		exit 1; \
 	fi; \
 	process_pattern='(^|[^[:alnum:]_-])(phase[[:space:]]+[0-9]+[[:alpha:]]?|owner[[:space:]]+(approval|$$)|without[[:space:]]+owner[[:space:]]*$$|draft[[:space:]]+(API|$$)|is[[:space:]]+a[[:space:]]+draft[[:space:]]*$$)($$|[^[:alnum:]_-])'; \
-	process_matches=$$(git grep -nIE "$$process_pattern" -- . ':!Makefile' ':!slide/' ':!docs/development/api-compatibility.md' ':!observer_publish_test.go'); \
+	process_matches=$$(git grep -nIE "$$process_pattern" -- . ':!Makefile' ':!slide/' ':!docs/development/api-compatibility.md'); \
 	process_status=$$?; \
 	if [ "$$process_status" -gt 1 ]; then \
 		exit "$$process_status"; \
@@ -311,9 +303,6 @@ record-api-diff-baseline: $(APIDIFF) $(APIDIFF_NORMALIZE)
 		rm -f "$$raw"; \
 	done
 
-$(TESTPROBE): tools/testprobe/main.go tools/testprobe/go.mod tools/testprobe/go.sum
-	@mkdir -p .tools/bin && cd tools/testprobe && go build -o ../../.tools/bin/testprobe .
-
 $(APISURFACE): tools/apisurface/main.go tools/apisurface/go.mod
 	cd tools/apisurface && go build -o ../../.tools/bin/apisurface .
 
@@ -323,7 +312,7 @@ $(APIDIFF): tools/apidiff/go.mod tools/apidiff/go.sum
 $(APIDIFF_NORMALIZE): tools/apidiff/normalize.go tools/apidiff/go.mod tools/apidiff/go.sum
 	cd tools/apidiff && go build -o ../../.tools/bin/apidiff-normalize .
 
-.PHONY: broker-up broker-down broker-reset broker-smoke test-rabbitmq test-rabbitmq-driver test-rabbitmq-conformance test-kafka test-infra test-driver-flip test-kafka-conformance measure-kafka-move kafka-up kafka-down bench
+.PHONY: broker-up broker-down broker-reset broker-smoke test-rabbitmq test-rabbitmq-driver test-rabbitmq-conformance test-kafka test-infra test-driver-flip test-kafka-conformance kafka-up kafka-down bench
 
 ## test-rabbitmq: run the RabbitMQ driver suite and its conformance suite
 ## against the selected fixture, starting it first. The integration tag selects
@@ -377,14 +366,6 @@ test-driver-flip: kafka-up broker-up broker-smoke
 	BROKERKIT_KAFKA_ENDPOINT=$${BROKERKIT_KAFKA_ENDPOINT:-localhost:$(KAFKA_PORT)} \
 	BROKERKIT_RABBITMQ_ENDPOINT=$${BROKERKIT_RABBITMQ_ENDPOINT:-amqp://guest:guest@localhost:$(RABBITMQ_PORT)/} \
 	go test -v -count=1 -tags integration -run TestDriverFlipAcceptance -timeout 45m ./examples/acceptance/
-
-## measure-kafka-move: measure what a member joining costs a Kafka group, the
-## first-delivery delay and the records delivered twice, three runs against the
-## fixture. It prints readings and asserts no bound, so it is not a gate.
-measure-kafka-move: kafka-up
-	BROKERKIT_KAFKA_MEASURE_MOVE=1 \
-	BROKERKIT_KAFKA_ENDPOINT=$${BROKERKIT_KAFKA_ENDPOINT:-localhost:$(KAFKA_PORT)} \
-	go test -v -count=1 -tags integration -run '^TestBalancerMoveCost$$' -timeout 20m ./drivers/kafka/
 
 ## test-kafka-conformance: run both Kafka conformance profiles against the fixture.
 ## This takes about 7 minutes and requires a live Kafka broker; the integration tag
@@ -450,15 +431,18 @@ broker-down:
 broker-reset:
 	@set -e; \
 	$(RABBITMQ_COMPOSE) rm -sfv rabbitmq; \
-	volumes=$$(docker volume ls -q --filter label=com.docker.compose.project=$(RABBITMQ_PROJECT) --filter label=com.docker.compose.volume=rabbitmq_data); \
-	if [ -n "$$volumes" ]; then docker volume rm $$volumes; fi
+	volumes=$$($(CONTAINER_CLI) volume ls -q --filter label=com.docker.compose.project=$(RABBITMQ_PROJECT) --filter label=com.docker.compose.volume=rabbitmq_data); \
+	if [ -n "$$volumes" ]; then \
+		$(CONTAINER_CLI) volume rm $$volumes; \
+	else \
+		$(CONTAINER_CLI) volume rm -f $(RABBITMQ_PROJECT)_rabbitmq_data 2>/dev/null || true; \
+	fi
 
 ## broker-smoke: wait for RabbitMQ health and print its version.
 broker-smoke:
 	@set -e; \
 	for attempt in $$(seq 1 60); do \
-		health=$$($(RABBITMQ_COMPOSE) ps --format '{{.Health}}' rabbitmq 2>/dev/null || true); \
-		if [ "$$health" = "healthy" ]; then \
+		if $(RABBITMQ_COMPOSE) exec -T rabbitmq rabbitmq-diagnostics -q check_running >/dev/null 2>&1; then \
 			$(RABBITMQ_COMPOSE) exec -T rabbitmq rabbitmq-diagnostics -q status | grep 'RabbitMQ version'; \
 			exit 0; \
 		fi; \

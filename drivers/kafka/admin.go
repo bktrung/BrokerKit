@@ -4,13 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 
 	"github.com/bktrung/brokerkit/driver"
-	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 type admin struct {
@@ -49,26 +47,41 @@ func missingPurgeDestinationError(destination string, cause error) error {
 	return classify("purge", driver.KindNotFound, fmt.Errorf("destination %q is missing: %w", destination, cause))
 }
 
+func (a *admin) beginMaintenance(ctx context.Context, operation string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, classify(operation, driver.KindTransient, err)
+	}
+	if a.conn != nil {
+		if err := a.conn.acquireMaintenance(ctx); err != nil {
+			return nil, classify(operation, driver.KindTransient, err)
+		}
+	}
+	release, err := a.admission(ctx, operation)
+	if err != nil {
+		if a.conn != nil {
+			a.conn.releaseMaintenance()
+		}
+		return nil, err
+	}
+	return func() {
+		release()
+		if a.conn != nil {
+			a.conn.releaseMaintenance()
+		}
+	}, nil
+}
+
 // Purge advances every partition's low watermark to its current end offset
 // and returns the number of records removed. The destination remains present.
 func (a *admin) Purge(ctx context.Context, destination string) (int64, error) {
-	release, err := a.admission(ctx, "purge")
-	if err != nil {
-		return 0, err
-	}
-	release()
-	if err := a.conn.acquireMaintenance(ctx); err != nil {
-		return 0, classify("purge", driver.KindTransient, err)
-	}
-	defer a.conn.releaseMaintenance()
-	release, err = a.admission(ctx, "purge")
+	release, err := a.beginMaintenance(ctx, "purge")
 	if err != nil {
 		return 0, err
 	}
 	defer release()
 	starts, ends, err := a.listTopicOffsets(ctx, "purge", destination)
 	if err != nil {
-		if errors.Is(err, kerr.UnknownTopicOrPartition) {
+		if errors.Is(err, kerr.UnknownTopicOrPartition) || errors.Is(err, kerr.UnknownTopicID) {
 			return 0, missingPurgeDestinationError(destination, err)
 		}
 		return 0, err
@@ -85,7 +98,7 @@ func (a *admin) Purge(ctx context.Context, destination string) (int64, error) {
 	offsets := make(kadm.Offsets)
 	for partition, end := range endPartitions {
 		if end.Err != nil {
-			if errors.Is(end.Err, kerr.UnknownTopicOrPartition) {
+			if errors.Is(end.Err, kerr.UnknownTopicOrPartition) || errors.Is(end.Err, kerr.UnknownTopicID) {
 				return 0, missingPurgeDestinationError(destination, end.Err)
 			}
 			return 0, classifyAdminError("purge", end.Err)
@@ -95,7 +108,7 @@ func (a *admin) Purge(ctx context.Context, destination string) (int64, error) {
 			return 0, classify("purge", driver.KindFatal, fmt.Errorf("kafka: start offset missing for %s[%d]", destination, partition))
 		}
 		if start.Err != nil {
-			if errors.Is(start.Err, kerr.UnknownTopicOrPartition) {
+			if errors.Is(start.Err, kerr.UnknownTopicOrPartition) || errors.Is(start.Err, kerr.UnknownTopicID) {
 				return 0, missingPurgeDestinationError(destination, start.Err)
 			}
 			return 0, classifyAdminError("purge", start.Err)
@@ -124,60 +137,92 @@ func (a *admin) Purge(ctx context.Context, destination string) (int64, error) {
 // Prune deletes empty, unattached destinations and reports a reason for each
 // destination that is missing, non-empty, or still assigned to a consumer.
 func (a *admin) Prune(ctx context.Context, names []string) ([]driver.PruneResult, error) {
-	release, err := a.admission(ctx, "prune")
-	if err != nil {
-		return nil, err
-	}
-	release()
-	if err := a.conn.acquireMaintenance(ctx); err != nil {
-		return nil, classify("prune", driver.KindTransient, err)
-	}
-	defer a.conn.releaseMaintenance()
-	release, err = a.admission(ctx, "prune")
+	release, err := a.beginMaintenance(ctx, "prune")
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	results := make([]driver.PruneResult, 0, len(names))
-	deleted := make([]string, 0, len(names))
-	recordRefusal := func(name, reason string) {
-		if reason == "destination does not exist" {
-			a.clearDestinationDelay(name)
-		}
-		results = append(results, driver.PruneResult{Name: name, Reason: reason})
+	results := make([]driver.PruneResult, len(names))
+	if len(names) == 0 {
+		return results, nil
 	}
-	for _, name := range names {
-		reason, err := a.pruneGuard(ctx, name)
-		if err != nil {
-			return nil, err
+
+	uniqueNames := uniqueStrings(names)
+	starts, ends, err := a.listTopicOffsets(ctx, "prune", uniqueNames...)
+	if err != nil {
+		return nil, err
+	}
+	localAttached := a.localAttachedTopics()
+	candidates := make([]int, 0, len(names))
+	for i, name := range names {
+		depth, present, depthErr := topicDepth(name, starts, ends)
+		if depthErr != nil {
+			return nil, classifyAdminError("prune", depthErr)
 		}
-		if reason != "" {
-			recordRefusal(name, reason)
+		if !present {
+			results[i] = driver.PruneResult{Name: name, Reason: "destination does not exist"}
 			continue
 		}
-
-		// Kafka has no conditional delete. A consumer can attach after the
-		// guard and before DeleteTopics, so this check-then-delete window can
-		// still destroy a newly attached destination; the port has no atomic
-		// compare-and-delete operation with which to close it.
-		responses, err := a.client.DeleteTopics(ctx, name)
-		if err != nil {
-			return nil, classifyAdminError("prune", err)
+		if depth != 0 {
+			results[i] = driver.PruneResult{Name: name, Reason: fmt.Sprintf("destination holds %d records", depth)}
+			continue
 		}
+		if _, attached := localAttached[name]; attached {
+			results[i] = driver.PruneResult{Name: name, Reason: "consumer attached"}
+			continue
+		}
+		candidates = append(candidates, i)
+	}
+	if len(candidates) == 0 {
+		return results, nil
+	}
+
+	groupAttached, err := a.attachedGroupTopics(ctx)
+	if err != nil {
+		return nil, err
+	}
+	toDelete := make([]string, 0, len(candidates))
+	deleteIndices := make([]int, 0, len(candidates))
+	queuedDelete := make(map[string]struct{}, len(candidates))
+	for _, idx := range candidates {
+		name := names[idx]
+		if _, attached := groupAttached[name]; attached {
+			results[idx] = driver.PruneResult{Name: name, Reason: "consumer attached"}
+			continue
+		}
+		if _, dup := queuedDelete[name]; dup {
+			results[idx] = driver.PruneResult{Name: name, Reason: "destination does not exist"}
+			continue
+		}
+		queuedDelete[name] = struct{}{}
+		toDelete = append(toDelete, name)
+		deleteIndices = append(deleteIndices, idx)
+	}
+	if len(toDelete) == 0 {
+		return results, nil
+	}
+
+	// Kafka has no conditional delete; a consumer could attach between check and delete.
+	responses, err := a.client.DeleteTopics(ctx, toDelete...)
+	if err != nil {
+		return nil, classifyAdminError("prune", err)
+	}
+	deleted := make([]string, 0, len(toDelete))
+	for _, idx := range deleteIndices {
+		name := names[idx]
 		response, ok := responses[name]
 		if !ok {
 			return nil, classify("prune", driver.KindFatal, fmt.Errorf("kafka: delete topic response missing %q", name))
 		}
 		if response.Err != nil {
-			if errors.Is(response.Err, kerr.UnknownTopicOrPartition) {
-				recordRefusal(name, "destination does not exist")
+			if errors.Is(response.Err, kerr.UnknownTopicOrPartition) || errors.Is(response.Err, kerr.UnknownTopicID) {
+				results[idx] = driver.PruneResult{Name: name, Reason: "destination does not exist"}
 				continue
 			}
 			return nil, classifyAdminError("prune", response.Err)
 		}
-		a.clearDestinationDelay(name)
 		deleted = append(deleted, name)
-		results = append(results, driver.PruneResult{Name: name, Deleted: true})
+		results[idx] = driver.PruneResult{Name: name, Deleted: true}
 	}
 	if err := a.waitForTopicState(ctx, "prune", deleted, topicMustBeAbsent); err != nil {
 		return nil, err
@@ -185,114 +230,79 @@ func (a *admin) Prune(ctx context.Context, names []string) ([]driver.PruneResult
 	return results, nil
 }
 
-func (a *admin) pruneGuard(ctx context.Context, name string) (string, error) {
-	starts, ends, err := a.listTopicOffsets(ctx, "prune", name)
-	if err != nil {
-		return "", err
-	}
-	depth, present, err := topicDepth(name, starts, ends)
-	if err != nil {
-		return "", classifyAdminError("prune", err)
-	}
-	if !present {
-		return "destination does not exist", nil
-	}
-	if depth != 0 {
-		return fmt.Sprintf("destination holds %d records", depth), nil
-	}
-	if a.conn != nil {
-		a.conn.mu.RLock()
-		for csm := range a.conn.consumers {
-			if slices.Contains(csm.destinations, name) {
-				a.conn.mu.RUnlock()
-				return "consumer attached", nil
-			}
+func uniqueStrings(names []string) []string {
+	seen := make(map[string]struct{}, len(names))
+	unique := make([]string, 0, len(names))
+	for _, name := range names {
+		if _, dup := seen[name]; dup {
+			continue
 		}
-		a.conn.mu.RUnlock()
+		seen[name] = struct{}{}
+		unique = append(unique, name)
 	}
+	return unique
+}
 
+func (a *admin) localAttachedTopics() map[string]struct{} {
+	if a.conn == nil {
+		return nil
+	}
+	a.conn.mu.RLock()
+	defer a.conn.mu.RUnlock()
+	if len(a.conn.consumers) == 0 {
+		return nil
+	}
+	attached := make(map[string]struct{})
+	for csm := range a.conn.consumers {
+		for _, dest := range csm.destinations {
+			attached[dest] = struct{}{}
+		}
+	}
+	return attached
+}
+
+func (a *admin) attachedGroupTopics(ctx context.Context) (map[string]struct{}, error) {
 	groups, err := a.client.ListGroups(ctx)
 	if err != nil {
-		return "", classifyAdminError("prune", err)
+		return nil, classifyAdminError("prune", err)
 	}
 	if len(groups) == 0 {
-		return "", nil
+		return nil, nil
 	}
 	described, err := a.client.DescribeGroups(ctx, groups.Groups()...)
 	if err != nil {
-		return "", classifyAdminError("prune", err)
+		return nil, classifyAdminError("prune", err)
 	}
+	attached := make(map[string]struct{})
 	for _, group := range described {
 		if group.Err != nil && !errors.Is(group.Err, kerr.GroupIDNotFound) {
-			return "", classifyAdminError("prune", group.Err)
+			return nil, classifyAdminError("prune", group.Err)
 		}
 		for _, member := range group.Members {
 			if joinConsumer, ok := member.Join.AsConsumer(); ok {
-				if slices.Contains(joinConsumer.Topics, name) {
-					return "consumer attached", nil
+				for _, topic := range joinConsumer.Topics {
+					attached[topic] = struct{}{}
 				}
 			}
 			if assignConsumer, ok := member.Assigned.AsConsumer(); ok {
-				for _, t := range assignConsumer.Topics {
-					if t.Topic == name {
-						return "consumer attached", nil
-					}
+				for _, topic := range assignConsumer.Topics {
+					attached[topic.Topic] = struct{}{}
 				}
 			}
 		}
 	}
-	return "", nil
+	return attached, nil
 }
 
-// EnsureTopology applies the requested topology policy and returns a topology
-// diff. Kafka uses topics as destinations and does not create exchanges or
-// bindings; routing uses fanout at consume time. The driver does not advertise
-// native dead-letter queue or delay support. Retry and dead-letter topics are
-// created with cleanup.policy=delete; declaration and verification refuse those
-// roles when their effective policy includes compact. Existing topic settings
-// are never changed. Under TopologyNone, it makes no broker request.
+// EnsureTopology applies the requested topology policy. Retry and DLQ topics
+// require cleanup.policy=delete; existing topic settings are never altered.
 func (a *admin) EnsureTopology(ctx context.Context, spec driver.TopologySpec) (driver.TopologyDiff, error) {
 	release, err := a.admission(ctx, "ensure_topology")
 	if err != nil {
 		return driver.TopologyDiff{}, err
 	}
 	defer release()
-	diff, err := a.ensureTopology(ctx, spec)
-	if err != nil {
-		return diff, err
-	}
-	a.recordDestinationDelays(spec.Destinations)
-	return diff, nil
-}
-
-func (a *admin) recordDestinationDelays(destinations []driver.DestinationSpec) {
-	if a.conn == nil {
-		return
-	}
-	a.conn.mu.Lock()
-	defer a.conn.mu.Unlock()
-	// The instant is read under the lock, not before it, because the history is
-	// read as ordered: two EnsureTopology calls that interleave would otherwise
-	// append their declarations in the order they took the clock rather than the
-	// order they appended, and a reader walks the history forward and stops at
-	// the first declaration later than the record it is asked about.
-	now := clock.NewReal().Now()
-	for _, destination := range destinations {
-		history := a.conn.delays[destination.Name]
-		if len(history) > 0 && history[len(history)-1].delay == destination.Delay {
-			continue
-		}
-		a.conn.delays[destination.Name] = append(history, delayDeclaration{at: now, delay: destination.Delay})
-	}
-}
-
-func (a *admin) clearDestinationDelay(destination string) {
-	if a.conn == nil {
-		return
-	}
-	a.conn.mu.Lock()
-	defer a.conn.mu.Unlock()
-	delete(a.conn.delays, destination)
+	return a.ensureTopology(ctx, spec)
 }
 
 // DescribeTopology returns the current topology state for the requested names.
@@ -305,20 +315,63 @@ func (a *admin) DescribeTopology(ctx context.Context, names []string) (driver.To
 	return a.describeTopology(ctx, names)
 }
 
-func (a *admin) createTopic(ctx context.Context, topic kafkaTopicSpec) (kadm.CreateTopicResponse, error) {
-	var configs map[string]*string
-	if requiresDeletePolicy(topic.kind) {
-		configs = map[string]*string{"cleanup.policy": new("delete")}
+type createTopicBatchKey struct {
+	partitions        int32
+	replicationFactor int16
+	deletePolicy      bool
+}
+
+func (a *admin) createTopics(ctx context.Context, topics []kafkaTopicSpec) (kadm.CreateTopicResponses, error) {
+	if len(topics) == 0 {
+		return nil, nil
 	}
-	responses, err := a.client.CreateTopics(ctx, topic.partitions, topic.replicationFactor, configs, topic.name)
-	if err != nil {
-		return kadm.CreateTopicResponse{}, classifyAdminError("ensure_topology", err)
+	type topicBatch struct {
+		key   createTopicBatchKey
+		names []string
 	}
-	response, ok := responses[topic.name]
-	if !ok {
-		return kadm.CreateTopicResponse{}, classify("ensure_topology", driver.KindFatal, fmt.Errorf("kafka: create topic response missing %q", topic.name))
+	batchIndex := make(map[createTopicBatchKey]int, len(topics))
+	batches := make([]topicBatch, 0, len(topics))
+	seen := make(map[string]struct{}, len(topics))
+	for _, topic := range topics {
+		if _, dup := seen[topic.name]; dup {
+			continue
+		}
+		seen[topic.name] = struct{}{}
+		key := createTopicBatchKey{
+			partitions:        topic.partitions,
+			replicationFactor: topic.replicationFactor,
+			deletePolicy:      requiresDeletePolicy(topic.kind),
+		}
+		idx, exists := batchIndex[key]
+		if !exists {
+			idx = len(batches)
+			batchIndex[key] = idx
+			batches = append(batches, topicBatch{key: key})
+		}
+		batches[idx].names = append(batches[idx].names, topic.name)
 	}
-	return response, nil
+	results := make(kadm.CreateTopicResponses, len(seen))
+	for _, batch := range batches {
+		if err := ctx.Err(); err != nil {
+			return nil, classify("ensure_topology", driver.KindTransient, err)
+		}
+		var configs map[string]*string
+		if batch.key.deletePolicy {
+			configs = map[string]*string{"cleanup.policy": new("delete")}
+		}
+		responses, err := a.client.CreateTopics(ctx, batch.key.partitions, batch.key.replicationFactor, configs, batch.names...)
+		if err != nil {
+			return nil, classifyAdminError("ensure_topology", err)
+		}
+		for _, name := range batch.names {
+			response, ok := responses[name]
+			if !ok {
+				return nil, classify("ensure_topology", driver.KindFatal, fmt.Errorf("kafka: create topic response missing %q", name))
+			}
+			results[name] = response
+		}
+	}
+	return results, nil
 }
 
 func (a *admin) describeTopicConfigs(ctx context.Context, names ...string) (kadm.ResourceConfigs, error) {

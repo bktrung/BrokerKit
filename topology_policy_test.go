@@ -159,10 +159,10 @@ func TestConsumerTopologyErrorsWithoutAdmin(t *testing.T) {
 		subscription: Subscription{
 			Name:       "orders",
 			Topics:     []string{"orders.created"},
+			Prefetch:   1,
 			Priorities: []Priority{PriorityMedium},
 			Retry:      RetryConfig{MaxAttempts: 1},
 		},
-		config: SubscriptionConfig{Prefetch: 1},
 	}
 	_, err = openRunnerConsumerForTest(runner, context.Background())
 	require.Error(t, err)

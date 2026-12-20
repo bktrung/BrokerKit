@@ -65,6 +65,14 @@ func TestInboundMessageEnqueueTime(t *testing.T) {
 			wantSource: driver.EnqueueSourceProducer,
 		},
 		{
+			name:       "cloud events time as bytes",
+			trust:      false,
+			headers:    amqp.Table{"cloudEvents:time": []byte(producerAt.Format(time.RFC3339Nano))},
+			deliveryAt: deliveryAt,
+			wantAt:     producerAt,
+			wantSource: driver.EnqueueSourceProducer,
+		},
+		{
 			name:       "delivery timestamp uses seconds",
 			deliveryAt: deliveryAt,
 			wantAt:     deliveryAt,

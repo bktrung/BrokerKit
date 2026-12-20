@@ -27,38 +27,40 @@ type backlogPartitionProbe struct {
 	partition   int32
 	lag         int64
 	committed   int64
-	fetches     kgo.Fetches
 }
 
+const backlogOffsetLookupTimeout = 500 * time.Millisecond
+
 func (c *consumer) readKafkaOffsetSnapshot(ctx context.Context, operation string) (kafkaOffsetSnapshot, error) {
+	if c.conn == nil || c.conn.client == nil {
+		return kafkaOffsetSnapshot{}, classify(operation, driver.KindFatal, errors.New("kafka: consumer has no connection"))
+	}
+	if err := c.conn.admissionError(operation); err != nil {
+		return kafkaOffsetSnapshot{}, err
+	}
 	c.mu.Lock()
 	destinations := append([]string(nil), c.destinations...)
 	group := c.group
 	c.mu.Unlock()
 
-	admin := kadm.NewClient(c.conn.client)
-	starts, err := listKafkaOffsets(ctx, c.clock, func(listCtx context.Context) (kadm.ListedOffsets, error) {
-		return admin.ListStartOffsets(listCtx, destinations...)
+	adm := kadm.NewClient(c.conn.client)
+	starts, err := listKafkaOffsetsWithTimeout(ctx, c.clock, backlogOffsetLookupTimeout, func(listCtx context.Context) (kadm.ListedOffsets, error) {
+		return adm.ListStartOffsets(listCtx, destinations...)
 	})
 	if err != nil {
 		return kafkaOffsetSnapshot{}, classifyKafkaOffsetError(operation, err)
 	}
-	ends, err := listKafkaOffsets(ctx, c.clock, func(listCtx context.Context) (kadm.ListedOffsets, error) {
-		return admin.ListEndOffsets(listCtx, destinations...)
+	ends, err := listKafkaOffsetsWithTimeout(ctx, c.clock, backlogOffsetLookupTimeout, func(listCtx context.Context) (kadm.ListedOffsets, error) {
+		return adm.ListEndOffsets(listCtx, destinations...)
 	})
 	if err != nil {
 		return kafkaOffsetSnapshot{}, classifyKafkaOffsetError(operation, err)
 	}
-	committed, err := admin.FetchOffsets(ctx, group)
+	committed, err := adm.FetchOffsets(ctx, group)
 	if err != nil && !errors.Is(err, kerr.GroupIDNotFound) {
 		return kafkaOffsetSnapshot{}, classify(operation, kafkaErrorKind(err), err)
 	}
-	return kafkaOffsetSnapshot{
-		destinations: destinations,
-		starts:       starts,
-		ends:         ends,
-		committed:    committed,
-	}, nil
+	return kafkaOffsetSnapshot{destinations: destinations, starts: starts, ends: ends, committed: committed}, nil
 }
 
 func (s kafkaOffsetSnapshot) lagAndProbes(operation string) (map[string]int64, map[string][]backlogPartitionProbe, error) {
@@ -84,15 +86,13 @@ func (s kafkaOffsetSnapshot) lagAndProbes(operation string) (map[string]int64, m
 					committedOffset = response.At
 				}
 			}
-			if committedOffset < start.Offset {
-				committedOffset = start.Offset
-			}
-			if end.Offset > committedOffset {
-				total += end.Offset - committedOffset
+			committedOffset = max(committedOffset, start.Offset)
+			if delta := end.Offset - committedOffset; delta > 0 {
+				total += delta
 				probes[destination] = append(probes[destination], backlogPartitionProbe{
 					destination: destination,
 					partition:   partition,
-					lag:         end.Offset - committedOffset,
+					lag:         delta,
 					committed:   committedOffset,
 				})
 			}
@@ -102,70 +102,20 @@ func (s kafkaOffsetSnapshot) lagAndProbes(operation string) (map[string]int64, m
 	return lag, probes, nil
 }
 
-func selectKafkaBacklogHead(partitions []backlogPartitionProbe) (time.Time, driver.EnqueueSource, bool) {
-	return selectKafkaBacklogHeadFrom(kafkaBacklogPartitionIndex(partitions), partitions)
-}
-
-// selectKafkaBacklogHeadFrom is selectKafkaBacklogHead over an index already
-// built, so one backlog read indexes its fetch batch once for every
-// destination.
-func selectKafkaBacklogHeadFrom(index map[partitionKey]*kgo.FetchPartition, partitions []backlogPartitionProbe) (time.Time, driver.EnqueueSource, bool) {
-	var (
-		head       time.Time
-		headSource driver.EnqueueSource
-		found      bool
-	)
-	for _, partition := range partitions {
-		if partition.lag == 0 {
-			continue
-		}
-		record, ok := kafkaBacklogPartitionHead(index, partition)
-		if !ok {
-			return time.Time{}, driver.EnqueueSourceUnknown, false
-		}
-		enqueuedAt, source := kafkaEnqueueFields(record.Timestamp, record.Attrs.TimestampType())
-		if enqueuedAt.IsZero() {
-			return time.Time{}, driver.EnqueueSourceUnknown, false
-		}
-		if !found || enqueuedAt.Before(head) {
-			head = enqueuedAt
-			headSource = source
-			found = true
-		}
+// indexBacklogFetches keeps the first entry per partition across fetches.
+func indexBacklogFetches(fetches kgo.Fetches) map[partitionKey]*kgo.FetchPartition {
+	if len(fetches) == 0 {
+		return nil
 	}
-	return head, headSource, found
-}
-
-// kafkaBacklogPartitionIndex maps a partition of the probes' fetch batches to
-// the fetched partition that carried it. Every probe of one backlog read is
-// probed with the same batch, and a batch carries an entry for each of the
-// partitions it was asked about, so the batches are indexed once each and every
-// probe is then served by a lookup: that replaces one walk of the whole batch
-// per probe. Where a batch carries a partition under more than one entry, the
-// index keeps the one a walk of the batch reaches first, which is the entry
-// such a walk answers from.
-func kafkaBacklogPartitionIndex(partitions []backlogPartitionProbe) map[partitionKey]*kgo.FetchPartition {
-	index := make(map[partitionKey]*kgo.FetchPartition, len(partitions))
-	walked := make(map[*kgo.Fetch]struct{}, len(partitions))
-	for _, partition := range partitions {
-		if len(partition.fetches) == 0 {
-			continue
-		}
-		batch := &partition.fetches[0]
-		if _, done := walked[batch]; done {
-			continue
-		}
-		walked[batch] = struct{}{}
-		for fetchIndex := range partition.fetches {
-			fetch := &partition.fetches[fetchIndex]
-			for topicIndex := range fetch.Topics {
-				topic := &fetch.Topics[topicIndex]
-				for partitionIndex := range topic.Partitions {
-					fetched := &topic.Partitions[partitionIndex]
-					key := partitionKey{destination: topic.Topic, partition: fetched.Partition}
-					if _, indexed := index[key]; !indexed {
-						index[key] = fetched
-					}
+	index := make(map[partitionKey]*kgo.FetchPartition)
+	for i := range fetches {
+		for j := range fetches[i].Topics {
+			topic := &fetches[i].Topics[j]
+			for k := range topic.Partitions {
+				fp := &topic.Partitions[k]
+				key := partitionKey{destination: topic.Topic, partition: fp.Partition}
+				if _, exists := index[key]; !exists {
+					index[key] = fp
 				}
 			}
 		}
@@ -173,26 +123,42 @@ func kafkaBacklogPartitionIndex(partitions []backlogPartitionProbe) map[partitio
 	return index
 }
 
-// kafkaBacklogPartitionHead returns the first record the indexed batch carried
-// for the probe's partition at or above the committed offset, skipping control
-// records. It reports false for every case a head is not knowable from the
-// batch: the batch carried no entry for the partition, the entry is an error,
-// or every record it carried is below the committed offset or a control record.
-func kafkaBacklogPartitionHead(index map[partitionKey]*kgo.FetchPartition, partition backlogPartitionProbe) (*kgo.Record, bool) {
-	fetched, indexed := index[partitionKey{destination: partition.destination, partition: partition.partition}]
-	if !indexed || fetched.Err != nil {
-		return nil, false
-	}
-	for _, record := range fetched.Records {
-		if record.Offset < partition.committed || record.Attrs.IsControl() {
+func selectKafkaBacklogHead(index map[partitionKey]*kgo.FetchPartition, partitions []backlogPartitionProbe) (time.Time, driver.EnqueueSource, bool) {
+	var (
+		head       time.Time
+		headSource driver.EnqueueSource
+		found      bool
+	)
+	for _, probe := range partitions {
+		if probe.lag == 0 {
 			continue
 		}
-		return record, true
+		fp, ok := index[partitionKey{destination: probe.destination, partition: probe.partition}]
+		if !ok || fp.Err != nil {
+			return time.Time{}, driver.EnqueueSourceUnknown, false
+		}
+		var record *kgo.Record
+		for _, r := range fp.Records {
+			if r.Offset >= probe.committed && !r.Attrs.IsControl() {
+				record = r
+				break
+			}
+		}
+		if record == nil {
+			return time.Time{}, driver.EnqueueSourceUnknown, false
+		}
+		enqueuedAt, source := kafkaEnqueueFields(record.Timestamp, record.Attrs.TimestampType())
+		if enqueuedAt.IsZero() {
+			return time.Time{}, driver.EnqueueSourceUnknown, false
+		}
+		if !found || enqueuedAt.Before(head) {
+			head, headSource, found = enqueuedAt, source, true
+		}
 	}
-	return nil, false
+	return head, headSource, found
 }
 
-// Backlog returns lag and, when available, the enqueue time of the oldest unread record for each subscribed topic.
+// Backlog returns lag and, when available, the enqueue time of the oldest unread record per subscribed topic.
 func (c *consumer) Backlog(ctx context.Context) (map[string]driver.BacklogSample, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, classify("backlog", driver.KindTransient, err)
@@ -208,35 +174,39 @@ func (c *consumer) Backlog(ctx context.Context) (map[string]driver.BacklogSample
 	if err != nil {
 		return nil, err
 	}
-	fetches := c.probeBacklog(ctx, probes)
-	index := kafkaBacklogPartitionIndex([]backlogPartitionProbe{{fetches: fetches}})
-
+	fetches, err := c.probeBacklog(ctx, probes)
+	if err != nil {
+		return nil, err
+	}
+	index := indexBacklogFetches(fetches)
 	out := make(map[string]driver.BacklogSample, len(lag))
 	for _, destination := range snapshot.destinations {
 		sample := driver.BacklogSample{Lag: lag[destination]}
 		if sample.Lag > 0 {
-			sample.HeadEnqueuedAt, sample.HeadSource, _ = selectKafkaBacklogHeadFrom(index, probes[destination])
+			sample.HeadEnqueuedAt, sample.HeadSource, _ = selectKafkaBacklogHead(index, probes[destination])
 		}
 		out[destination] = sample
 	}
 	return out, nil
 }
 
-func (c *consumer) probeBacklog(ctx context.Context, probes map[string][]backlogPartitionProbe) kgo.Fetches {
+func (c *consumer) probeBacklog(ctx context.Context, probes map[string][]backlogPartitionProbe) (kgo.Fetches, error) {
 	partitions := make(map[string]map[int32]kgo.Offset)
+	wanted := make(map[partitionKey]struct{})
 	for destination, destinationProbes := range probes {
 		for _, probe := range destinationProbes {
 			if partitions[destination] == nil {
 				partitions[destination] = make(map[int32]kgo.Offset)
 			}
 			partitions[destination][probe.partition] = kgo.NewOffset().At(probe.committed)
+			wanted[partitionKey{destination: destination, partition: probe.partition}] = struct{}{}
 		}
 	}
 	if len(partitions) == 0 {
-		return nil
+		return nil, nil
 	}
 	probeCtx, cancelProbe := context.WithCancel(ctx)
-	stopOnConsumerClose := context.AfterFunc(c.pollCtx, cancelProbe) //nolint:contextcheck // the consumer-owned context interrupts probes during teardown
+	stopOnConsumerClose := context.AfterFunc(c.pollCtx, cancelProbe) //nolint:contextcheck // consumer-owned context interrupts probes on teardown
 	defer func() {
 		stopOnConsumerClose()
 		cancelProbe()
@@ -245,34 +215,28 @@ func (c *consumer) probeBacklog(ctx context.Context, probes map[string][]backlog
 	select {
 	case c.backlogProbeToken <- struct{}{}:
 	case <-probeCtx.Done():
-		return nil
+		return nil, nil
 	}
 	defer func() { <-c.backlogProbeToken }()
-	// Ownership can arrive at the same instant the caller's context ends, and a
-	// select picks at random between ready cases, so the context is checked
-	// again here: a caller that has given up must not start a probe, and must
-	// not leave one behind for the next caller to wait on.
+	// Recheck after acquiring the token so a canceled caller never starts a probe.
 	if probeCtx.Err() != nil {
-		return nil
+		return nil, nil
 	}
 	c.mu.Lock()
 	stopped := c.stopped
 	c.mu.Unlock()
 	if stopped {
-		return nil
+		return nil, nil
 	}
+
 	c.backlogMu.Lock()
 	if c.backlogClient == nil {
 		opts := append([]kgo.Opt(nil), c.conn.clientOpts...)
-		opts = append(opts,
-			kgo.ConsumePartitions(partitions),
-			kgo.KeepControlRecords(),
-			kgo.MaxConcurrentFetches(0),
-		)
+		opts = append(opts, kgo.ConsumePartitions(partitions), kgo.KeepControlRecords(), kgo.MaxConcurrentFetches(0))
 		client, err := kgo.NewClient(opts...)
 		if err != nil {
 			c.backlogMu.Unlock()
-			return nil
+			return nil, classify("backlog", driver.KindFatal, err)
 		}
 		c.backlogClient = client
 	} else {
@@ -288,13 +252,7 @@ func (c *consumer) probeBacklog(ctx context.Context, probes map[string][]backlog
 	client := c.backlogClient
 	c.backlogMu.Unlock()
 
-	wanted := make(map[partitionKey]struct{})
-	for destination, destinationProbes := range probes {
-		for _, probe := range destinationProbes {
-			wanted[partitionKey{destination: destination, partition: probe.partition}] = struct{}{}
-		}
-	}
-	return pollKafkaBacklog(probeCtx, client, wanted)
+	return pollKafkaBacklog(probeCtx, client, wanted), nil
 }
 
 type kafkaBacklogFetcher interface {
@@ -307,17 +265,13 @@ func pollKafkaBacklog(ctx context.Context, client kafkaBacklogFetcher, wanted ma
 	for len(seen) < len(wanted) && ctx.Err() == nil {
 		batch := client.PollFetches(ctx)
 		fetches = append(fetches, batch...)
-		// A failed direct partition can remain non-empty on every poll, so
-		// retrying after PollFetches reports an error can wait forever.
-		if len(batch.Errors()) != 0 {
+		if len(batch) == 0 {
 			break
 		}
+		prevSeen := len(seen)
 		for _, fetch := range batch {
 			for _, topic := range fetch.Topics {
 				for _, partition := range topic.Partitions {
-					if partition.Err != nil {
-						continue
-					}
 					key := partitionKey{destination: topic.Topic, partition: partition.Partition}
 					if _, ok := wanted[key]; ok {
 						seen[key] = struct{}{}
@@ -325,7 +279,18 @@ func pollKafkaBacklog(ctx context.Context, client kafkaBacklogFetcher, wanted ma
 				}
 			}
 		}
-		if len(batch) == 0 {
+		hasUnscopedError := false
+		for _, fetchErr := range batch.Errors() {
+			if fetchErr.Topic == "" {
+				hasUnscopedError = true
+				break
+			}
+			if _, ok := wanted[partitionKey{destination: fetchErr.Topic, partition: fetchErr.Partition}]; !ok {
+				hasUnscopedError = true
+				break
+			}
+		}
+		if hasUnscopedError || (len(seen) == prevSeen && len(batch.Errors()) != 0) {
 			break
 		}
 	}
@@ -333,13 +298,8 @@ func pollKafkaBacklog(ctx context.Context, client kafkaBacklogFetcher, wanted ma
 }
 
 func (c *consumer) closeBacklogClient() {
-	// A consumer built as a literal has no token and never probed, so there is
-	// no owner to wait for; a nil channel send is never ready.
 	if token := c.backlogProbeToken; token != nil {
-		// This send has no context escape of its own: it ends because the Stop
-		// or Release that reached teardown cancelled pollCtx first, which ends
-		// the owning probe's probeCtx through probeBacklog's AfterFunc and makes
-		// that probe return the token.
+		// Teardown cancels pollCtx first, ending any active probe so it releases token.
 		token <- struct{}{}
 		defer func() { <-token }()
 	}

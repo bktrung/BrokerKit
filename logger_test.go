@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/bktrung/brokerkit/driver"
 )
 
@@ -45,14 +47,8 @@ func captureProcessDefault(t *testing.T) *logSink {
 
 func TestLogSinkIsSafeForConcurrentUse(t *testing.T) {
 	var sink logSink
-	const (
-		writerCount     = 8
-		writesPerWriter = 2000
-	)
-
-	start := make(chan struct{})
-	writersDone := make(chan struct{})
-	readerDone := make(chan struct{})
+	const writerCount, writesPerWriter = 8, 2000
+	start, writersDone, readerDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var writers sync.WaitGroup
 	writers.Add(writerCount)
 	for range writerCount {
@@ -79,233 +75,174 @@ func TestLogSinkIsSafeForConcurrentUse(t *testing.T) {
 		}
 	}()
 	close(start)
-	go func() {
-		writers.Wait()
-		close(writersDone)
-	}()
+	go func() { writers.Wait(); close(writersDone) }()
 	<-readerDone
-	if got, want := strings.Count(sink.String(), "log\n"), writerCount*writesPerWriter; got != want {
-		t.Fatalf("sink line count = %d, want %d", got, want)
-	}
+	require.Equal(t, writerCount*writesPerWriter, strings.Count(sink.String(), "log\n"))
 }
 
 func newLoggerConsumerRunner(t *testing.T, logger *slog.Logger, handler func(context.Context, *Event, error)) (*Client, *Runner, *dispatchConsumer) {
 	t.Helper()
 	consumer := newDispatchConsumer()
-	options := []Option{
-		WithDriver(&dispatchDriver{conn: &dispatchConn{consumer: consumer, producer: &dispatchProducer{}, admin: &dispatchAdmin{}}}),
-	}
+	opts := []Option{WithDriver(&dispatchDriver{conn: &dispatchConn{consumer: consumer, producer: &dispatchProducer{}, admin: &dispatchAdmin{}}})}
 	if logger != nil {
-		options = append(options, WithLogger(logger))
+		opts = append(opts, WithLogger(logger))
 	}
 	if handler != nil {
-		options = append(options, WithErrorHandler(handler))
+		opts = append(opts, WithErrorHandler(handler))
 	}
-	client, err := New(context.Background(), testClientConfig(t), options...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	runner := &Runner{client: client, subscription: Subscription{Name: "orders"}, consumer: consumer}
-	return client, runner, consumer
-}
-
-func triggerLoggerConsumerError(t *testing.T, runner *Runner, consumer *dispatchConsumer) {
-	t.Helper()
-	consumer.errs <- errors.New("connection lost")
-	if err := consumeRunnerErrors(runner, context.Background()); err != nil {
-		t.Fatalf("consumeRunnerErrors() error = %v", err)
-	}
-}
-
-func TestNoLoggerLeavesCapabilityInfoOffProcessDefault(t *testing.T) {
-	defaultOutput := captureProcessDefault(t)
-	client, err := New(context.Background(), testClientConfig(t), WithDriver(&testDriver{conn: &testConn{}}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	if got := defaultOutput.String(); got != "" {
-		t.Fatalf("process default capability output = %q, want empty", got)
-	}
-}
-
-func TestWithLoggerReceivesCapabilityOutputWithoutProcessDefault(t *testing.T) {
-	defaultOutput := captureProcessDefault(t)
-	var configuredOutput logSink
-	client, err := New(context.Background(), testClientConfig(t),
-		WithDriver(&testDriver{conn: &testConn{}}),
-		WithLogger(slog.New(slog.NewTextHandler(&configuredOutput, nil))),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	if got := configuredOutput.String(); !strings.Contains(got, "brokerkit capability unavailable") {
-		t.Fatalf("configured logger output = %q, want capability message", got)
-	}
-	if got := defaultOutput.String(); got != "" {
-		t.Fatalf("process default output = %q, want empty", got)
-	}
-}
-
-func TestNoLoggerConsumerErrorUsesProcessDefault(t *testing.T) {
-	defaultOutput := captureProcessDefault(t)
-	client, runner, consumer := newLoggerConsumerRunner(t, nil, nil)
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	triggerLoggerConsumerError(t, runner, consumer)
-	if got := defaultOutput.String(); !strings.Contains(got, "brokerkit consumer error") {
-		t.Fatalf("process default output = %q, want consumer error", got)
-	}
-}
-
-func TestWithLoggerConsumerErrorUsesConfiguredLogger(t *testing.T) {
-	defaultOutput := captureProcessDefault(t)
-	var configuredOutput logSink
-	client, runner, consumer := newLoggerConsumerRunner(t, slog.New(slog.NewTextHandler(&configuredOutput, nil)), nil)
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	triggerLoggerConsumerError(t, runner, consumer)
-	if got := configuredOutput.String(); !strings.Contains(got, "brokerkit consumer error") {
-		t.Fatalf("configured logger output = %q, want consumer error", got)
-	}
-	if got := defaultOutput.String(); got != "" {
-		t.Fatalf("process default output = %q, want empty", got)
-	}
-}
-
-func TestWithErrorHandlerConsumerErrorUsesHandlerNotProcessDefault(t *testing.T) {
-	defaultOutput := captureProcessDefault(t)
-	recorder := newErrorHandlerRecorder()
-	client, runner, consumer := newLoggerConsumerRunner(t, nil, recorder.handle)
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	triggerLoggerConsumerError(t, runner, consumer)
-	recorder.waitForCall(t, time.Second)
-	if got := defaultOutput.String(); got != "" {
-		t.Fatalf("process default output = %q, want empty with an error handler", got)
-	}
+	client, err := New(context.Background(), testClientConfig(t), opts...)
+	require.NoError(t, err)
+	return client, &Runner{client: client, subscription: Subscription{Name: "orders"}, consumer: consumer}, consumer
 }
 
 func newLoggerHandoffRunner(t *testing.T, logger *slog.Logger, handler func(context.Context, *Event, error)) (*Client, *Runner) {
 	t.Helper()
-	options := []Option{WithDriver(&testDriver{conn: &testConn{}})}
+	opts := []Option{WithDriver(&testDriver{conn: &testConn{}})}
 	if logger != nil {
-		options = append(options, WithLogger(logger))
+		opts = append(opts, WithLogger(logger))
 	}
 	if handler != nil {
-		options = append(options, WithErrorHandler(handler))
+		opts = append(opts, WithErrorHandler(handler))
 	}
-	client, err := New(context.Background(), testClientConfig(t), options...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	runner := &Runner{client: client, subscription: Subscription{Name: "orders"}}
-	return client, runner
+	client, err := New(context.Background(), testClientConfig(t), opts...)
+	require.NoError(t, err)
+	return client, &Runner{client: client, subscription: Subscription{Name: "orders"}}
 }
 
-func TestSuccessorHandoffReleaseLogsWithoutErrorHandler(t *testing.T) {
-	defaultOutput := captureProcessDefault(t)
-	consumer := newDispatchConsumer()
-	client, runner := newLoggerHandoffRunner(t, nil, nil)
-	runner.consumer = consumer
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	failSuccessorHandoff(runner, context.Background(), "retry", nil, errors.New("temporary"))
-	if got := defaultOutput.String(); !strings.Contains(got, "consumer released") {
-		t.Fatalf("process default output = %q, want release message", got)
-	}
+func TestLoggerRouting(t *testing.T) {
+	t.Run("capability_off_default_without_logger", func(t *testing.T) {
+		def := captureProcessDefault(t)
+		c, err := New(context.Background(), testClientConfig(t), WithDriver(&testDriver{conn: &testConn{}}))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close(context.Background()) })
+		require.Empty(t, def.String())
+	})
+	t.Run("capability_uses_configured_logger", func(t *testing.T) {
+		def := captureProcessDefault(t)
+		var out logSink
+		c, err := New(context.Background(), testClientConfig(t), WithDriver(&testDriver{conn: &testConn{}}), WithLogger(slog.New(slog.NewTextHandler(&out, nil))))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close(context.Background()) })
+		require.Contains(t, out.String(), "brokerkit capability unavailable")
+		require.Empty(t, def.String())
+	})
+	t.Run("consumer_error_routing", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, wantDef, wantCfg string
+			cfgLog, withHandler    bool
+		}{
+			{"default", "brokerkit consumer error", "", false, false},
+			{"configured", "", "brokerkit consumer error", true, false},
+			{"handler", "", "", false, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				def := captureProcessDefault(t)
+				var out logSink
+				var logger *slog.Logger
+				if tc.cfgLog {
+					logger = slog.New(slog.NewTextHandler(&out, nil))
+				}
+				var rec *errorHandlerRecorder
+				var h func(context.Context, *Event, error)
+				if tc.withHandler {
+					rec = newErrorHandlerRecorder()
+					h = rec.handle
+				}
+				c, r, consumer := newLoggerConsumerRunner(t, logger, h)
+				t.Cleanup(func() { _ = c.Close(context.Background()) })
+				consumer.errs <- errors.New("connection lost")
+				require.NoError(t, consumeRunnerErrors(r, context.Background()))
+				if rec != nil {
+					rec.waitForCall(t, time.Second)
+				}
+				if tc.wantDef != "" {
+					require.Contains(t, def.String(), tc.wantDef)
+				} else {
+					require.Empty(t, def.String())
+				}
+				if tc.wantCfg != "" {
+					require.Contains(t, out.String(), tc.wantCfg)
+				}
+			})
+		}
+	})
+	t.Run("successor_handoff_routing", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, wantDef string
+			releaseErr    error
+			withHandler   bool
+		}{
+			{"release_logs", "consumer released", nil, false},
+			{"release_failure_logs", "failed to release consumer", driver.ErrUnsupported, false},
+			{"error_handler_suppresses_default", "", nil, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				def := captureProcessDefault(t)
+				var rec *errorHandlerRecorder
+				var h func(context.Context, *Event, error)
+				if tc.withHandler {
+					rec = newErrorHandlerRecorder()
+					h = rec.handle
+				}
+				c, r := newLoggerHandoffRunner(t, nil, h)
+				t.Cleanup(func() { _ = c.Close(context.Background()) })
+				consumer := newStubConsumer()
+				if tc.releaseErr != nil {
+					consumer.onRelease = func(context.Context) error { return tc.releaseErr }
+				}
+				r.consumer = consumer
+				failSuccessorHandoff(r, context.Background(), "retry", nil, errors.New("temporary"))
+				if rec != nil {
+					rec.waitForCall(t, time.Second)
+				}
+				if tc.wantDef != "" {
+					require.Contains(t, def.String(), tc.wantDef)
+				} else {
+					require.Empty(t, def.String())
+				}
+			})
+		}
+	})
 }
-
-func TestSuccessorHandoffReleaseFailureLogsWithoutErrorHandler(t *testing.T) {
-	defaultOutput := captureProcessDefault(t)
-	consumer := &unsupportedReleaseConsumer{}
-	client, runner := newLoggerHandoffRunner(t, nil, nil)
-	runner.consumer = consumer
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	failSuccessorHandoff(runner, context.Background(), "retry", nil, errors.New("temporary"))
-	if got := defaultOutput.String(); !strings.Contains(got, "failed to release consumer") {
-		t.Fatalf("process default output = %q, want release failure", got)
-	}
-}
-
-func TestSuccessorHandoffWithErrorHandlerUsesHandlerNotProcessDefault(t *testing.T) {
-	defaultOutput := captureProcessDefault(t)
-	recorder := newErrorHandlerRecorder()
-	consumer := newDispatchConsumer()
-	client, runner := newLoggerHandoffRunner(t, nil, recorder.handle)
-	runner.consumer = consumer
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	failSuccessorHandoff(runner, context.Background(), "retry", nil, errors.New("temporary"))
-	recorder.waitForCall(t, time.Second)
-	if got := defaultOutput.String(); got != "" {
-		t.Fatalf("process default output = %q, want empty with an error handler", got)
-	}
-}
-
-type retiredCloseProducer struct {
-	err error
-}
-
-func (*retiredCloseProducer) Publish(context.Context, ...driver.OutboundMessage) error { return nil }
-
-func (p *retiredCloseProducer) Close(context.Context) error { return p.err }
 
 func TestRetiredCloseFailuresUseLastResortLogger(t *testing.T) {
-	producerErr := errors.New("retired producer close failed")
-	connectionErr := errors.New("retired connection close failed")
-	stages := []struct {
+	producerErr, connectionErr := errors.New("retired producer close failed"), errors.New("retired connection close failed")
+	for _, stage := range []struct {
 		name            string
 		producerErr     error
 		loggedErr       error
 		connectionCalls int
 	}{
-		{name: "producer", producerErr: producerErr, loggedErr: producerErr},
-		{name: "connection", loggedErr: connectionErr, connectionCalls: 1},
-	}
-	loggers := []struct {
-		name       string
-		configured bool
-	}{
-		{name: "without logger"},
-		{name: "with logger", configured: true},
-	}
-	for _, stage := range stages {
-		for _, logger := range loggers {
-			t.Run(stage.name+"/"+logger.name, func(t *testing.T) {
-				defaultOutput := captureProcessDefault(t)
-				var configuredOutput logSink
-				options := []Option{WithDriver(&testDriver{conn: &testConn{}})}
-				if logger.configured {
-					options = append(options, WithLogger(slog.New(slog.NewTextHandler(&configuredOutput, nil))))
+		{"producer", producerErr, producerErr, 0},
+		{"connection", nil, connectionErr, 1},
+	} {
+		for _, configured := range []bool{false, true} {
+			label := stage.name + "/without_logger"
+			if configured {
+				label = stage.name + "/with_logger"
+			}
+			t.Run(label, func(t *testing.T) {
+				def := captureProcessDefault(t)
+				var out logSink
+				opts := []Option{WithDriver(&testDriver{conn: &testConn{}})}
+				if configured {
+					opts = append(opts, WithLogger(slog.New(slog.NewTextHandler(&out, nil))))
 				}
-				client, err := New(context.Background(), testClientConfig(t), options...)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = client.Close(context.Background()) })
-				client.mu.Lock()
-				// Retirement runs after the swap, under the old epoch.
-				retiredEpoch := client.current.epoch
-				client.current.epoch++
-				client.mu.Unlock()
+				c, err := New(context.Background(), testClientConfig(t), opts...)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = c.Close(context.Background()) })
+				c.mu.Lock()
+				epoch := c.current.epoch
+				c.current.epoch++
+				c.mu.Unlock()
 				retired := &testConn{closeErr: connectionErr}
-				client.retireConnection(
-					context.Background(),
-					&retiredCloseProducer{err: stage.producerErr},
-					retired,
-					retiredEpoch,
-				)
-				if retired.closeCalls != stage.connectionCalls {
-					t.Fatalf("retired connection Close calls = %d, want %d", retired.closeCalls, stage.connectionCalls)
-				}
-				if logger.configured {
-					if got := configuredOutput.String(); !strings.Contains(got, stage.loggedErr.Error()) {
-						t.Fatalf("configured output = %q, want failure %q", got, stage.loggedErr)
-					}
-					if got := defaultOutput.String(); got != "" {
-						t.Fatalf("process default output = %q, want empty", got)
-					}
-					return
-				}
-				if got := defaultOutput.String(); !strings.Contains(got, stage.loggedErr.Error()) {
-					t.Fatalf("process default output = %q, want failure %q", got, stage.loggedErr)
+				c.retireConnection(context.Background(), &stubProducer{onClose: func(context.Context) error { return stage.producerErr }}, retired, epoch)
+				require.Equal(t, stage.connectionCalls, retired.closeCalls)
+				if configured {
+					require.Contains(t, out.String(), stage.loggedErr.Error())
+					require.Empty(t, def.String())
+				} else {
+					require.Contains(t, def.String(), stage.loggedErr.Error())
 				}
 			})
 		}

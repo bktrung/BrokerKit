@@ -19,17 +19,15 @@ func TestPublishTopicsOptionRejectsEmptyAndDuplicate(t *testing.T) {
 		"whitespace": WithPublishTopics(" "),
 	} {
 		t.Run(name, func(t *testing.T) {
-			options := clientOptions{}
+			var options clientOptions
 			err := option(&options)
-			require.Error(t, err)
-			require.Contains(t, err.Error(), "WithPublishTopics")
+			require.ErrorContains(t, err, "WithPublishTopics")
 			if name == "whitespace" {
 				require.EqualError(t, err, "brokerkit: WithPublishTopics topic must not be empty or whitespace-only")
 			}
 		})
 	}
-
-	options := clientOptions{}
+	var options clientOptions
 	require.NoError(t, WithPublishTopics("orders.created")(&options))
 	require.Error(t, WithPublishTopics("orders.created")(&options))
 	options = clientOptions{}
@@ -37,37 +35,50 @@ func TestPublishTopicsOptionRejectsEmptyAndDuplicate(t *testing.T) {
 	require.Error(t, WithPublishTopics("orders.created")(&options))
 }
 
-func TestVersionedPublishTopicUsesCanonicalEntryPoint(t *testing.T) {
-	producer := &recordingProducer{}
-	admin := &topologyRecordingAdmin{}
-	conn := &topologyTestConn{
-		testConn: &testConn{caps: driver.Capabilities{MaxHeaderBytes: CoreMaxHeaderBytes}},
-		admin:    admin,
-		producer: producer,
-	}
-	cfg := testClientConfig(t)
-	cfg.Topology.Priorities = []Priority{PriorityMedium}
-	client, err := New(context.Background(), cfg,
-		WithDriver(&topologyTestDriver{conn: conn}),
-		WithPublishTopics("orders.created.v1"),
-	)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, client.Close(context.Background())) }()
-
-	require.Len(t, admin.specs, 1)
-	require.Equal(t, []string{"brokerkit.test.orders.created.medium"}, destinationNames(admin.specs[0].Destinations))
-	_, err = client.Publisher().Publish(context.Background(), "orders.created.v1", map[string]string{"id": "o1"})
-	require.NoError(t, err)
-	producer.mu.Lock()
-	require.Len(t, producer.messages, 1)
-	require.Equal(t, "brokerkit.test.orders.created.medium", producer.messages[0].Destination)
-	producer.mu.Unlock()
+func TestVersionedPublishTopicAndWhitelist(t *testing.T) {
+	t.Run("uses_canonical_entry_point", func(t *testing.T) {
+		producer := &recordingProducer{}
+		admin := &topologyRecordingAdmin{}
+		conn := &topologyTestConn{testConn: &testConn{caps: driver.Capabilities{MaxHeaderBytes: CoreMaxHeaderBytes}}, admin: admin, producer: producer}
+		cfg := testClientConfig(t)
+		cfg.Topology.Priorities = []Priority{PriorityMedium}
+		client, err := New(context.Background(), cfg, WithDriver(&topologyTestDriver{conn: conn}), WithPublishTopics("orders.created.v1"))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, client.Close(context.Background())) }()
+		require.Len(t, admin.specs, 1)
+		require.Equal(t, []string{"brokerkit.test.orders.created.medium"}, destinationNames(admin.specs[0].Destinations))
+		_, err = client.Publisher().Publish(context.Background(), "orders.created.v1", map[string]string{"id": "o1"})
+		require.NoError(t, err)
+		producer.mu.Lock()
+		require.Len(t, producer.messages, 1)
+		require.Equal(t, "brokerkit.test.orders.created.medium", producer.messages[0].Destination)
+		producer.mu.Unlock()
+	})
+	t.Run("rejects_unlisted_topic", func(t *testing.T) {
+		producer := &recordingProducer{}
+		conn := &topologyTestConn{testConn: &testConn{caps: driver.Capabilities{MaxHeaderBytes: CoreMaxHeaderBytes}}, admin: &topologyRecordingAdmin{}, producer: producer}
+		client, err := New(context.Background(), testClientConfig(t), WithDriver(&topologyTestDriver{conn: conn}), WithPublishTopics("orders.created"))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, client.Close(context.Background())) }()
+		_, err = client.Publisher().Publish(context.Background(), "payments.created.v1", map[string]string{"id": "p1"})
+		require.ErrorContains(t, err, "payments.created")
+		require.ErrorContains(t, err, "WithPublishTopics")
+		producer.mu.Lock()
+		require.Empty(t, producer.messages)
+		producer.mu.Unlock()
+	})
+	t.Run("with_topic_matches_derived_whitelist", func(t *testing.T) {
+		conn := &topologyTestConn{testConn: &testConn{caps: driver.Capabilities{MaxHeaderBytes: CoreMaxHeaderBytes}}, admin: &topologyRecordingAdmin{}, producer: &recordingProducer{}}
+		client, err := New(context.Background(), testClientConfig(t), WithDriver(&topologyTestDriver{conn: conn}), WithPublishTopics("orders.created.v1"))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, client.Close(context.Background())) }()
+		_, err = client.Publisher().Publish(context.Background(), "orders.created.v1", map[string]string{"id": "o1"}, WithTopic("orders.created.v1"))
+		require.NoError(t, err)
+	})
 }
 
 func TestPublisherTopologyHasOnlyEntryPoints(t *testing.T) {
-	priorities := []Priority{PriorityHigh, PriorityMedium}
 	wantNames := []string{"brokerkit.test.orders.created.high", "brokerkit.test.orders.created.medium"}
-
 	for name, caps := range map[string]driver.Capabilities{
 		"publish": {Fanout: driver.FanoutAtPublish, MaxHeaderBytes: CoreMaxHeaderBytes},
 		"consume": {Fanout: driver.FanoutAtConsume, MaxHeaderBytes: CoreMaxHeaderBytes},
@@ -76,11 +87,8 @@ func TestPublisherTopologyHasOnlyEntryPoints(t *testing.T) {
 			admin := &topologyRecordingAdmin{}
 			conn := &topologyTestConn{testConn: &testConn{caps: caps}, admin: admin}
 			cfg := testClientConfig(t)
-			cfg.Topology.Priorities = priorities
-			client, err := New(context.Background(), cfg,
-				WithDriver(&topologyTestDriver{conn: conn}),
-				WithPublishTopics("orders.created"),
-			)
+			cfg.Topology.Priorities = []Priority{PriorityHigh, PriorityMedium}
+			client, err := New(context.Background(), cfg, WithDriver(&topologyTestDriver{conn: conn}), WithPublishTopics("orders.created"))
 			require.NoError(t, err)
 			require.NoError(t, client.Close(context.Background()))
 			require.Len(t, admin.specs, 1)
@@ -91,96 +99,85 @@ func TestPublisherTopologyHasOnlyEntryPoints(t *testing.T) {
 			if caps.Fanout == driver.FanoutAtPublish {
 				require.Equal(t, wantNames, exchangeNames(spec.Exchanges))
 				require.Empty(t, spec.Destinations)
-				for _, exchange := range spec.Exchanges {
-					require.Equal(t, "fanout", exchange.Kind)
-					require.True(t, exchange.Durable)
+				for _, ex := range spec.Exchanges {
+					require.Equal(t, "fanout", ex.Kind)
+					require.True(t, ex.Durable)
 				}
 			} else {
 				require.Empty(t, spec.Exchanges)
 				require.Equal(t, wantNames, destinationNames(spec.Destinations))
-				for _, destination := range spec.Destinations {
-					require.Equal(t, driver.DestMain, destination.Kind)
-					require.True(t, destination.Durable)
+				for _, d := range spec.Destinations {
+					require.Equal(t, driver.DestMain, d.Kind)
+					require.True(t, d.Durable)
 				}
 			}
 		})
 	}
 }
 
-func TestPublishRejectsTopicAbsentFromList(t *testing.T) {
-	producer := &recordingProducer{}
-	admin := &topologyRecordingAdmin{}
-	conn := &topologyTestConn{
-		testConn: &testConn{caps: driver.Capabilities{MaxHeaderBytes: CoreMaxHeaderBytes}},
-		admin:    admin,
-		producer: producer,
-	}
-	client, err := New(context.Background(), testClientConfig(t),
-		WithDriver(&topologyTestDriver{conn: conn}),
-		WithPublishTopics("orders.created"),
-	)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, client.Close(context.Background())) }()
-
-	_, err = client.Publisher().Publish(context.Background(), "payments.created.v1", map[string]string{"id": "p1"})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "payments.created")
-	require.Contains(t, err.Error(), "WithPublishTopics")
-	producer.mu.Lock()
-	require.Empty(t, producer.messages)
-	producer.mu.Unlock()
-}
-
 func TestSubscriberTopologyPolicyControlsAdminCalls(t *testing.T) {
-	for name, policy := range map[string]TopologyPolicy{
-		"declare": TopologyDeclare,
-		"none":    TopologyNone,
-	} {
+	for name, policy := range map[string]TopologyPolicy{"declare": TopologyDeclare, "none": TopologyNone} {
 		t.Run(name, func(t *testing.T) {
 			admin := &topologyRecordingAdmin{}
-			consumer := newDispatchConsumer()
-			conn := &topologyTestConn{
-				testConn: &testConn{caps: driver.Capabilities{MaxHeaderBytes: CoreMaxHeaderBytes}},
-				admin:    admin,
-				consumer: consumer,
-			}
-			client, err := New(context.Background(), testClientConfig(t),
-				WithDriver(&topologyTestDriver{conn: conn}),
-				WithTopology(policy),
-			)
+			conn := &topologyTestConn{testConn: &testConn{caps: driver.Capabilities{MaxHeaderBytes: CoreMaxHeaderBytes}}, admin: admin, consumer: newDispatchConsumer()}
+			client, err := New(context.Background(), testClientConfig(t), WithDriver(&topologyTestDriver{conn: conn}), WithTopology(policy))
 			require.NoError(t, err)
-			runner := &Runner{
-				client: client,
-				subscription: Subscription{
-					Name:       "orders-worker",
-					Topics:     []string{"orders.created"},
-					Priorities: []Priority{PriorityMedium},
-					Retry:      RetryConfig{MaxAttempts: 1},
-				},
-				config: SubscriptionConfig{Prefetch: 1},
-			}
+			runner := &Runner{client: client, subscription: Subscription{Name: "orders-worker", Topics: []string{"orders.created"}, Prefetch: 1, Priorities: []Priority{PriorityMedium}, Retry: RetryConfig{MaxAttempts: 1}}}
 			_, err = openRunnerConsumerForTest(runner, context.Background())
 			require.NoError(t, err)
 			require.NoError(t, client.Close(context.Background()))
-			// Every policy reaches the admin, TopologyNone included: under that
-			// policy the call is how a retry tier's delay reaches the consumer,
-			// and the driver answers it without touching the broker. Do not
-			// restore the older assertion that None makes no call; that was the
-			// defect, and a retry ladder ran with every delay dropped to zero.
 			require.Len(t, admin.specs, 1)
 			require.Equal(t, policy, admin.specs[0].Policy)
 		})
 	}
 }
 
-type topologyTestDriver struct {
-	conn *topologyTestConn
+func TestTopologyArgumentDriftWarns(t *testing.T) {
+	diff := driver.TopologyDiff{Drifted: []driver.ArgumentDrift{{Name: "brokerkit.test.orders.created.medium", Argument: "x-delivery-limit", Want: "5", Got: "3"}}}
+	t.Run("publisher", func(t *testing.T) {
+		var logs logSink
+		conn := &topologyTestConn{testConn: &testConn{caps: driver.Capabilities{MaxHeaderBytes: CoreMaxHeaderBytes}}, admin: &topologyRecordingAdmin{diff: diff}, producer: &recordingProducer{}}
+		client, err := New(context.Background(), testClientConfig(t), WithDriver(&topologyTestDriver{conn: conn}), WithPublishTopics("orders.created"), WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
+		for _, want := range []string{"brokerkit topology argument drift", "destination=brokerkit.test.orders.created.medium", "argument=x-delivery-limit", "want=5", "got=3"} {
+			require.Contains(t, logs.String(), want)
+		}
+	})
+	t.Run("subscriber", func(t *testing.T) {
+		var logs logSink
+		conn := &topologyTestConn{testConn: &testConn{caps: driver.Capabilities{MaxHeaderBytes: CoreMaxHeaderBytes}}, admin: &topologyRecordingAdmin{diff: diff}, consumer: newDispatchConsumer()}
+		client, err := New(context.Background(), testClientConfig(t), WithDriver(&topologyTestDriver{conn: conn}), WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
+		sub := topologyTestSubscription()
+		sub.Prefetch = 1
+		consumer, err := openRunnerConsumerForTest(&Runner{client: client, subscription: sub}, context.Background())
+		require.NoError(t, err)
+		require.NoError(t, consumer.Stop(context.Background()))
+		for _, want := range []string{"brokerkit topology argument drift", "destination=brokerkit.test.orders.created.medium", "argument=x-delivery-limit", "want=5", "got=3"} {
+			require.Contains(t, logs.String(), want)
+		}
+	})
 }
 
-func (*topologyTestDriver) Name() string { return "topology-test" }
+func TestExplicitVersionedTopicMatchesDeclaredDestinations(t *testing.T) {
+	const topic = "orders.created.v1"
+	producer := &recordingProducer{}
+	client := newPublishClient(t, producer)
+	_, err := client.Publisher().Publish(context.Background(), topic, map[string]string{"id": "o1"}, WithTopic(topic))
+	require.NoError(t, err)
+	require.Len(t, producer.messages, 1)
+	dest := producer.messages[0].Destination
+	require.Contains(t, destinationNames(publisherTopologySpec(client.effective, client.source, []string{topicFor(topic)}, []Priority{PriorityMedium}).Destinations), dest)
+	sub := Subscription{Name: "orders-worker", Topics: []string{topic}, Priorities: []Priority{PriorityMedium}, Retry: RetryConfig{MaxAttempts: 1}}
+	require.Contains(t, destinationNames(subscriptionTopologySpecs(client.effective, client.source, sub).Destinations), dest)
+}
 
+type topologyTestDriver struct{ conn *topologyTestConn }
+
+func (*topologyTestDriver) Name() string                        { return "topology-test" }
 func (d *topologyTestDriver) Capabilities() driver.Capabilities { return d.conn.caps }
-
 func (d *topologyTestDriver) Open(context.Context, driver.Config) (driver.Conn, error) {
 	return d.conn, nil
 }
@@ -194,7 +191,6 @@ type topologyTestConn struct {
 }
 
 func (c *topologyTestConn) Admin() driver.Admin { return c.admin }
-
 func (c *topologyTestConn) Producer(context.Context, driver.ProducerConfig) (driver.Producer, error) {
 	if c.producer == nil {
 		return nil, errors.New("test producer is not configured")
@@ -235,76 +231,6 @@ func (a *topologyRecordingAdmin) EnsureTopology(_ context.Context, spec driver.T
 	return a.diff, nil
 }
 
-func TestPublisherTopologyArgumentDriftWarns(t *testing.T) {
-	var logs logSink
-	admin := &topologyRecordingAdmin{
-		diff: driver.TopologyDiff{Drifted: []driver.ArgumentDrift{{
-			Name:     "brokerkit.test.orders.created.medium",
-			Argument: "x-delivery-limit",
-			Want:     "5",
-			Got:      "3",
-		}}},
-	}
-	conn := &topologyTestConn{
-		testConn: &testConn{caps: driver.Capabilities{MaxHeaderBytes: CoreMaxHeaderBytes}},
-		admin:    admin,
-		producer: &recordingProducer{},
-	}
-	client, err := New(context.Background(), testClientConfig(t),
-		WithDriver(&topologyTestDriver{conn: conn}),
-		WithPublishTopics("orders.created"),
-		WithLogger(slog.New(slog.NewTextHandler(&logs, nil))),
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
-
-	output := logs.String()
-	require.Contains(t, output, "brokerkit topology argument drift")
-	require.Contains(t, output, "destination=brokerkit.test.orders.created.medium")
-	require.Contains(t, output, "argument=x-delivery-limit")
-	require.Contains(t, output, "want=5")
-	require.Contains(t, output, "got=3")
-}
-
-func TestSubscriberTopologyArgumentDriftWarns(t *testing.T) {
-	var logs logSink
-	admin := &topologyRecordingAdmin{
-		diff: driver.TopologyDiff{Drifted: []driver.ArgumentDrift{{
-			Name:     "brokerkit.test.orders.created.medium",
-			Argument: "x-delivery-limit",
-			Want:     "5",
-			Got:      "3",
-		}}},
-	}
-	conn := &topologyTestConn{
-		testConn: &testConn{caps: driver.Capabilities{MaxHeaderBytes: CoreMaxHeaderBytes}},
-		admin:    admin,
-		consumer: newDispatchConsumer(),
-	}
-	client, err := New(context.Background(), testClientConfig(t),
-		WithDriver(&topologyTestDriver{conn: conn}),
-		WithLogger(slog.New(slog.NewTextHandler(&logs, nil))),
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
-
-	runner := &Runner{
-		client:       client,
-		subscription: topologyTestSubscription(),
-		config:       SubscriptionConfig{Prefetch: 1},
-	}
-	consumer, err := openRunnerConsumerForTest(runner, context.Background())
-	require.NoError(t, err)
-	require.NoError(t, consumer.Stop(context.Background()))
-
-	output := logs.String()
-	require.Contains(t, output, "brokerkit topology argument drift")
-	require.Contains(t, output, "destination=brokerkit.test.orders.created.medium")
-	require.Contains(t, output, "argument=x-delivery-limit")
-	require.Contains(t, output, "want=5")
-	require.Contains(t, output, "got=3")
-}
-
 func (*topologyRecordingAdmin) DescribeTopology(context.Context, []string) (driver.TopologyState, error) {
 	return driver.TopologyState{}, driver.ErrUnsupported
 }
@@ -321,55 +247,4 @@ func (a *topologyRecordingAdmin) snapshot() []driver.TopologySpec {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return append([]driver.TopologySpec(nil), a.specs...)
-}
-
-func TestWithTopicMatchesDerivedWhitelist(t *testing.T) {
-	producer := &recordingProducer{}
-	admin := &topologyRecordingAdmin{}
-	conn := &topologyTestConn{
-		testConn: &testConn{caps: driver.Capabilities{MaxHeaderBytes: CoreMaxHeaderBytes}},
-		admin:    admin,
-		producer: producer,
-	}
-	client, err := New(context.Background(), testClientConfig(t),
-		WithDriver(&topologyTestDriver{conn: conn}),
-		WithPublishTopics("orders.created.v1"),
-	)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, client.Close(context.Background())) }()
-
-	_, err = client.Publisher().Publish(context.Background(), "orders.created.v1", map[string]string{"id": "o1"}, WithTopic("orders.created.v1"))
-	require.NoError(t, err)
-}
-
-func TestExplicitVersionedTopicMatchesDeclaredPublisherDestination(t *testing.T) {
-	producer := &recordingProducer{}
-	client := newPublishClient(t, producer)
-	topic := "orders.created.v1"
-
-	_, err := client.Publisher().Publish(context.Background(), topic, map[string]string{"id": "o1"}, WithTopic(topic))
-	require.NoError(t, err)
-	require.Len(t, producer.messages, 1)
-
-	spec := publisherTopologySpec(client.effective, client.source, []string{topicFor(topic)}, []Priority{PriorityMedium})
-	require.Contains(t, destinationNames(spec.Destinations), producer.messages[0].Destination)
-}
-
-func TestVersionedConfiguredTopicPublisherSubscriberRoundTrip(t *testing.T) {
-	producer := &recordingProducer{}
-	client := newPublishClient(t, producer)
-	topic := "orders.created.v1"
-	subscription := Subscription{
-		Name:       "orders-worker",
-		Topics:     []string{topic},
-		Priorities: []Priority{PriorityMedium},
-		Retry:      RetryConfig{MaxAttempts: 1},
-	}
-
-	_, err := client.Publisher().Publish(context.Background(), topic, map[string]string{"id": "o1"}, WithTopic(topic))
-	require.NoError(t, err)
-	require.Len(t, producer.messages, 1)
-
-	spec := subscriptionTopologySpecs(client.effective, client.source, subscription)
-	require.Contains(t, destinationNames(spec.Destinations), producer.messages[0].Destination)
 }

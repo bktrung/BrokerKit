@@ -45,8 +45,11 @@ func (c Config) DelayFor(attempt int) time.Duration {
 		if next == 0 {
 			return 0
 		}
-		if next <= 0 || next >= float64(time.Duration(1<<63-1)) {
-			return c.MaxInterval
+		if next < 0 || next >= float64(math.MaxInt64) {
+			if c.MaxInterval > 0 {
+				return c.MaxInterval
+			}
+			return math.MaxInt64
 		}
 		delay = time.Duration(next)
 	}
@@ -95,4 +98,12 @@ func ResolveTier(c Config, attempt int) int {
 		return count
 	}
 	return attempt
+}
+
+const sanityMargin = 10
+
+// CounterRunaway reports whether the attempt counter exceeded its configured
+// limit by the sanity margin.
+func CounterRunaway(attempt, maxAttempts int) bool {
+	return maxAttempts > 0 && attempt > maxAttempts+sanityMargin
 }

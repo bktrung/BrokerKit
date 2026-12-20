@@ -7,75 +7,212 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/bktrung/brokerkit"
 	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/testhook"
 )
 
-func TestRoundTrip_PublishThenConsume(t *testing.T) {
-	ctx := context.Background()
-	conn, err := (Driver{}).Open(ctx, driver.Config{})
-	require.NoError(t, err)
-	_, err = conn.Admin().EnsureTopology(ctx, driver.TopologySpec{
-		Destinations: []driver.DestinationSpec{{Name: "orders"}},
-	})
-	require.NoError(t, err)
-	producer, err := conn.Producer(ctx, driver.ProducerConfig{})
-	require.NoError(t, err)
-	consumer, err := conn.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 1})
-	require.NoError(t, err)
+var _ driver.BacklogReader = (*consumer)(nil)
 
+func testCaps() driver.Capabilities { return (Driver{}).Capabilities() }
+
+func openTest(t *testing.T, clk clock.Clock, specs ...driver.DestinationSpec) (context.Context, driver.Conn, driver.Producer) {
+	t.Helper()
+	return openWithDriver(t, Driver{clock: clk}, specs...)
+}
+
+func openWithDriver(t *testing.T, d driver.Driver, specs ...driver.DestinationSpec) (context.Context, driver.Conn, driver.Producer) {
+	t.Helper()
+	ctx := context.Background()
+	raw, err := d.Open(ctx, driver.Config{})
+	require.NoError(t, err)
+	_, err = raw.Admin().EnsureTopology(ctx, driver.TopologySpec{Destinations: specs})
+	require.NoError(t, err)
+	producer, err := raw.Producer(ctx, driver.ProducerConfig{})
+	require.NoError(t, err)
+	return ctx, raw, producer
+}
+
+func openConn(t *testing.T, clk clock.Clock, specs ...driver.DestinationSpec) (context.Context, *conn, driver.Producer) {
+	t.Helper()
+	ctx, raw, producer := openTest(t, clk, specs...)
+	return ctx, raw.(*conn), producer
+}
+
+func mustConsumer(t *testing.T, ctx context.Context, c driver.Conn, cfg driver.ConsumerConfig) driver.Consumer {
+	t.Helper()
+	cs, err := c.Consumer(ctx, cfg)
+	require.NoError(t, err)
+	return cs
+}
+
+func mustPublish(t *testing.T, ctx context.Context, p driver.Producer, msgs ...driver.OutboundMessage) {
+	t.Helper()
+	require.NoError(t, p.Publish(ctx, msgs...))
+}
+
+func receiveNow(t *testing.T, c *conn, cs driver.Consumer) driver.InboundMessage {
+	t.Helper()
+	c.ReleaseDue()
+	select {
+	case msg, ok := <-cs.Messages():
+		require.True(t, ok, "Messages must stay open while the consumer is live")
+		return msg
+	default:
+		t.Fatal("no delivery was made")
+		return driver.InboundMessage{}
+	}
+}
+
+func requireNoDelivery(t *testing.T, c *conn, cs driver.Consumer) {
+	t.Helper()
+	c.ReleaseDue()
+	select {
+	case msg, ok := <-cs.Messages():
+		if ok {
+			t.Fatalf("unexpected extra delivery of %q", msg.Body)
+		}
+	default:
+	}
+}
+
+func receiveTest(t *testing.T, cs driver.Consumer) driver.InboundMessage {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	select {
+	case msg := <-cs.Messages():
+		return msg
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for in-memory delivery")
+		return driver.InboundMessage{}
+	}
+}
+
+func closeTest(t *testing.T, ctx context.Context, c driver.Conn, p driver.Producer, consumers ...driver.Consumer) {
+	t.Helper()
+	for _, cs := range consumers {
+		require.NoError(t, cs.Stop(ctx))
+	}
+	require.NoError(t, p.Close(ctx))
+	require.NoError(t, c.Close(ctx))
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
+	t.Helper()
+	deadline := clock.NewReal().Timer(timeout)
+	defer deadline.Stop()
+	ticker := clock.NewReal().Ticker(time.Millisecond)
+	defer ticker.Stop()
+	for !cond() {
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatal(msg)
+		}
+	}
+}
+
+func testBrokerConfig(service, instanceID string, drainTimeout, handlerGrace, closeTimeout time.Duration) brokerkit.Config {
+	return brokerkit.Config{
+		Env:        "test",
+		Service:    service,
+		InstanceID: instanceID,
+		Broker: brokerkit.BrokerConfig{
+			Driver:          "inmem",
+			ConnectTimeout:  30 * time.Second,
+			DefaultPrefetch: 64,
+		},
+		Topology: brokerkit.TopologyConfig{
+			AutoCreate:    true,
+			VerifyOnStart: true,
+			Priorities:    []brokerkit.Priority{brokerkit.PriorityMedium},
+		},
+		Codec: brokerkit.CodecConfig{
+			Default:        "json",
+			MaxHeaderBytes: brokerkit.CoreMaxHeaderBytes,
+			MaxBodyBytes:   1 << 20,
+		},
+		Lifecycle: brokerkit.LifecycleConfig{
+			DrainTimeout:          drainTimeout,
+			HandlerGrace:          handlerGrace,
+			CloseTimeout:          closeTimeout,
+			RebalanceDrainTimeout: 25 * time.Second,
+		},
+		Subscriptions: map[string]brokerkit.SubscriptionConfig{},
+	}
+}
+
+func TestRoundTrip_PublishThenConsume(t *testing.T) {
+	ctx, c, p := openTest(t, nil, driver.DestinationSpec{Name: "orders"})
+	cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 1})
 	want := driver.OutboundMessage{Destination: "orders", Key: []byte("order-1"), Body: []byte(`{"id":1}`)}
-	require.NoError(t, producer.Publish(ctx, want))
-	got := <-consumer.Messages()
+	mustPublish(t, ctx, p, want)
+	got := <-cs.Messages()
 	require.Equal(t, want.Body, got.Body)
 	require.Equal(t, want.Key, got.Key)
 	require.NoError(t, got.Settle.Ack(ctx))
-	err = got.Settle.Ack(ctx)
+	err := got.Settle.Ack(ctx)
 	require.ErrorIs(t, err, driver.ErrAlreadySettled)
 	_, classified := driver.Classify(err)
 	require.True(t, classified)
-	require.NoError(t, consumer.Stop(ctx))
-	require.NoError(t, producer.Close(ctx))
-	require.NoError(t, conn.Close(ctx))
+	closeTest(t, ctx, c, p, cs)
+}
+
+func openBench(b *testing.B, clk clock.Clock, spec driver.DestinationSpec, count int) (context.Context, *conn, driver.Producer, driver.Consumer) {
+	b.Helper()
+	ctx := context.Background()
+	raw, err := (Driver{clock: clk}).Open(ctx, driver.Config{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	impl := raw.(*conn)
+	if _, err := impl.Admin().EnsureTopology(ctx, driver.TopologySpec{Destinations: []driver.DestinationSpec{spec}}); err != nil {
+		b.Fatal(err)
+	}
+	p, err := impl.Producer(ctx, driver.ProducerConfig{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	cs, err := impl.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{spec.Name}, Prefetch: 1})
+	if err != nil {
+		b.Fatal(err)
+	}
+	backlog := make([]driver.OutboundMessage, count)
+	for i := range backlog {
+		backlog[i] = driver.OutboundMessage{Destination: spec.Name, Key: []byte("key"), Body: []byte("body")}
+	}
+	if count > 0 {
+		if err := p.Publish(ctx, backlog...); err != nil {
+			b.Fatal(err)
+		}
+	}
+	return ctx, impl, p, cs
+}
+
+func closeBench(b *testing.B, ctx context.Context, c driver.Conn, p driver.Producer, cs driver.Consumer) {
+	b.Helper()
+	for _, err := range []error{cs.Release(ctx), p.Close(ctx), c.Close(ctx)} {
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 func BenchmarkDispatchBacklog(b *testing.B) {
-	ctx := context.Background()
-	opened, err := (Driver{}).Open(ctx, driver.Config{})
-	if err != nil {
+	ctx, impl, p, cs := openBench(b, nil, driver.DestinationSpec{Name: "orders"}, 0)
+	if err := p.Publish(ctx, driver.OutboundMessage{Destination: "orders", Body: []byte("held")}); err != nil {
 		b.Fatal(err)
 	}
-	impl := opened.(*conn)
-	_, err = opened.Admin().EnsureTopology(ctx, driver.TopologySpec{
-		Destinations: []driver.DestinationSpec{{Name: "orders"}},
-	})
-	if err != nil {
-		b.Fatal(err)
-	}
-	producer, err := opened.Producer(ctx, driver.ProducerConfig{})
-	if err != nil {
-		b.Fatal(err)
-	}
-	consumer, err := opened.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 1})
-	if err != nil {
-		b.Fatal(err)
-	}
-	if err := producer.Publish(ctx, driver.OutboundMessage{Destination: "orders", Body: []byte("held")}); err != nil {
-		b.Fatal(err)
-	}
-	<-consumer.Messages()
+	<-cs.Messages()
 	backlog := make([]driver.OutboundMessage, 1024)
 	for i := range backlog {
-		backlog[i] = driver.OutboundMessage{
-			Destination: "orders",
-			Key:         []byte("key"),
-			Body:        []byte("body"),
-		}
+		backlog[i] = driver.OutboundMessage{Destination: "orders", Key: []byte("key"), Body: []byte("body")}
 	}
-	if err := producer.Publish(ctx, backlog...); err != nil {
+	if err := p.Publish(ctx, backlog...); err != nil {
 		b.Fatal(err)
 	}
-
 	impl.mu.Lock()
 	b.ResetTimer()
 	for range b.N {
@@ -83,152 +220,296 @@ func BenchmarkDispatchBacklog(b *testing.B) {
 	}
 	b.StopTimer()
 	impl.mu.Unlock()
-	if err := consumer.Release(ctx); err != nil {
-		b.Fatal(err)
-	}
-	if err := producer.Close(ctx); err != nil {
-		b.Fatal(err)
-	}
-	if err := opened.Close(ctx); err != nil {
-		b.Fatal(err)
+	closeBench(b, ctx, impl, p, cs)
+}
+
+func BenchmarkDispatchDueBacklog(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		reset bool
+	}{{"cursor", false}, {"no-cursor", true}} {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx, impl, p, cs := openBench(b, clock.NewFake(time.Unix(0, 0)), driver.DestinationSpec{Name: "orders", Delay: time.Hour}, 4096)
+			impl.mu.Lock()
+			dest := impl.destinations["orders"]
+			b.ResetTimer()
+			for range b.N {
+				if tc.reset {
+					dest.dispatchCursor = 0
+				}
+				impl.dispatchLocked()
+			}
+			b.StopTimer()
+			impl.mu.Unlock()
+			closeBench(b, ctx, impl, p, cs)
+		})
 	}
 }
 
 func TestDispatchDoesNotRescanBlockedBacklog(t *testing.T) {
-	ctx, opened, producer := openTest(t, nil, driver.DestinationSpec{Name: "orders"})
-	impl := opened.(*conn)
-	consumer, err := impl.Consumer(ctx, driver.ConsumerConfig{
-		Destinations: []string{"orders"},
-		Prefetch:     1,
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_ = consumer.Release(ctx)
-		_ = producer.Close(ctx)
-		_ = opened.Close(ctx)
-	})
+	ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
+	cs := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 1})
+	t.Cleanup(func() { _ = cs.Release(ctx); _ = p.Close(ctx); _ = impl.Close(ctx) })
 
-	require.NoError(t, producer.Publish(ctx, driver.OutboundMessage{
-		Destination: "orders",
-		Body:        []byte("held"),
-	}))
-	<-consumer.Messages()
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("held")})
+	held := <-cs.Messages()
 	backlog := make([]driver.OutboundMessage, 256)
 	for i := range backlog {
-		backlog[i] = driver.OutboundMessage{
-			Destination: "orders",
-			Key:         []byte("key"),
-			Body:        []byte("body"),
-		}
+		backlog[i] = driver.OutboundMessage{Destination: "orders", Key: []byte("key"), Body: []byte("body")}
 	}
-	require.NoError(t, producer.Publish(ctx, backlog...))
+	mustPublish(t, ctx, p, backlog...)
 
 	impl.mu.Lock()
 	dest := impl.destinations["orders"]
 	dest.dispatchCursor = 0
-	before := dest.dispatchScanned
 	for range 4 {
 		impl.dispatchLocked()
 	}
-	after := impl.destinations["orders"].dispatchScanned
+	cursor, remaining := dest.dispatchCursor, len(dest.messages)
 	impl.mu.Unlock()
-	require.Equal(t, before, after)
-}
+	require.Zero(t, cursor)
+	require.Equal(t, len(backlog), remaining)
+	requireNoDelivery(t, impl, cs)
 
-func BenchmarkDispatchDueBacklog(b *testing.B) {
-	b.Run("cursor", func(b *testing.B) {
-		benchmarkDispatchDueBacklog(b, false)
-	})
-	b.Run("no-cursor", func(b *testing.B) {
-		benchmarkDispatchDueBacklog(b, true)
-	})
-}
-
-func benchmarkDispatchDueBacklog(b *testing.B, resetCursor bool) {
-	start := time.Unix(0, 0)
-	fake := clock.NewFake(start)
-	ctx := context.Background()
-	opened, err := (Driver{clock: fake}).Open(ctx, driver.Config{})
-	if err != nil {
-		b.Fatal(err)
-	}
-	impl := opened.(*conn)
-	_, err = opened.Admin().EnsureTopology(ctx, driver.TopologySpec{
-		Destinations: []driver.DestinationSpec{{Name: "orders", Delay: time.Hour}},
-	})
-	if err != nil {
-		b.Fatal(err)
-	}
-	producer, err := opened.Producer(ctx, driver.ProducerConfig{})
-	if err != nil {
-		b.Fatal(err)
-	}
-	consumer, err := opened.Consumer(ctx, driver.ConsumerConfig{
-		Destinations: []string{"orders"},
-		Prefetch:     1,
-	})
-	if err != nil {
-		b.Fatal(err)
-	}
-	backlog := make([]driver.OutboundMessage, 4096)
-	for i := range backlog {
-		backlog[i] = driver.OutboundMessage{Destination: "orders", Body: []byte("body")}
-	}
-	if err := producer.Publish(ctx, backlog...); err != nil {
-		b.Fatal(err)
-	}
-
-	impl.mu.Lock()
-	dest := impl.destinations["orders"]
-	b.ResetTimer()
-	for range b.N {
-		if resetCursor {
-			dest.dispatchCursor = 0
-		}
-		impl.dispatchLocked()
-	}
-	b.StopTimer()
-	impl.mu.Unlock()
-	if err := consumer.Release(ctx); err != nil {
-		b.Fatal(err)
-	}
-	if err := producer.Close(ctx); err != nil {
-		b.Fatal(err)
-	}
-	if err := opened.Close(ctx); err != nil {
-		b.Fatal(err)
-	}
+	require.NoError(t, held.Settle.Ack(ctx))
+	next := <-cs.Messages()
+	require.Equal(t, []byte("body"), next.Body)
+	require.NoError(t, next.Settle.Ack(ctx))
 }
 
 func TestDispatchCursorSkipsDueBacklog(t *testing.T) {
-	start := time.Unix(0, 0)
-	fake := clock.NewFake(start)
-	ctx, opened, producer := openTest(t, fake, driver.DestinationSpec{Name: "orders", Delay: time.Hour})
-	impl := opened.(*conn)
-	consumer, err := impl.Consumer(ctx, driver.ConsumerConfig{
-		Destinations: []string{"orders"},
-		Prefetch:     1,
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_ = consumer.Release(ctx)
-		_ = producer.Close(ctx)
-		_ = opened.Close(ctx)
-	})
+	fake := clock.NewFake(time.Unix(0, 0))
+	ctx, impl, p := openConn(t, fake, driver.DestinationSpec{Name: "orders", Delay: time.Hour})
+	cs := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 1})
+	t.Cleanup(func() { _ = cs.Release(ctx); _ = p.Close(ctx); _ = impl.Close(ctx) })
 
 	backlog := make([]driver.OutboundMessage, 256)
 	for i := range backlog {
 		backlog[i] = driver.OutboundMessage{Destination: "orders", Body: []byte("body")}
 	}
-	require.NoError(t, producer.Publish(ctx, backlog...))
+	mustPublish(t, ctx, p, backlog...)
 
 	impl.mu.Lock()
 	dest := impl.destinations["orders"]
 	require.True(t, dest.hasEligibleConsumer())
-	require.Equal(t, uint64(len(backlog)), dest.dispatchScanned)
-	before := dest.dispatchScanned
+	require.Equal(t, len(backlog), dest.dispatchCursor)
 	impl.dispatchLocked()
-	after := dest.dispatchScanned
+	require.Equal(t, len(backlog), dest.dispatchCursor)
 	impl.mu.Unlock()
-	require.Equal(t, before, after)
+	requireNoDelivery(t, impl, cs)
+
+	fake.Advance(time.Hour)
+	impl.ReleaseDue()
+	got := <-cs.Messages()
+	require.Equal(t, []byte("body"), got.Body)
+	require.NoError(t, got.Settle.Ack(ctx))
+}
+
+func TestInboundMessage_EnqueuedAtAndBacklog(t *testing.T) {
+	t.Run("publish-time", func(t *testing.T) {
+		publishAt := time.Date(2026, time.January, 2, 3, 4, 5, 6, time.UTC)
+		fake := clock.NewFake(publishAt)
+		ctx, c, p := openWithDriver(t, testhook.Driver(fake), driver.DestinationSpec{Name: "orders"})
+		cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Effective: testCaps()})
+		require.NoError(t, cs.Pause("orders"))
+		mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("one")})
+		receiveAt := publishAt.Add(time.Minute)
+		fake.Advance(time.Minute)
+		require.NoError(t, cs.Resume("orders"))
+
+		msg := receiveTest(t, cs)
+		require.Equal(t, publishAt, msg.EnqueuedAt)
+		require.Equal(t, driver.EnqueueSourceBroker, msg.EnqueuedAtSource)
+		require.Equal(t, receiveAt, msg.ReceivedAt)
+		require.NoError(t, msg.Settle.Ack(ctx))
+		closeTest(t, ctx, c, p, cs)
+	})
+
+	t.Run("deferred-keeps-publish-time", func(t *testing.T) {
+		publishAt := time.Date(2026, time.February, 3, 4, 5, 6, 7, time.UTC)
+		fake := clock.NewFake(publishAt)
+		ctx, c, p := openWithDriver(t, testhook.Driver(fake), driver.DestinationSpec{Name: "orders", Delay: time.Hour})
+		cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Effective: testCaps()})
+		mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("later")})
+		fake.BlockUntil(1)
+		fake.Advance(time.Hour)
+
+		msg := receiveTest(t, cs)
+		require.Equal(t, publishAt, msg.EnqueuedAt)
+		require.Equal(t, driver.EnqueueSourceBroker, msg.EnqueuedAtSource)
+		require.Equal(t, publishAt.Add(time.Hour), msg.ReceivedAt)
+		require.NoError(t, msg.Settle.Ack(ctx))
+		closeTest(t, ctx, c, p, cs)
+	})
+
+	t.Run("backlog-reports-lag-and-oldest-enqueue", func(t *testing.T) {
+		firstAt := time.Date(2026, time.March, 4, 5, 6, 7, 8, time.UTC)
+		fake := clock.NewFake(firstAt)
+		ctx, c, p := openWithDriver(t, testhook.Driver(fake),
+			driver.DestinationSpec{Name: "orders"},
+			driver.DestinationSpec{Name: "empty"},
+		)
+		cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders", "empty"}, Effective: testCaps()})
+		require.NoError(t, cs.Pause())
+		mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("first")})
+		fake.Advance(time.Minute)
+		mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("second")})
+
+		lag, err := cs.Lag(ctx)
+		require.NoError(t, err)
+		backlog, err := cs.(driver.BacklogReader).Backlog(ctx)
+		require.NoError(t, err)
+		require.Equal(t, lag["orders"], backlog["orders"].Lag)
+		require.Equal(t, int64(2), backlog["orders"].Lag)
+		require.Equal(t, firstAt, backlog["orders"].HeadEnqueuedAt)
+		require.Equal(t, driver.EnqueueSourceBroker, backlog["orders"].HeadSource)
+		require.Equal(t, int64(0), backlog["empty"].Lag)
+		require.True(t, backlog["empty"].HeadEnqueuedAt.IsZero())
+		require.Equal(t, driver.EnqueueSourceUnknown, backlog["empty"].HeadSource)
+		closeTest(t, ctx, c, p, cs)
+	})
+}
+
+func TestLagAndBacklog_AfterStopAndPruneReturnClassifiedError(t *testing.T) {
+	requireMissing := func(t *testing.T, err error, op string) {
+		t.Helper()
+		require.ErrorIs(t, err, driver.ErrDestinationMissing)
+		var driverErr *driver.Error
+		require.ErrorAs(t, err, &driverErr)
+		require.Equal(t, driver.KindNotFound, driverErr.Kind())
+		require.Equal(t, op, driverErr.Op)
+	}
+	for _, tc := range []struct {
+		name string
+		call func(context.Context, driver.Consumer) error
+	}{
+		{"lag", func(ctx context.Context, cs driver.Consumer) error { _, err := cs.Lag(ctx); return err }},
+		{"backlog", func(ctx context.Context, cs driver.Consumer) error {
+			_, err := cs.(driver.BacklogReader).Backlog(ctx)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, c, p := openTest(t, clock.NewFake(time.Unix(0, 0)), driver.DestinationSpec{Name: "orders"})
+			cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Effective: testCaps()})
+			require.NoError(t, cs.Stop(ctx))
+			results, err := c.Admin().(driver.Maintenance).Prune(ctx, []string{"orders"})
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			require.True(t, results[0].Deleted, "Prune must delete the stopped consumer's destination: %s", results[0].Reason)
+			var callErr error
+			require.NotPanics(t, func() { callErr = tc.call(ctx, cs) })
+			requireMissing(t, callErr, tc.name)
+			closeTest(t, ctx, c, p)
+		})
+	}
+}
+
+func TestHistoryBoundsAndClearOnDetach(t *testing.T) {
+	t.Run("evicts-oldest-once-capped", func(t *testing.T) {
+		ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
+		t.Cleanup(func() { _ = impl.Close(ctx) })
+		cs := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 1})
+		require.NoError(t, cs.Pause("orders"))
+		const overflow = 5
+		total := maxDestinationHistory + overflow
+		for range total {
+			mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("x")})
+		}
+		impl.mu.Lock()
+		entries := append([]*queuedMessage(nil), impl.history["orders"]...)
+		impl.mu.Unlock()
+		require.Len(t, entries, maxDestinationHistory)
+		require.Equal(t, uint64(overflow+1), entries[0].sequence)
+		require.Equal(t, uint64(total), entries[len(entries)-1].sequence)
+	})
+
+	t.Run("cleared-on-last-consumer-detach", func(t *testing.T) {
+		ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
+		t.Cleanup(func() { _ = impl.Close(ctx) })
+		cs := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 1})
+		require.NoError(t, cs.Pause("orders"))
+		mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("x")})
+		impl.mu.Lock()
+		before := len(impl.history["orders"])
+		impl.mu.Unlock()
+		require.Equal(t, 1, before)
+		require.NoError(t, cs.Stop(ctx))
+		impl.mu.Lock()
+		after := impl.history["orders"]
+		impl.mu.Unlock()
+		require.Nil(t, after)
+	})
+}
+
+func TestSharedConn_ClosedHandleRejectsNewResources(t *testing.T) {
+	ctx := context.Background()
+	shared := NewShared()
+	first, err := shared.Open(ctx, driver.Config{})
+	require.NoError(t, err)
+	second, err := shared.Open(ctx, driver.Config{})
+	require.NoError(t, err)
+	_, err = first.Admin().EnsureTopology(ctx, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: "orders"}}})
+	require.NoError(t, err)
+	adm := first.Admin()
+	require.NoError(t, first.Close(ctx))
+
+	var dErr *driver.Error
+	_, err = first.Producer(ctx, driver.ProducerConfig{})
+	require.ErrorIs(t, err, driver.ErrResourcesOutstanding)
+	require.ErrorAs(t, err, &dErr)
+	require.Equal(t, driver.KindFatal, dErr.K)
+
+	_, err = first.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{"orders"}})
+	require.ErrorIs(t, err, driver.ErrResourcesOutstanding)
+	require.ErrorAs(t, err, &dErr)
+	require.Equal(t, driver.KindFatal, dErr.K)
+
+	for _, op := range []error{
+		func() error {
+			_, e := adm.EnsureTopology(ctx, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: "other"}}})
+			return e
+		}(),
+		func() error {
+			_, e := first.Admin().EnsureTopology(ctx, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: "other"}}})
+			return e
+		}(),
+		first.Ping(ctx),
+	} {
+		require.ErrorAs(t, op, &dErr)
+		require.Equal(t, driver.KindTransient, dErr.K)
+	}
+
+	p, err := second.Producer(ctx, driver.ProducerConfig{})
+	require.NoError(t, err)
+	require.NoError(t, p.Close(ctx))
+	require.NoError(t, second.Ping(ctx))
+	require.Implements(t, (*driver.Maintenance)(nil), second.Admin())
+	require.NoError(t, second.Close(ctx))
+}
+
+func TestSharedDriverRefcountsConnectionsAndKeepsDefaultIsolated(t *testing.T) {
+	ctx := context.Background()
+	shared := NewShared()
+	first, err := shared.Open(ctx, driver.Config{})
+	require.NoError(t, err)
+	second, err := shared.Open(ctx, driver.Config{})
+	require.NoError(t, err)
+	_, err = first.Admin().EnsureTopology(ctx, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: "shared.destination"}}})
+	require.NoError(t, err)
+	require.NoError(t, first.Close(ctx))
+	_, err = second.Admin().DescribeTopology(ctx, []string{"shared.destination"})
+	require.NoError(t, err)
+	require.NoError(t, second.Close(ctx))
+
+	iso1, err := (Driver{}).Open(ctx, driver.Config{})
+	require.NoError(t, err)
+	iso2, err := (Driver{}).Open(ctx, driver.Config{})
+	require.NoError(t, err)
+	_, err = iso1.Admin().EnsureTopology(ctx, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: "isolated.destination"}}})
+	require.NoError(t, err)
+	_, err = iso2.Admin().DescribeTopology(ctx, []string{"isolated.destination"})
+	require.ErrorIs(t, err, driver.ErrDestinationMissing)
+	require.NoError(t, iso1.Close(ctx))
+	require.NoError(t, iso2.Close(ctx))
 }

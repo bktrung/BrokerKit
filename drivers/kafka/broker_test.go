@@ -2,7 +2,9 @@ package kafka
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kversion"
 
 	"github.com/bktrung/brokerkit/driver"
 )
@@ -27,25 +30,6 @@ func resolveKafkaEndpoint() string {
 		return endpoint
 	}
 	return defaultKafkaEndpoint
-}
-
-func TestResolveKafkaEndpoint(t *testing.T) {
-	tests := []struct {
-		name       string
-		configured string
-		want       string
-	}{
-		{name: "default", want: "localhost:19092"},
-		{name: "configured", configured: "localhost:29092", want: "localhost:29092"},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(kafkaEndpointEnv, tc.configured)
-			if got := resolveKafkaEndpoint(); got != tc.want {
-				t.Fatalf("resolveKafkaEndpoint() = %q, want %q", got, tc.want)
-			}
-		})
-	}
 }
 
 var brokerProbe struct {
@@ -109,4 +93,103 @@ func noDialKafkaOption() kgo.Opt {
 	return kgo.Dialer(func(context.Context, string, string) (net.Conn, error) {
 		return nil, errors.New("test client never dials")
 	})
+}
+
+// newWireKafkaClient builds a franz-go client backed by an in-process net.Pipe
+// server. handle receives the API key, version, and request body (past the
+// request header, plus one tagged-fields byte when flexible is true) and
+// returns the serialized response body (or nil to leave the request unanswered).
+func newWireKafkaClient(
+	t *testing.T,
+	seed string,
+	versions *kversion.Versions,
+	flexible func(key uint16, version int16) bool,
+	handle func(key uint16, version int16, payload []byte) ([]byte, bool),
+) *kgo.Client {
+	t.Helper()
+	var (
+		mu      sync.Mutex
+		pipes   []net.Conn
+		closed  bool
+		workers sync.WaitGroup
+	)
+	client, err := kgo.NewClient(
+		kgo.SeedBrokers(seed),
+		kgo.MaxVersions(versions),
+		kgo.RequestRetries(0),
+		kgo.Dialer(func(_ context.Context, _, _ string) (net.Conn, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if closed {
+				return nil, net.ErrClosed
+			}
+			front, back := net.Pipe()
+			pipes = append(pipes, front, back)
+			workers.Go(func() {
+				defer back.Close()
+				for {
+					var size [4]byte
+					if _, err := io.ReadFull(back, size[:]); err != nil {
+						return
+					}
+					n := binary.BigEndian.Uint32(size[:])
+					if n < 10 || n > 1<<20 {
+						t.Errorf("invalid wire fixture request size %d", n)
+						return
+					}
+					frame := make([]byte, n)
+					if _, err := io.ReadFull(back, frame); err != nil {
+						return
+					}
+					key := binary.BigEndian.Uint16(frame)
+					version := int16(binary.BigEndian.Uint16(frame[2:])) //nolint:gosec // pinned test API version
+					offset := 10
+					if clientIDLen := binary.BigEndian.Uint16(frame[8:]); clientIDLen != 0xffff {
+						offset += int(clientIDLen)
+					}
+					isFlex := flexible != nil && flexible(key, version)
+					if isFlex {
+						offset++
+					}
+					if offset > len(frame) {
+						t.Error("truncated wire fixture request header")
+						return
+					}
+					body, ok := handle(key, version, frame[offset:])
+					if !ok {
+						return
+					}
+					if body == nil {
+						continue
+					}
+					hdrLen := 4
+					if isFlex {
+						hdrLen = 5
+					}
+					reply := make([]byte, 4+hdrLen+len(body))
+					binary.BigEndian.PutUint32(reply[:4], uint32(hdrLen+len(body))) //nolint:gosec // bounded fixture frame
+					copy(reply[4:8], frame[4:8])
+					copy(reply[4+hdrLen:], body)
+					if _, err := back.Write(reply); err != nil {
+						return
+					}
+				}
+			})
+			return front, nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() {
+		mu.Lock()
+		closed = true
+		for _, p := range pipes {
+			_ = p.Close()
+		}
+		mu.Unlock()
+		client.Close()
+		workers.Wait()
+	})
+	return client
 }

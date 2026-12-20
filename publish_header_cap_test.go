@@ -101,18 +101,23 @@ func TestPublishAndRetryUseOneEffectiveHeaderCap(t *testing.T) {
 func TestMalformedDeadLetterHeadersRespectCap(t *testing.T) {
 	t.Parallel()
 	const limit = 512
-	containment := newSuccessorContainment(t, containmentOptions{headerMaxBytes: limit})
-	settler := newContainmentSettler()
-	message := terminalBodyMessage(t, nil, map[string]string{
+	sc := newContainment(t, limit)
+	settler := &stubDelivery{}
+	msg := terminalBodyMessage(t, nil, map[string]string{
 		wire.SpecVersion: "1.0",
 		"x-debug":        strings.Repeat("x", 2000),
 	}, []byte("malformed-payload"), settler)
-	message.Destination = containmentDeliveryDestination()
-	if !dispatchMessage(containment.runner, context.Background(), message, &Envelope{}, new(bool), &deliveryState{}) {
+	msg.Destination = containmentDeliveryDest()
+	if !dispatchMessage(sc.runner, context.Background(), msg, &Envelope{}, new(bool), &deliveryState{}) {
 		t.Fatal("malformed delivery was not settled")
 	}
-	settler.requireAcknowledged(t)
-	published := containment.acceptedPublishes()
+	waitUntil(t, containmentTimeout, func() bool { return settler.acks() == 1 })
+	if len(settler.nacks()) != 0 {
+		t.Fatalf("unexpected nacks: %+v", settler.nacks())
+	}
+	sc.producer.mu.Lock()
+	published := append([]driver.OutboundMessage(nil), sc.producer.messages...)
+	sc.producer.mu.Unlock()
 	if len(published) != 1 {
 		t.Fatalf("published copies = %d, want one dead-letter copy", len(published))
 	}
@@ -122,49 +127,46 @@ func TestMalformedDeadLetterHeadersRespectCap(t *testing.T) {
 	}
 	assertHeaderBudget(t, headers, limit)
 	if headers[wire.DeathReason] != ReasonDecode.String() || headers[wire.DeathError] == "" ||
-		headers[wire.DeathTime] == "" || headers[wire.OriginalDest] != message.Destination {
+		headers[wire.DeathTime] == "" || headers[wire.OriginalDest] != msg.Destination {
 		t.Fatalf("dead-letter headers = %v, want decode death metadata", headers)
 	}
-	if published[0].Destination != deadLetterDestination(containment.runner, containmentTopic) ||
-		string(published[0].Body) != string(message.Body) {
+	if published[0].Destination != deadLetterDestination(sc.runner, containmentTopic) ||
+		string(published[0].Body) != string(msg.Body) {
 		t.Fatalf("dead-letter copy = %+v, want original body at the dead-letter destination", published[0])
 	}
 }
 
 func TestUnencodableMalformedDeadLetterIsDroppedAndConsumptionContinues(t *testing.T) {
 	t.Parallel()
-	containment := newSuccessorContainment(t, containmentOptions{headerMaxBytes: 512})
-	containment.start(t)
-	settler := newContainmentSettler()
-	message := terminalBodyMessage(t, nil, map[string]string{
+	sc := newContainment(t, 512)
+	settler := &stubDelivery{}
+	msg := terminalBodyMessage(t, nil, map[string]string{
 		wire.SpecVersion:  "1.0",
 		wire.PartitionKey: strings.Repeat("k", 2000),
 	}, []byte("malformed-payload"), settler)
-	message.Destination = containmentDeliveryDestination()
+	msg.Destination = containmentDeliveryDest()
 	timer := clock.NewReal().Timer(containmentTimeout)
 	defer timer.Stop()
 	select {
-	case containment.consumer.messages <- message:
+	case sc.consumer.messages <- msg:
 	case <-timer.C:
 		t.Fatal("the running subscription did not take the malformed delivery")
 	}
-	_, callErr := containment.waitForReport(t)
-	requireDropHeadline(t, callErr)
+	_, callErr := sc.waitReport(t)
+	if !strings.HasPrefix(callErr.Error(), "brokerkit: message dropped: event_id=") {
+		t.Fatalf("drop report = %q, want the message-drop headline", callErr)
+	}
 	if !errors.Is(callErr, ErrEnvelopeTooLarge) || !errors.Is(callErr, errSuccessorCopyUnencodable) {
 		t.Fatalf("drop report = %v, want an unencodable oversized successor", callErr)
 	}
-	settler.requireAcknowledged(t)
-	if len(containment.acceptedPublishes()) != 0 {
+	waitUntil(t, containmentTimeout, func() bool { return settler.acks() == 1 })
+	sc.producer.mu.Lock()
+	empty := len(sc.producer.messages) == 0
+	sc.producer.mu.Unlock()
+	if !empty {
 		t.Fatal("an oversized malformed dead-letter copy reached the broker")
 	}
-	containment.deliver(t, containmentEnvelope("after-malformed-drop"), newContainmentSettler())
-	if got := containment.waitForHandled(t); got != "after-malformed-drop" {
-		t.Fatalf("handled event = %q, want the event after the malformed drop", got)
-	}
-	if err := containment.health(t); err != nil {
-		t.Fatalf("Health() = %v, want a healthy subscription after the drop", err)
-	}
-	containment.stop(t)
+	sc.requireContainmentContinues(t, "malformed-drop")
 }
 
 func assertHeaderBudget(t *testing.T, headers map[string]string, limit int) {

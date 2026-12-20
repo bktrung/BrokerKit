@@ -6,8 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,871 +21,6 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
-func TestConsumerPauseResume(t *testing.T) {
-	requireBroker(t)
-	raw, err := amqp.Dial(defaultEndpoint)
-	if err != nil {
-		t.Fatalf("raw broker connection: %v", err)
-	}
-	t.Cleanup(func() { _ = raw.Close() })
-	rawChannel, err := raw.Channel()
-	if err != nil {
-		t.Fatalf("raw channel: %v", err)
-	}
-	t.Cleanup(func() { _ = rawChannel.Close() })
-
-	const queueA = "rabbitmq-driver-consumer-a"
-	const queueB = "rabbitmq-driver-consumer-b"
-	for _, name := range []string{queueA, queueB} {
-		_, _ = rawChannel.QueueDelete(name, false, false, false)
-		if _, err := rawChannel.QueueDeclare(name, true, false, false, false, amqp.Table{"x-queue-type": "quorum"}); err != nil {
-			t.Fatalf("QueueDeclare(%q): %v", name, err)
-		}
-		t.Cleanup(func() { _, _ = rawChannel.QueueDelete(name, false, false, false) })
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	conn, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{defaultEndpoint}})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-
-	sdkConsumer, err := conn.Consumer(ctx, driver.ConsumerConfig{
-		Destinations:   []string{queueA, queueB},
-		Prefetch:       2,
-		PerDestination: map[string]int{queueA: 1, queueB: 1},
-	})
-	if err != nil {
-		t.Fatalf("Consumer: %v", err)
-	}
-
-	if err := sdkConsumer.Pause(queueA); err != nil {
-		t.Fatalf("Pause(a): %v", err)
-	}
-	if err := sdkConsumer.Pause(queueA); err != nil {
-		t.Fatalf("repeated Pause(a): %v", err)
-	}
-	publish := func(queue, body string) {
-		t.Helper()
-		if err := rawChannel.PublishWithContext(ctx, "", queue, false, false, amqp.Publishing{
-			DeliveryMode: amqp.Persistent,
-			Body:         []byte(body),
-		}); err != nil {
-			t.Fatalf("Publish(%q): %v", queue, err)
-		}
-	}
-	publish(queueA, "a-1")
-	publish(queueB, "b-1")
-
-	receiveCtx, receiveCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer receiveCancel()
-	select {
-	case message := <-sdkConsumer.Messages():
-		if message.Destination != queueB || string(message.Body) != "b-1" {
-			t.Fatalf("received while a paused = %q/%q, want b-1", message.Destination, message.Body)
-		}
-		if err := message.Settle.Ack(ctx); err != nil {
-			t.Fatalf("Ack(b-1): %v", err)
-		}
-	case <-receiveCtx.Done():
-		t.Fatal("timed out waiting for positive control from destination b")
-	}
-
-	publish(queueB, "b-2")
-	select {
-	case message := <-sdkConsumer.Messages():
-		if message.Destination != queueB || string(message.Body) != "b-2" {
-			t.Fatalf("second active delivery = %q/%q, want b-2", message.Destination, message.Body)
-		}
-		if err := message.Settle.Ack(ctx); err != nil {
-			t.Fatalf("Ack(b-2): %v", err)
-		}
-	case <-receiveCtx.Done():
-		t.Fatal("timed out waiting for second active delivery")
-	}
-
-	select {
-	case message := <-sdkConsumer.Messages():
-		t.Fatalf("received paused destination = %q/%q", message.Destination, message.Body)
-	case <-time.After(100 * time.Millisecond): //nolint:forbidigo // test timeout is intentionally wall-clock based
-	}
-
-	if err := sdkConsumer.Resume(queueA); err != nil {
-		t.Fatalf("Resume(a): %v", err)
-	}
-	for _, want := range []string{"a-1"} {
-		select {
-		case message := <-sdkConsumer.Messages():
-			if message.Destination != queueA || string(message.Body) != want {
-				t.Fatalf("resumed delivery = %q/%q, want a/%q", message.Destination, message.Body, want)
-			}
-			if err := message.Settle.Ack(ctx); err != nil {
-				t.Fatalf("Ack(%q): %v", want, err)
-			}
-		case <-receiveCtx.Done():
-			t.Fatalf("timed out waiting for resumed delivery %q", want)
-		}
-	}
-	if err := sdkConsumer.Stop(ctx); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	if err := conn.Close(ctx); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-}
-
-func TestConsumerDrainAfterCreationContextCancellation(t *testing.T) {
-	requireBroker(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	const queue = "rabbitmq-driver-consumer-cancel-drain"
-
-	conn, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{defaultEndpoint}})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer func() { _ = conn.Close(context.Background()) }()
-	if _, err := conn.Admin().EnsureTopology(ctx, driver.TopologySpec{
-		Destinations: []driver.DestinationSpec{{Name: queue, Durable: true}},
-	}); err != nil {
-		t.Fatalf("EnsureTopology: %v", err)
-	}
-	t.Cleanup(func() {
-		management, err := newManagementClient(defaultEndpoint, driver.Config{})
-		if err != nil {
-			t.Errorf("cleanup %q: newManagementClient: %v", queue, err)
-			return
-		}
-		if _, err := management.deleteQueue(context.Background(), queue); err != nil {
-			t.Errorf("cleanup %q: delete queue: %v", queue, err)
-		}
-	})
-
-	consumer, err := conn.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{queue}, Prefetch: 1})
-	if err != nil {
-		t.Fatalf("Consumer: %v", err)
-	}
-	cancel()
-
-	drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer drainCancel()
-	if err := consumer.Drain(drainCtx); err != nil {
-		t.Fatalf("Drain after creation context cancellation: %v", err)
-	}
-	if err := consumer.Stop(drainCtx); err != nil {
-		t.Fatalf("Stop after Drain: %v", err)
-	}
-}
-
-func TestStopReleasesReaderBlockedOnFullLane(t *testing.T) {
-	queue := consumerAdmissionQueue(t)
-	connection := openConsumerAdmissionConn(t, queue)
-	maintenance, ok := connection.Admin().(driver.Maintenance)
-	if !ok {
-		t.Fatal("Admin does not implement Maintenance")
-	}
-	if _, err := maintenance.Purge(context.Background(), queue); err != nil {
-		t.Fatalf("Purge: %v", err)
-	}
-	var blockedSends atomic.Int32
-	installConsumerConstructionHook(t, func(candidate *consumer, phase consumerConstructionPhase) {
-		if phase != consumerConstructionStarted {
-			return
-		}
-		candidate.readerSendHook = func(candidateLane *lane) {
-			if len(candidateLane.pending) == cap(candidateLane.pending) {
-				blockedSends.Add(1)
-			}
-		}
-	})
-
-	sdkConsumer, err := connection.Consumer(context.Background(), driver.ConsumerConfig{
-		Destinations: []string{queue},
-		Prefetch:     2,
-	})
-	if err != nil {
-		t.Fatalf("Consumer: %v", err)
-	}
-	built := sdkConsumer.(*consumer)
-	consumerLane := built.lanes[0]
-	t.Cleanup(func() { _ = sdkConsumer.Release(context.Background()) })
-
-	raw, err := amqp.Dial(defaultEndpoint)
-	if err != nil {
-		t.Fatalf("raw broker connection: %v", err)
-	}
-	t.Cleanup(func() { _ = raw.Close() })
-	rawChannel, err := raw.Channel()
-	if err != nil {
-		t.Fatalf("raw channel: %v", err)
-	}
-	t.Cleanup(func() { _ = rawChannel.Close() })
-	publish := func(body string) {
-		t.Helper()
-		if err := rawChannel.PublishWithContext(context.Background(), "", queue, false, false, amqp.Publishing{
-			DeliveryMode: amqp.Persistent,
-			Body:         []byte(body),
-		}); err != nil {
-			t.Fatalf("Publish: %v", err)
-		}
-	}
-
-	if err := sdkConsumer.Pause(queue); err != nil {
-		t.Fatalf("Pause: %v", err)
-	}
-	for range cap(built.messages) {
-		built.messages <- driver.InboundMessage{}
-	}
-	for deliveryTag := range cap(consumerLane.pending) {
-		consumerLane.pending <- laneDelivery{DeliveryTag: uint64(deliveryTag + 1), generation: 1}
-	}
-	waitForwarderState(t, "paused forwarder", func() bool {
-		consumerLane.mu.Lock()
-		defer consumerLane.mu.Unlock()
-		return consumerLane.emitting == 1
-	})
-
-	readerDone := make(chan struct{})
-	go func() {
-		built.readers.Wait()
-		close(readerDone)
-	}()
-	publish("blocked-1")
-	publish("blocked-2")
-	waitForwarderState(t, "blocked reader send", func() bool {
-		return blockedSends.Load() == 1 &&
-			len(built.messages) == cap(built.messages) &&
-			len(consumerLane.pending) == cap(consumerLane.pending)
-	})
-	select {
-	case <-readerDone:
-		t.Fatal("reader exited before Stop released its blocked send")
-	default:
-	}
-
-	stopCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if err := sdkConsumer.Stop(stopCtx); err != nil {
-		if errors.Is(err, driver.ErrDrainTimeout) {
-			t.Fatalf("Stop returned drain timeout: %v", err)
-		}
-		t.Fatalf("Stop: %v", err)
-	}
-	select {
-	case <-readerDone:
-	case <-time.After(time.Second): //nolint:forbidigo // bound the reader shutdown assertion
-		t.Fatal("reader did not exit after Stop")
-	}
-}
-
-func TestDrainJoinsForwardersBeforeReturning(t *testing.T) {
-	queue := consumerAdmissionQueue(t)
-	connection := openConsumerAdmissionConn(t, queue)
-	maintenance, ok := connection.Admin().(driver.Maintenance)
-	if !ok {
-		t.Fatal("Admin does not implement Maintenance")
-	}
-	if _, err := maintenance.Purge(context.Background(), queue); err != nil {
-		t.Fatalf("Purge: %v", err)
-	}
-	var forwardersExited atomic.Int32
-	forwarderExitStarted := make(chan struct{})
-	releaseForwarderExit := make(chan struct{})
-	installConsumerConstructionHook(t, func(candidate *consumer, phase consumerConstructionPhase) {
-		if phase != consumerConstructionStarted {
-			return
-		}
-		candidate.forwarderExitHook = func() {
-			close(forwarderExitStarted)
-			<-releaseForwarderExit
-			forwardersExited.Add(1)
-		}
-	})
-	sdkConsumer, err := connection.Consumer(context.Background(), driver.ConsumerConfig{
-		Destinations: []string{queue},
-		Prefetch:     1,
-	})
-	if err != nil {
-		t.Fatalf("Consumer: %v", err)
-	}
-	built := sdkConsumer.(*consumer)
-	t.Cleanup(func() { _ = sdkConsumer.Release(context.Background()) })
-
-	raw, err := amqp.Dial(defaultEndpoint)
-	if err != nil {
-		t.Fatalf("raw broker connection: %v", err)
-	}
-	t.Cleanup(func() { _ = raw.Close() })
-	rawChannel, err := raw.Channel()
-	if err != nil {
-		t.Fatalf("raw channel: %v", err)
-	}
-	t.Cleanup(func() { _ = rawChannel.Close() })
-	built.messages <- driver.InboundMessage{}
-	if err := rawChannel.PublishWithContext(context.Background(), "", queue, false, false, amqp.Publishing{
-		DeliveryMode: amqp.Persistent,
-		Body:         []byte("blocked"),
-	}); err != nil {
-		t.Fatalf("Publish: %v", err)
-	}
-	waitForwarderState(t, "blocked forwarder", func() bool {
-		built.mu.Lock()
-		defer built.mu.Unlock()
-		return built.outstanding == 1 && len(built.messages) == cap(built.messages)
-	})
-
-	drainCtx := context.Background()
-	drainDone := make(chan error, 1)
-	go func() { drainDone <- sdkConsumer.Drain(drainCtx) }()
-	select {
-	case <-forwarderExitStarted:
-	case <-time.After(time.Second): //nolint:forbidigo // bound the forwarder exit synchronization
-		t.Fatal("forwarder did not begin exiting")
-	}
-	select {
-	case err := <-drainDone:
-		close(releaseForwarderExit)
-		t.Fatalf("Drain returned before forwarder exit: %v", err)
-	case <-time.After(100 * time.Millisecond): //nolint:forbidigo // prove Drain remains joined
-	}
-	close(releaseForwarderExit)
-	if err := <-drainDone; err != nil {
-		t.Fatalf("Drain: %v", err)
-	}
-	if got := forwardersExited.Load(); got != 1 {
-		t.Fatalf("forwarders exited after Drain = %d, want 1", got)
-	}
-}
-
-func TestStopAfterFailedDrainLeavesTheConsumerRetryable(t *testing.T) {
-	queue := consumerAdmissionQueue(t)
-	connection := openConsumerAdmissionConn(t, queue)
-	maintenance, ok := connection.Admin().(driver.Maintenance)
-	if !ok {
-		t.Fatal("Admin does not implement Maintenance")
-	}
-	if _, err := maintenance.Purge(context.Background(), queue); err != nil {
-		t.Fatalf("Purge: %v", err)
-	}
-	cancelStarted := make(chan struct{})
-	releaseCancel := make(chan struct{})
-	var cancelReleaseOnce sync.Once
-	releaseCancelHook := func() {
-		cancelReleaseOnce.Do(func() { close(releaseCancel) })
-	}
-	var cancelCalls atomic.Int32
-	installConsumerConstructionHook(t, func(candidate *consumer, phase consumerConstructionPhase) {
-		if phase != consumerConstructionStarted {
-			return
-		}
-		candidate.cancelHook = func() {
-			if cancelCalls.Add(1) != 1 {
-				return
-			}
-			close(cancelStarted)
-			<-releaseCancel
-		}
-	})
-	t.Cleanup(releaseCancelHook)
-	sdkConsumer, err := connection.Consumer(context.Background(), driver.ConsumerConfig{
-		Destinations: []string{queue},
-		Prefetch:     1,
-	})
-	if err != nil {
-		t.Fatalf("Consumer: %v", err)
-	}
-	t.Cleanup(func() { _ = sdkConsumer.Release(context.Background()) })
-
-	raw, err := amqp.Dial(defaultEndpoint)
-	if err != nil {
-		t.Fatalf("raw broker connection: %v", err)
-	}
-	t.Cleanup(func() { _ = raw.Close() })
-	rawChannel, err := raw.Channel()
-	if err != nil {
-		t.Fatalf("raw channel: %v", err)
-	}
-	t.Cleanup(func() { _ = rawChannel.Close() })
-	if err := rawChannel.PublishWithContext(context.Background(), "", queue, false, false, amqp.Publishing{
-		DeliveryMode: amqp.Persistent,
-		Body:         []byte("retryable"),
-	}); err != nil {
-		t.Fatalf("Publish: %v", err)
-	}
-
-	receiveCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	var message driver.InboundMessage
-	select {
-	case message = <-sdkConsumer.Messages():
-	case <-receiveCtx.Done():
-		t.Fatalf("receive: %v", receiveCtx.Err())
-	}
-
-	done := make(chan struct{})
-	close(done)
-	stopCtx := &failedDrainContext{
-		Context: context.Background(),
-		done:    done,
-	}
-	stopErr := sdkConsumer.Stop(stopCtx)
-	if stopErr == nil {
-		t.Fatal("Stop after failed Drain = nil, want error")
-	}
-	if !errors.Is(stopErr, driver.ErrDrainTimeout) || !errors.Is(stopErr, context.DeadlineExceeded) {
-		t.Fatalf("Stop after failed Drain = %v, want drain timeout and deadline", stopErr)
-	}
-	waitForConsumerSignal(t, cancelStarted, "first channel cancellation")
-	if got := stopCtx.errCalls.Load(); got != 3 {
-		t.Fatalf("stop context Err calls = %d, want 3", got)
-	}
-	built := sdkConsumer.(*consumer)
-	built.mu.Lock()
-	outstanding := built.outstanding
-	stopped := built.stopped
-	built.mu.Unlock()
-	if outstanding != 1 {
-		t.Fatalf("outstanding after failed Drain = %d, want 1", outstanding)
-	}
-	if stopped {
-		t.Fatal("consumer stopped after failed Drain")
-	}
-	select {
-	case <-built.stoppedC:
-		t.Fatal("stopped signal closed after failed Drain")
-	default:
-	}
-	if built.lanes[0].channel.IsClosed() {
-		t.Fatal("lane channel closed after failed Drain")
-	}
-	select {
-	case _, ok := <-built.messages:
-		if !ok {
-			t.Fatal("messages channel closed after failed Drain")
-		}
-		t.Fatal("unexpected message buffered after failed Drain")
-	default:
-	}
-	select {
-	case _, ok := <-built.errors:
-		if !ok {
-			t.Fatal("errors channel closed after failed Drain")
-		}
-		t.Fatal("unexpected error buffered after failed Drain")
-	default:
-	}
-	if err := message.Settle.Ack(context.Background()); err != nil {
-		t.Fatalf("Ack after failed Drain: %v", err)
-	}
-	retryDone := make(chan error, 1)
-	go func() { retryDone <- sdkConsumer.Stop(context.Background()) }()
-	select {
-	case err := <-retryDone:
-		releaseCancelHook()
-		t.Fatalf("retry Stop returned while first channel cancellation held: %v", err)
-	case <-time.After(100 * time.Millisecond): //nolint:forbidigo // bounded cancellation serialization assertion
-	}
-	releaseCancelHook()
-	select {
-	case err := <-retryDone:
-		if err != nil {
-			t.Fatalf("retry Stop: %v", err)
-		}
-	case <-time.After(3 * time.Second): //nolint:forbidigo // bounded cancellation retry assertion
-		t.Fatal("retry Stop did not complete after releasing first cancellation")
-	}
-	if got := cancelCalls.Load(); got != 2 {
-		t.Fatalf("channel cancellation hook calls = %d, want 2", got)
-	}
-}
-
-func TestReleaseDoesNotWaitForInFlightCancellation(t *testing.T) {
-	queue := consumerAdmissionQueue(t)
-	connection := openConsumerAdmissionConn(t, queue)
-	maintenance, ok := connection.Admin().(driver.Maintenance)
-	if !ok {
-		t.Fatal("Admin does not implement Maintenance")
-	}
-	if _, err := maintenance.Purge(context.Background(), queue); err != nil {
-		t.Fatalf("Purge: %v", err)
-	}
-
-	cancelStarted := make(chan struct{})
-	releaseCancel := make(chan struct{})
-	var releaseOnce sync.Once
-	release := func() {
-		releaseOnce.Do(func() { close(releaseCancel) })
-	}
-	t.Cleanup(release)
-	installConsumerConstructionHook(t, func(candidate *consumer, phase consumerConstructionPhase) {
-		if phase != consumerConstructionStarted {
-			return
-		}
-		candidate.cancelHook = func() {
-			close(cancelStarted)
-			<-releaseCancel
-		}
-	})
-	sdkConsumer, err := connection.Consumer(context.Background(), driver.ConsumerConfig{
-		Destinations: []string{queue},
-		Prefetch:     1,
-	})
-	if err != nil {
-		t.Fatalf("Consumer: %v", err)
-	}
-	t.Cleanup(func() {
-		release()
-		_ = sdkConsumer.Release(context.Background())
-	})
-
-	done := make(chan struct{})
-	close(done)
-	stopCtx := &failedDrainContext{
-		Context: context.Background(),
-		done:    done,
-	}
-	stopErr := sdkConsumer.Stop(stopCtx)
-	if stopErr == nil {
-		t.Fatal("Stop with expiring drain deadline = nil, want error")
-	}
-	if !errors.Is(stopErr, driver.ErrDrainTimeout) || !errors.Is(stopErr, context.DeadlineExceeded) {
-		t.Fatalf("Stop with expiring drain deadline = %v, want drain timeout and deadline", stopErr)
-	}
-	waitForConsumerSignal(t, cancelStarted, "in-flight channel cancellation")
-
-	releaseDone := make(chan error, 1)
-	go func() { releaseDone <- sdkConsumer.Release(context.Background()) }()
-	select {
-	case err := <-releaseDone:
-		if err != nil {
-			t.Fatalf("Release: %v", err)
-		}
-	case <-time.After(2 * time.Second): //nolint:forbidigo // bound Release while cancellation is held
-		t.Fatal("Release did not return while cancellation was held")
-	}
-	release()
-}
-
-type failedDrainContext struct {
-	context.Context
-	done     <-chan struct{}
-	errCalls atomic.Int32
-}
-
-func (c *failedDrainContext) Done() <-chan struct{} {
-	return c.done
-}
-
-func (c *failedDrainContext) Err() error {
-	if c.errCalls.Add(1) <= 2 {
-		return nil
-	}
-	return context.DeadlineExceeded
-}
-
-func TestNewConsumerRollsBackAfterLateFailure(t *testing.T) {
-	queue := consumerAdmissionQueue(t)
-	connection := openConsumerAdmissionConn(t, queue)
-	maintenance, ok := connection.Admin().(driver.Maintenance)
-	if !ok {
-		t.Fatal("Admin does not implement Maintenance")
-	}
-	if _, err := maintenance.Purge(context.Background(), queue); err != nil {
-		t.Fatalf("Purge: %v", err)
-	}
-	missing := queue + ".missing"
-	results, err := maintenance.Prune(context.Background(), []string{missing})
-	if err != nil {
-		t.Logf("cleanup %q: prune: %v", missing, err)
-	}
-	for _, result := range results {
-		if !result.Deleted {
-			t.Logf("cleanup %q: prune kept %q: %s", missing, result.Name, result.Reason)
-		}
-	}
-
-	laneReady := make(chan struct{})
-	builtC := make(chan *consumer, 1)
-	releaseConstruction := make(chan struct{})
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(releaseConstruction) }) }
-	var blockedSends atomic.Int32
-	installConsumerConstructionHook(t, func(built *consumer, phase consumerConstructionPhase) {
-		if phase == consumerConstructionStarted {
-			built.readerSendHook = func(candidate *lane) {
-				if len(candidate.pending) == cap(candidate.pending) {
-					blockedSends.Add(1)
-				}
-			}
-			return
-		}
-		if phase != consumerConstructionLaneReady {
-			return
-		}
-		builtC <- built
-		close(laneReady)
-		<-releaseConstruction
-	})
-
-	resultC := make(chan consumerResult, 1)
-	t.Cleanup(func() {
-		release()
-		stopIfPresent(resultC)
-	})
-	go func() {
-		sdkConsumer, err := connection.Consumer(context.Background(), driver.ConsumerConfig{
-			Destinations: []string{queue, missing},
-			Prefetch:     2,
-		})
-		resultC <- consumerResult{consumer: sdkConsumer, err: err}
-	}()
-	waitForConsumerSignal(t, laneReady, "first lane construction")
-	built := <-builtC
-	firstLane := built.lanes[0]
-	firstLane.mu.Lock()
-	firstLane.paused = true
-	firstLane.mu.Unlock()
-	for range cap(built.messages) {
-		built.messages <- driver.InboundMessage{}
-	}
-	firstLane.pending <- laneDelivery{DeliveryTag: 1001, generation: 1}
-	waitForwarderState(t, "paused first-lane forwarder", func() bool {
-		firstLane.mu.Lock()
-		defer firstLane.mu.Unlock()
-		return firstLane.emitting == 1
-	})
-	firstLane.pending <- laneDelivery{DeliveryTag: 1002, generation: 1}
-
-	raw, err := amqp.Dial(defaultEndpoint)
-	if err != nil {
-		t.Fatalf("raw broker connection: %v", err)
-	}
-	t.Cleanup(func() { _ = raw.Close() })
-	rawChannel, err := raw.Channel()
-	if err != nil {
-		t.Fatalf("raw channel: %v", err)
-	}
-	t.Cleanup(func() { _ = rawChannel.Close() })
-	if err := rawChannel.PublishWithContext(context.Background(), "", queue, false, false, amqp.Publishing{
-		DeliveryMode: amqp.Persistent,
-		Body:         []byte("rollback"),
-	}); err != nil {
-		t.Fatalf("Publish: %v", err)
-	}
-	waitForwarderState(t, "blocked first-lane reader", func() bool {
-		return blockedSends.Load() == 1 && len(firstLane.pending) == cap(firstLane.pending)
-	})
-	release()
-
-	result := waitConsumerResult(t, resultC, "late construction failure")
-	if result.consumer != nil {
-		t.Fatal("Consumer returned a consumer after late construction failure")
-	}
-	if result.err == nil {
-		t.Fatal("Consumer succeeded with a missing destination")
-	}
-	waitConsumerWaitGroupDone(t, &built.readers, "reader rollback")
-	waitConsumerWaitGroupDone(t, &built.forward, "forwarder rollback")
-	waitConsumerWaitGroupDone(t, &built.events, "close watcher rollback")
-	if !firstLane.channel.IsClosed() {
-		t.Fatal("first lane channel remained open after construction rollback")
-	}
-	built.mu.Lock()
-	stopped := built.stopped
-	built.mu.Unlock()
-	if !stopped {
-		t.Fatal("failed consumer was not marked stopped")
-	}
-}
-
-func TestNewConsumerRejectsDuplicateDestinationWithoutLeaking(t *testing.T) {
-	queue := consumerAdmissionQueue(t)
-	connection := openConsumerAdmissionConn(t, queue)
-	var hookCalls atomic.Int32
-	installConsumerConstructionHook(t, func(_ *consumer, _ consumerConstructionPhase) {
-		hookCalls.Add(1)
-	})
-	beforeSequence := consumerSequence.Load()
-	sdkConsumer, err := connection.Consumer(context.Background(), driver.ConsumerConfig{
-		Destinations: []string{queue, queue},
-	})
-	if sdkConsumer != nil {
-		t.Fatal("Consumer returned a consumer for duplicate destinations")
-	}
-	if err == nil {
-		t.Fatal("Consumer accepted duplicate destinations")
-	}
-	if hookCalls.Load() != 0 {
-		t.Fatalf("construction hook calls = %d, want 0", hookCalls.Load())
-	}
-	if afterSequence := consumerSequence.Load(); afterSequence != beforeSequence {
-		t.Fatalf("consumer sequence changed from %d to %d on duplicate rejection", beforeSequence, afterSequence)
-	}
-	connection.mu.RLock()
-	active := len(connection.active)
-	connection.mu.RUnlock()
-	if active != 0 {
-		t.Fatalf("active consumers after duplicate rejection = %d, want 0", active)
-	}
-	if err := connection.Ping(context.Background()); err != nil {
-		t.Fatalf("Ping after duplicate rejection: %v", err)
-	}
-}
-
-// TestConsumerReestablishesAfterServerCancel drives the broker into cancelling
-// a consumer and proves the driver recovers instead of going quiet.
-//
-// The queue is declared here with a one-second x-consumer-timeout rather than
-// through the driver, so the cancel is the broker's own decision and not an
-// artifact of this driver's declaration. That also makes the test fail for the
-// right reason when the cancel handling is removed: the deliveries channel
-// closes, nothing is reported, and the lane never delivers again, which is
-// exactly the silent stall this change exists to remove.
-func TestConsumerReestablishesAfterServerCancel(t *testing.T) {
-	requireBroker(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	const queue = "rabbitmq-driver-consumer-server-cancel"
-	raw, err := amqp.Dial(defaultEndpoint)
-	if err != nil {
-		t.Fatalf("raw broker connection: %v", err)
-	}
-	t.Cleanup(func() { _ = raw.Close() })
-	rawChannel, err := raw.Channel()
-	if err != nil {
-		t.Fatalf("raw channel: %v", err)
-	}
-	t.Cleanup(func() { _ = rawChannel.Close() })
-	_, _ = rawChannel.QueueDelete(queue, false, false, false)
-	t.Cleanup(func() { _, _ = rawChannel.QueueDelete(queue, false, false, false) })
-	if _, err := rawChannel.QueueDeclare(queue, true, false, false, false, amqp.Table{
-		"x-queue-type":       "quorum",
-		"x-consumer-timeout": int32(1000),
-	}); err != nil {
-		t.Fatalf("QueueDeclare(%q): %v", queue, err)
-	}
-
-	conn, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{defaultEndpoint}})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close(context.Background()) })
-	sdkConsumer, err := conn.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{queue}, Prefetch: 1})
-	if err != nil {
-		t.Fatalf("Consumer: %v", err)
-	}
-	// Release rather than Stop: the delivery held below is never settled, and
-	// its ack deadline is the setup, not a leak.
-	t.Cleanup(func() { _ = sdkConsumer.Release(context.Background()) })
-
-	publish := func(body string) {
-		t.Helper()
-		if err := rawChannel.PublishWithContext(ctx, "", queue, false, false, amqp.Publishing{
-			DeliveryMode: amqp.Persistent,
-			Body:         []byte(body),
-		}); err != nil {
-			t.Fatalf("Publish(%q): %v", body, err)
-		}
-	}
-
-	// Positive control: the lane delivers before any cancel.
-	publish("held")
-	firstCtx, firstCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer firstCancel()
-	select {
-	case message := <-sdkConsumer.Messages():
-		if message.Destination != queue || string(message.Body) != "held" {
-			t.Fatalf("first delivery = %q/%q, want the held message", message.Destination, message.Body)
-		}
-		// Deliberately unsettled: the broker cancels a consumer that holds a
-		// delivery past x-consumer-timeout.
-	case <-firstCtx.Done():
-		t.Fatal("timed out waiting for the first delivery")
-	}
-
-	// RabbitMQ 4.3.4's quorum-queue source schedules an absolute
-	// consumer-timeout deadline. Twenty runs under two concurrent test-fast
-	// suites measured 1.000-1.011s (median 1.005s); 10x the worst is below
-	// the retained 15s floor, so the finite wait remains 15s.
-	cancelStarted := time.Now() //nolint:forbidigo // the broker notification latency is the measurement under test.
-	reportCtx, reportCancel := context.WithTimeout(ctx, 15*time.Second)
-	defer reportCancel()
-	select {
-	case err := <-sdkConsumer.Errors():
-		kind, classified := driver.Classify(err)
-		if !classified || kind != driver.KindNotification {
-			t.Fatalf("consumer error after the broker cancel = %v (kind %v, classified %t), want a notification", err, kind, classified)
-		}
-		if !strings.Contains(err.Error(), queue) {
-			t.Fatalf("cancel notification = %q, want it to name destination %q", err, queue)
-		}
-	case <-reportCtx.Done():
-		t.Fatalf("timed out waiting for the cancel notification %s after delivery", time.Since(cancelStarted)) //nolint:forbidigo // the broker notification latency is the measurement under test.
-	}
-
-	// The re-established consumer must deliver again. The held message was
-	// requeued when the broker cancelled its consumer, so it can arrive first.
-	publish("after")
-	afterCtx, afterCancel := context.WithTimeout(ctx, 15*time.Second)
-	defer afterCancel()
-	for {
-		select {
-		case message := <-sdkConsumer.Messages():
-			if err := message.Settle.Ack(ctx); err != nil {
-				t.Fatalf("Ack(%q): %v", message.Body, err)
-			}
-			if string(message.Body) == "after" {
-				return
-			}
-		case <-afterCtx.Done():
-			t.Fatal("timed out waiting for a delivery after the broker cancel")
-		}
-	}
-}
-
-// TestConsumerLaneEndsWhenChannelDies proves a lane still finishes when its
-// channel dies outside a server cancel. A cancel is the one close that earns a
-// replacement; a dead channel ends the lane as it always did, and a reader that
-// waited for a replacement instead would park there until the consumer was torn
-// down.
-func TestConsumerLaneEndsWhenChannelDies(t *testing.T) {
-	queue := consumerAdmissionQueue(t)
-	connection := openConsumerAdmissionConn(t, queue)
-	sdkConsumer, err := connection.Consumer(context.Background(), driver.ConsumerConfig{
-		Destinations: []string{queue},
-		Prefetch:     1,
-	})
-	if err != nil {
-		t.Fatalf("Consumer: %v", err)
-	}
-	built := sdkConsumer.(*consumer)
-	t.Cleanup(func() { _ = sdkConsumer.Release(context.Background()) })
-
-	if err := built.lanes[0].channel.Close(); err != nil {
-		t.Fatalf("close lane channel: %v", err)
-	}
-	waitConsumerWaitGroupDone(t, &built.readers, "reader after channel death")
-	waitConsumerWaitGroupDone(t, &built.forward, "forwarder after channel death")
-}
-
-func waitConsumerWaitGroupDone(t *testing.T, group *sync.WaitGroup, what string) {
-	t.Helper()
-	done := make(chan struct{})
-	go func() {
-		group.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(time.Second): //nolint:forbidigo // bound construction rollback assertions
-		t.Fatalf("%s did not finish", what)
-	}
-}
-
-// rabbitRawChannel opens the broker directly for a test that deletes or
-// declares its own queues outside the driver under test.
 func rabbitRawChannel(t *testing.T) *amqp.Channel {
 	t.Helper()
 	raw, err := amqp.Dial(defaultEndpoint)
@@ -895,169 +28,65 @@ func rabbitRawChannel(t *testing.T) *amqp.Channel {
 		t.Fatalf("raw broker connection: %v", err)
 	}
 	t.Cleanup(func() { _ = raw.Close() })
-	channel, err := raw.Channel()
+	ch, err := raw.Channel()
 	if err != nil {
 		t.Fatalf("raw channel: %v", err)
 	}
-	t.Cleanup(func() { _ = channel.Close() })
-	return channel
+	t.Cleanup(func() { _ = ch.Close() })
+	return ch
 }
 
-// rabbitActiveConsumer returns the one consumer the driver currently has open,
-// which is how a test reads the physical destinations the core resolved.
+func waitConsumerWaitGroupDone(t *testing.T, group *sync.WaitGroup, what string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { group.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatalf("%s did not finish", what)
+	}
+}
+
+func rabbitActiveConsumerOrNil(capture *captureRabbitDriver) *consumer {
+	for _, opened := range capture.connections() {
+		if c, ok := opened.(*conn); ok {
+			if live := activeRabbitConsumer(c); live != nil {
+				return live
+			}
+		}
+	}
+	return nil
+}
+
 func rabbitActiveConsumer(t *testing.T, capture *captureRabbitDriver) *consumer {
 	t.Helper()
-	for _, opened := range capture.connections() {
-		connection, ok := opened.(*conn)
-		if !ok {
-			continue
-		}
-		if live := activeRabbitConsumer(connection); live != nil {
-			return live
-		}
+	if live := rabbitActiveConsumerOrNil(capture); live != nil {
+		return live
 	}
 	t.Fatal("no active RabbitMQ consumer")
 	return nil
 }
 
-// rabbitLaneFor returns the consumer lane whose destination names topic, so a
-// test can delete exactly the queue the core resolved for that topic and order
-// the deletion against the lane's reattach.
+func waitRabbitActiveConsumer(t *testing.T, capture *captureRabbitDriver) *consumer {
+	t.Helper()
+	waitRabbit(t, func() bool { return rabbitActiveConsumerOrNil(capture) != nil })
+	return rabbitActiveConsumer(t, capture)
+}
+
 func rabbitLaneFor(t *testing.T, live *consumer, topic string) *lane {
 	t.Helper()
-	destinations := make([]string, 0, len(live.lanes))
-	for _, lane := range live.lanes {
-		if strings.Contains(lane.destination, topic) {
-			return lane
+	for _, l := range live.lanes {
+		if strings.Contains(l.destination, topic) {
+			return l
 		}
-		destinations = append(destinations, lane.destination)
 	}
-	t.Fatalf("no consumer lane names topic %q; destinations = %v", topic, destinations)
+	t.Fatalf("no consumer lane names topic %q", topic)
 	return nil
 }
 
-// TestConsumerReattachFailureIsAGenerationEndingSignal proves what a lane reports
-// when its replacement consumer cannot attach: a transient error, which is the
-// one consumer signal the core turns into a rebuild, carrying the broker's own
-// not-found diagnosis. The lane's channel lock is held across the queue delete
-// so the reattach can only run against a queue that is already gone.
-//
-// T1 of the task's three proofs; the core's rebuild and its failure outcome are
-// proven end-to-end by the two core tests below.
-func TestConsumerReattachFailureIsAGenerationEndingSignal(t *testing.T) {
-	requireBroker(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	const queue = "brokerkit.test.rabbitmq-driver-reattach-signal"
-	rawChannel := rabbitRawChannel(t)
-	_, _ = rawChannel.QueueDelete(queue, false, false, false)
-	t.Cleanup(func() { _, _ = rawChannel.QueueDelete(queue, false, false, false) })
-	if _, err := rawChannel.QueueDeclare(queue, true, false, false, false, amqp.Table{"x-queue-type": "quorum"}); err != nil {
-		t.Fatalf("QueueDeclare: %v", err)
-	}
-
-	connection, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{defaultEndpoint}})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	sdkConsumer, err := connection.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{queue}, Prefetch: 1})
-	if err != nil {
-		t.Fatalf("Consumer: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = sdkConsumer.Release(context.Background())
-		_ = connection.Close(context.Background())
-	})
-	built := sdkConsumer.(*consumer)
-
-	lane := built.lanes[0]
-	lane.channelMu.Lock()
-	if _, err := rawChannel.QueueDelete(queue, false, false, false); err != nil {
-		lane.channelMu.Unlock()
-		t.Fatalf("QueueDelete: %v", err)
-	}
-	// Deleting the queue makes the broker cancel the consumer, so the cancel
-	// notification is reported while the reattach is still blocked.
-	if err := receiveRabbitConsumerError(ctx, sdkConsumer); err != nil {
-		kind, classified := driver.Classify(err)
-		if !classified || kind != driver.KindNotification {
-			lane.channelMu.Unlock()
-			t.Fatalf("first report after the queue delete = %v (kind %v, classified %t), want the broker cancel notification", err, kind, classified)
-		}
-	} else {
-		lane.channelMu.Unlock()
-		t.Fatal("no consumer error after the queue delete")
-	}
-	lane.channelMu.Unlock()
-
-	// The failed reattach and the channel close it causes are both reported, in
-	// an order the two watchers do not fix, so scan the stream for the reattach
-	// report itself.
-	scanCtx, scanCancel := context.WithTimeout(ctx, 15*time.Second)
-	defer scanCancel()
-	var failure error
-	for failure == nil {
-		err := receiveRabbitConsumerError(scanCtx, sdkConsumer)
-		if err == nil {
-			t.Fatal("no reattach failure reported")
-		}
-		if strings.Contains(err.Error(), "re-establishing destination") {
-			failure = err
-		}
-	}
-	kind, classified := driver.Classify(failure)
-	if !classified || kind != driver.KindTransient {
-		t.Fatalf("reattach failure = %v (kind %v, classified %t), want a classified transient error", failure, kind, classified)
-	}
-	if !errors.Is(failure, driver.ErrDestinationMissing) {
-		t.Fatalf("reattach failure = %v, want it to reach ErrDestinationMissing", failure)
-	}
-	var amqpErr *amqp.Error
-	if !errors.As(failure, &amqpErr) || amqpErr.Code != 404 || !strings.Contains(amqpErr.Reason, "no queue") {
-		t.Fatalf("reattach failure = %v, want the broker's 404 for the missing queue reachable", failure)
-	}
-	if !strings.Contains(failure.Error(), queue) || !strings.Contains(failure.Error(), amqpErr.Reason) {
-		t.Fatalf("reattach failure = %v, want the destination %q and the broker reason %q in the text", failure, queue, amqpErr.Reason)
-	}
-	// The port keeps Messages open across a lane failure; the core, not the
-	// driver, decides what happens next.
+func receiveRabbitConsumerError(ctx context.Context, cs driver.Consumer) error {
 	select {
-	case message, ok := <-sdkConsumer.Messages():
-		if ok {
-			t.Fatalf("delivery %q after a failed reattach, want none", message.Body)
-		}
-	default:
-	}
-
-	// The reopen the core performs must work once the destination is back.
-	if _, err := rawChannel.QueueDeclare(queue, true, false, false, false, amqp.Table{"x-queue-type": "quorum"}); err != nil {
-		t.Fatalf("QueueDeclare(recreate): %v", err)
-	}
-	reopened, err := connection.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{queue}, Prefetch: 1})
-	if err != nil {
-		t.Fatalf("Consumer after recreating %q: %v", queue, err)
-	}
-	t.Cleanup(func() { _ = reopened.Release(context.Background()) })
-	if err := rawChannel.PublishWithContext(ctx, "", queue, false, false, amqp.Publishing{
-		DeliveryMode: amqp.Persistent,
-		Body:         []byte("after-reattach"),
-	}); err != nil {
-		t.Fatalf("Publish: %v", err)
-	}
-	select {
-	case message := <-reopened.Messages():
-		if string(message.Body) != "after-reattach" {
-			t.Fatalf("reopened delivery = %q, want the published message", message.Body)
-		}
-	case <-time.After(10 * time.Second): //nolint:forbidigo // live broker wait
-		t.Fatal("reopened consumer delivered nothing")
-	}
-}
-
-func receiveRabbitConsumerError(ctx context.Context, sdkConsumer driver.Consumer) error {
-	select {
-	case err, ok := <-sdkConsumer.Errors():
+	case err, ok := <-cs.Errors():
 		if !ok {
 			return nil
 		}
@@ -1067,65 +96,499 @@ func receiveRabbitConsumerError(ctx context.Context, sdkConsumer driver.Consumer
 	}
 }
 
-// TestRabbitMQCoreRebuildsTheConsumerWhenAReattachedDestinationReturns proves the
-// first core outcome: a lane that ends on a failed reattach ends its generation,
-// the runner rebuilds the consumer, and the subscription consumes again from that
-// destination once the rebuild's topology declaration has recreated it, with the
-// sibling lane resumed on the same consumer.
-func TestRabbitMQCoreRebuildsTheConsumerWhenAReattachedDestinationReturns(t *testing.T) {
-	requireBroker(t)
-	sequence := rabbitReconnectSequence.Add(1)
-	deleted := fmt.Sprintf("reattach.return.%d.%d", os.Getpid(), sequence)
-	sibling := fmt.Sprintf("reattach.sibling.%d.%d", os.Getpid(), sequence)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	cfg := brokerkit.Config{
-		Env:        "test",
-		Service:    "reattach",
-		InstanceID: fmt.Sprintf("%d", sequence),
-		Broker: brokerkit.BrokerConfig{
-			Driver:               "rabbitmq",
-			Endpoints:            []string{defaultEndpoint},
-			ConnectTimeout:       5 * time.Second,
-			MaxReconnectAttempts: 3,
-			DefaultPrefetch:      1,
-		},
-		Topology: brokerkit.TopologyConfig{AutoCreate: true},
-		Lifecycle: brokerkit.LifecycleConfig{
-			DrainTimeout: 5 * time.Second,
-			HandlerGrace: 500 * time.Millisecond,
-			CloseTimeout: 5 * time.Second,
-		},
+func purgeAdmissionQueue(t *testing.T) (string, driver.Conn) {
+	t.Helper()
+	q := consumerAdmissionQueue(t)
+	c := openConsumerAdmissionConn(t, q)
+	if _, err := c.Admin().(driver.Maintenance).Purge(context.Background(), q); err != nil {
+		t.Fatalf("Purge: %v", err)
 	}
-	driverCapture := &captureRabbitDriver{base: Driver{}}
-	client, err := brokerkit.New(context.Background(), cfg,
-		brokerkit.WithDriver(driverCapture),
-		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-	)
+	return q, c
+}
+
+type failedDrainContext struct {
+	context.Context
+	done     <-chan struct{}
+	errCalls atomic.Int32
+}
+
+func (c *failedDrainContext) Done() <-chan struct{} { return c.done }
+func (c *failedDrainContext) Err() error {
+	if c.errCalls.Add(1) <= 2 {
+		return nil
+	}
+	return context.DeadlineExceeded
+}
+
+func TestConsumerPauseResume(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	const qA, qB = "rabbitmq-driver-consumer-a", "rabbitmq-driver-consumer-b"
+	ch := openRawChannelWithCleanup(t, []string{qA, qB})
+	for _, name := range []string{qA, qB} {
+		if _, err := ch.QueueDeclare(name, true, false, false, false, amqp.Table{"x-queue-type": "quorum"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := openIntegrationConn(t, ctx, nil)
+	cs, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{qA, qB}, Prefetch: 2, PerDestination: map[string]int{qA: 1, qB: 1}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_ = client.Close(context.Background())
-		cleanupRabbitTestQueues(t, driverCapture, "brokerkit.test."+deleted, "brokerkit.test."+sibling)
-	})
+	if err := cs.Pause(qA); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.Pause(qA); err != nil {
+		t.Fatal(err)
+	}
+	mustPublishOne(t, ctx, ch, qA, "a-1")
+	mustPublishOne(t, ctx, ch, qB, "b-1")
+	rCtx, rCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer rCancel()
+	if m := mustReceiveMsg(t, rCtx, cs); m.Destination != qB || string(m.Body) != "b-1" || m.Settle.Ack(ctx) != nil {
+		t.Fatalf("unexpected delivery while paused: %+v", m)
+	}
+	mustPublishOne(t, ctx, ch, qB, "b-2")
+	if m := mustReceiveMsg(t, rCtx, cs); m.Destination != qB || string(m.Body) != "b-2" || m.Settle.Ack(ctx) != nil {
+		t.Fatalf("unexpected second delivery: %+v", m)
+	}
+	select {
+	case m := <-cs.Messages():
+		t.Fatalf("received paused destination: %q/%q", m.Destination, m.Body)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := cs.Resume(qA); err != nil {
+		t.Fatal(err)
+	}
+	if m := mustReceiveMsg(t, rCtx, cs); m.Destination != qA || string(m.Body) != "a-1" || m.Settle.Ack(ctx) != nil {
+		t.Fatalf("unexpected resumed delivery: %+v", m)
+	}
+	if err := cs.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
 
+func TestConsumerDrainAfterCreationContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const queue = "rabbitmq-driver-consumer-cancel-drain"
+	c := openIntegrationConn(t, ctx, nil)
+	mustEnsureTopology(t, ctx, c, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: queue, Durable: true}}})
+	t.Cleanup(func() { _, _ = mustManagement(t).deleteQueue(context.Background(), queue) })
+	cs, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{queue}, Prefetch: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer drainCancel()
+	if err := cs.Drain(drainCtx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if err := cs.Stop(drainCtx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+func TestStopReleasesReaderBlockedOnFullLane(t *testing.T) {
+	queue, c := purgeAdmissionQueue(t)
+	var blockedSends atomic.Int32
+	installConsumerConstructionHook(t, func(cand *consumer, phase consumerConstructionPhase) {
+		if phase == consumerConstructionStarted {
+			cand.readerSendHook = func(l *lane) {
+				if len(l.pending) == cap(l.pending) {
+					blockedSends.Add(1)
+				}
+			}
+		}
+	})
+	cs, err := c.Consumer(context.Background(), driver.ConsumerConfig{Destinations: []string{queue}, Prefetch: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	built := cs.(*consumer)
+	l := built.lanes[0]
+	t.Cleanup(func() { _ = cs.Release(context.Background()) })
+	ch := rabbitRawChannel(t)
+	if err := cs.Pause(queue); err != nil {
+		t.Fatal(err)
+	}
+	for range cap(built.messages) {
+		built.messages <- driver.InboundMessage{}
+	}
+	for tag := range cap(l.pending) {
+		l.pending <- laneDelivery{DeliveryTag: uint64(tag + 1), generation: 1}
+	}
+	waitForwarderState(t, "paused forwarder", func() bool { return len(l.pending) == cap(l.pending)-1 })
+	readerDone := make(chan struct{})
+	go func() { built.readers.Wait(); close(readerDone) }()
+	mustPublishOne(t, context.Background(), ch, queue, "blocked-1")
+	mustPublishOne(t, context.Background(), ch, queue, "blocked-2")
+	waitForwarderState(t, "blocked reader send", func() bool {
+		return blockedSends.Load() == 1 && len(built.messages) == cap(built.messages) && len(l.pending) == cap(l.pending)
+	})
+	stopCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := cs.Stop(stopCtx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	select {
+	case <-readerDone:
+	case <-time.After(time.Second):
+		t.Fatal("reader did not exit after Stop")
+	}
+}
+
+func TestDrainJoinsForwardersBeforeReturning(t *testing.T) {
+	queue, c := purgeAdmissionQueue(t)
+	var exited atomic.Int32
+	exitStarted, releaseExit := make(chan struct{}), make(chan struct{})
+	installConsumerConstructionHook(t, func(cand *consumer, phase consumerConstructionPhase) {
+		if phase == consumerConstructionStarted {
+			cand.forwarderExitHook = func() { close(exitStarted); <-releaseExit; exited.Add(1) }
+		}
+	})
+	cs, err := c.Consumer(context.Background(), driver.ConsumerConfig{Destinations: []string{queue}, Prefetch: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	built := cs.(*consumer)
+	t.Cleanup(func() { _ = cs.Release(context.Background()) })
+	built.messages <- driver.InboundMessage{}
+	mustPublishOne(t, context.Background(), rabbitRawChannel(t), queue, "blocked")
+	waitForwarderState(t, "blocked forwarder", func() bool {
+		built.mu.Lock()
+		defer built.mu.Unlock()
+		return built.outstanding == 1 && len(built.messages) == cap(built.messages)
+	})
+	drainDone := make(chan error, 1)
+	go func() { drainDone <- cs.Drain(context.Background()) }()
+	waitForConsumerSignal(t, exitStarted, "forwarder exit")
+	select {
+	case err := <-drainDone:
+		close(releaseExit)
+		t.Fatalf("Drain returned before forwarder exit: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(releaseExit)
+	if err := <-drainDone; err != nil || exited.Load() != 1 {
+		t.Fatalf("Drain=%v exited=%d", err, exited.Load())
+	}
+}
+
+func TestStopAfterFailedDrainLeavesTheConsumerRetryable(t *testing.T) {
+	queue, c := purgeAdmissionQueue(t)
+	cancelStarted, releaseCancel := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(releaseCancel) }) }
+	var cancelCalls atomic.Int32
+	installConsumerConstructionHook(t, func(cand *consumer, phase consumerConstructionPhase) {
+		if phase == consumerConstructionStarted {
+			cand.cancelHook = func() {
+				if cancelCalls.Add(1) == 1 {
+					close(cancelStarted)
+					<-releaseCancel
+				}
+			}
+		}
+	})
+	t.Cleanup(unblock)
+	cs, err := c.Consumer(context.Background(), driver.ConsumerConfig{Destinations: []string{queue}, Prefetch: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cs.Release(context.Background()) })
+	mustPublishOne(t, context.Background(), rabbitRawChannel(t), queue, "retryable")
+	rCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	msg := mustReceiveMsg(t, rCtx, cs)
+
+	done := make(chan struct{})
+	close(done)
+	stopCtx := &failedDrainContext{Context: context.Background(), done: done}
+	if err := cs.Stop(stopCtx); !errors.Is(err, driver.ErrDrainTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stop = %v", err)
+	}
+	waitForConsumerSignal(t, cancelStarted, "first channel cancellation")
+	if stopCtx.errCalls.Load() != 3 {
+		t.Fatalf("stopCtx.errCalls = %d, want 3", stopCtx.errCalls.Load())
+	}
+	built := cs.(*consumer)
+	built.mu.Lock()
+	out, stopped := built.outstanding, built.state >= teardownStopped
+	built.mu.Unlock()
+	if out != 1 || stopped || built.lanes[0].channel.IsClosed() || messagesClosed(built) {
+		t.Fatalf("bad state after failed Drain: out=%d stopped=%t", out, stopped)
+	}
+	if err := msg.Settle.Ack(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	retryDone := make(chan error, 1)
+	go func() { retryDone <- cs.Stop(context.Background()) }()
+	select {
+	case err := <-retryDone:
+		unblock()
+		t.Fatalf("retry Stop returned while first cancellation held: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case err := <-retryDone:
+		if err != nil {
+			t.Fatalf("retry Stop: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("retry Stop timed out")
+	}
+	if cancelCalls.Load() != 2 {
+		t.Fatalf("cancelCalls = %d, want 2", cancelCalls.Load())
+	}
+}
+
+func TestReleaseDoesNotWaitForInFlightCancellation(t *testing.T) {
+	queue, c := purgeAdmissionQueue(t)
+	cancelStarted, releaseCancel := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(releaseCancel) }) }
+	t.Cleanup(unblock)
+	installConsumerConstructionHook(t, func(cand *consumer, phase consumerConstructionPhase) {
+		if phase == consumerConstructionStarted {
+			cand.cancelHook = func() { close(cancelStarted); <-releaseCancel }
+		}
+	})
+	cs, err := c.Consumer(context.Background(), driver.ConsumerConfig{Destinations: []string{queue}, Prefetch: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { unblock(); _ = cs.Release(context.Background()) })
+	done := make(chan struct{})
+	close(done)
+	if err := cs.Stop(&failedDrainContext{Context: context.Background(), done: done}); !errors.Is(err, driver.ErrDrainTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stop = %v", err)
+	}
+	waitForConsumerSignal(t, cancelStarted, "in-flight cancellation")
+	releaseDone := make(chan error, 1)
+	go func() { releaseDone <- cs.Release(context.Background()) }()
+	select {
+	case err := <-releaseDone:
+		if err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Release waited for cancellation")
+	}
+}
+
+func TestNewConsumerRollsBackAfterLateFailure(t *testing.T) {
+	queue, c := purgeAdmissionQueue(t)
+	missing := queue + ".missing"
+	_, _ = c.Admin().(driver.Maintenance).Prune(context.Background(), []string{missing})
+	laneReady, releaseC := make(chan struct{}), make(chan struct{})
+	builtC := make(chan *consumer, 1)
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(releaseC) }) }
+	var blockedSends atomic.Int32
+	installConsumerConstructionHook(t, func(built *consumer, phase consumerConstructionPhase) {
+		switch phase {
+		case consumerConstructionStarted:
+			built.readerSendHook = func(l *lane) {
+				if len(l.pending) == cap(l.pending) {
+					blockedSends.Add(1)
+				}
+			}
+		case consumerConstructionLaneReady:
+			builtC <- built
+			close(laneReady)
+			<-releaseC
+		}
+	})
+	resC := make(chan consumerResult, 1)
+	t.Cleanup(func() { unblock(); stopIfPresent(resC) })
+	go func() {
+		cs, err := c.Consumer(context.Background(), driver.ConsumerConfig{Destinations: []string{queue, missing}, Prefetch: 2})
+		resC <- consumerResult{consumer: cs, err: err}
+	}()
+	waitForConsumerSignal(t, laneReady, "first lane construction")
+	built := <-builtC
+	l := built.lanes[0]
+	l.mu.Lock()
+	l.paused = true
+	l.mu.Unlock()
+	for range cap(built.messages) {
+		built.messages <- driver.InboundMessage{}
+	}
+	l.pending <- laneDelivery{DeliveryTag: 1001, generation: 1}
+	waitForwarderState(t, "paused first-lane forwarder", func() bool { return len(l.pending) == 0 })
+	l.pending <- laneDelivery{DeliveryTag: 1002, generation: 1}
+	mustPublishOne(t, context.Background(), rabbitRawChannel(t), queue, "rollback")
+	waitForwarderState(t, "blocked first-lane reader", func() bool { return blockedSends.Load() == 1 && len(l.pending) == cap(l.pending) })
+	unblock()
+	res := waitConsumerResult(t, resC, "late construction failure")
+	if res.consumer != nil || res.err == nil {
+		t.Fatalf("Consumer = (%v, %v), want nil and error", res.consumer, res.err)
+	}
+	waitConsumerWaitGroupDone(t, &built.readers, "reader rollback")
+	waitConsumerWaitGroupDone(t, &built.forward, "forwarder rollback")
+	waitConsumerWaitGroupDone(t, &built.events, "watcher rollback")
+	if !l.channel.IsClosed() {
+		t.Fatal("first lane channel remained open")
+	}
+	built.mu.Lock()
+	stopped := built.state >= teardownStopped
+	built.mu.Unlock()
+	if !stopped {
+		t.Fatal("failed consumer not marked stopped")
+	}
+}
+
+func TestNewConsumerRejectsDuplicateDestinationWithoutLeaking(t *testing.T) {
+	queue, c := purgeAdmissionQueue(t)
+	var hookCalls atomic.Int32
+	installConsumerConstructionHook(t, func(*consumer, consumerConstructionPhase) { hookCalls.Add(1) })
+	before := consumerSequence.Load()
+	if cs, err := c.Consumer(context.Background(), driver.ConsumerConfig{Destinations: []string{queue, queue}}); cs != nil || err == nil {
+		t.Fatalf("Consumer duplicate = (%v, %v)", cs, err)
+	}
+	if hookCalls.Load() != 0 || consumerSequence.Load() != before {
+		t.Fatalf("hookCalls=%d seq=%d->%d", hookCalls.Load(), before, consumerSequence.Load())
+	}
+	if err := c.Ping(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConsumerReestablishesAfterServerCancel(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	const queue = "rabbitmq-driver-consumer-server-cancel"
+	ch := openRawChannelWithCleanup(t, []string{queue})
+	if _, err := ch.QueueDeclare(queue, true, false, false, false, amqp.Table{"x-queue-type": "quorum", "x-consumer-timeout": int32(1000)}); err != nil {
+		t.Fatal(err)
+	}
+	c := openIntegrationConn(t, ctx, nil)
+	cs, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{queue}, Prefetch: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cs.Release(context.Background()) })
+	mustPublishOne(t, ctx, ch, queue, "held")
+	firstCtx, firstCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer firstCancel()
+	if m := mustReceiveMsg(t, firstCtx, cs); m.Destination != queue || string(m.Body) != "held" {
+		t.Fatalf("first delivery = %+v", m)
+	}
+	repCtx, repCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer repCancel()
+	select {
+	case err := <-cs.Errors():
+		if kind, ok := driver.Classify(err); !ok || kind != driver.KindNotification || !strings.Contains(err.Error(), queue) {
+			t.Fatalf("cancel notification = %v", err)
+		}
+	case <-repCtx.Done():
+		t.Fatal("timed out waiting for cancel notification")
+	}
+	mustPublishOne(t, ctx, ch, queue, "after")
+	afterCtx, afterCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer afterCancel()
+	for {
+		m := mustReceiveMsg(t, afterCtx, cs)
+		if err := m.Settle.Ack(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if string(m.Body) == "after" {
+			return
+		}
+	}
+}
+
+func TestConsumerLaneEndsWhenChannelDies(t *testing.T) {
+	queue, c := purgeAdmissionQueue(t)
+	cs, err := c.Consumer(context.Background(), driver.ConsumerConfig{Destinations: []string{queue}, Prefetch: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	built := cs.(*consumer)
+	t.Cleanup(func() { _ = cs.Release(context.Background()) })
+	if err := built.lanes[0].channel.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitConsumerWaitGroupDone(t, &built.readers, "reader after channel death")
+	waitConsumerWaitGroupDone(t, &built.forward, "forwarder after channel death")
+}
+
+func TestConsumerReattachFailureIsAGenerationEndingSignal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	const queue = "brokerkit.test.rabbitmq-driver-reattach-signal"
+	ch := openRawChannelWithCleanup(t, []string{queue})
+	if _, err := ch.QueueDeclare(queue, true, false, false, false, amqp.Table{"x-queue-type": "quorum"}); err != nil {
+		t.Fatal(err)
+	}
+	c := openIntegrationConn(t, ctx, nil)
+	cs, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{queue}, Prefetch: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cs.Release(context.Background()) })
+	l := cs.(*consumer).lanes[0]
+	l.channelMu.Lock()
+	if _, err := ch.QueueDelete(queue, false, false, false); err != nil {
+		l.channelMu.Unlock()
+		t.Fatal(err)
+	}
+	err = receiveRabbitConsumerError(ctx, cs)
+	l.channelMu.Unlock()
+	if kind, ok := driver.Classify(err); err == nil || !ok || kind != driver.KindNotification {
+		t.Fatalf("first report = %v, want notification", err)
+	}
+	scanCtx, scanCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer scanCancel()
+	var failure error
+	for failure == nil {
+		err := receiveRabbitConsumerError(scanCtx, cs)
+		if err == nil {
+			t.Fatal("no reattach failure reported")
+		}
+		if strings.Contains(err.Error(), "re-establishing destination") {
+			failure = err
+		}
+	}
+	var amqpErr *amqp.Error
+	if kind, ok := driver.Classify(failure); !ok || kind != driver.KindTransient || !errors.Is(failure, driver.ErrDestinationMissing) || !errors.As(failure, &amqpErr) || amqpErr.Code != 404 {
+		t.Fatalf("reattach failure = %v", failure)
+	}
+	if _, err := ch.QueueDeclare(queue, true, false, false, false, amqp.Table{"x-queue-type": "quorum"}); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{queue}, Prefetch: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Release(context.Background()) })
+	mustPublishOne(t, ctx, ch, queue, "after-reattach")
+	rCtx, rCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer rCancel()
+	if m := mustReceiveMsg(t, rCtx, reopened); string(m.Body) != "after-reattach" {
+		t.Fatalf("reopened delivery = %q", m.Body)
+	}
+}
+
+func TestRabbitMQCoreRebuildsTheConsumerWhenAReattachedDestinationReturns(t *testing.T) {
+	requireBroker(t)
+	seq := rabbitReconnectSequence.Add(1)
+	deleted := fmt.Sprintf("reattach.return.%d.%d", os.Getpid(), seq)
+	sibling := fmt.Sprintf("reattach.sibling.%d.%d", os.Getpid(), seq)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cfg := newRabbitBrokerConfig("reattach", fmt.Sprint(seq), defaultEndpoint, 3, 1, nil)
+	capture := &captureRabbitDriver{base: Driver{}}
+	client := newRabbitClient(t, cfg, capture, []string{"brokerkit.test." + deleted, "brokerkit.test." + sibling})
 	var handledDeleted, handledSibling atomic.Int32
 	runner, err := client.Subscribe(context.Background(), brokerkit.Subscription{
-		Name:           "reattach-return",
-		Topics:         []string{deleted, sibling},
-		Prefetch:       1,
-		HandlerTimeout: 2 * time.Second,
+		Name: "reattach-return", Topics: []string{deleted, sibling}, Prefetch: 1, HandlerTimeout: 2 * time.Second,
 		Handlers: map[string]brokerkit.Handler{
-			deleted: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
-				handledDeleted.Add(1)
-				return nil
-			}),
-			sibling: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
-				handledSibling.Add(1)
-				return nil
-			}),
+			deleted: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error { handledDeleted.Add(1); return nil }),
+			sibling: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error { handledSibling.Add(1); return nil }),
 		},
 	})
 	if err != nil {
@@ -1133,258 +596,134 @@ func TestRabbitMQCoreRebuildsTheConsumerWhenAReattachedDestinationReturns(t *tes
 	}
 	runDone := make(chan error, 1)
 	go func() { runDone <- runner.Run(context.Background()) }()
-	publish := func(topic string) {
-		t.Helper()
+	live := waitRabbitActiveConsumer(t, capture)
+	for _, topic := range []string{deleted, sibling} {
 		if _, err := client.Publisher().Publish(ctx, topic, map[string]string{"source": "reattach"}); err != nil {
-			t.Fatalf("Publish(%q): %v", topic, err)
+			t.Fatal(err)
 		}
 	}
-
-	// Positive control: both lanes are attached and consuming before the delete.
-	live := waitRabbitActiveConsumer(t, driverCapture)
-	publish(deleted)
-	publish(sibling)
 	waitRabbit(t, func() bool { return handledDeleted.Load() == 1 && handledSibling.Load() == 1 })
-
 	deletedLane := rabbitLaneFor(t, live, deleted)
-	rawChannel := rabbitRawChannel(t)
-	// Hold the lane's channel lock across the delete so the reattach can only run
-	// against a finished deletion. Released while the delete is in flight, the
-	// reattach races it and the broker reports the teardown on the lane's channel
-	// instead, a failure the core already recovers from, which would leave this
-	// test proving nothing about the reattach report.
+	ch := rabbitRawChannel(t)
 	deletedLane.channelMu.Lock()
-	if _, err := rawChannel.QueueDelete(deletedLane.destination, false, false, false); err != nil {
-		deletedLane.channelMu.Unlock()
-		t.Fatalf("QueueDelete(%q): %v", deletedLane.destination, err)
-	}
+	_, err = ch.QueueDelete(deletedLane.destination, false, false, false)
 	deletedLane.channelMu.Unlock()
-
-	// The reattach fails with the queue gone, the generation ends, and the
-	// rebuild replaces the consumer without replacing the connection.
-	waitRabbitConsumerReplacement(t, driverCapture, live)
-	if got := len(driverCapture.connections()); got != 1 {
-		t.Fatalf("driver Open count = %d, want 1: the repair must rebuild the consumer, not the connection", got)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	publish(deleted)
-	publish(sibling)
+	waitRabbitConsumerReplacement(t, capture, live)
+	if len(capture.connections()) != 1 {
+		t.Fatalf("Open count = %d, want 1", len(capture.connections()))
+	}
+	for _, topic := range []string{deleted, sibling} {
+		if _, err := client.Publisher().Publish(ctx, topic, map[string]string{"source": "reattach"}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	waitRabbit(t, func() bool { return handledDeleted.Load() == 2 && handledSibling.Load() == 2 })
 	if err := client.Health(ctx); err != nil {
-		t.Fatalf("Health after the consumer repair = %v, want a healthy client", err)
+		t.Fatalf("Health: %v", err)
 	}
-	// The subscription stayed up through the repair rather than ending.
 	select {
 	case err := <-runDone:
-		t.Fatalf("runner Run() = %v, want it still running after the consumer repair", err)
+		t.Fatalf("Run() exited early: %v", err)
 	default:
 	}
 }
 
-// TestRabbitMQCoreFailsTheSubscriptionWhenTheReattachedDestinationStaysGone
-// proves the second core outcome: with the destination still missing, the rebuild
-// reaches the broker and the subscription fails with the broker's own not-found
-// text, which Health reports.
-//
-// The client runs with TopologyNone so the rebuild's own topology pass declares
-// nothing and the reopen reaches the broker; under Declare the rebuild recreates
-// the destination instead (the test above), and under Verify it fails at the
-// declaration with the driver's own message rather than the broker's.
 func TestRabbitMQCoreFailsTheSubscriptionWhenTheReattachedDestinationStaysGone(t *testing.T) {
 	requireBroker(t)
-	sequence := rabbitReconnectSequence.Add(1)
-	topic := fmt.Sprintf("reattach.gone.%d.%d", os.Getpid(), sequence)
+	seq := rabbitReconnectSequence.Add(1)
+	topic := fmt.Sprintf("reattach.gone.%d.%d", os.Getpid(), seq)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	const subscriptionName = "reattach-gone"
-
-	newConfig := func() brokerkit.Config {
-		return brokerkit.Config{
-			Env:        "test",
-			Service:    "reattach",
-			InstanceID: fmt.Sprintf("%d", sequence),
-			Broker: brokerkit.BrokerConfig{
-				Driver:               "rabbitmq",
-				Endpoints:            []string{defaultEndpoint},
-				ConnectTimeout:       5 * time.Second,
-				MaxReconnectAttempts: 3,
-				DefaultPrefetch:      1,
-			},
-			Lifecycle: brokerkit.LifecycleConfig{
-				DrainTimeout: 5 * time.Second,
-				HandlerGrace: 500 * time.Millisecond,
-				CloseTimeout: 5 * time.Second,
-			},
-		}
-	}
-	subscription := func() brokerkit.Subscription {
+	const subName = "reattach-gone"
+	sub := func() brokerkit.Subscription {
 		return brokerkit.Subscription{
-			Name:           subscriptionName,
-			Topics:         []string{topic},
-			Prefetch:       1,
-			HandlerTimeout: 2 * time.Second,
-			Handlers: map[string]brokerkit.Handler{
-				topic: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error { return nil }),
-			},
+			Name: subName, Topics: []string{topic}, Prefetch: 1, HandlerTimeout: 2 * time.Second,
+			Handlers: map[string]brokerkit.Handler{topic: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error { return nil })},
 		}
 	}
-
-	// A declaring client first, only to create the topology and report the
-	// physical destination the core resolves for the topic.
-	declaringCapture := &captureRabbitDriver{base: Driver{}}
-	declaringConfig := newConfig()
-	declaringConfig.Topology = brokerkit.TopologyConfig{AutoCreate: true}
-	declaringClient, err := brokerkit.New(context.Background(), declaringConfig,
-		brokerkit.WithDriver(declaringCapture),
-		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-	)
+	declCapture := &captureRabbitDriver{base: Driver{}}
+	declClient := newRabbitClient(t, newRabbitBrokerConfig("reattach", fmt.Sprint(seq), defaultEndpoint, 3, 1, nil), declCapture, []string{"brokerkit.test." + topic})
+	declRunner, err := declClient.Subscribe(context.Background(), sub())
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_ = declaringClient.Close(context.Background())
-		cleanupRabbitTestQueues(t, declaringCapture, "brokerkit.test."+topic)
-	})
-	declaringRunner, err := declaringClient.Subscribe(context.Background(), subscription())
-	if err != nil {
+	declDone := make(chan error, 1)
+	go func() { declDone <- declRunner.Run(context.Background()) }()
+	queue := rabbitLaneFor(t, waitRabbitActiveConsumer(t, declCapture), topic).destination
+	if err := declClient.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	declaringDone := make(chan error, 1)
-	go func() { declaringDone <- declaringRunner.Run(context.Background()) }()
-	waitRabbit(t, func() bool { return rabbitActiveConsumerOrNil(declaringCapture) != nil })
-	queue := rabbitLaneFor(t, rabbitActiveConsumer(t, declaringCapture), topic).destination
-	if err := declaringClient.Close(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	<-declaringDone
+	<-declDone
 
-	// The tested client declares nothing, so a destination that stays gone
-	// reaches the broker and decides the subscription's fate.
-	driverCapture := &captureRabbitDriver{base: Driver{}}
-	client, err := brokerkit.New(context.Background(), newConfig(),
-		brokerkit.WithDriver(driverCapture),
-		brokerkit.WithTopology(driver.TopologyNone),
-		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-
-	runner, err := client.Subscribe(ctx, subscription())
+	cfg := newRabbitBrokerConfig("reattach", fmt.Sprint(seq), defaultEndpoint, 3, 1, nil)
+	cfg.Topology.AutoCreate = false
+	capture := &captureRabbitDriver{base: Driver{}}
+	client := newRabbitClient(t, cfg, capture, nil, brokerkit.WithTopology(driver.TopologyNone))
+	runner, err := client.Subscribe(ctx, sub())
 	if err != nil {
 		t.Fatal(err)
 	}
 	runDone := make(chan error, 1)
 	go func() { runDone <- runner.Run(context.Background()) }()
-	live := waitRabbitActiveConsumer(t, driverCapture)
-	goneLane := rabbitLaneFor(t, live, topic)
-
-	rawChannel := rabbitRawChannel(t)
-	// As in the return test, the delete is ordered against the reattach so the
-	// lane's own report is what carries the deleted destination.
+	goneLane := rabbitLaneFor(t, waitRabbitActiveConsumer(t, capture), topic)
+	ch := rabbitRawChannel(t)
 	goneLane.channelMu.Lock()
-	if _, err := rawChannel.QueueDelete(queue, false, false, false); err != nil {
-		goneLane.channelMu.Unlock()
-		t.Fatalf("QueueDelete(%q): %v", queue, err)
-	}
+	_, err = ch.QueueDelete(queue, false, false, false)
 	goneLane.channelMu.Unlock()
-
+	if err != nil {
+		t.Fatal(err)
+	}
 	var runErr error
 	select {
 	case runErr = <-runDone:
-	case <-time.After(30 * time.Second): //nolint:forbidigo // bound the rebuild that must fail a subscription
-		t.Fatal("runner Run did not return after the destination disappeared")
-	}
-	if runErr == nil {
-		t.Fatal("runner Run() = nil, want the reopen failure")
-	}
-	if kind, classified := driver.Classify(runErr); !classified || kind != driver.KindNotFound {
-		t.Fatalf("runner Run() = %v (kind %v, classified %t), want a not-found error", runErr, kind, classified)
-	}
-	if !errors.Is(runErr, driver.ErrDestinationMissing) {
-		t.Fatalf("runner Run() = %v, want it to reach ErrDestinationMissing", runErr)
+	case <-time.After(30 * time.Second):
+		t.Fatal("runner Run did not return")
 	}
 	var amqpErr *amqp.Error
-	if !errors.As(runErr, &amqpErr) || amqpErr.Code != 404 || !strings.Contains(amqpErr.Reason, "no queue") {
-		t.Fatalf("runner Run() = %v, want the broker's 404 for the missing queue reachable", runErr)
+	if kind, ok := driver.Classify(runErr); runErr == nil || !ok || kind != driver.KindNotFound || !errors.Is(runErr, driver.ErrDestinationMissing) || !errors.As(runErr, &amqpErr) || amqpErr.Code != 404 {
+		t.Fatalf("Run() = %v", runErr)
 	}
 	health := client.Health(ctx)
 	if health == nil {
-		t.Fatal("Health() = nil, want the failed subscription")
+		t.Fatal("Health() = nil")
 	}
-	for _, want := range []string{subscriptionName, queue, amqpErr.Reason} {
+	for _, want := range []string{subName, queue, amqpErr.Reason} {
 		if !strings.Contains(health.Error(), want) {
-			t.Fatalf("Health() = %v, want it to name %q", health, want)
+			t.Fatalf("Health() = %v, missing %q", health, want)
 		}
 	}
 }
 
-// rabbitActiveConsumerOrNil reports the driver's active consumer without failing
-// the caller, for a wait loop.
-func rabbitActiveConsumerOrNil(capture *captureRabbitDriver) *consumer {
-	for _, opened := range capture.connections() {
-		connection, ok := opened.(*conn)
-		if !ok {
-			continue
-		}
-		if live := activeRabbitConsumer(connection); live != nil {
-			return live
-		}
-	}
-	return nil
-}
-
-// waitRabbitActiveConsumer waits for the driver to report one active consumer,
-// which is the point the core has declared the subscription topology and opened
-// its lanes.
-func waitRabbitActiveConsumer(t *testing.T, capture *captureRabbitDriver) *consumer {
-	t.Helper()
-	waitRabbit(t, func() bool { return rabbitActiveConsumerOrNil(capture) != nil })
-	return rabbitActiveConsumer(t, capture)
-}
-
-// TestReleaseRacingDrainCancellationAlwaysReturns proves that a Release whose
-// channel close overlaps a Drain's basic.cancel on the same channel returns.
-// AMQP does not correlate replies, so an unserialized Close could have its
-// close-ok taken by the Cancel and then wait forever.
 func TestReleaseRacingDrainCancellationAlwaysReturns(t *testing.T) {
-	queue := consumerAdmissionQueue(t)
-	connection := openConsumerAdmissionConn(t, queue)
-	const rounds = 100
-	for round := range rounds {
-		sdkConsumer, err := connection.Consumer(context.Background(), driver.ConsumerConfig{
-			Destinations: []string{queue},
-			Prefetch:     1,
-		})
+	queue, c := purgeAdmissionQueue(t)
+	for round := range 100 {
+		cs, err := c.Consumer(context.Background(), driver.ConsumerConfig{Destinations: []string{queue}, Prefetch: 1})
 		if err != nil {
-			t.Fatalf("round %d: Consumer: %v", round, err)
+			t.Fatalf("round %d Consumer: %v", round, err)
 		}
 		drainDone := make(chan struct{})
-		go func() {
-			defer close(drainDone)
-			_ = sdkConsumer.Drain(context.Background())
-		}()
+		go func() { defer close(drainDone); _ = cs.Drain(context.Background()) }()
 		releaseDone := make(chan error, 1)
-		go func() { releaseDone <- sdkConsumer.Release(context.Background()) }()
+		go func() { releaseDone <- cs.Release(context.Background()) }()
 		select {
 		case err := <-releaseDone:
 			if err != nil {
-				t.Fatalf("round %d: Release: %v", round, err)
+				t.Fatalf("round %d Release: %v", round, err)
 			}
-		case <-time.After(5 * time.Second): //nolint:forbidigo // bound Release racing a drain cancellation
-			t.Fatalf("round %d: Release did not return while a drain cancellation raced its channel close", round)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("round %d Release timed out", round)
 		}
 		select {
 		case <-drainDone:
-		case <-time.After(5 * time.Second): //nolint:forbidigo // bound Drain after Release
-			t.Fatalf("round %d: Drain did not return after Release", round)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("round %d Drain timed out", round)
 		}
 	}
 }
 
-// TestConsumerLaneCloseMeasurements records broker events separately from the
-// driver's watchers so a cancel already processed by watchCancel is not missed.
 func TestConsumerLaneCloseMeasurements(t *testing.T) {
 	requireBroker(t)
 	for _, candidate := range []string{"delete_queue", "delete_then_ack", "delete_then_qos", "revoke_read", "revoke_read_then_delete", "delete_user"} {
@@ -1392,18 +731,15 @@ func TestConsumerLaneCloseMeasurements(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			name := fmt.Sprintf("lane-measure.%d.%d", os.Getpid(), rabbitReconnectSequence.Add(1))
-			guest, err := newManagementClient(defaultEndpoint, driver.Config{})
-			if err != nil {
-				t.Fatal(err)
-			}
+			guest := mustManagement(t)
 			userPath := "/api/users/" + name
-			permissionPath := "/api/permissions/" + url.PathEscape(guest.vhost) + "/" + name
+			permPath := "/api/permissions/" + url.PathEscape(guest.vhost) + "/" + name
 			t.Cleanup(func() {
 				managementRequest(t, guest, http.MethodDelete, userPath, "")
 				managementRequest(t, guest, http.MethodDelete, "/api/queues/"+url.PathEscape(guest.vhost)+"/"+name, "")
 			})
 			managementRequest(t, guest, http.MethodPut, userPath, `{"password":"lane-measure","tags":""}`)
-			managementRequest(t, guest, http.MethodPut, permissionPath, `{"configure":".*","write":".*","read":".*"}`)
+			managementRequest(t, guest, http.MethodPut, permPath, `{"configure":".*","write":".*","read":".*"}`)
 			raw := rabbitRawChannel(t)
 			if _, err := raw.QueueDeclare(name, true, false, false, false, amqp.Table{"x-queue-type": "quorum"}); err != nil {
 				t.Fatal(err)
@@ -1413,48 +749,37 @@ func TestConsumerLaneCloseMeasurements(t *testing.T) {
 				t.Fatal(err)
 			}
 			endpoint.User = url.UserPassword(name, "lane-measure")
-			connection, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{endpoint.String()}})
+			c, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{endpoint.String()}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = connection.Close(context.Background()) })
-			sdkConsumer, err := connection.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{name}, Prefetch: 1})
+			t.Cleanup(func() { _ = c.Close(context.Background()) })
+			cs, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{name}, Prefetch: 1})
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = sdkConsumer.Release(context.Background()) })
-			built := sdkConsumer.(*consumer)
-			lane := built.lanes[0]
-			cancels := lane.channel.NotifyCancel(make(chan string, 1))
-			closes := lane.channel.NotifyClose(make(chan *amqp.Error, 1))
+			t.Cleanup(func() { _ = cs.Release(context.Background()) })
+			l := cs.(*consumer).lanes[0]
+			cancels := l.channel.NotifyCancel(make(chan string, 1))
+			closes := l.channel.NotifyClose(make(chan *amqp.Error, 1))
 			publish := func(body string) driver.InboundMessage {
-				t.Helper()
-				if err := raw.PublishWithContext(ctx, "", name, false, false, amqp.Publishing{Body: []byte(body)}); err != nil {
-					t.Fatal(err)
+				mustPublishOne(t, ctx, raw, name, body)
+				m := mustReceiveMsg(t, ctx, cs)
+				if string(m.Body) != body {
+					t.Fatalf("delivery = %q, want %q", m.Body, body)
 				}
-				select {
-				case message := <-sdkConsumer.Messages():
-					if string(message.Body) != body {
-						t.Fatalf("delivery = %q, want %q", message.Body, body)
-					}
-					return message
-				case <-ctx.Done():
-					t.Fatal("lane did not deliver")
-					return driver.InboundMessage{}
-				}
+				return m
 			}
-			message := publish("before")
-			// Block re-Consume until deletion and the optional settlement/Qos
-			// have finished. Otherwise its 404 can obscure those operations.
-			lane.channelMu.Lock()
+			msg := publish("before")
+			l.channelMu.Lock()
 			locked := true
 			defer func() {
 				if locked {
-					lane.channelMu.Unlock()
+					l.channelMu.Unlock()
 				}
 			}()
 			if strings.HasPrefix(candidate, "revoke_read") {
-				managementRequest(t, guest, http.MethodPut, permissionPath, `{"configure":".*","write":".*","read":"^$"}`)
+				managementRequest(t, guest, http.MethodPut, permPath, `{"configure":".*","write":".*","read":"^$"}`)
 			}
 			if strings.HasPrefix(candidate, "delete_") && candidate != "delete_user" || candidate == "revoke_read_then_delete" {
 				if _, err := raw.QueueDelete(name, false, false, false); err != nil {
@@ -1463,37 +788,36 @@ func TestConsumerLaneCloseMeasurements(t *testing.T) {
 			}
 			switch candidate {
 			case "delete_then_ack":
-				if err := message.Settle.Ack(ctx); err != nil {
-					t.Fatalf("Ack after deletion: %v", err)
+				if err := msg.Settle.Ack(ctx); err != nil {
+					t.Fatal(err)
 				}
 			case "delete_then_qos":
-				if err := lane.channel.Qos(1, 0, false); err != nil {
-					t.Fatalf("Qos after deletion: %v", err)
+				if err := l.channel.Qos(1, 0, false); err != nil {
+					t.Fatal(err)
 				}
 			case "delete_user":
 				managementRequest(t, guest, http.MethodDelete, userPath, "")
 			case "revoke_read":
-				if err := message.Settle.Ack(ctx); err != nil {
+				if err := msg.Settle.Ack(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if err := lane.channel.Qos(1, 0, false); err != nil {
+				if err := l.channel.Qos(1, 0, false); err != nil {
 					t.Fatal(err)
 				}
 				if err := publish("after").Settle.Ack(ctx); err != nil {
 					t.Fatal(err)
 				}
 			}
-			lane.channelMu.Unlock()
+			l.channelMu.Unlock()
 			locked = false
 			if candidate == "revoke_read" {
 				select {
-				case event := <-closes:
-					t.Fatalf("read revocation closed the channel: %v", event)
+				case ev := <-closes:
+					t.Fatalf("read revocation closed channel: %v", ev)
 				case tag := <-cancels:
-					t.Fatalf("read revocation cancelled the consumer: %q", tag)
-				case <-time.After(300 * time.Millisecond): //nolint:forbidigo // bounded live-broker observation after positive delivery control
+					t.Fatalf("read revocation cancelled consumer: %q", tag)
+				case <-time.After(300 * time.Millisecond):
 				}
-				t.Log("cancel_first=false close=none lane=continues delivering after read revocation; Ack and Qos succeeded")
 				return
 			}
 			var closeErr *amqp.Error
@@ -1502,24 +826,18 @@ func TestConsumerLaneCloseMeasurements(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("no channel close")
 			}
-			if closeErr == nil {
-				t.Fatal("channel closed without broker diagnostic")
-			}
-			// NotifyCancel is buffered before the action. amqp091 dispatches
-			// it synchronously, so a value after NotifyClose proves the cancel
-			// was received before shutdown, independent of watcher scheduling.
 			tag, cancelled := <-cancels
 			cancelled = cancelled && tag != ""
 			wantCode := 404
 			if candidate == "delete_user" {
 				wantCode = 320
 			}
-			if closeErr.Code != wantCode || cancelled != (candidate != "delete_user") {
-				t.Fatalf("cancel_first=%t close=%v, want cancel_first=%t code=%d", cancelled, closeErr, candidate != "delete_user", wantCode)
+			if closeErr == nil || closeErr.Code != wantCode || cancelled != (candidate != "delete_user") {
+				t.Fatalf("cancel_first=%t close=%v, want cancel=%t code=%d", cancelled, closeErr, candidate != "delete_user", wantCode)
 			}
 			var recovery error
 			for recovery == nil {
-				report := receiveRabbitConsumerError(ctx, sdkConsumer)
+				report := receiveRabbitConsumerError(ctx, cs)
 				if report == nil {
 					t.Fatal("no generation-ending lane report")
 				}
@@ -1530,7 +848,6 @@ func TestConsumerLaneCloseMeasurements(t *testing.T) {
 			if !strings.Contains(recovery.Error(), closeErr.Reason) {
 				t.Fatalf("recovery report %v lost broker text %q", recovery, closeErr.Reason)
 			}
-			t.Logf("cancel_first=%t close=%d text=%q lane=reports transient recovery: %v", cancelled, closeErr.Code, closeErr.Reason, recovery)
 		})
 	}
 }

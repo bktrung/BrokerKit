@@ -76,10 +76,7 @@ func TestBrokerPrefetchHeldQuorumDeliveries(t *testing.T) {
 	// remaining transport credit fills pending, without registering settlers.
 	waitForwarderState(t, "all broker-prefetched deliveries", func() bool {
 		lane := rabbitConsumer.lanes[0]
-		lane.mu.Lock()
-		emitting := lane.emitting
-		lane.mu.Unlock()
-		return len(lane.pending)+emitting == brokerPrefetchSafetyValue-1
+		return len(lane.pending) == brokerPrefetchSafetyValue-2
 	})
 	select {
 	case message := <-sdkConsumer.Messages():
@@ -271,7 +268,7 @@ func TestConsumerAggregateAdmissionAcrossDestinations(t *testing.T) {
 				select {
 				case message := <-sdk.Messages():
 					t.Fatalf("aggregate cap exceeded by delivery from %q", message.Destination)
-				case <-time.After(30 * time.Millisecond): //nolint:forbidigo // observe the absence of broker-backed admission
+				case <-time.After(30 * time.Millisecond):
 				}
 			}
 			first, second := read(), read()

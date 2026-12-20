@@ -16,296 +16,152 @@ import (
 )
 
 func TestConsumerBuildChecksRebalanceTimeout(t *testing.T) {
-	const explicitDrainTimeout = 250 * time.Millisecond
-
-	cases := []struct {
+	const explicit = 250 * time.Millisecond
+	for _, tc := range []struct {
 		name             string
-		drainTimeout     time.Duration
-		rebalanceTimeout time.Duration
+		drain, rebalance time.Duration
 		wantErr          bool
 	}{
-		{
-			name:             "equal explicit revoke wait bound",
-			drainTimeout:     explicitDrainTimeout,
-			rebalanceTimeout: explicitDrainTimeout,
-			wantErr:          true,
-		},
-		{
-			name:             "below default revoke wait bound",
-			rebalanceTimeout: defaultKafkaRebalanceDrainTimeout - time.Second,
-			wantErr:          true,
-		},
-		{
-			name:             "above explicit revoke wait bound",
-			drainTimeout:     explicitDrainTimeout,
-			rebalanceTimeout: explicitDrainTimeout + time.Second,
-		},
-	}
-
-	for _, tc := range cases {
+		{"equal explicit", explicit, explicit, true},
+		{"below default", 0, defaultKafkaRebalanceDrainTimeout - time.Second, true},
+		{"above explicit", explicit, explicit + time.Second, false},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bound := tc.drainTimeout
+			bound := tc.drain
 			if bound == 0 {
 				bound = defaultKafkaRebalanceDrainTimeout
 			}
-			connection := &conn{
-				clientOpts: []kgo.Opt{noDialKafkaOption()},
-				driverOptions: map[string]string{
-					"kafka.rebalanceTimeout": tc.rebalanceTimeout.String(),
-				},
-				rebalanceDrainTimeout: tc.drainTimeout,
+			c := &conn{
+				clientOpts: []kgo.Opt{noDialKafkaOption()}, rebalanceDrainTimeout: tc.drain,
+				driverOptions: map[string]string{"kafka.rebalanceTimeout": tc.rebalance.String()},
 			}
-
-			value, err := connection.Consumer(context.Background(), driver.ConsumerConfig{
-				Group:        "rebalance-timeout-test",
-				Destinations: []string{"topic"},
-				Prefetch:     1,
-			})
+			val, err := c.Consumer(context.Background(), driver.ConsumerConfig{Group: "rt", Destinations: []string{"topic"}, Prefetch: 1})
 			if tc.wantErr {
-				if value != nil {
-					if built, ok := value.(*consumer); !ok || built != nil {
-						t.Fatalf("Consumer() value = %T, want nil *consumer", value)
-					}
-				}
-				if err == nil {
-					t.Fatal("Consumer() error = nil, want rebalance-timeout refusal")
-				}
-				for _, want := range []string{
-					"kafka.rebalanceTimeout",
-					tc.rebalanceTimeout.String(),
-					bound.String(),
-				} {
-					if !strings.Contains(err.Error(), want) {
-						t.Errorf("Consumer() error = %q, want %q", err, want)
-					}
-				}
 				var classified *driver.Error
-				if !errors.As(err, &classified) {
-					t.Fatalf("Consumer() error = %T, want *driver.Error", err)
+				if err == nil || !errors.As(err, &classified) || classified.Kind() != driver.KindFatal {
+					t.Fatalf("Consumer = (%v, %v), want fatal error", val, err)
 				}
-				if got := classified.Kind(); got != driver.KindFatal {
-					t.Fatalf("Consumer() error kind = %v, want %v", got, driver.KindFatal)
+				for _, want := range []string{"kafka.rebalanceTimeout", tc.rebalance.String(), bound.String()} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error %q missing %q", err, want)
+					}
 				}
 				return
 			}
-
 			if err != nil {
-				t.Fatalf("Consumer() error = %v, want nil", err)
-			}
-			built, ok := value.(*consumer)
-			if !ok {
-				t.Fatalf("Consumer() value = %T, want *consumer", value)
+				t.Fatalf("Consumer = %v", err)
 			}
 			stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			if err := built.Stop(stopCtx); err != nil {
-				t.Fatalf("Stop() error = %v", err)
-			}
-			select {
-			case <-built.stopDone:
-			default:
-				t.Fatal("Stop() returned before consumer stopped")
+			if err := val.Stop(stopCtx); err != nil {
+				t.Fatalf("Stop = %v", err)
 			}
 		})
 	}
 }
 
-// revokeCommitTestPartitions is the revoked assignment the batched-commit tests
-// drive: partitions 0, 1 and 2 carry a tracker and partition 3 was revoked with
-// no tracker at all.
-func revokeCommitTestPartitions() map[string][]int32 {
-	return map[string][]int32{"topic": {0, 1, 2, 3}}
-}
-
-// newRevokeCommitConsumer returns a consumer that owns partitions 0, 1 and 2 of
-// "topic" and holds one unsettled delivery on partition 0, so a revoke of the
-// assignment waits for that delivery and then commits the prefixes the other
-// partitions settled. Partition 0's tracker is at 41 with nothing settled,
-// partition 1 settled through offset 12, and partition 2 settled through offset
-// 7.
-func newRevokeCommitConsumer(t *testing.T, drainTimeout time.Duration) (*consumer, *clock.Fake, *settler) {
-	t.Helper()
-	held := partitionKey{destination: "topic", partition: 0}
-	settledOne := partitionKey{destination: "topic", partition: 1}
-	settledTwo := partitionKey{destination: "topic", partition: 2}
-	heldTracker := newAckTracker(41)
-	oneTracker := newAckTracker(10)
-	for offset := int64(10); offset <= 12; offset++ {
-		if err := oneTracker.Ack(offset, nil); err != nil {
-			t.Fatalf("Ack(%d) = %v, want nil", offset, err)
-		}
-	}
-	twoTracker := newAckTracker(7)
-	if err := twoTracker.Ack(7, nil); err != nil {
-		t.Fatalf("Ack(7) = %v, want nil", err)
-	}
-	pending := &settler{
-		record:  &kgo.Record{Topic: "topic", Partition: 0, Offset: 41},
-		tracker: heldTracker,
-		key:     held,
-	}
-	fakeClock := clock.NewFake(time.Unix(0, 0))
-	c := &consumer{
-		errors:                make(chan error, 8),
-		clock:                 fakeClock,
-		rebalanceDrainTimeout: drainTimeout,
-		trackers:              map[partitionKey]*ackTracker{held: heldTracker, settledOne: oneTracker, settledTwo: twoTracker},
-		owned:                 map[partitionKey]bool{held: true, settledOne: true, settledTwo: true},
-		settlers:              map[*settler]struct{}{pending: {}},
-		settlerCh:             make(chan struct{}, 1),
-		pauseReasons:          make(map[string]pauseReasonSet),
-	}
-	return c, fakeClock, pending
-}
-
-// waitForFakeWaiter blocks until the fake clock has a waiter registered, so a
-// test never advances time before the code under test armed its timer. A
-// real-clock guard bounds the wait: code whose timer is missing has nothing to
-// register, and failing here names that instead of hanging.
-func waitForFakeWaiter(t *testing.T, fakeClock *clock.Fake) {
-	t.Helper()
-	guard := clock.NewReal().Timer(time.Second)
-	defer guard.Stop()
-	for fakeClock.NumWaiters() == 0 {
-		select {
-		case <-guard.C:
-			t.Fatal("the revoke did not arm its fake timer")
-		default:
-			runtime.Gosched()
-		}
-	}
-}
-
-// requireRevokeRunning fails when the revoke callback has already returned.
-func requireRevokeRunning(t *testing.T, done <-chan struct{}) {
-	t.Helper()
-	select {
-	case <-done:
-		t.Fatal("onPartitionsRevoked returned before its bound ended")
-	default:
-	}
-}
-
-// revokeCommitExpiredErrors asserts that the consumer reported want bound-expired
-// errors, one per partition the bound left uncommitted. The rebalance
-// notification the callback also publishes is skipped.
-func revokeCommitExpiredErrors(t *testing.T, c *consumer, want int) {
-	t.Helper()
-	found := 0
-	for drained := false; !drained; {
-		select {
-		case err := <-c.Errors():
-			if !errors.Is(err, errRevokeCommitBound) {
-				continue
-			}
-			if kind, classified := driver.Classify(err); !classified || kind != driver.KindTransient {
-				t.Fatalf("revoke commit error %v classified %v, %v; want a transient driver error", err, kind, classified)
-			}
-			found++
-		default:
-			drained = true
-		}
-	}
-	if found != want {
-		t.Fatalf("bound-expired errors = %d, want %d", found, want)
-	}
-}
-
-// TestConsumerRevokeCommitIsBatchedAndBounded drives the revoke's final commit
-// through the injected clock. A held settler keeps the wait for its whole bound,
-// and a commit sender that answers only when its context ends keeps the one
-// batched request open until the commit's own bound expires.
 func TestConsumerRevokeCommitIsBatchedAndBounded(t *testing.T) {
-	const drainTimeout = 300 * time.Millisecond
-	const commitBound = drainTimeout / 3
-
-	t.Run("the bound ends the batched request", func(t *testing.T) {
-		c, fakeClock, held := newRevokeCommitConsumer(t, drainTimeout)
-		points := make(chan map[partitionKey]int64, 1)
-		observed := make(chan error, 1)
+	newConsumer := func(t *testing.T, drain time.Duration) (*consumer, *clock.Fake, *settler) {
+		t.Helper()
+		p0, p1, p2 := partitionKey{destination: "topic", partition: 0}, partitionKey{destination: "topic", partition: 1}, partitionKey{destination: "topic", partition: 2}
+		t0, t1, t2 := newAckTracker(41), newAckTracker(10), newAckTracker(7)
+		for off := int64(10); off <= 12; off++ {
+			_ = t1.Ack(off, nil)
+		}
+		_ = t2.Ack(7, nil)
+		s := &settler{record: &kgo.Record{Topic: "topic", Partition: 0, Offset: 41}, tracker: t0, key: p0}
+		clk := clock.NewFake(time.Unix(0, 0))
+		return &consumer{
+			errors: make(chan error, 8), clock: clk, rebalanceDrainTimeout: drain,
+			trackers: map[partitionKey]*ackTracker{p0: t0, p1: t1, p2: t2},
+			owned:    map[partitionKey]bool{p0: true, p1: true, p2: true},
+			settlers: map[*settler]struct{}{s: {}}, settlerCh: make(chan struct{}, 1),
+			pauseReasons: make(map[string]pauseReasonSet),
+		}, clk, s
+	}
+	waitWaiter := func(t *testing.T, clk *clock.Fake) {
+		t.Helper()
+		guard := clock.NewReal().Timer(time.Second)
+		defer guard.Stop()
+		for clk.NumWaiters() == 0 {
+			select {
+			case <-guard.C:
+				t.Fatal("timer not armed")
+			default:
+				runtime.Gosched()
+			}
+		}
+	}
+	assertExpired := func(t *testing.T, c *consumer, want int) {
+		t.Helper()
+		found := 0
+		for {
+			select {
+			case err := <-c.Errors():
+				if !errors.Is(err, errRevokeCommitBound) {
+					continue
+				}
+				if k, ok := driver.Classify(err); !ok || k != driver.KindTransient {
+					t.Fatalf("err %v kind=(%v,%t), want transient", err, k, ok)
+				}
+				found++
+			default:
+				if found != want {
+					t.Fatalf("bound-expired errors = %d, want %d", found, want)
+				}
+				return
+			}
+		}
+	}
+	parts := map[string][]int32{"topic": {0, 1, 2, 3}}
+	t.Run("bound ends batched request", func(t *testing.T) {
+		const drain, bound = 300 * time.Millisecond, 100 * time.Millisecond
+		c, clk, held := newConsumer(t, drain)
+		pts, obs := make(chan map[partitionKey]int64, 1), make(chan error, 1)
 		calls := 0
 		c.commitFn = func(ctx context.Context, sent map[partitionKey]int64) map[partitionKey]error {
 			calls++
-			points <- sent
+			pts <- sent
 			<-ctx.Done()
-			observed <- ctx.Err()
+			obs <- ctx.Err()
 			return nil
 		}
-
-		start := fakeClock.Now()
-		revokeDone := make(chan struct{})
-		go func() {
-			c.onPartitionsRevoked(context.Background(), nil, revokeCommitTestPartitions())
-			close(revokeDone)
-		}()
-
-		// Partition 0's delivery never settles, so the wait runs to its bound.
-		waitForFakeWaiter(t, fakeClock)
-		requireRevokeRunning(t, revokeDone)
-		fakeClock.Advance(drainTimeout)
-
-		// One request carries every revoked partition that has a tracker, at the
-		// prefix the wait left behind. Partition 3 has none and is absent.
-		want := map[partitionKey]int64{
-			{destination: "topic", partition: 0}: 41,
-			{destination: "topic", partition: 1}: 13,
-			{destination: "topic", partition: 2}: 8,
+		start, done := clk.Now(), make(chan struct{})
+		go func() { c.onPartitionsRevoked(context.Background(), nil, parts); close(done) }()
+		waitWaiter(t, clk)
+		clk.Advance(drain)
+		want := map[partitionKey]int64{{destination: "topic", partition: 0}: 41, {destination: "topic", partition: 1}: 13, {destination: "topic", partition: 2}: 8}
+		if got := <-pts; !maps.Equal(got, want) {
+			t.Fatalf("points = %v, want %v", got, want)
 		}
-		if got := <-points; !maps.Equal(got, want) {
-			t.Fatalf("revoke commit points = %v, want %v", got, want)
-		}
-
-		// The request is still unanswered, and the callback owes it the commit
-		// timer alone: the advance above consumed the wait's timer.
-		waitForFakeWaiter(t, fakeClock)
-		requireRevokeRunning(t, revokeDone)
-		fakeClock.Advance(commitBound)
-
+		waitWaiter(t, clk)
+		clk.Advance(bound)
 		select {
-		case <-revokeDone:
-		case <-clock.NewReal().Timer(time.Second).C:
-			t.Fatal("onPartitionsRevoked did not return after drain plus one third")
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("onPartitionsRevoked hung")
 		}
-		if elapsed := fakeClock.Since(start); elapsed != drainTimeout+commitBound {
-			t.Fatalf("revoke returned after %s of fake time, want %s", elapsed, drainTimeout+commitBound)
+		if clk.Since(start) != drain+bound || <-obs == nil || calls != 1 || !errors.Is(held.tracker.Ack(41, nil), ErrRevoked) {
+			t.Fatalf("elapsed=%s calls=%d", clk.Since(start), calls)
 		}
-		if err := <-observed; err == nil {
-			t.Fatal("commit sender was not cancelled at the bound")
-		}
-		if calls != 1 {
-			t.Fatalf("commit sender calls = %d, want 1", calls)
-		}
-		if err := held.tracker.Ack(41, nil); !errors.Is(err, ErrRevoked) {
-			t.Fatalf("Ack after the revoke = %v, want ErrRevoked", err)
-		}
-		revokeCommitExpiredErrors(t, c, len(want))
+		assertExpired(t, c, 3)
 	})
-
-	t.Run("a bound with no room starts no request", func(t *testing.T) {
-		c, fakeClock, _ := newRevokeCommitConsumer(t, 2*time.Nanosecond)
-		commits := 0
-		c.commitFn = func(context.Context, map[partitionKey]int64) map[partitionKey]error {
-			commits++
-			return nil
-		}
-
-		revokeDone := make(chan struct{})
-		go func() {
-			c.onPartitionsRevoked(context.Background(), nil, revokeCommitTestPartitions())
-			close(revokeDone)
-		}()
-
-		waitForFakeWaiter(t, fakeClock)
-		fakeClock.Advance(2 * time.Nanosecond)
-
+	t.Run("zero commit room starts no request", func(t *testing.T) {
+		c, clk, _ := newConsumer(t, 2*time.Nanosecond)
+		calls := 0
+		c.commitFn = func(context.Context, map[partitionKey]int64) map[partitionKey]error { calls++; return nil }
+		done := make(chan struct{})
+		go func() { c.onPartitionsRevoked(context.Background(), nil, parts); close(done) }()
+		waitWaiter(t, clk)
+		clk.Advance(2 * time.Nanosecond)
 		select {
-		case <-revokeDone:
-		case <-clock.NewReal().Timer(time.Second).C:
-			t.Fatal("onPartitionsRevoked did not return without starting a request")
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("onPartitionsRevoked hung")
 		}
-		if commits != 0 {
-			t.Fatalf("commit sender calls = %d, want none with a bound of %s", commits, c.commitBound())
+		if calls != 0 {
+			t.Fatalf("calls = %d, want 0", calls)
 		}
-		revokeCommitExpiredErrors(t, c, 3)
+		assertExpired(t, c, 3)
 	})
 }

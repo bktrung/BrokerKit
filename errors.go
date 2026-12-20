@@ -128,6 +128,21 @@ func collectDeathDetails(err error) (map[string]string, []string) {
 		}
 	}
 	visit(err)
+	if len(details) > 0 {
+		encodedBytes := 0
+		for key, value := range details {
+			encodedBytes += len(wire.DetailPrefix) + len(key) + len(value)
+		}
+		if len(details) > maxDeathDetailKeys || encodedBytes > maxDeathDetailBytes {
+			keys := make([]string, 0, len(details))
+			for key := range details {
+				keys = append(keys, key)
+			}
+			slices.Sort(keys)
+			discarded = append(discarded, keys...)
+			return nil, discarded
+		}
+	}
 	return details, discarded
 }
 
@@ -171,7 +186,7 @@ func IsTerminal(err error) bool {
 	}
 	if asser, ok := err.(interface{ As(any) bool }); ok {
 		var classified *classifiedError
-		if asser.As(&classified) && classified.terminal {
+		if asser.As(&classified) && classified != nil && classified.terminal {
 			return true
 		}
 	}

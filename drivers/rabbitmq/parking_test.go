@@ -69,7 +69,7 @@ func TestProducerTargetRoutesByDestinationDelay(t *testing.T) {
 
 func TestTopologyNoneRoutesDelayedMessagesToTheParkingQueue(t *testing.T) {
 	c := &conn{deferred: map[string]time.Duration{}}
-	admin := &adminOperations{conn: c}
+	admin := &admin{conn: c}
 	spec := driver.TopologySpec{
 		Policy:       driver.TopologyNone,
 		Destinations: []driver.DestinationSpec{{Name: "d", Kind: driver.DestRetry, Durable: true, Delay: 5 * time.Second}},
@@ -94,7 +94,7 @@ func TestEnsureTopologyRefusesDelayAboveTheLongestExpiration(t *testing.T) {
 	tooLong := longest + time.Millisecond
 	for _, policy := range []driver.TopologyPolicy{driver.TopologyDeclare, driver.TopologyVerify, driver.TopologyNone} {
 		c := &conn{deferred: map[string]time.Duration{}}
-		admin := &adminOperations{conn: c}
+		admin := &admin{conn: c}
 		_, err := admin.ensureTopology(context.Background(), driver.TopologySpec{
 			Policy:       policy,
 			Destinations: []driver.DestinationSpec{{Name: "d", Durable: true, Delay: tooLong}},

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -38,62 +39,45 @@ const (
 // --- Types and settlement contracts ---
 
 type delivery struct {
-	id      uint64
-	message driver.InboundMessage
-	// enqueuedAt is when the delivery left the fetch channel: the instant its
-	// lane's deadline-promotion budget starts. It is stamped there instead of
-	// on the attempt that finds lane room, so the time a delivery spends
-	// waiting for a full lane counts toward the budget and is reported in the
-	// promoted lane's wait.
-	enqueuedAt time.Time
+	id         uint64
+	message    driver.InboundMessage
+	enqueuedAt time.Time // stamped when leaving fetch channel for deadline promotion
 }
 
-// settlementOperation identifies the kind of settlement call made for a
-// delivery, so a failed one can be retried in kind rather than guessed at. The
-// zero value means no settlement call has been made.
 type settlementOperation uint8
 
 const (
-	// settlementOperationAck means the delivery was asked to be acknowledged.
 	settlementOperationAck settlementOperation = iota + 1
-	// settlementOperationNack means the delivery was asked to be negatively
-	// acknowledged.
 	settlementOperationNack
 )
 
-// deliveryState records attempted versus settled ownership. operation and
-// nackOptions preserve the exact settlement operation for deferred retries.
 type deliveryState struct {
-	attempted bool
-	settled   bool
-	// operation records which settlement call was last made, so that a failed
-	// one can be retried in kind rather than guessed at.
+	attempted      bool
+	settled        bool
 	operation      settlementOperation
+	handled        bool // true only for handled acks (resets consumer repair budget)
 	nackOptions    driver.NackOptions
 	poisonDrop     *poisonDropReport
 	discard        Discarded
 	discardPending bool
-	// processCtx carries the context Start of ObserverProcess returned, stored
-	// only when an observer is set. The successor publish start uses it as its
-	// context when set and the context at hand otherwise.
 	processCtx     context.Context
 	headerMaxBytes int
+	headers        map[string]string
+}
+
+func stateHeaders(state *deliveryState) map[string]string {
+	if state == nil {
+		return nil
+	}
+	return state.headers
 }
 
 type poisonDropReport struct {
-	envelope Envelope
-	// topic is the delivery's resolved successor topic, carried so the report
-	// does not resolve it again when it emits the poison-rejected event.
-	topic string
-	// reason is the death reason the dropped delivery was settling with.
-	reason DeathReason
-	// headline leads both the report and the last-resort log line, so a drop
-	// that is not a missing route does not borrow the poison wording.
-	headline string
-	// description fills the report's slot after the destination and logMessage
-	// is the last-resort logger's text. They are separate because the
-	// missing-route drop has a different phrase on each surface today, and
-	// generalizing the report must not edit either one.
+	envelope    Envelope
+	headers     map[string]string
+	topic       string
+	reason      DeathReason
+	headline    string
 	description string
 	logMessage  string
 	cause       error
@@ -101,165 +85,73 @@ type poisonDropReport struct {
 
 // --- Public runner API and generation lifecycle ---
 
-// runnerEvent is one report a runner's other goroutines make to the goroutine
-// calling Run. Exactly one goroutine reads the channel, and every source sends
-// its report from a deferred function, so a source that panics still reports
-// instead of leaving the owner waiting for an event that never comes.
 type runnerEvent struct {
-	kind runnerEventKind
-	err  error
-	// transient marks a consumer error a replacement consumer may fix, as
-	// opposed to one the runner has to stop for.
+	kind      runnerEventKind
+	err       error
 	transient bool
-	// consumer and epoch carry what an open reported: the consumer itself, and
-	// the connection incarnation it was opened on.
-	consumer driver.Consumer
-	epoch    uint64
+	consumer  driver.Consumer
+	epoch     uint64
 }
 
-// runnerEventKind identifies what a runner event reports.
 type runnerEventKind uint8
 
 const (
-	// runnerEventSourceDone reports that one of a generation's source
-	// goroutines has finished, carrying the error it finished with.
 	runnerEventSourceDone runnerEventKind = iota
-	// runnerEventHandledDelivery reports that a handled delivery was
-	// acknowledged. It is what lets the next transient consumer failure reset
-	// the repair budget instead of counting against it.
 	runnerEventHandledDelivery
-	// runnerEventConsumerError reports an error the consumer-error source read.
-	// transient marks the failure a replacement consumer may fix; the error is
-	// the cause this runner asks a rebuild for, and the failure it reports if
-	// the rebuild hands one back.
 	runnerEventConsumerError
-	// runnerEventConsumerReport carries a non-fatal consumer report that is
-	// returned at shutdown only if its generation has not been replaced.
 	runnerEventConsumerReport
-	// runnerEventConsumerOpened reports the result of opening a generation's
-	// consumer. The open runs on its own goroutine, so the owner can answer a
-	// drain or an abandon while a broker call is in flight.
 	runnerEventConsumerOpened
-	// runnerEventRebuilt reports the result of waiting for a connection
-	// rebuild. That wait runs on its own goroutine for the same reason: an
-	// attempt replacing the connection abandons this runner first, and an owner
-	// parked in the wait could not receive the abandon that ends it.
 	runnerEventRebuilt
-	// runnerEventAbandon reports that a reconnect attempt is replacing the
-	// connection and has released this runner's consumer.
 	runnerEventAbandon
-	// runnerEventDrain reports that a caller asked the runner to drain.
 	runnerEventDrain
-	// runnerEventReleased reports the result of releasing the generation's
-	// consumer. The release runs on its own goroutine, so a broker call does
-	// not hold the owner.
 	runnerEventReleased
-	// runnerEventDrainDone reports that the runner's one terminal drain has
-	// finished.
 	runnerEventDrainDone
-	// runnerEventError reports a failure one of the runner's own goroutines
-	// saw. The owner keeps the first one, and it is what the runner reports
-	// through Drain.
 	runnerEventError
 )
 
-// sourcePanicError converts a recovered panic from a source goroutine into the
-// error its report carries. A source runs the fetcher, the dispatch pipeline
-// or the consumer-error reader, so its panic is the generation's failure and
-// not something a caller can tell apart from an ordinary one.
 func sourcePanicError(recovered any) error {
 	return fmt.Errorf("brokerkit: runner source panic: %v\n%s", recovered, debug.Stack())
 }
 
-// report hands one report to the runner's owner. A runner with no owner has
-// nowhere to send: this package's tests call the delivery path directly on a
-// runner they built by hand, and Run is the only thing that creates the owner.
-// Dropping the report there loses nothing, because the owner is the only
-// reader of what it carries.
 func (r *Runner) report(event runnerEvent) {
 	if r.events != nil {
 		r.events <- event
 	}
 }
 
-// runnerOwner is the one goroutine that owns a runner's state. A runner
-// creates one per Run call, and every other goroutine of the runner reports
-// through its event channel instead of writing what the owner keeps.
+// runnerOwner holds state exclusively mutated by the Run goroutine.
 type runnerOwner struct {
-	runner        *Runner
-	events        chan runnerEvent
-	leftoverLimit <-chan struct{}
-	leftoverErr   error
-
-	// outstanding counts the generation's sources that have not reported yet.
-	outstanding int
-	// sourceErr is the first failure a source of this generation reported.
-	sourceErr error
-	// consumerReport is the first non-fatal report from the consumer. It survives
-	// failed opens and is cleared only when a replacement consumer is admitted.
-	consumerReport error
-	// successfulDelivery records that this generation completed at least one
-	// handled delivery, which is what resets a repair budget.
+	runner             *Runner
+	events             chan runnerEvent
+	leftoverLimit      <-chan struct{}
+	leftoverErr        error
+	outstanding        int
+	sourceErr          error
+	consumerReport     error
 	successfulDelivery bool
-	// consumerError records that the consumer's error stream produced a
-	// transient failure in this generation.
-	consumerError bool
-	// failureCause is this runner's own failure: the transient consumer or
-	// open error that a rebuild is asked for, and the failure the runner
-	// reports when a rebuild hands one back. It is a plain error with no
-	// attempt attached, and the supervisor never writes it, so a cause another
-	// runner's reconnect produces cannot replace it.
-	failureCause error
-	// abandoned records that an attempt replacing the connection released this
-	// runner's consumer. It is what tells a generation that ended without a
-	// failure of its own apart from one that simply finished.
-	abandoned bool
-	// runErr keeps the first fatal consumer or runner-source failure across
-	// generations. Non-fatal consumer reports stay in consumerReport instead.
-	runErr error
-	// repairCycleActive means a replacement consumer has been built and the next
-	// transient consumer failure can complete a failed repair cycle.
-	repairCycleActive bool
-	// failedRepairCycles counts consecutive replacement consumers that fail before
-	// any handled delivery; a handled delivery resets it.
+	consumerError      bool
+	failureCause       error
+	abandoned          bool
+	runErr             error
+	repairCycleActive  bool
 	failedRepairCycles int
-
-	// base is the context the terminal drain runs on: the current generation's
-	// run context, whose values a settlement context has to carry.
-	base context.Context
-	// cancel stops the current generation's sources. The owner holds it so a
-	// drain request stops the generation itself rather than reaching for a
-	// cancel function another goroutine set.
-	cancel context.CancelFunc
-	// openPending is true while an open is in flight.
-	openPending bool
-	// opened records that the opener has reported.
-	opened bool
-	// openConsumer, openEpoch and openErr are what the opener reported.
-	openConsumer driver.Consumer
-	openEpoch    uint64
-	openErr      error
-	// rebuilt records that the rebuild wait has reported.
-	rebuilt    bool
-	rebuiltErr error
-	// released records that an owner-started release has reported.
-	released   bool
-	releaseErr error
-
-	// draining records that a drain was requested. Every caller's wait ends
-	// when the runner reaches terminal, which the one drain below is what
-	// reaches it.
-	draining bool
-	// drained records that the one terminal drain has started, so a second
-	// request joins it instead of releasing the consumer again.
-	drained   bool
-	drainDone bool
-	drainErr  error
+	base               context.Context
+	cancel             context.CancelFunc
+	openPending        bool
+	opened             bool
+	openConsumer       driver.Consumer
+	openEpoch          uint64
+	openErr            error
+	rebuilt            bool
+	rebuiltErr         error
+	released           bool
+	releaseErr         error
+	draining           bool
+	drained            bool
+	drainDone          bool
+	drainErr           error
 }
 
-// beginGeneration resets what describes one generation. It is the owner's own
-// reset, so no other goroutine has to reach into state it does not own to
-// start the next one.
 func (o *runnerOwner) beginGeneration() {
 	o.outstanding = 0
 	o.sourceErr = nil
@@ -269,15 +161,10 @@ func (o *runnerOwner) beginGeneration() {
 	o.abandoned = false
 }
 
-// pumpUntil reads and handles events until ready reports true. It is the
-// owner's only blocking read: everything the runner's other goroutines want
-// the owner to know arrives here, and a report this wait is not itself
-// waiting for is handled rather than left for later.
 func (o *runnerOwner) pumpUntil(ready func() bool) {
 	for {
-		// A final source report can race the threshold. Consume the sticky
-		// signal before accepting a satisfied predicate, even if its sender
-		// has already returned and released its leftover count.
+		// Consume a sticky leftover signal before accepting ready() so a
+		// racing final source report cannot mask threshold exhaustion.
 		select {
 		case <-o.leftoverLimit:
 			o.failLeftoverBudget()
@@ -370,10 +257,6 @@ func (o *runnerOwner) handle(event runnerEvent) {
 	}
 }
 
-// startOpen opens the generation's consumer on the owner's own goroutine pool.
-// A broker call must not hold the owner: an attempt that replaces the
-// connection abandons this runner first, and an owner parked inside the open
-// could not receive the abandon that ends it.
 func (o *runnerOwner) startOpen(waitCtx context.Context, prefetch int) {
 	o.openPending = true
 	o.opened = false
@@ -385,9 +268,6 @@ func (o *runnerOwner) startOpen(waitCtx context.Context, prefetch int) {
 	})
 }
 
-// awaitRebuild waits for the connection rebuild while pumping the owner's events.
-// cause is the failure the runner asks a rebuild for, or nil when it only waits
-// for a change. draining distinguishes shutdown from a rebuild failure.
 func (o *runnerOwner) awaitRebuild(ctx context.Context, cause error, epoch uint64) (draining bool, err error) {
 	o.rebuilt = false
 	o.rebuiltErr = nil
@@ -399,9 +279,6 @@ func (o *runnerOwner) awaitRebuild(ctx context.Context, cause error, epoch uint6
 	return errors.Is(o.rebuiltErr, errRunnerDraining), o.rebuiltErr
 }
 
-// releaseConsumer releases the generation's consumer on its own goroutine. The
-// caller waits for the result, because what it decides next depends on whether
-// the consumer went back to the broker.
 func (o *runnerOwner) releaseConsumer(ctx context.Context) error {
 	o.released = false
 	o.releaseErr = nil
@@ -412,17 +289,8 @@ func (o *runnerOwner) releaseConsumer(ctx context.Context) error {
 	return o.releaseErr
 }
 
-// requestDrain records that the runner must end and stops the generation. A
-// request that arrives while the generation is still running is recorded, and
-// the loop reaches its drain when the generation stops; one that arrives after
-// the generation stopped is the drain, taken here. startDrain makes a later
-// request join the first.
-//
-// The settlement window is computed here and nowhere else: this is the moment
-// drain starts, so this is the moment a settlement budget begins. The window
-// is installed before the generation is cancelled, so a settlement the
-// cancellation triggers already runs on the drain's deadline rather than on a
-// context the cancellation ends.
+// requestDrain installs the settlement window before cancelling the generation
+// so cancellation-triggered settlements already observe the drain deadline.
 func (o *runnerOwner) requestDrain() {
 	if !o.draining {
 		o.draining = true
@@ -436,43 +304,21 @@ func (o *runnerOwner) requestDrain() {
 	}
 }
 
-// generationEnded reports that no source and no opener of the current
-// generation is left to report.
 func (o *runnerOwner) generationEnded() bool {
 	return o.outstanding == 0 && !o.openPending
 }
 
-// startDrain begins the runner's one terminal drain. It is idempotent, and
-// that is what makes drain one event: the first caller starts it and every
-// later request joins it, so this teardown runs once however many of Close,
-// the supervisor's abandon and the end of Run arrive at once.
-//
-// The consumer underneath it has one owner as well, and the drain is not
-// always that owner: an abandon, a lane repair or a handoff that reached
-// teardownRunnerConsumer first releases the consumer, and this drain then
-// joins that release instead of stopping a consumer that is already gone.
-// Whichever way that goes, the handback the supervisor owes the connection it
-// is leaving still happens: the drain's own Stop followed by the Release every
-// Stop error triggers gives the deliveries back exactly when the driver has
-// any to give (driver/driver.go Stop), and a release that claimed first is the
-// handback itself.
 func (o *runnerOwner) startDrain(base context.Context) {
 	if o.drained {
 		return
 	}
 	o.drained = true
-	// A drain event can start teardown while the owner still awaits a rebuild.
-	// If the rebuild reports before this goroutine runs, drain rewrites o.base
-	// while joining teardown. The argument captures it before that interleaving.
+	// Capture base before async start in case a rebuild report overwrites o.base.
 	o.runner.asyncGroup.Go(func() {
 		o.events <- runnerEvent{kind: runnerEventDrainDone, err: o.runner.drainAfterRun(base)}
 	})
 }
 
-// drain starts the runner's one terminal drain and waits for it to finish.
-// startDrain is what joins this call to a drain a request already began: the
-// request path leaves a mid-generation drain recorded but unstarted, and the
-// loop reaches this call exactly when the generation has ended.
 func (o *runnerOwner) drain(base context.Context) error {
 	o.base = base
 	o.requestDrain()
@@ -481,8 +327,6 @@ func (o *runnerOwner) drain(base context.Context) error {
 	return o.drainErr
 }
 
-// waitSources pumps events until every source of the generation has reported,
-// and returns the first error any of them reported.
 func (o *runnerOwner) waitSources() error {
 	o.pumpUntil(func() bool { return o.outstanding == 0 })
 	return o.sourceErr
@@ -517,7 +361,7 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	r.started = true
 	r.done = make(chan struct{})
 	r.drainStarted = make(chan struct{})
-	r.inflight = newInflightRegistry()
+	r.inflight = dispatch.NewRegistry()
 	r.lifecycle = lifecycle.New()
 	handlerCtx, handlerCancel := context.WithCancel(ctx)
 	r.handlerCtx, r.handlerCancel = handlerCtx, handlerCancel
@@ -591,46 +435,19 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		group := beginRunnerGeneration(r, cancel)
 		owner.beginGeneration()
 
-		// The consumer's total in-flight budget, derived once per generation.
-		// The driver enforces it as its outstanding limit, and the pipeline
-		// sizes the ordered worker queues from it, so both read the same number
-		// instead of deriving it again from a formula that could drift.
-		prefetch := runnerConsumerPrefetch(r, r.config.Prefetch, runnerLanePlan(r))
+		prefetch := runnerConsumerPrefetch(r, r.subscription.Prefetch, runnerLanePlan(r))
 		owner.startOpen(ctx, prefetch)
 		owner.pumpUntil(func() bool { return owner.opened })
 		consumer, openedEpoch, err := owner.openConsumer, owner.openEpoch, owner.openErr
 		if owner.leftoverErr != nil {
-			// The threshold was reached after the check above the loop and
-			// while this consumer was opening: a leftover is marked by a user
-			// goroutine, so it can land anywhere the owner is not looking, and
-			// the generation must not start on a runner that has already
-			// failed. Releasing the consumer is the exit the drain case below
-			// takes, and the error Run returns is joined after the loop.
-			//
-			// The window cannot be forced by a test: the mark that reaches it
-			// is driven by the same cancellation that ends the previous
-			// generation, so the owner may instead observe it before this open
-			// begins, and TestLeftoversSurviveConsumerGenerationRebuild covers
-			// the rebuild it belongs to from outside. What the branch protects
-			// is only this: a latched runner starts no generation of its own.
-			// A delivery already handed over in the same generation as the
-			// latch is still requeued rather than run - refused work is never
-			// acknowledged and never dropped - until the owner consumes the
-			// signal and cancels that generation.
 			if consumer != nil {
-				owner.runErr = errors.Join(owner.runErr, releaseUnadmittedConsumer(r, context.WithoutCancel(runCtx), consumer, openedEpoch))
+				owner.runErr = errors.Join(owner.runErr, releaseConsumerWithBudget(r, context.WithoutCancel(runCtx), consumer, openedEpoch, "consumer release"))
 			}
 			break
 		}
 		if owner.draining {
-			// The runner began draining while the consumer was opening, so the
-			// consumer belongs to no generation: it is released here rather
-			// than becoming the drain's work, and the drain itself waits for
-			// nothing because this generation never delivered anything.
 			if consumer != nil {
-				if closeErr := releaseUnadmittedConsumer(r, context.WithoutCancel(runCtx), consumer, openedEpoch); closeErr != nil {
-					// Published to the runner too, so a Drain caller sees the
-					// release failure the Run caller does.
+				if closeErr := releaseConsumerWithBudget(r, context.WithoutCancel(runCtx), consumer, openedEpoch, "consumer release"); closeErr != nil {
 					owner.runErr = errors.Join(owner.runErr, closeErr)
 					return closeErr
 				}
@@ -712,7 +529,7 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 				lastResortRunnerLogger(r).Debug("brokerkit consumer discarded after the connection was replaced",
 					"subscription", r.subscription.Name, "opened_epoch", openedEpoch, "current_epoch", currentEpoch)
 			}
-			if closeErr := releaseUnadmittedConsumer(r, context.WithoutCancel(runCtx), consumer, openedEpoch); closeErr != nil {
+			if closeErr := releaseConsumerWithBudget(r, context.WithoutCancel(runCtx), consumer, openedEpoch, "consumer release"); closeErr != nil {
 				lastResortRunnerLogger(r).Warn("brokerkit consumer release failed during reconnect", "subscription", r.subscription.Name, "error", closeErr)
 			}
 			cancel()
@@ -886,21 +703,8 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	return runErr
 }
 
-// recordRunExit records a stopped runner against its subscription name, so a
-// subscription that ended on its own is visible through Client.Health rather
-// than only as a drained client with no consumer. It runs as Run returns, so
-// it sees the value the caller receives.
-//
-// Three exits are not subscription failures and stay unrecorded: the caller's
-// cancel, a drain, and a client that has begun shutting down. The caller's
-// cancel is read from ctx rather than from the result, because a cancel can
-// surface as nil or as a context error depending on which branch observed it
-// first.
-//
-// Record ownership decides the rest, and it is compared by owner rather than
-// by error: the error here can be joined with a drain error, so it is not the
-// value the runner recorded early. A runner that recorded early keeps only the
-// entry it still owns, and a runner that never recorded writes one.
+// recordRunExit records a stopped runner in Health, skipping caller cancels,
+// drains, and shutdowns.
 func (r *Runner) recordRunExit(ctx context.Context, err error) {
 	if err == nil || ctx.Err() != nil {
 		return
@@ -946,21 +750,8 @@ func runDispatchPipeline(r *Runner, ctx context.Context, deliveries <-chan deliv
 		return err
 	}
 	pipelineCtx := context.WithoutCancel(ctx)
-	// Unordered mode queues at concurrency depth. The loop submits only while
-	// the pool reports it can accept work, so a deeper queue would not hold
-	// more: it would only let the loop read a prefetch's worth of the
-	// scheduler's earlier picks into a first-in, first-out buffer in front of
-	// the workers, where the next choice cannot correct them.
-	//
-	// Ordered mode queues at that same budget. This is not the first-in,
-	// first-out buffer the paragraph above refuses, and the difference is
-	// where the bound sits. Free in ordered mode reports idle workers, so it
-	// stops the loop choosing when every worker has work, not when a count is
-	// reached; the queue then holds only items the scheduler already committed
-	// to a busy key's worker, in the order it committed them, which is exactly
-	// the per-key order the mode promises. It cannot hold more than the pool
-	// can be given, and the pool cannot be given more than the driver has
-	// handed over, so Submit does not block.
+	// Ordered mode queues up to prefetch because pool.Free reports idle workers
+	// and Submit commits items in order to busy key workers without blocking.
 	queueDepth := r.subscription.Concurrency
 	if r.subscription.Mode == OrderedByKey {
 		queueDepth = prefetch
@@ -1025,7 +816,7 @@ func runDispatchPipeline(r *Runner, ctx context.Context, deliveries <-chan deliv
 			}
 			pendingLane = laneID
 		}
-		if !open && pending == nil && !schedulerHasItems(scheduler) {
+		if !open && pending == nil && scheduler.Pending() == 0 {
 			return nil
 		}
 		// Read more deliveries only while the channel is open and nothing is
@@ -1083,14 +874,7 @@ func enqueuePendingDelivery(r *Runner, scheduler *sched.Scheduler, pending *deli
 	return fallbackLane, false, err
 }
 
-func schedulerHasItems(scheduler *sched.Scheduler) bool {
-	return scheduler != nil && scheduler.Pending() > 0
-}
-
-// runnerLane is one delivery lane: the scheduler's ID for it, the broker
-// destination that feeds it, and the spec the scheduler is built from. Topic
-// is the logical topic and priority the delivery lane, carried for the
-// deadline promotion event without re-deriving them from the lane ID.
+// runnerLane holds the scheduler ID, destination, and capacity for one lane.
 type runnerLane struct {
 	id          string
 	group       string
@@ -1108,30 +892,8 @@ type destinationMetadata struct {
 	tier     int
 }
 
-// runnerLanePlan returns the plan the pipeline is built from: the plan the
-// runner's consumer open established, or one derived from the client's live
-// capabilities for a runner that has not opened yet.
-//
-// Returning the open's plan is what keeps one computation behind the
-// scheduler's lane capacities and the driver's per-destination caps, so a lane
-// can never be asked to hold more than the destination feeding it may have
-// outstanding. The cached plan also keeps those caps keyed on the destination
-// names this consumer was opened with; a second plan derived from capabilities
-// that moved since the open could name other destinations.
-//
-// A lane's capacity is its weighted share of the handler concurrency, times
-// the prefetch factor, and never less than minimumLaneCapacity shares. The
-// floor is what binds at one and three handler slots, where the share is one
-// and two units: a window of two leaves two of three slots waiting a broker
-// round trip behind their own acknowledgements instead of finding work in
-// hand, which a 5ms handler measures as 2.5ms of stall per message. Three
-// covers that round trip and binds only where the share is smaller than it,
-// so the shipped concurrency keeps the window it had.
-//
-// Lane IDs and destination names are different strings: a lane ID is
-// topic.priority.main or topic.priority.retry.N, while the destination comes
-// from the naming helpers that declare topology. The two are resolved here,
-// in one place, so neither caller has to re-derive the other.
+// runnerLanePlan returns the plan captured when opening the consumer, or
+// derives one from live client capabilities if no consumer has opened yet.
 func runnerLanePlan(r *Runner) []runnerLane {
 	r.mu.Lock()
 	opened := r.lanePlan
@@ -1235,19 +997,34 @@ func schedulerRetryGroupID(topic string, priority Priority) string {
 	return fmt.Sprintf("%s.%s.%s", topic, priority, retryDestinationSegment)
 }
 
+func (r *Runner) lookupDestinationMetadata(destination string) (destinationMetadata, bool) {
+	if snapshot := r.destinationMetadataSnapshot.Load(); snapshot != nil {
+		metadata, ok := (*snapshot)[destination]
+		return metadata, ok
+	}
+	r.mu.Lock()
+	metadata, ok := r.destinationMetadata[destination]
+	r.mu.Unlock()
+	return metadata, ok
+}
+
+func (r *Runner) currentHeaderLimit() int {
+	if limit := r.headerMaxBytes.Load(); limit > 0 {
+		return int(limit)
+	}
+	r.client.mu.Lock()
+	limit := effectiveHeaderLimit(r.client.config.Codec.MaxHeaderBytes, r.client.effective.MaxHeaderBytes)
+	r.client.mu.Unlock()
+	return limit
+}
+
 func deliveryLane(r *Runner, message driver.InboundMessage) string {
+	metadata, known := r.lookupDestinationMetadata(message.Destination)
+	if known {
+		return schedulerLaneID(metadata.topic, metadata.priority, metadata.tier)
+	}
 	envelope, err := DecodeHeaders(inboundHeaders(message.Headers))
 	if err == nil {
-		r.mu.Lock()
-		metadata, known := r.destinationMetadata[message.Destination]
-		r.mu.Unlock()
-		tier := 0
-		if known {
-			tier = metadata.tier
-			if metadata.priority == envelope.Priority {
-				return schedulerLaneID(metadata.topic, metadata.priority, metadata.tier)
-			}
-		}
 		topic := topicFor(envelope.Type)
 		r.client.mu.Lock()
 		effective := r.client.effective
@@ -1255,19 +1032,12 @@ func deliveryLane(r *Runner, message driver.InboundMessage) string {
 		r.client.mu.Unlock()
 		for _, configured := range r.subscription.Topics {
 			logical := topicFor(configured)
-			if tier == 0 {
-				if consumeDestination(effective, source, logical, envelope.Priority, r.subscription.Name) == message.Destination {
-					topic = logical
-					break
-				}
-				continue
-			}
-			if retryDestinationFor(source, logical, envelope.Priority, tier, r.subscription.Name) == message.Destination {
+			if consumeDestination(effective, source, logical, envelope.Priority, r.subscription.Name) == message.Destination {
 				topic = logical
 				break
 			}
 		}
-		return schedulerLaneID(topic, envelope.Priority, tier)
+		return schedulerLaneID(topic, envelope.Priority, 0)
 	}
 	return fallbackDeliveryLane(r)
 }
@@ -1280,19 +1050,9 @@ func fallbackDeliveryLane(r *Runner) string {
 }
 
 // consumingTopicFamily resolves the logical topic whose declared destination
-// family the delivery came from. Subscription topology is declared from
-// Subscription.Topics, so a successor must stay inside the family the
-// message was consumed from: WithTopic and fan-out make the envelope's event
-// type an unreliable guide to that family. The destination alone decides:
-// the priority and event type come from headers, which a producer controls and
-// which may not decode at all. Matching reuses the exact naming helpers that
-// declare topology, so destination strings are never parsed. The bool is false
-// when no configured family owns the destination, letting callers keep their
-// historical derivation for deliveries outside every declared family.
+// owns destination, ignoring envelope headers so producers cannot spoof it.
 func consumingTopicFamily(r *Runner, destination string) (string, bool) {
-	r.mu.Lock()
-	metadata, known := r.destinationMetadata[destination]
-	r.mu.Unlock()
+	metadata, known := r.lookupDestinationMetadata(destination)
 	if known {
 		return metadata.topic, true
 	}
@@ -1375,28 +1135,13 @@ func (r *Runner) Drain(ctx context.Context) error {
 		drainGuard = r.client.newObserverGuard(ObserverDrain, token)
 		defer drainGuard.abandon()
 	}
-	// Tell the owner the runner is ending. The field above is what handler
-	// admission reads immediately; this report is what makes the owner compute
-	// the settlement window, stop the generation, and run its one drain. The
-	// report waits only for the owner to read it, and the owner reads its
-	// events between reports rather than inside a broker call, so a request
-	// cannot be waiting for an attempt or a consumer operation this call is
-	// supposed to end. A request that arrives once the runner is past the point
-	// of answering it has nothing to ask for, and the runner's own end releases
-	// this wait.
+	// Signal owner and cancel idempotently (tests may run without an owner).
 	if events != nil {
 		select {
 		case events <- runnerEvent{kind: runnerEventDrain}:
 		case <-done:
 		}
 	}
-	// The generation is stopped here as well as by the owner, and cancelling
-	// twice is what makes the request work for a runner whose owner is not
-	// running the loop: a request that arrives at the end of a run has no
-	// generation left to stop, and a runner built by a test has no owner at
-	// all. The cancel is idempotent, so the second call is free, and a
-	// settlement the cancellation unblocks runs on the runner's own window
-	// whether the owner has computed the drain's yet or not.
 	if cancel != nil {
 		cancel()
 	}
@@ -1548,29 +1293,23 @@ func runWithClockTimeout(parent context.Context, clk clock.Clock, timeout time.D
 	case err := <-done:
 		return err
 	case <-timer.C:
-		return phaseRaceResult(done, fmt.Errorf("brokerkit: shutdown %s phase timed out: %w", phase, context.DeadlineExceeded))
+		select {
+		case err := <-done:
+			return err
+		default:
+			return fmt.Errorf("brokerkit: shutdown %s phase timed out: %w", phase, context.DeadlineExceeded)
+		}
 	case <-parent.Done():
-		return phaseRaceResult(done, parent.Err())
+		select {
+		case err := <-done:
+			return err
+		default:
+			return parent.Err()
+		}
 	}
 }
 
-// phaseRaceResult prefers a phase result that is already available to the
-// timeout or cancellation that raced it. A phase that finished must report its
-// own result, so a caller that classifies the error cannot mistake a completed
-// call for one the budget cut short.
-func phaseRaceResult(done <-chan error, raced error) error {
-	select {
-	case err := <-done:
-		return err
-	default:
-		return raced
-	}
-}
-
-// startPhase launches fn on ctx and returns a channel that receives its
-// single result. It exists so a shutdown phase that must not be abandoned on
-// timeout (see joinPhase) can be started once and rejoined across repeated
-// calls, instead of being started again on every retry.
+// startPhase launches fn on ctx and returns a channel with its single result.
 //
 //nolint:contextcheck // helper derives the phase context from the caller.
 func startPhase(ctx context.Context, fn func(context.Context) error) <-chan error {
@@ -1626,21 +1365,9 @@ func contextWithOptionalTimeout(parent context.Context, timeout time.Duration) (
 	return context.WithTimeout(parent, timeout)
 }
 
-// runnerSettlementContext returns the context a settlement call runs on.
-//
-// A live settlement window governs: once the runner has one, every call runs on
-// it, and nothing replaces it while it is live. Before that the caller's own
-// context governs, which keeps a settlement on a healthy generation bounded by
-// the delivery it belongs to.
-//
-// A call whose own context is already finished is the case that needs the
-// runner's window: settling on a context that is already done fails as a
-// cancellation the runner caused rather than as a bounded budget doing its job,
-// so the call is given the runner's own window instead. That rescue happens
-// while the runner is still running, because there is a generation left to
-// keep working; a drain does not do it, because a settlement that starts after
-// the drain's deadline is refused with that deadline rather than moved onto a
-// fresh budget every time it is attempted.
+// runnerSettlementContext returns the active settlement window if live,
+// otherwise fallback if live, otherwise installs a detached DrainTimeout window
+// (except during drain, where an expired window is retained).
 func runnerSettlementContext(r *Runner, fallback context.Context) context.Context {
 	r.mu.Lock()
 	window := r.settleCtx
@@ -1662,24 +1389,9 @@ func runnerSettlementContext(r *Runner, fallback context.Context) context.Contex
 	return window
 }
 
-// beginSettlementWindow installs a fresh settlement window for the runner.
-//
-// The window is built over a base whose cancellation has been removed and
-// bounded by DrainTimeout, so its own timer is the only thing that ends it and
-// the cancellation of whatever context it was derived from cannot reach a
-// settlement it is bounding.
-//
-// A window it replaces is retired, never cancelled: a settlement may be holding
-// it, and cancelling it there would turn a call that is about to reach the
-// driver into a context failure the runner caused. The retired window keeps its
-// own timer, so within one budget period it fires and releases what is left of
-// it.
-//
-// The owner installs the drain's window when the drain starts, so from the
-// drain on every settlement runs on the deadline the drain computed once.
-// Installations before that are the rescue of a settlement whose own context
-// finished first. finishRunner releases the last window's timer at teardown.
-func (r *Runner) beginSettlementWindow(base context.Context) { //nolint:contextcheck // the window is deliberately built with WithoutCancel: the base's cancellation must not reach a settlement the window bounds.
+// beginSettlementWindow installs a detached settlement window bounded by DrainTimeout.
+// Prior windows are retired without cancelling in-flight settlements.
+func (r *Runner) beginSettlementWindow(base context.Context) { //nolint:contextcheck // detached base prevents parent cancel from aborting settlements.
 	if base == nil {
 		base = context.Background()
 	}
@@ -1689,32 +1401,15 @@ func (r *Runner) beginSettlementWindow(base context.Context) { //nolint:contextc
 	r.mu.Unlock()
 }
 
-func configuredRunnerLogger(r *Runner) *slog.Logger {
-	if r == nil || r.client == nil {
-		return nil
-	}
-	return configuredClientLogger(r.client)
-}
-
 func lastResortRunnerLogger(r *Runner) *slog.Logger {
-	if logger := configuredRunnerLogger(r); logger != nil {
-		return logger
+	if r != nil && r.client != nil {
+		return lastResortClientLogger(r.client)
 	}
 	return slog.Default()
 }
 
-// openRunnerConsumerWith opens the consumer for a generation whose total
-// in-flight budget is prefetch, as derived by Run, and returns the connection
-// incarnation it opened it on. The connection and the incarnation are one value
-// on the client, so the number the caller admits its consumer with later is the
-// number that belongs to the connection it actually used.
-//
-// waitCtx is the runner's own context and genCtx is the generation's. The wait
-// for a rebuild ends on genCtx only when the caller cancels the runner: an
-// attempt that abandons this runner cancels genCtx to release the topology call
-// or consumer open in flight, and a runner waiting for that attempt has to keep
-// waiting, because the attempt is rebuilding the connection it is about to open
-// on. Its drain is what ends that wait early.
+// openRunnerConsumerWith waits out any active rebuild, captures conn+epoch+caps
+// together, replays topology (including TopologyNone), and opens the consumer.
 func openRunnerConsumerWith(r *Runner, waitCtx, genCtx context.Context, prefetch int) (driver.Consumer, uint64, error) {
 	var conn driver.Conn
 	var epoch uint64
@@ -1771,6 +1466,9 @@ func openRunnerConsumerWith(r *Runner, waitCtx, genCtx context.Context, prefetch
 	for _, lane := range lanes {
 		perDestination[lane.destination] = lane.capacity
 	}
+	headerMaxBytes := effectiveHeaderLimit(r.client.config.Codec.MaxHeaderBytes, effective.MaxHeaderBytes)
+	r.headerMaxBytes.Store(int64(headerMaxBytes))
+	r.destinationMetadataSnapshot.Store(&destinationMetadata)
 	r.mu.Lock()
 	r.destinationMetadata = destinationMetadata
 	r.lanePlan = lanes
@@ -1905,12 +1603,8 @@ func recordFatalConsumerError(r *Runner, err error) {
 
 // --- Intake and cancellation ---
 
-// fetchRunner reads the consumer and hands deliveries to the pipeline. It is
-// also the only closer of the channel it hands them over on, and it closes
-// that channel from a deferred function so every way out closes it, a panic
-// included: the pipeline reads the channel until it is closed, so a fetch
-// source that died without closing would leave the pipeline waiting on a
-// channel no one owns any more, and the generation would never end.
+// fetchRunner reads the consumer and closes dispatch on exit so the pipeline
+// always terminates.
 func fetchRunner(r *Runner, ctx context.Context, dispatch chan<- delivery) error {
 	defer close(dispatch)
 	r.mu.Lock()
@@ -1974,9 +1668,7 @@ func runnerDestinationObservation(r *Runner, destination string) (string, Priori
 	if r == nil {
 		return "", 0
 	}
-	r.mu.Lock()
-	metadata, ok := r.destinationMetadata[destination]
-	r.mu.Unlock()
+	metadata, ok := r.lookupDestinationMetadata(destination)
 	if !ok {
 		return "", 0
 	}
@@ -2064,44 +1756,31 @@ func processDelivery(r *Runner, ctx context.Context, item delivery) {
 			_ = nackDelivery(r, runnerSettlementContext(r, ctx), item.message, driver.NackOptions{Requeue: true}, state)
 		}
 		retryDeliverySettlement(r, ctx, item.message, state)
-		// The registry entry leaves only after the delivery's settlement
-		// path finished, so a drain neither reads zero while the broker
-		// still owns the message nor waits on an entry nothing will
-		// remove. An abandoned delivery leaves at the end of the bounded
-		// budget.
+		// Remove from inflight only after settlement finishes so Drain never
+		// observes zero while the broker still owns the delivery.
 		r.inflight.Remove(item.id)
 	}()
 	dispatchMessage(r, ctx, item.message, &envelope, &abandoned, state)
 }
 
-// settlementRetryAttempts bounds how many rounds of retry the deferred
-// cleanup of a delivery gets on top of its inline attempts. It stays small
-// on purpose: a drain must stay bounded even against settlement calls that
-// keep failing transiently.
-const settlementRetryAttempts = 3
+const (
+	settlementRetryAttempts = 3
+	settlementRetryBackoff  = 20 * time.Millisecond
+)
 
-// settlementRetryBackoff bounds the wait between deferred settlement retry
-// rounds. Like every wait in this path it is short and fixed: a delivery
-// held unsettled may only ever be delayed by something bounded and small.
-const settlementRetryBackoff = 20 * time.Millisecond
-
-// retryDeliverySettlement finishes the settlement of a delivery whose
-// cleanup attempts failed. The driver retains an unsettled delivery on a
-// failed settlement call, so the runner owes more attempts while any of its
-// bounded settlement budget remains: giving up after one retry would let the
-// registry report zero for work the driver still owns. Each round retries
-// the last operation in kind; a failed ack falls back to a requeue nack once
-// per round. The loop ends when the delivery settles, when the attempt bound
-// is reached, or when the settlement context ends, whichever comes first.
+// retryDeliverySettlement retries an unsettled delivery's last operation in
+// kind within settlementRetryAttempts; a failed ack also attempts a requeue nack.
 func retryDeliverySettlement(r *Runner, ctx context.Context, message driver.InboundMessage, state *deliveryState) {
 	// The requeue fallback records a nack in state.operation, so the round's
-	// operation is fixed here to keep retrying a failed ack as an ack.
+	// operation and handled bit are fixed here to keep retrying a failed ack
+	// with its original semantics.
 	operation := state.operation
+	handled := state.handled
 	for round := 0; !state.settled && round < settlementRetryAttempts; round++ {
 		sctx := runnerSettlementContext(r, ctx)
 		switch operation {
 		case settlementOperationAck:
-			ackDelivery(r, sctx, message, state)
+			ackDeliveryAs(r, sctx, message, handled, state)
 			if state.settled {
 				return
 			}
@@ -2133,11 +1812,10 @@ func effectiveMaxAttempts(eventMaxAttempts, policyMaxAttempts int) int {
 // the header limit and the pending drop report are recorded, so a call site
 // must hold the delivery's own state rather than a temporary nothing else sees.
 func dispatchMessage(r *Runner, ctx context.Context, message driver.InboundMessage, envelopeOut *Envelope, abandoned *bool, state *deliveryState) bool {
-	r.client.mu.Lock()
-	headerMaxBytes := effectiveHeaderLimit(r.client.config.Codec.MaxHeaderBytes, r.client.effective.MaxHeaderBytes)
-	r.client.mu.Unlock()
+	headerMaxBytes := r.currentHeaderLimit()
 	state.headerMaxBytes = headerMaxBytes
 	headers := inboundHeaders(message.Headers)
+	state.headers = headers
 	envelope, err := DecodeHeaders(headers)
 	if err != nil {
 		return deadLetterAndSettle(r, ctx, message, Envelope{}, ReasonDecode, err, state)
@@ -2165,7 +1843,7 @@ func dispatchMessage(r *Runner, ctx context.Context, message driver.InboundMessa
 		if r.subscription.UnmatchedPolicy == DeadLetter {
 			return deadLetterAndSettle(r, ctx, message, envelope, ReasonUnmatched, errors.New("no handler matched event type"), state)
 		}
-		return discardAndSettle(r, runnerSettlementContext(r, ctx), message, discardUnmatched(envelope, nil), state)
+		return discardAndSettle(r, runnerSettlementContext(r, ctx), message, Discarded{Envelope: envelope, Reason: DiscardUnmatched}, state)
 	}
 	eventEnvelope := envelope
 	eventEnvelope.MaxAttempts = maxAttempts
@@ -2198,25 +1876,14 @@ func dispatchMessage(r *Runner, ctx context.Context, message driver.InboundMessa
 	return retryAndSettle(r, ctx, message, envelope, result.err, state)
 }
 
-// retryOutcome names the settlement path a handler error takes: retried
-// within the attempt budget, acknowledged without a successor copy, or
-// dead-lettered without another attempt.
 type retryOutcome uint8
 
 const (
-	// retryOutcomeRetry publishes a successor copy so the delivery is
-	// attempted again.
 	retryOutcomeRetry retryOutcome = iota
-	// retryOutcomeDrop acknowledges the delivery without a successor copy.
 	retryOutcomeDrop
-	// retryOutcomeTerminal dead-letters the delivery without another attempt.
 	retryOutcomeTerminal
 )
 
-// classifyRetryError maps a handler error to the settlement path it asks
-// for: a terminal error is dead-lettered without another attempt, a dropped
-// error is acknowledged without a successor copy, and anything else is
-// retried.
 func classifyRetryError(err error) retryOutcome {
 	switch {
 	case IsTerminal(err):
@@ -2227,11 +1894,6 @@ func classifyRetryError(err error) retryOutcome {
 	return retryOutcomeRetry
 }
 
-// processOutcome maps a handler result to the observer finish it asks for:
-// ok with no class when neither err nor panic is set, brokerkit_panic for a panic,
-// brokerkit_terminal for a terminal error, brokerkit_dropped for a dropped error,
-// brokerkit_max_attempts when a retryable error arrives at the last attempt, and
-// brokerkit_retryable otherwise. Terminal is true unless the class is brokerkit_retryable.
 func processOutcome(result handlerResult, event *Event) (ObserverOutcome, ErrorClass, bool) {
 	if result.panic != nil {
 		return ObserverOutcomeError, ErrorClassPanic, true
@@ -2305,6 +1967,15 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 	shutdownCtx := r.handlerShutdownCtx
 	draining := r.draining
 	drainStarted := r.drainStarted
+	// Normal runs attach handlers to asyncGroup; direct tests and pre-Run
+	// dispatch use the generation group, then a local fallback if neither exists.
+	group := r.asyncGroup
+	if group == nil {
+		group = r.group
+	}
+	if group == nil {
+		group = new(sync.WaitGroup)
+	}
 	if base == nil {
 		base = parent
 	}
@@ -2313,6 +1984,12 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 		return handlerResult{stuck: true}
 	}
 	r.mu.Unlock()
+	// Admit before starting ObserverProcess so a latched leftover threshold
+	// never emits a phantom Start+Abandoned pair.
+	invocation := r.admitUserInvocation(group)
+	if invocation == nil {
+		return handlerResult{stuck: true}
+	}
 	observerCtx := base
 	eventID := ""
 	if event != nil {
@@ -2394,18 +2071,7 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 	handlerCtx, cancel := context.WithTimeout(observerCtx, timeout)
 	defer cancel()
 	done := make(chan handlerResult, 1)
-	// Normal runs attach handlers to asyncGroup; direct tests and pre-Run
-	// dispatch use the generation group, then a local fallback if neither exists.
-	r.mu.Lock()
-	group := r.asyncGroup
-	if group == nil {
-		group = r.group
-	}
-	if group == nil {
-		group = new(sync.WaitGroup)
-	}
-	r.mu.Unlock()
-	invocation := r.startUserInvocation(group, func(inv *userInvocation) {
+	r.launchUserInvocation(group, invocation, func(inv *userInvocation) {
 		result := handlerResult{}
 		func() {
 			defer func() {
@@ -2422,9 +2088,6 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 		r.completeUserInvocation(inv)
 		done <- result
 	})
-	if invocation == nil {
-		return handlerResult{stuck: true}
-	}
 	stuck := r.client.options.clock.Timer(timeout * stuckPhaseMultiplier)
 	defer stuck.Stop()
 	parentDone := parent.Done()
@@ -2469,15 +2132,8 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 	return handlerResult{stuck: true}
 }
 
-// awaitHandlerPhase waits inside one stuck phase for a handler that has not
-// returned. It returns the handler's result and true when that result or a
-// shutdown ends the phase, and false when the phase's own timer fired, which
-// makes the caller move to the next phase.
-//
-// parentDone and drainStarted are pointers because the phase clears each one
-// once it has acted on it: both stay selected on every iteration, so a closed
-// channel left in place would spin this loop. Shutdown ends the phase as stuck
-// and needs no clearing, because it returns.
+// awaitHandlerPhase waits inside one stuck phase. parentDone and drainStarted
+// are cleared once acted upon to prevent spinning on closed channels.
 func awaitHandlerPhase(r *Runner, done <-chan handlerResult, parentDone *<-chan struct{}, drainStarted *chan struct{}, shutdownDone <-chan struct{}, phase <-chan time.Time) (handlerResult, bool) {
 	for {
 		select {
@@ -2487,7 +2143,10 @@ func awaitHandlerPhase(r *Runner, done <-chan handlerResult, parentDone *<-chan 
 			*parentDone = nil
 			*drainStarted = nil
 		case <-*parentDone:
-			if runnerIsDraining(r) {
+			r.mu.Lock()
+			draining := r.draining
+			r.mu.Unlock()
+			if draining {
 				*parentDone = nil
 				continue
 			}
@@ -2498,12 +2157,6 @@ func awaitHandlerPhase(r *Runner, done <-chan handlerResult, parentDone *<-chan 
 			return handlerResult{}, false
 		}
 	}
-}
-
-func runnerIsDraining(r *Runner) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.draining
 }
 
 // --- Settlement primitives ---
@@ -2524,9 +2177,7 @@ func ackDelivery(r *Runner, ctx context.Context, message driver.InboundMessage, 
 	return ackDeliveryAs(r, ctx, message, true, state)
 }
 
-// startSettleObservation starts one settle pair for a single broker settle
-// call. It returns the guard for its finish, the finish identity, and whether
-// observation is on. A nil runner or a nil observer starts nothing.
+// startSettleObservation starts an ObserverSettle pair when an observer is set.
 func startSettleObservation(r *Runner, ctx context.Context, message driver.InboundMessage, op SettleOperation) (observerFinishGuard, FinishEvent, bool) {
 	if r == nil || r.client == nil || r.client.observer == nil {
 		return observerFinishGuard{}, FinishEvent{}, false
@@ -2567,16 +2218,14 @@ func finishObservationFromError(guard *observerFinishGuard, base FinishEvent, er
 	guard.finishWith(finish)
 }
 
-// ackDeliveryAs acknowledges the delivery. handled records whether the ack
-// ends a handled delivery rather than a dead-lettered or retried one; only a
-// handled ack counts the generation's successfulDelivery, which the
-// reconnect decision reads. state is the delivery's own settlement
-// bookkeeping and is required.
+// ackDeliveryAs acknowledges the delivery; handled=true counts toward resetting
+// the consumer repair budget.
 func ackDeliveryAs(r *Runner, ctx context.Context, message driver.InboundMessage, handled bool, state *deliveryState) bool {
 	if message.Settle == nil {
 		return false
 	}
 	state.operation = settlementOperationAck
+	state.handled = handled
 	settleGuard, settleBase, observed := startSettleObservation(r, ctx, message, SettleAck)
 	if observed {
 		defer settleGuard.abandon()
@@ -2596,9 +2245,6 @@ func ackDeliveryAs(r *Runner, ctx context.Context, message driver.InboundMessage
 	return state.settled
 }
 
-// nackDelivery negatively acknowledges the delivery, recording the operation
-// and its options on state so a deferred retry repeats exactly this call. state
-// is required.
 func nackDelivery(r *Runner, ctx context.Context, message driver.InboundMessage, options driver.NackOptions, state *deliveryState) error {
 	if message.Settle == nil {
 		return errors.New("brokerkit: delivered message has no settler")
@@ -2623,10 +2269,7 @@ func nackDelivery(r *Runner, ctx context.Context, message driver.InboundMessage,
 	return err
 }
 
-// successorPoint returns the shared identity for consume-side point events.
-// Callers set only their own fields. topic is the delivery's resolved successor
-// topic, passed in so a failed delivery resolves it once rather than per event.
-// Call it only behind the observer check; it must not run on the nil path.
+// successorPoint builds shared identity fields for consume-side point events.
 func successorPoint(r *Runner, kind ObserverKind, message driver.InboundMessage, envelope Envelope, topic string) PointEvent {
 	enqueuedAt, enqueuedAtSource := observerEnqueueFields(message)
 
@@ -2672,6 +2315,7 @@ func deadLetterAndSettle(r *Runner, ctx context.Context, message driver.InboundM
 		case reason == ReasonPoison && isMissingDeadLetterRoute(err):
 			state.poisonDrop = &poisonDropReport{
 				envelope:    envelope,
+				headers:     stateHeaders(state),
 				topic:       topic,
 				reason:      reason,
 				headline:    "poison message dropped",
@@ -2683,6 +2327,7 @@ func deadLetterAndSettle(r *Runner, ctx context.Context, message driver.InboundM
 			dropped := successorDropDescription(reason, err)
 			state.poisonDrop = &poisonDropReport{
 				envelope:    envelope,
+				headers:     stateHeaders(state),
 				topic:       topic,
 				reason:      reason,
 				headline:    "message dropped",
@@ -2691,7 +2336,7 @@ func deadLetterAndSettle(r *Runner, ctx context.Context, message driver.InboundM
 				cause:       err,
 			}
 		default:
-			failSuccessorHandoff(r, runnerSettlementContext(r, ctx), "dead_letter", eventFromDelivery(r, message, envelope), err)
+			failSuccessorHandoff(r, runnerSettlementContext(r, ctx), "dead_letter", eventFromDelivery(r, message, envelope, stateHeaders(state)), err)
 			return false
 		}
 		return ackDeliveryAs(r, runnerSettlementContext(r, ctx), message, true, state)
@@ -2707,17 +2352,11 @@ func isMissingDeadLetterRoute(err error) bool {
 	return classified && kind == driver.KindNotFound
 }
 
-// errSuccessorCopyUnencodable marks a successor copy this process could not
-// encode at all, as opposed to one a broker refused. It is unexported because
-// only the drop decision in this file reads it; the encoding error it wraps
-// keeps ErrEnvelopeTooLarge reachable through errors.Is.
+// errSuccessorCopyUnencodable marks a successor copy that failed local encoding.
 var errSuccessorCopyUnencodable = errors.New("brokerkit: successor copy cannot be encoded")
 
-// successorNeverPublishable reports whether err says the copy itself will never
-// be accepted, rather than that its destination is temporarily unable to take
-// it: the broker refused the copy as too large, or the copy could not be
-// encoded at all. Either repeats on every redelivery and after every restart,
-// so such a delivery is settled instead of stopping the subscription.
+// successorNeverPublishable reports whether a copy will always be rejected
+// (local encode error or broker KindTooLarge) and should settle instead of stalling.
 func successorNeverPublishable(err error) bool {
 	if errors.Is(err, errSuccessorCopyUnencodable) {
 		return true
@@ -2754,7 +2393,7 @@ func reportPoisonDrop(r *Runner, ctx context.Context, message driver.InboundMess
 			slog.Any("error", report.cause))
 		return
 	}
-	runnerNotifyError(r, ctx, eventFromDelivery(r, message, report.envelope), dropErr)
+	runnerNotifyError(r, ctx, eventFromDelivery(r, message, report.envelope, report.headers), dropErr)
 }
 
 func reportPendingAfterAck(r *Runner, ctx context.Context, message driver.InboundMessage, state *deliveryState) {
@@ -2776,126 +2415,156 @@ func reportPendingAfterAck(r *Runner, ctx context.Context, message driver.Inboun
 	}
 }
 
-// deadLetter republishes message to its dead-letter destination, carrying
-// the already-received body forward unchanged. topic is the delivery's
-// resolved successor topic, so this path never derives it again. It
-// deliberately does not apply codec.maxBodyBytes: that limit is a
-// caller-facing guardrail enforced only on a publish the application
-// originated (publisher.go). A body reaching this function was already
-// accepted onto the broker once; rejecting the same bytes here on their way to
-// the dead-letter destination would turn a successful delivery into a silent
-// message-loss path instead of the visible one dead-lettering exists to
-// provide.
+// successorPublishSpec captures one retry or dead-letter copy so observation,
+// trace injection, header encoding, and bounded publish share one path.
+type successorPublishSpec struct {
+	route       PublishRoute
+	topic       string
+	destination string
+	messageID   string
+	corrID      string
+	eventType   string
+	priority    Priority
+	attempt     int
+	injectTrace bool
+	encode      func(injectCtx context.Context) (map[string]string, error)
+}
+
+func publishObservedSuccessor(r *Runner, ctx context.Context, message driver.InboundMessage, state *deliveryState, spec successorPublishSpec) (bool, error) {
+	injectCtx, guard, base, observed := startSuccessorPublish( //nolint:contextcheck // startSuccessorPublish inherits state.processCtx for trace injection.
+		r, ctx, spec.route, spec.topic, spec.destination, spec.messageID, spec.corrID, spec.eventType, spec.priority, spec.attempt, state,
+	)
+	if observed {
+		defer guard.abandon()
+	}
+	if !spec.injectTrace || !observed {
+		injectCtx = nil
+	}
+	headers, err := spec.encode(injectCtx)
+	if err != nil {
+		if observed {
+			finishObservationFromError(&guard, base, err)
+		}
+		return observed, fmt.Errorf("%w: %w", errSuccessorCopyUnencodable, err)
+	}
+	out := driver.OutboundMessage{
+		Destination: spec.destination,
+		Key:         append([]byte(nil), message.Key...),
+		Headers:     headerSlice(headers),
+		Body:        append([]byte(nil), message.Body...),
+	}
+	if err := publishSuccessor(r, runnerSettlementContext(r, ctx), out); err != nil {
+		if observed {
+			finishObservationFromError(&guard, base, err)
+		}
+		return observed, err
+	}
+	if observed {
+		finishObservationFromError(&guard, base, nil)
+	}
+	return observed, nil
+}
+
+// deadLetter republishes message to its dead-letter destination without
+// applying codec.maxBodyBytes (the broker already accepted this payload).
 func deadLetter(r *Runner, ctx context.Context, message driver.InboundMessage, envelope Envelope, reason DeathReason, lastErr error, topic string, state *deliveryState) error {
 	headerMaxBytes := 0
 	if state != nil {
 		headerMaxBytes = state.headerMaxBytes
 	}
+	destination := deadLetterDestination(r, topic)
+	inboundAttempt := successorAttempt(envelope)
+	now := r.client.options.clock.Now().UTC()
+
+	var death Envelope
+	var notifyAttempt int
+	spec := successorPublishSpec{
+		route:       PublishRouteDeadLetter,
+		topic:       topic,
+		destination: destination,
+		messageID:   envelope.ID,
+		corrID:      successorCorrelationID(envelope),
+		eventType:   envelope.Type,
+		priority:    envelope.Priority,
+		attempt:     inboundAttempt,
+	}
 	if reason == ReasonDecode && envelope.ID == "" {
-		// Preserve the raw headers when the envelope itself could not be decoded.
-		headers := inboundHeaders(message.Headers)
-		for key := range headers {
-			if strings.HasPrefix(key, wire.DetailPrefix) {
-				delete(headers, key)
+		// Preserve raw headers when the envelope itself failed to decode.
+		spec.encode = func(context.Context) (map[string]string, error) {
+			var headers map[string]string
+			if state != nil && state.headers != nil {
+				headers = maps.Clone(state.headers)
+			} else {
+				headers = inboundHeaders(message.Headers)
 			}
-		}
-		destination := deadLetterDestination(r, topic)
-		// The raw-header branch carries headers as received, so it gets the
-		// pair but no injection.
-		_, publishGuard, publishBase, observed := startSuccessorPublish(r, ctx, PublishRouteDeadLetter, topic, destination, envelope.ID, successorCorrelationID(envelope), envelope.Type, envelope.Priority, successorAttempt(envelope), state)
-		if observed {
-			defer publishGuard.abandon()
-		}
-		setDeathHeaders(headers, reason, lastErr, r.client.options.clock.Now().UTC(), message.Destination)
-		if err := capMalformedDeathHeaders(headers, headerMaxBytes); err != nil {
-			if observed {
-				finishObservationFromError(&publishGuard, publishBase, err)
+			for key := range headers {
+				if strings.HasPrefix(key, wire.DetailPrefix) {
+					delete(headers, key)
+				}
 			}
-			return fmt.Errorf("%w: %w", errSuccessorCopyUnencodable, err)
-		}
-		if err := publishSuccessor(r, runnerSettlementContext(r, ctx), driver.OutboundMessage{Destination: destination, Key: append([]byte(nil), message.Key...), Headers: headerSlice(headers), Body: append([]byte(nil), message.Body...)}); err != nil {
-			if observed {
-				finishObservationFromError(&publishGuard, publishBase, err)
+			setDeathHeaders(headers, reason, lastErr, now, message.Destination)
+			if err := capMalformedDeathHeaders(headers, headerMaxBytes); err != nil {
+				return nil, err
 			}
-			return err
-		}
-		if observed {
-			finishObservationFromError(&publishGuard, publishBase, nil)
-			observeDeadLetterPublished(r, message, envelope, reason, destination, topic)
-		}
-		runnerNotifyDeadLetter(r, runnerSettlementContext(r, ctx), DeadLettered{Envelope: Envelope{}, Body: append([]byte(nil), message.Body...), Reason: reason, Attempt: 0, LastErr: lastErr, Destination: destination})
-		return nil
-	}
-	death := envelope
-	if death.Attempt < 1 {
-		death.Attempt = 1
-	}
-	if death.OriginalDest == "" {
-		death.OriginalDest = message.Destination
-	}
-	death.DeathReason = reason
-	death.DeathError = truncateError(lastErr)
-	if reason == ReasonTerminal || reason == ReasonMaxAttempts {
-		details, discarded := collectDeathDetails(lastErr)
-		death.DeathDetails = details
-		if len(discarded) > 0 {
-			slices.Sort(discarded)
-			logged := discarded
-			if len(logged) > maxLoggedDeathDetailKeys {
-				logged = logged[:maxLoggedDeathDetailKeys]
-			}
-			lastResortRunnerLogger(r).LogAttrs(ctx, slog.LevelWarn, "brokerkit death details discarded",
-				slog.String("subscription", r.subscription.Name),
-				slog.String("event_id", envelope.ID),
-				slog.Any("keys", logged),
-				slog.Int("count", len(discarded)))
+			return headers, nil
 		}
 	} else {
-		death.DeathDetails = nil
-	}
-	now := r.client.options.clock.Now().UTC()
-	death.DeathTime = &now
-	destination := deadLetterDestination(r, topic)
-	messageID := death.ID
-	correlationID := successorCorrelationID(death)
-	inboundAttempt := successorAttempt(envelope)
-	injectCtx, publishGuard, publishBase, observed := startSuccessorPublish(r, ctx, PublishRouteDeadLetter, topic, destination, messageID, correlationID, death.Type, death.Priority, inboundAttempt, state)
-	if observed {
-		defer publishGuard.abandon()
-	}
-	if r.client != nil && r.client.traceInjector != nil && observed {
-		traceParent, traceState := r.client.injectTrace(injectCtx)
-		if traceParent != "" {
-			death.TraceParent = traceParent
-			death.TraceState = traceState
+		death = envelope
+		if death.Attempt < 1 {
+			death.Attempt = 1
+		}
+		if death.OriginalDest == "" {
+			death.OriginalDest = message.Destination
+		}
+		death.DeathReason = reason
+		death.DeathError = truncateError(lastErr)
+		if reason == ReasonTerminal || reason == ReasonMaxAttempts {
+			details, discarded := collectDeathDetails(lastErr)
+			death.DeathDetails = details
+			if len(discarded) > 0 {
+				slices.Sort(discarded)
+				logged := discarded
+				if len(logged) > maxLoggedDeathDetailKeys {
+					logged = logged[:maxLoggedDeathDetailKeys]
+				}
+				lastResortRunnerLogger(r).LogAttrs(ctx, slog.LevelWarn, "brokerkit death details discarded",
+					slog.String("subscription", r.subscription.Name),
+					slog.String("event_id", envelope.ID),
+					slog.Any("keys", logged),
+					slog.Int("count", len(discarded)))
+			}
+		} else {
+			death.DeathDetails = nil
+		}
+		death.DeathTime = &now
+		notifyAttempt = death.Attempt
+		spec.injectTrace = true
+		spec.encode = func(injectCtx context.Context) (map[string]string, error) {
+			if injectCtx != nil && r.client != nil && r.client.traceInjector != nil {
+				if traceParent, traceState := r.client.injectTrace(injectCtx); traceParent != "" {
+					death.TraceParent = traceParent
+					death.TraceState = traceState
+				}
+			}
+			return death.EncodeHeaders(headerMaxBytes)
 		}
 	}
-	encoded, err := death.EncodeHeaders(headerMaxBytes)
+
+	observed, err := publishObservedSuccessor(r, ctx, message, state, spec)
 	if err != nil {
-		if observed {
-			finishObservationFromError(&publishGuard, publishBase, err)
-		}
-		// Marked rather than returned bare: the caller decides what to do with
-		// an unencodable copy, and it must not have to match on the text to
-		// tell this apart from a destination refusing the copy.
-		return fmt.Errorf("%w: %w", errSuccessorCopyUnencodable, err)
-	}
-	out := driver.OutboundMessage{Destination: destination, Key: append([]byte(nil), message.Key...), Body: append([]byte(nil), message.Body...)}
-	for key, value := range encoded {
-		out.Headers = append(out.Headers, driver.Header{Key: key, Value: []byte(value)})
-	}
-	slices.SortFunc(out.Headers, func(a, b driver.Header) int { return strings.Compare(a.Key, b.Key) })
-	if err := publishSuccessor(r, runnerSettlementContext(r, ctx), out); err != nil {
-		if observed {
-			finishObservationFromError(&publishGuard, publishBase, err)
-		}
 		return err
 	}
 	if observed {
-		finishObservationFromError(&publishGuard, publishBase, nil)
 		observeDeadLetterPublished(r, message, envelope, reason, destination, topic)
 	}
-	runnerNotifyDeadLetter(r, runnerSettlementContext(r, ctx), DeadLettered{Envelope: death, Body: append([]byte(nil), message.Body...), Reason: reason, Attempt: death.Attempt, LastErr: lastErr, Destination: destination})
+	runnerNotifyDeadLetter(r, runnerSettlementContext(r, ctx), DeadLettered{
+		Envelope:    death,
+		Body:        append([]byte(nil), message.Body...),
+		Reason:      reason,
+		Attempt:     notifyAttempt,
+		LastErr:     lastErr,
+		Destination: destination,
+	})
 	return nil
 }
 
@@ -2904,20 +2573,21 @@ func capMalformedDeathHeaders(headers map[string]string, maxHeaderBytes int) err
 	if maxHeaderBytes > 0 && maxHeaderBytes < limit {
 		limit = maxHeaderBytes
 	}
-	if headerBytes(headers) <= limit {
+	size := headerBytes(headers)
+	if size <= limit {
 		return nil
 	}
-	shrinkDeathErrorTo(headers, limit, deathErrorFloor)
-	if headerBytes(headers) <= limit {
+	shrinkDeathErrorTo(headers, &size, limit, deathErrorFloor)
+	if size <= limit {
 		return nil
 	}
 	for key := range headers {
 		if !knownHeaders[key] {
-			delete(headers, key)
+			deleteHeader(headers, &size, key)
 		}
 	}
-	shrinkDeathError(headers, limit)
-	if headerBytes(headers) > limit {
+	shrinkDeathErrorTo(headers, &size, limit, 0)
+	if size > limit {
 		return fmt.Errorf("brokerkit: malformed envelope dead-letter headers exceed cap: %w", ErrEnvelopeTooLarge)
 	}
 	return nil
@@ -2938,23 +2608,13 @@ func observeDeadLetterPublished(r *Runner, message driver.InboundMessage, envelo
 
 // --- Successor publishing ---
 
-// maxSuccessorPublishAttempts bounds how many times the SDK retries
-// publishing a retry or dead-letter successor before treating the
-// settlement budget as exhausted. It stays small on purpose: the whole
-// chain - successor publish, then original settlement - must complete
-// inside the broker's consumer-liveness window, and every extra attempt
-// spends part of that window.
-const maxSuccessorPublishAttempts = 3
+// maxSuccessorPublishAttempts bounds retry/DLQ republish attempts so the
+// handoff fits within the broker's consumer-liveness window.
+const (
+	maxSuccessorPublishAttempts = 3
+	successorPublishBackoff     = 100 * time.Millisecond
+)
 
-// successorPublishBackoff bounds the wait between successor publish
-// retries. It is short and fixed: a delivery held unsettled may only ever
-// wait for something bounded and short, never open-ended.
-const successorPublishBackoff = 100 * time.Millisecond
-
-// publishSuccessor publishes a retry or dead-letter copy, retrying up to
-// maxSuccessorPublishAttempts times with a short fixed backoff between
-// attempts. It stops as soon as ctx ends, so it never outlives the caller's
-// remaining settlement budget.
 func publishSuccessor(r *Runner, ctx context.Context, messages ...driver.OutboundMessage) error {
 	var lastErr error
 	for attempt := 1; attempt <= maxSuccessorPublishAttempts; attempt++ {
@@ -2983,43 +2643,33 @@ func publishSuccessor(r *Runner, ctx context.Context, messages ...driver.Outboun
 // for handing to code outside the normal handler dispatch path (such as the
 // error handler) that still needs to identify which message an async
 // failure is about.
-func eventFromDelivery(r *Runner, message driver.InboundMessage, envelope Envelope) *Event {
+func eventFromDelivery(r *Runner, message driver.InboundMessage, envelope Envelope, headers map[string]string) *Event {
+	if headers == nil {
+		headers = inboundHeaders(message.Headers)
+	}
 	eventCodec, _ := r.client.codecForContentType(envelope.DataContentType)
 	eventEnvelope := envelope
 	eventEnvelope.MaxAttempts = effectiveMaxAttempts(envelope.MaxAttempts, r.subscription.Retry.MaxAttempts)
-	return &Event{envelope: eventEnvelope, raw: append([]byte(nil), message.Body...), codec: eventCodec, headers: inboundHeaders(message.Headers)}
+	return &Event{envelope: eventEnvelope, raw: append([]byte(nil), message.Body...), codec: eventCodec, headers: headers}
 }
 
-// successorHandoffError reports a successor copy the core could not publish
-// within its bounded republish budget. It is the core's own failure, not a
-// driver operation: op names the core operation ("retry" or "dead_letter"), and
-// the error claims no driver op that no driver performed. The cause stays
-// reachable through errors.Is, errors.As and driver.Classify, so a classified
-// cause keeps its kind and an unclassified one is reported as unclassified
-// instead of being presented as a classified transient driver failure.
+// successorHandoffError reports a successor copy that exhausted its republish
+// budget while preserving the underlying cause for errors.Is/As and Classify.
 type successorHandoffError struct {
 	op    string
 	cause error
 }
 
-// Error returns the handoff failure in one line.
 func (e *successorHandoffError) Error() string {
 	return fmt.Sprintf("brokerkit: %s successor handoff failed: %v", e.op, e.cause)
 }
 
-// Unwrap returns the cause the handoff carried. It is what keeps the cause's
-// own classification readable on this error.
 func (e *successorHandoffError) Unwrap() error {
 	return e.cause
 }
 
-// failSuccessorHandoff runs once a retry or dead-letter successor could not
-// be published within its bounded republish budget. The consume-side
-// ordering invariant only allows releasing the original delivery once every
-// possible successor is confirmed durable, so this never settles the
-// delivery: it releases the runner's consumer instead. Release leaves the
-// delivery unsettled, closes the consumer, and lets the broker redeliver the
-// message, the same mechanism relied on for a crash.
+// failSuccessorHandoff leaves the delivery unsettled and releases the consumer
+// so the broker redelivers it instead of risking message loss.
 func failSuccessorHandoff(r *Runner, ctx context.Context, op string, event *Event, cause error) {
 	failed := &successorHandoffError{op: op, cause: cause}
 	reportRunnerError(r, failed)
@@ -3051,25 +2701,8 @@ func failSuccessorHandoff(r *Runner, ctx context.Context, op string, event *Even
 	}
 }
 
-// successorObserveCtx returns the context the successor publish start uses:
-// the handed-off process context when set, else the context at hand. Callers
-// pass the result to observeStart only; settlement, the error handler and the
-// dead-letter hook keep the original context.
-func successorObserveCtx(ctx context.Context, state *deliveryState) context.Context {
-	if state != nil && state.processCtx != nil {
-		return state.processCtx
-	}
-	return ctx
-}
-
-// resolveDeliveryTopic returns the logical topic a delivery's successors belong
-// to: the family the delivery was consumed from, which the declared
-// destinations own, so a copy stays inside the family the message came from.
-// Outside every declared family it falls back to the derivation from the event
-// type. Resolving it reads the runner's destination table and, on a miss, the
-// client's capabilities plus a naming loop per configured topic, so a failed
-// delivery resolves it once and hands the result to every successor decision
-// instead of paying for it once per decision.
+// resolveDeliveryTopic returns the declared topic family for message's
+// destination, falling back to envelope.Type outside declared families.
 func resolveDeliveryTopic(r *Runner, envelope Envelope, message driver.InboundMessage) string {
 	if family, ok := consumingTopicFamily(r, message.Destination); ok {
 		return family
@@ -3114,7 +2747,10 @@ func startSuccessorPublish(r *Runner, ctx context.Context, route PublishRoute, t
 		Route:         route,
 		BatchSize:     1,
 	}
-	observeCtx := successorObserveCtx(ctx, state)
+	observeCtx := ctx
+	if state != nil && state.processCtx != nil {
+		observeCtx = state.processCtx
+	}
 	nextCtx, token := r.client.observeStart(observeCtx, start)
 	guard := r.client.newObserverGuard(ObserverPublish, token)
 	base := FinishEvent{
@@ -3130,13 +2766,8 @@ func startSuccessorPublish(r *Runner, ctx context.Context, route PublishRoute, t
 	return nextCtx, guard, base, true
 }
 
-// retryAndSettle republishes message to its retry destination, carrying the
-// already-received body forward unchanged. Like deadLetter, it deliberately
-// does not apply codec.maxBodyBytes: that limit only guards a publish the
-// application originated, and this body was already accepted once. A retry
-// copy that cannot be encoded, or that the broker refuses as too large, is
-// handed to the dead-letter path rather than settled: a copy the message
-// itself makes unacceptable fails the same way on every redelivery.
+// retryAndSettle republishes message to its retry destination without applying
+// codec.maxBodyBytes. Unencodable or oversized copies fall back to dead-letter.
 func retryAndSettle(r *Runner, ctx context.Context, message driver.InboundMessage, envelope Envelope, lastErr error, state *deliveryState) bool {
 	copyEnvelope := envelope
 	if copyEnvelope.OriginalDest == "" {
@@ -3149,63 +2780,47 @@ func retryAndSettle(r *Runner, ctx context.Context, message driver.InboundMessag
 	copyEnvelope.Attempt++
 	copyEnvelope.MaxAttempts = effectiveMaxAttempts(copyEnvelope.MaxAttempts, r.subscription.Retry.MaxAttempts)
 	retryConfig := r.subscription.Retry.ladder()
-	tiers := retryConfig.TierCount()
-	if tiers == 0 {
+	if retryConfig.TierCount() == 0 {
 		return deadLetterAndSettle(r, ctx, message, envelope, ReasonMaxAttempts, lastErr, state)
 	}
 	tier := retry.ResolveTier(retryConfig, envelope.Attempt)
 	delay := retryConfig.DelayFor(tier)
-	now := r.client.options.clock.Now().UTC()
-	due := now.Add(delay)
+	due := r.client.options.clock.Now().UTC().Add(delay)
 	copyEnvelope.DueTime = &due
-	// The destination is computed once whether or not an observer is set, so
-	// the nil path adds no allocation and the start carries the same value
-	// the copy is published to.
 	topic := resolveDeliveryTopic(r, envelope, message)
-	destination := retryDestination(r, topic, copyEnvelope.Priority, tier)
-	messageID := copyEnvelope.ID
-	correlationID := successorCorrelationID(copyEnvelope)
-	inboundAttempt := successorAttempt(envelope)
-	injectCtx, publishGuard, publishBase, observed := startSuccessorPublish(r, ctx, PublishRouteRetry, topic, destination, messageID, correlationID, copyEnvelope.Type, copyEnvelope.Priority, inboundAttempt, state)
-	if observed {
-		defer publishGuard.abandon()
-	}
-	if r.client != nil && r.client.traceInjector != nil && observed {
-		traceParent, traceState := r.client.injectTrace(injectCtx)
-		if traceParent != "" {
-			copyEnvelope.TraceParent = traceParent
-			copyEnvelope.TraceState = traceState
-		}
-	}
-	encoded, err := copyEnvelope.EncodeHeaders(state.headerMaxBytes)
+	observed, err := publishObservedSuccessor(r, ctx, message, state, successorPublishSpec{
+		route:       PublishRouteRetry,
+		topic:       topic,
+		destination: retryDestination(r, topic, copyEnvelope.Priority, tier),
+		messageID:   copyEnvelope.ID,
+		corrID:      successorCorrelationID(copyEnvelope),
+		eventType:   copyEnvelope.Type,
+		priority:    copyEnvelope.Priority,
+		attempt:     successorAttempt(envelope),
+		injectTrace: true,
+		encode: func(injectCtx context.Context) (map[string]string, error) {
+			if injectCtx != nil && r.client != nil && r.client.traceInjector != nil {
+				if traceParent, traceState := r.client.injectTrace(injectCtx); traceParent != "" {
+					copyEnvelope.TraceParent = traceParent
+					copyEnvelope.TraceState = traceState
+				}
+			}
+			return copyEnvelope.EncodeHeaders(state.headerMaxBytes)
+		},
+	})
 	if err != nil {
-		if observed {
-			finishObservationFromError(&publishGuard, publishBase, err)
-		}
-		return deadLetterAndSettle(r, ctx, message, envelope, ReasonTerminal,
-			errors.Join(lastErr, fmt.Errorf("brokerkit: retry copy cannot be encoded: %w", err)), state)
-	}
-	out := driver.OutboundMessage{Destination: destination, Key: append([]byte(nil), message.Key...), Body: append([]byte(nil), message.Body...)}
-	for key, value := range encoded {
-		out.Headers = append(out.Headers, driver.Header{Key: key, Value: []byte(value)})
-	}
-	slices.SortFunc(out.Headers, func(a, b driver.Header) int { return strings.Compare(a.Key, b.Key) })
-	if err := publishSuccessor(r, runnerSettlementContext(r, ctx), out); err != nil {
-		if observed {
-			finishObservationFromError(&publishGuard, publishBase, err)
+		if errors.Is(err, errSuccessorCopyUnencodable) {
+			return deadLetterAndSettle(r, ctx, message, envelope, ReasonTerminal,
+				errors.Join(lastErr, fmt.Errorf("brokerkit: retry copy cannot be encoded: %w", errors.Unwrap(err))), state)
 		}
 		if successorNeverPublishable(err) {
-			// The copy is unacceptable on its own terms, so it would be refused
-			// again on every redelivery: hand the message to the dead-letter
-			// path instead of stopping the subscription over it.
 			return deadLetterAndSettle(r, ctx, message, envelope, ReasonTerminal,
 				errors.Join(lastErr, fmt.Errorf("brokerkit: retry copy cannot be published: %w", err)), state)
 		}
-		failSuccessorHandoff(r, runnerSettlementContext(r, ctx), "retry", eventFromDelivery(r, message, envelope), err)
+		failSuccessorHandoff(r, runnerSettlementContext(r, ctx), "retry", eventFromDelivery(r, message, envelope, stateHeaders(state)), err)
 		return false
 	}
 	if observed {
-		finishObservationFromError(&publishGuard, publishBase, nil)
 		event := successorPoint(r, ObserverRetryScheduled, message, envelope, topic)
 		event.ErrorClass = ErrorClassRetryable
 		event.NextAttempt = copyEnvelope.Attempt
@@ -3216,12 +2831,8 @@ func retryAndSettle(r *Runner, ctx context.Context, message driver.InboundMessag
 	return ackDeliveryAs(r, runnerSettlementContext(r, ctx), message, false, state)
 }
 
-// consumerTeardown is one conversation with a driver about one consumer. The
-// first caller of the terminal drain, a reconnect abandon, a lane-repair
-// release or a successor-handoff release claims it and makes the driver calls;
-// every later caller joins the same completion and reports its result. done
-// closes after the claimer has reported, and err is that result, written before
-// the close so a joiner that observes the close reads it without another lock.
+// consumerTeardown ensures each consumer runs at most one teardown sequence;
+// later callers join done and read err (written before close).
 type consumerTeardown struct {
 	consumer driver.Consumer
 	epoch    uint64
@@ -3229,10 +2840,6 @@ type consumerTeardown struct {
 	err      error
 }
 
-// consumerTeardownBudget returns the clock and the per-phase budget a consumer
-// teardown runs under. A runner this package's tests built by hand has no
-// client, and the zero budget then leaves the caller's context as the only
-// bound, which is the shape those tests already rely on.
 func consumerTeardownBudget(r *Runner) (clock.Clock, time.Duration) {
 	if r.client == nil {
 		return nil, 0
@@ -3240,29 +2847,8 @@ func consumerTeardownBudget(r *Runner) (clock.Clock, time.Duration) {
 	return r.client.options.clock, r.client.config.Lifecycle.CloseTimeout
 }
 
-// teardownRunnerConsumer runs body exactly once for the runner's consumer.
-//
-// Which caller wins is decided here and nowhere else, under the same lock that
-// guards r.consumer, because the two sequences a runner performs on one
-// consumer are not interchangeable: the drain stops the consumer and releases
-// only what Stop refuses, while an abandon, a lane repair and a handoff
-// release the consumer at once. A loser joins the winner's completion instead
-// of starting a second sequence, which is what keeps the driver from being
-// asked to tear the same consumer down twice.
-//
-// body runs without mu. It makes driver calls bounded by their own phase
-// budgets and, on a failed release, records the consumer against its epoch
-// through client.mu, and worker.go's admission critical section already takes
-// client.mu before mu, so taking mu here and calling into the client would
-// invert that order. The claim is published and mu released before body runs.
-//
-// The attempt stays installed for the consumer's lifetime, completion
-// included. r.consumer is never cleared, so a caller that arrives late, such
-// as an abandonRunners snapshot of a runner that already drained, a second
-// Client.Close re-entering drainRunners or a handoff after a drain, reads the
-// owner's result instead of calling the driver again. Admitting the next
-// consumer installs a fresh attempt, which is what re-arms teardown for the
-// generation that follows.
+// teardownRunnerConsumer runs body once per consumer without holding r.mu
+// (client.mu must never be acquired under r.mu). Late callers join attempt.done.
 func teardownRunnerConsumer(r *Runner, ctx context.Context,
 	body func(consumer driver.Consumer, epoch uint64) error,
 ) error {
@@ -3274,7 +2860,18 @@ func teardownRunnerConsumer(r *Runner, ctx context.Context,
 	}
 	if attempt := r.teardown; attempt != nil {
 		r.mu.Unlock()
-		return joinConsumerTeardown(r, ctx, attempt)
+		clk, closeTimeout := consumerTeardownBudget(r)
+		if err := runWithClockTimeout(ctx, clk, closeTimeout, "consumer teardown", func(waitCtx context.Context) error {
+			select {
+			case <-attempt.done:
+				return nil
+			case <-waitCtx.Done():
+				return waitCtx.Err()
+			}
+		}); err != nil {
+			return err
+		}
+		return attempt.err
 	}
 	attempt := &consumerTeardown{consumer: consumer, epoch: epoch, done: make(chan struct{})}
 	r.teardown = attempt
@@ -3287,120 +2884,40 @@ func teardownRunnerConsumer(r *Runner, ctx context.Context,
 	return err
 }
 
-// joinConsumerTeardown waits for the claimer's result, bounded by the caller's
-// own context and Lifecycle.CloseTimeout the way the claimer bounds each of its
-// phases. It makes no driver call: a wait that ends by its own bound reports
-// the phase deadline and leaves the attempt installed, so a later caller reads
-// the real result instead of starting the sequence again. The claimer is the
-// one that owns the consumer, so its context supplies the sequence's budgets
-// and a loser waits for as long as its own budget allows.
-func joinConsumerTeardown(r *Runner, ctx context.Context, attempt *consumerTeardown) error {
-	clk, closeTimeout := consumerTeardownBudget(r)
-	err := runWithClockTimeout(ctx, clk, closeTimeout, "consumer teardown", func(waitCtx context.Context) error {
-		select {
-		case <-attempt.done:
-			return nil
-		case <-waitCtx.Done():
-			return waitCtx.Err()
-		}
-	})
-	if err != nil {
-		return err
+func releaseConsumerWithBudget(r *Runner, ctx context.Context, consumer driver.Consumer, epoch uint64, phase string) error {
+	phaseClock, closeTimeout := consumerTeardownBudget(r)
+	err := runWithClockTimeout(ctx, phaseClock, closeTimeout, phase, consumer.Release)
+	if err != nil && !errors.Is(err, driver.ErrUnsupported) && r.client != nil {
+		r.client.keepUnreleasedConsumer(consumer, epoch)
 	}
-	return attempt.err
+	return err
 }
 
-// A Stop refusal for outstanding messages is a redelivery case, not a retry
-// case: Release gives those deliveries back to the broker. Every other Stop
-// failure releases too, because a driver whose Stop did not finish keeps the
-// consumer registered until it receives Release, and nothing calls it after
-// this terminal drain. A Stop timeout or cancellation releases on a fresh,
-// bounded context. Join the Stop error with any Release error so teardown
-// failures reach the caller.
-//
-// This is the sequence for whichever caller claims the consumer first. A
-// reconnect abandon that claims it instead releases at once, and the drain
-// joins that release: Stop followed by the Release every Stop error triggers
-// is the same handback (driver/driver.go Stop), so an abandon that loses the
-// claim hands the consumer back through the drain rather than beside it.
+// stopRunnerConsumer calls Stop, falling back to Release on any Stop error so
+// outstanding deliveries return to the broker.
 func stopRunnerConsumer(r *Runner, ctx context.Context) error {
 	return teardownRunnerConsumer(r, ctx, func(consumer driver.Consumer, epoch uint64) error {
-		return stopConsumerSequence(r, ctx, consumer, epoch)
+		phaseClock, closeTimeout := consumerTeardownBudget(r)
+		stopErr := runWithClockTimeout(ctx, phaseClock, closeTimeout, "close", consumer.Stop)
+		if stopErr == nil {
+			return nil
+		}
+		releaseCtx := ctx
+		if errors.Is(stopErr, driver.ErrDrainTimeout) ||
+			errors.Is(stopErr, context.DeadlineExceeded) ||
+			errors.Is(stopErr, context.Canceled) {
+			releaseCtx = context.WithoutCancel(ctx)
+		}
+		return errors.Join(stopErr, releaseConsumerWithBudget(r, releaseCtx, consumer, epoch, "close"))
 	})
 }
 
-// stopConsumerSequence is the sequence stopRunnerConsumer claims: one Stop, and
-// the Release that follows any Stop error. It runs on the runner's consumer
-// that the claim captured.
-func stopConsumerSequence(r *Runner, ctx context.Context, consumer driver.Consumer, epoch uint64) error {
-	phaseClock, closeTimeout := consumerTeardownBudget(r)
-	stopErr := runWithClockTimeout(ctx, phaseClock, closeTimeout, "close", consumer.Stop)
-	if stopErr == nil {
-		return nil
-	}
-	releaseCtx := ctx
-	if errors.Is(stopErr, driver.ErrDrainTimeout) ||
-		errors.Is(stopErr, context.DeadlineExceeded) ||
-		errors.Is(stopErr, context.Canceled) {
-		releaseCtx = context.WithoutCancel(ctx)
-	}
-	releaseErr := runWithClockTimeout(releaseCtx, phaseClock, closeTimeout, "close", consumer.Release)
-	if releaseErr != nil && !errors.Is(releaseErr, driver.ErrUnsupported) && r.client != nil {
-		// The driver still has this consumer registered, so the connection it
-		// was opened on refuses to close while it is. Keep it, with that
-		// connection, for the release a later close owes it.
-		r.client.keepUnreleasedConsumer(consumer, epoch)
-	}
-	return errors.Join(stopErr, releaseErr)
-}
-
-// releaseUnadmittedConsumer releases a consumer that never became the
-// runner's, bounded by Lifecycle.CloseTimeout. Like releaseRunnerConsumer, a
-// release that fails keeps the consumer on the client with the epoch it was
-// opened on, because the connection carrying it refuses to close until a
-// later release succeeds.
-func releaseUnadmittedConsumer(r *Runner, ctx context.Context, consumer driver.Consumer, epoch uint64) error {
-	err := runWithClockTimeout(ctx, r.client.options.clock, r.client.config.Lifecycle.CloseTimeout, "consumer release", consumer.Release)
-	if err != nil && !errors.Is(err, driver.ErrUnsupported) {
-		r.client.keepUnreleasedConsumer(consumer, epoch)
-	}
-	return err
-}
-
-// releaseRunnerConsumer releases the runner's consumer, bounded by
-// Lifecycle.CloseTimeout the way stopRunnerConsumer is. It runs on the
-// reconnect and lane-repair paths, which bound the work they own by their own
-// context, so a driver Release that ignores that context must not hold a
-// reconnect open behind it.
-//
-// It is the second of the four callers that reach the runner's one teardown,
-// so a drain that already claimed the consumer keeps it and this call reports
-// that claim's result instead of releasing beside it.
-//
-// A release that fails keeps the consumer on the client with the epoch it was
-// opened on: the driver still has it registered, so the connection carrying it
-// refuses to close until a later release succeeds.
+// releaseRunnerConsumer releases the consumer directly (no Stop fallback
+// because unsettled deliveries may still be held).
 func releaseRunnerConsumer(r *Runner, ctx context.Context) error {
 	return teardownRunnerConsumer(r, ctx, func(consumer driver.Consumer, epoch uint64) error {
-		return releaseConsumerSequence(r, ctx, consumer, epoch)
+		return releaseConsumerWithBudget(r, ctx, consumer, epoch, "close")
 	})
-}
-
-// releaseConsumerSequence is the sequence releaseRunnerConsumer claims: one
-// Release, and the epoch-keyed record a failure leaves behind for the
-// connection that still carries the consumer.
-func releaseConsumerSequence(r *Runner, ctx context.Context, consumer driver.Consumer, epoch uint64) error {
-	phaseClock, closeTimeout := consumerTeardownBudget(r)
-	err := runWithClockTimeout(ctx, phaseClock, closeTimeout, "close", consumer.Release)
-	if err != nil && !errors.Is(err, driver.ErrUnsupported) {
-		if r.client != nil {
-			r.client.keepUnreleasedConsumer(consumer, epoch)
-		}
-		return err
-	}
-	// There is no safe fallback: this path has an unsettled delivery, so
-	// Stop is forbidden. A driver without Release support cannot recover it.
-	return err
 }
 
 // --- Shared utilities ---
@@ -3432,15 +2949,23 @@ func inboundHeaders(headers []driver.Header) map[string]string {
 }
 
 func headerSlice(headers map[string]string) []driver.Header {
-	keys := make([]string, 0, len(headers))
-	for key := range headers {
-		keys = append(keys, key)
+	if len(headers) == 0 {
+		return []driver.Header{}
 	}
-	slices.Sort(keys)
-	result := make([]driver.Header, 0, len(keys))
-	for _, key := range keys {
-		result = append(result, driver.Header{Key: key, Value: []byte(headers[key])})
+	total := 0
+	for _, value := range headers {
+		total += len(value)
 	}
+	buf := make([]byte, total)
+	result := make([]driver.Header, 0, len(headers))
+	for key, value := range headers {
+		n := copy(buf, value)
+		result = append(result, driver.Header{Key: key, Value: buf[:n:n]})
+		buf = buf[n:]
+	}
+	slices.SortFunc(result, func(a, b driver.Header) int {
+		return strings.Compare(a.Key, b.Key)
+	})
 	return result
 }
 
@@ -3477,10 +3002,7 @@ func buildDestinationMetadataMap(effective driver.Capabilities, source string, s
 	return result
 }
 
-// forEachDestination calls fn once for every destination sub consumes from:
-// for each topic and priority, the main destination as tier 0 and then each
-// retry tier's destination. It is the one walk of that set, so the lane plan,
-// the destination metadata and the consumer's destination list cannot drift.
+// forEachDestination walks every main (tier 0) and retry destination for sub.
 func forEachDestination(effective driver.Capabilities, source string, sub Subscription, fn func(topic string, priority Priority, tier int, destination string)) {
 	for _, topic := range sub.Topics {
 		logical := topicFor(topic)

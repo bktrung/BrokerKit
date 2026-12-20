@@ -4,6 +4,7 @@ import (
 	"context"
 	cryptorand "crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -141,17 +142,16 @@ func publishOption(apply func(*publishOptions) error) PublishOption {
 // derive instead. A trailing version segment of the form .v<N> is stripped,
 // and a value without that suffix is used as-is.
 func (p *Publisher) Publish(ctx context.Context, eventType string, payload any, opts ...PublishOption) (string, error) {
-	result, err := p.PublishBatch(ctx, []Message{{EventType: eventType, Payload: payload, Opts: opts}})
-	if err != nil {
+	var msg [1]Message
+	msg[0] = Message{EventType: eventType, Payload: payload, Opts: opts}
+	var results [1]MessageResult
+	if err := p.publishBatchInto(ctx, msg[:], results[:]); err != nil {
 		return "", err
 	}
-	if len(result.Results) == 0 || result.Results[0].Err != nil {
-		if len(result.Results) == 0 {
-			return "", errors.New("brokerkit: publish produced no result")
-		}
-		return "", result.Results[0].Err
+	if results[0].Err != nil {
+		return "", results[0].Err
 	}
-	return result.Results[0].ID, nil
+	return results[0].ID, nil
 }
 
 // PublishBatch publishes messages synchronously without an atomicity claim.
@@ -159,12 +159,18 @@ func (p *Publisher) Publish(ctx context.Context, eventType string, payload any, 
 // in BatchResult, and returns transport-wide failures as the method error.
 func (p *Publisher) PublishBatch(ctx context.Context, messages []Message) (BatchResult, error) {
 	result := BatchResult{Results: make([]MessageResult, len(messages))}
+	err := p.publishBatchInto(ctx, messages, result.Results)
+	return result, err
+}
+
+func (p *Publisher) publishBatchInto(ctx context.Context, messages []Message, results []MessageResult) error {
 	if p == nil || p.client == nil {
-		return result, errors.New("brokerkit: publisher is not connected")
+		return errors.New("brokerkit: publisher is not connected")
 	}
 	if len(messages) == 0 {
-		return result, nil
+		return nil
 	}
+	results = results[:len(messages)]
 
 	// Close is a barrier: a publish admitted here, before closing is set,
 	// is counted as in flight for Close's idle wait for the rest of this
@@ -175,7 +181,7 @@ func (p *Publisher) PublishBatch(ctx context.Context, messages []Message) (Batch
 	p.client.mu.Lock()
 	if err := p.client.admit(workPublishEntry, 0); err != nil {
 		p.client.mu.Unlock()
-		return result, err
+		return err
 	}
 	// The connection and its incarnation are one value, read in the section
 	// that records this publish as in flight: the admission the producer build
@@ -216,17 +222,26 @@ func (p *Publisher) PublishBatch(ctx context.Context, messages []Message) (Batch
 		defer publishGuard.abandon()
 	}
 
-	outbound := make([]driver.OutboundMessage, len(messages))
-	ids := make([]string, len(messages))
+	var singleOutbound [1]driver.OutboundMessage
+	var singleID [1]string
+	var outbound []driver.OutboundMessage
+	var ids []string
+	if len(messages) == 1 {
+		outbound = singleOutbound[:]
+		ids = singleID[:]
+	} else {
+		outbound = make([]driver.OutboundMessage, len(messages))
+		ids = make([]string, len(messages))
+	}
 	var publishFields primaryPublishFields
 	for i, message := range messages {
 		outboundMessage, id, err := buildOutbound(ctx, observeCtx, p.client, options, effective, headerMaxBytes, source, producerIdentity, message, &publishFields)
 		if err != nil {
 			methodErr := fmt.Errorf("brokerkit: message %d: %w", i, err)
 			if observed {
-				finishPrimaryPublish(&publishGuard, FinishEvent{Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(methodErr)}, result.Results)
+				finishPrimaryPublish(&publishGuard, FinishEvent{Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(methodErr)}, results)
 			}
-			return result, methodErr
+			return methodErr
 		}
 		// codec.maxBodyBytes is a caller-facing guardrail: it exists so an
 		// application publish with an oversized payload fails fast and
@@ -241,9 +256,9 @@ func (p *Publisher) PublishBatch(ctx context.Context, messages []Message) (Batch
 		if maxBodyBytes > 0 && len(outboundMessage.Body) > maxBodyBytes {
 			methodErr := fmt.Errorf("brokerkit: message %d: body exceeds codec.maxBodyBytes (%d)", i, maxBodyBytes)
 			if observed {
-				finishPrimaryPublish(&publishGuard, FinishEvent{Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(methodErr)}, result.Results)
+				finishPrimaryPublish(&publishGuard, FinishEvent{Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(methodErr)}, results)
 			}
-			return result, methodErr
+			return methodErr
 		}
 		outbound[i] = outboundMessage
 		ids[i] = id
@@ -270,28 +285,28 @@ func (p *Publisher) PublishBatch(ctx context.Context, messages []Message) (Batch
 	built := p.client.sharedProducer(ctx, workPublish, epoch, nil)
 	if built.refused != nil {
 		if observed {
-			finishPrimaryPublish(&publishGuard, FinishEvent{Topic: publishTopic, Priority: publishPriority, PriorityKnown: priorityKnown, Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(built.refused)}, result.Results)
+			finishPrimaryPublish(&publishGuard, FinishEvent{Topic: publishTopic, Priority: publishPriority, PriorityKnown: priorityKnown, Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(built.refused)}, results)
 		}
-		return result, built.refused
+		return built.refused
 	}
 	if built.buildErr != nil {
 		warnUnclassifiedWithContext(p.client.options.logger, observeCtx, built.buildErr)
 		requestReconnectOnTransient(ctx, p.client, built.buildErr, epoch)
 		methodErr := fmt.Errorf("brokerkit: create publisher: %w", built.buildErr)
 		if observed {
-			finishPrimaryPublish(&publishGuard, FinishEvent{Topic: publishTopic, Priority: publishPriority, PriorityKnown: priorityKnown, Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(methodErr)}, result.Results)
+			finishPrimaryPublish(&publishGuard, FinishEvent{Topic: publishTopic, Priority: publishPriority, PriorityKnown: priorityKnown, Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(methodErr)}, results)
 		}
-		return result, methodErr
+		return methodErr
 	}
 	publishErr := built.producer.Publish(ctx, outbound...)
 	if publishErr == nil {
 		for i, id := range ids {
-			result.Results[i].ID = id
+			results[i].ID = id //nolint:gosec // results was resliced to len(messages) == len(ids).
 		}
 		if observed {
-			finishPrimaryPublish(&publishGuard, FinishEvent{Topic: publishTopic, Priority: publishPriority, PriorityKnown: priorityKnown, Outcome: ObserverOutcomeOK}, result.Results)
+			finishPrimaryPublish(&publishGuard, FinishEvent{Topic: publishTopic, Priority: publishPriority, PriorityKnown: priorityKnown, Outcome: ObserverOutcomeOK}, results)
 		}
-		return result, nil
+		return nil
 	}
 
 	warnPublishError(p.client.options.logger, observeCtx, publishErr)
@@ -305,7 +320,7 @@ func (p *Publisher) PublishBatch(ctx context.Context, messages []Message) (Batch
 	}
 	if partial != nil && len(partial.Failed) > 0 {
 		for i, id := range ids {
-			result.Results[i].ID = id
+			results[i].ID = id //nolint:gosec // results was resliced to len(messages) == len(ids).
 		}
 		failed := make([]int, 0, len(partial.Failed))
 		for index := range partial.Failed {
@@ -319,28 +334,28 @@ func (p *Publisher) PublishBatch(ctx context.Context, messages []Message) (Batch
 				// why; it still failed, so it must not read as published.
 				cause = errPublishFailedWithoutCause
 			}
-			result.Results[index].ID = ""
-			result.Results[index].Err = cause
+			results[index].ID = ""
+			results[index].Err = cause
 		}
 		if observed {
 			var firstErr error
-			for _, r := range result.Results {
+			for _, r := range results {
 				if r.Err != nil {
 					firstErr = r.Err
 					break
 				}
 			}
-			finishPrimaryPublish(&publishGuard, FinishEvent{Topic: publishTopic, Priority: publishPriority, PriorityKnown: priorityKnown, Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(firstErr)}, result.Results)
+			finishPrimaryPublish(&publishGuard, FinishEvent{Topic: publishTopic, Priority: publishPriority, PriorityKnown: priorityKnown, Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(firstErr)}, results)
 		}
-		return result, nil
+		return nil
 	}
-	for i := range result.Results {
-		result.Results[i].Err = publishErr
+	for i := range results {
+		results[i].Err = publishErr
 	}
 	if observed {
-		finishPrimaryPublish(&publishGuard, FinishEvent{Topic: publishTopic, Priority: publishPriority, PriorityKnown: priorityKnown, Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(publishErr)}, result.Results)
+		finishPrimaryPublish(&publishGuard, FinishEvent{Topic: publishTopic, Priority: publishPriority, PriorityKnown: priorityKnown, Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(publishErr)}, results)
 	}
-	return result, publishErr
+	return publishErr
 }
 
 // finishPrimaryPublish keeps raw application errors outside the observer
@@ -423,13 +438,11 @@ func buildOutbound(ctx, observeCtx context.Context, c *Client, options clientOpt
 	if message.EventType == "" {
 		return driver.OutboundMessage{}, "", errors.New("event type must not be empty")
 	}
+	publish := publishOptions{priority: PriorityMedium}
 	for _, option := range message.Opts {
 		if option.apply == nil {
 			return driver.OutboundMessage{}, "", errors.New("nil publish option")
 		}
-	}
-	publish := publishOptions{priority: PriorityMedium}
-	for _, option := range message.Opts {
 		if err := option.apply(&publish); err != nil {
 			return driver.OutboundMessage{}, "", err
 		}
@@ -647,17 +660,26 @@ func publisherTopologySpec(effective driver.Capabilities, source string, topics 
 }
 
 func newEventID(now time.Time) (string, error) {
-	var bytes [16]byte
-	if _, err := cryptorand.Read(bytes[:]); err != nil {
+	var raw [16]byte
+	if _, err := cryptorand.Read(raw[:]); err != nil {
 		return "", fmt.Errorf("generate event id: %w", err)
 	}
-	millis := uint64(now.UnixNano() / int64(time.Millisecond))
 	var timestamp [8]byte
-	binary.BigEndian.PutUint64(timestamp[:], millis)
-	copy(bytes[:6], timestamp[2:])
-	bytes[6] = (bytes[6] & 0x0f) | 0x70
-	bytes[8] = (bytes[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", binary.BigEndian.Uint32(bytes[0:4]), binary.BigEndian.Uint16(bytes[4:6]), binary.BigEndian.Uint16(bytes[6:8]), binary.BigEndian.Uint16(bytes[8:10]), bytes[10:]), nil
+	binary.BigEndian.PutUint64(timestamp[:], uint64(now.UnixMilli()))
+	copy(raw[:6], timestamp[2:])
+	raw[6] = (raw[6] & 0x0f) | 0x70
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	var buf [36]byte
+	hex.Encode(buf[0:8], raw[0:4])
+	buf[8] = '-'
+	hex.Encode(buf[9:13], raw[4:6])
+	buf[13] = '-'
+	hex.Encode(buf[14:18], raw[6:8])
+	buf[18] = '-'
+	hex.Encode(buf[19:23], raw[8:10])
+	buf[23] = '-'
+	hex.Encode(buf[24:36], raw[10:16])
+	return string(buf[:]), nil
 }
 
 func eventID(event *Event) string {

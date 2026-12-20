@@ -8,6 +8,7 @@ import (
 
 	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/dispatch"
 )
 
 // panicTimerClock panics on one selected timer construction while preserving
@@ -39,7 +40,7 @@ func (s *recordingRequeueSettler) Nack(ctx context.Context, options driver.NackO
 func TestProcessDeliveryRecoversDispatchPanic(t *testing.T) {
 	fake := clock.NewFake(time.Unix(0, 0))
 	panicClock := &panicTimerClock{Fake: fake}
-	observer := &consumeRecordingObserver{}
+	observer := &stubObserver{}
 	producer := &dispatchProducer{}
 	client, err := New(context.Background(), testClientConfig(t),
 		WithDriver(&dispatchDriver{conn: &dispatchConn{producer: producer}}),
@@ -74,7 +75,7 @@ func TestProcessDeliveryRecoversDispatchPanic(t *testing.T) {
 				}),
 			},
 		},
-		inflight: newInflightRegistry(),
+		inflight: dispatch.NewRegistry(),
 	}
 	envelope := Envelope{SpecVersion: "1.0", ID: "panic-dispatch", Source: "/test/orders", Type: "orders.created", Attempt: 1}
 	headers, err := envelope.EncodeHeaders(CoreMaxHeaderBytes)
@@ -116,7 +117,7 @@ func TestProcessDeliveryRecoversDispatchPanic(t *testing.T) {
 	if !acked || nacked {
 		t.Fatalf("settlement = acked %t nacked %t, want acked true and nacked false", acked, nacked)
 	}
-	records, _, _, _ := observer.snapshot()
+	_, _, records := observer.snapshot()
 	found := false
 	for _, record := range records {
 		if record.Kind != ObserverDeadLetterPublished {
@@ -176,7 +177,7 @@ func TestProcessDeliveryKeepsPhaseTwoDrainUntilStuck(t *testing.T) {
 			},
 		},
 		settleCtx: context.Background(),
-		inflight:  newInflightRegistry(),
+		inflight:  dispatch.NewRegistry(),
 	}
 	envelope := Envelope{SpecVersion: "1.0", ID: "stuck-drain", Source: "/test/orders", Type: "orders.created", Attempt: 1}
 	headers, err := envelope.EncodeHeaders(CoreMaxHeaderBytes)

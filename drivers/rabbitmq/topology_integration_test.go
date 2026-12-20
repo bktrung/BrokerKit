@@ -15,775 +15,330 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
-// deleteParkQueues removes a destination and its parking queue, so a test
-// leaves the fixture as it found it.
-func deleteParkQueues(channel *amqp.Channel, destination string) {
-	_, _ = channel.QueueDelete(parkQueueName(destination), false, false, false)
-	_, _ = channel.QueueDelete(destination, false, false, false)
+func deleteParkQueues(ch *amqp.Channel, dest string) {
+	_, _ = ch.QueueDelete(parkQueueName(dest), false, false, false)
+	_, _ = ch.QueueDelete(dest, false, false, false)
+}
+
+func openParkTopology(t *testing.T, ctx context.Context, dest string, opts map[string]string) (driver.Conn, *amqp.Channel) {
+	t.Helper()
+	ch := rabbitRawChannel(t)
+	deleteParkQueues(ch, dest)
+	t.Cleanup(func() { deleteParkQueues(ch, dest) })
+	return openIntegrationConn(t, ctx, opts), ch
 }
 
 func TestEnsureTopologyDeclaresFanoutAndBinding(t *testing.T) {
-	requireBroker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-
-	const exchange = "rabbitmq-driver-topology-exchange"
-	const queue = "rabbitmq-driver-topology-queue"
-	raw, err := amqp.Dial(defaultEndpoint)
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	t.Cleanup(func() { _ = raw.Close() })
-	rawChannel, err := raw.Channel()
-	if err != nil {
-		t.Fatalf("Channel: %v", err)
-	}
-	t.Cleanup(func() { _ = rawChannel.Close() })
-	_, _ = rawChannel.QueueDelete(queue, false, false, false)
-	_ = rawChannel.ExchangeDelete(exchange, false, false)
-	t.Cleanup(func() {
-		_, _ = rawChannel.QueueDelete(queue, false, false, false)
-		_ = rawChannel.ExchangeDelete(exchange, false, false)
-	})
-
-	conn, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{defaultEndpoint}})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer func() { _ = conn.Close(ctx) }()
-
+	const ex, q = "rabbitmq-driver-topology-exchange", "rabbitmq-driver-topology-queue"
+	ch := openRawChannelWithCleanup(t, []string{q}, ex)
+	c := openIntegrationConn(t, ctx, nil)
 	spec := driver.TopologySpec{
-		Exchanges:    []driver.ExchangeSpec{{Name: exchange, Kind: "fanout", Durable: true}},
-		Destinations: []driver.DestinationSpec{{Name: queue, Durable: true}},
-		Bindings:     []driver.BindingSpec{{Source: exchange, Destination: queue}},
+		Exchanges:    []driver.ExchangeSpec{{Name: ex, Kind: "fanout", Durable: true}},
+		Destinations: []driver.DestinationSpec{{Name: q, Durable: true}},
+		Bindings:     []driver.BindingSpec{{Source: ex, Destination: q}},
 	}
-	wantBinding := driver.BindingSpec{Source: exchange, Destination: queue}
-	first, err := conn.Admin().EnsureTopology(ctx, spec)
+	wantB := driver.BindingSpec{Source: ex, Destination: q}
+	first := mustEnsureTopology(t, ctx, c, spec)
+	if !slices.Contains(first.CreatedExchanges, ex) || !slices.Contains(first.CreatedDestinations, q) || !slices.Contains(first.CreatedBindings, wantB) {
+		t.Fatalf("first diff = %#v", first)
+	}
+	second := mustEnsureTopology(t, ctx, c, spec)
+	if slices.Contains(second.CreatedExchanges, ex) || slices.Contains(second.CreatedDestinations, q) || slices.Contains(second.CreatedBindings, wantB) ||
+		!slices.Contains(second.ExistingExchanges, ex) || !slices.Contains(second.ExistingDestinations, q) || !slices.Contains(second.ExistingBindings, wantB) {
+		t.Fatalf("second diff = %#v", second)
+	}
+	deliveries, err := ch.Consume(q, "topology-test", false, false, false, false, nil)
 	if err != nil {
-		t.Fatalf("first EnsureTopology: %v", err)
+		t.Fatal(err)
 	}
-	if !containsString(first.CreatedExchanges, exchange) {
-		t.Fatalf("first CreatedExchanges = %v, want %q", first.CreatedExchanges, exchange)
+	if err := ch.PublishWithContext(ctx, ex, "", false, false, amqp.Publishing{Body: []byte("routed")}); err != nil {
+		t.Fatal(err)
 	}
-	if !containsString(first.CreatedDestinations, queue) {
-		t.Fatalf("first CreatedDestinations = %v, want %q", first.CreatedDestinations, queue)
+	d := mustReceiveAMQP(t, ctx, deliveries)
+	if string(d.Body) != "routed" {
+		t.Fatalf("routed body = %q", d.Body)
 	}
-	if !containsBinding(first.CreatedBindings, wantBinding) {
-		t.Fatalf("first CreatedBindings = %v, want binding %q -> %q", first.CreatedBindings, exchange, queue)
-	}
-
-	second, err := conn.Admin().EnsureTopology(ctx, spec)
-	if err != nil {
-		t.Fatalf("second EnsureTopology: %v", err)
-	}
-	if containsString(second.CreatedExchanges, exchange) || containsString(second.CreatedDestinations, queue) || containsBinding(second.CreatedBindings, wantBinding) {
-		t.Fatalf("second diff reports creation: %#v", second)
-	}
-	if !containsString(second.ExistingExchanges, exchange) || !containsString(second.ExistingDestinations, queue) || !containsBinding(second.ExistingBindings, wantBinding) {
-		t.Fatalf("second topology diff = %#v, want exchange, queue, and binding", second)
-	}
-
-	deliveries, err := rawChannel.Consume(queue, "topology-test", false, false, false, false, nil)
-	if err != nil {
-		t.Fatalf("Consume: %v", err)
-	}
-	if err := rawChannel.PublishWithContext(ctx, exchange, "", false, false, amqp.Publishing{Body: []byte("routed")}); err != nil {
-		t.Fatalf("Publish: %v", err)
-	}
-	select {
-	case delivery := <-deliveries:
-		if string(delivery.Body) != "routed" {
-			t.Fatalf("routed body = %q, want routed", delivery.Body)
-		}
-		if err := delivery.Ack(false); err != nil {
-			t.Fatalf("Ack: %v", err)
-		}
-	case <-ctx.Done():
-		t.Fatalf("waiting for routed message: %v", ctx.Err())
+	if err := d.Ack(false); err != nil {
+		t.Fatal(err)
 	}
 }
 
 func TestVerifyTopologyReportsDeletedBinding(t *testing.T) {
-	requireBroker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-
-	const exchange = "rabbitmq-driver-verify-binding-exchange"
-	const queue = "rabbitmq-driver-verify-binding-queue"
-	raw, err := amqp.Dial(defaultEndpoint)
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	t.Cleanup(func() { _ = raw.Close() })
-	rawChannel, err := raw.Channel()
-	if err != nil {
-		t.Fatalf("Channel: %v", err)
-	}
-	t.Cleanup(func() { _ = rawChannel.Close() })
-	_, _ = rawChannel.QueueDelete(queue, false, false, false)
-	_ = rawChannel.ExchangeDelete(exchange, false, false)
-	t.Cleanup(func() {
-		_, _ = rawChannel.QueueDelete(queue, false, false, false)
-		_ = rawChannel.ExchangeDelete(exchange, false, false)
-	})
-
-	conn, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{defaultEndpoint}})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close(ctx) })
-
+	const ex, q = "rabbitmq-driver-verify-binding-exchange", "rabbitmq-driver-verify-binding-queue"
+	ch := openRawChannelWithCleanup(t, []string{q}, ex)
+	c := openIntegrationConn(t, ctx, nil)
 	spec := driver.TopologySpec{
-		Exchanges:    []driver.ExchangeSpec{{Name: exchange, Kind: "fanout", Durable: true}},
-		Destinations: []driver.DestinationSpec{{Name: queue, Durable: true}},
-		Bindings:     []driver.BindingSpec{{Source: exchange, Destination: queue}},
+		Exchanges:    []driver.ExchangeSpec{{Name: ex, Kind: "fanout", Durable: true}},
+		Destinations: []driver.DestinationSpec{{Name: q, Durable: true}},
+		Bindings:     []driver.BindingSpec{{Source: ex, Destination: q}},
 	}
-	wantBinding := driver.BindingSpec{Source: exchange, Destination: queue}
-	if _, err := conn.Admin().EnsureTopology(ctx, spec); err != nil {
-		t.Fatalf("EnsureTopology: %v", err)
+	mustEnsureTopology(t, ctx, c, spec)
+	if err := ch.QueueUnbind(q, "", ex, nil); err != nil {
+		t.Fatal(err)
 	}
-	if err := rawChannel.QueueUnbind(queue, "", exchange, nil); err != nil {
-		t.Fatalf("QueueUnbind: %v", err)
-	}
-
 	spec.Policy = driver.TopologyVerify
-	_, err = conn.Admin().EnsureTopology(ctx, spec)
-	if err == nil {
-		t.Fatal("TopologyVerify() error = nil after binding deletion")
+	_, err := c.Admin().EnsureTopology(ctx, spec)
+	if err == nil || !strings.Contains(err.Error(), "binding") || !strings.Contains(err.Error(), ex) || !strings.Contains(err.Error(), q) {
+		t.Fatalf("TopologyVerify() = %v", err)
 	}
-	message := err.Error()
-	if !strings.Contains(message, "binding") || !strings.Contains(message, exchange) || !strings.Contains(message, queue) {
-		t.Fatalf("TopologyVerify() error = %q, want binding and endpoint names", message)
-	}
-
 	spec.Policy = driver.TopologyDeclare
-	repaired, err := conn.Admin().EnsureTopology(ctx, spec)
-	if err != nil {
-		t.Fatalf("EnsureTopology after binding deletion: %v", err)
-	}
-	if !containsBinding(repaired.CreatedBindings, wantBinding) {
-		t.Fatalf("EnsureTopology after binding deletion CreatedBindings = %v, want binding %q -> %q", repaired.CreatedBindings, exchange, queue)
+	if repaired := mustEnsureTopology(t, ctx, c, spec); !slices.Contains(repaired.CreatedBindings, driver.BindingSpec{Source: ex, Destination: q}) {
+		t.Fatalf("repaired = %#v", repaired)
 	}
 }
 
 func TestVerifyTopologyReportsScopedOrphan(t *testing.T) {
-	requireBroker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-
-	const queue = "rabbitmq-driver-verify-orphan-queue"
-	raw, err := amqp.Dial(defaultEndpoint)
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
+	const q = "rabbitmq-driver-verify-orphan-queue"
+	ch := openRawChannelWithCleanup(t, []string{q})
+	if _, err := ch.QueueDeclare(q, true, false, false, false, nil); err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = raw.Close() })
-	channel, err := raw.Channel()
-	if err != nil {
-		t.Fatalf("Channel: %v", err)
-	}
-	t.Cleanup(func() { _ = channel.Close() })
-	_, _ = channel.QueueDelete(queue, false, false, false)
-	t.Cleanup(func() { _, _ = channel.QueueDelete(queue, false, false, false) })
-	if _, err := channel.QueueDeclare(queue, true, false, false, false, nil); err != nil {
-		t.Fatalf("QueueDeclare: %v", err)
-	}
-
-	conn, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{defaultEndpoint}})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close(ctx) })
-	diff, err := conn.Admin().EnsureTopology(ctx, driver.TopologySpec{
-		Policy: driver.TopologyVerify,
-		Scope:  []string{"rabbitmq-driver-verify-orphan-"},
-	})
-	if err != nil {
-		t.Fatalf("EnsureTopology: %v", err)
-	}
-	if diff.OrphanScanError != "" || len(diff.Orphaned) != 1 || diff.Orphaned[0].Name != queue {
-		t.Fatalf("Verify orphan result = %#v, want %q", diff, queue)
+	c := openIntegrationConn(t, ctx, nil)
+	diff := mustEnsureTopology(t, ctx, c, driver.TopologySpec{Policy: driver.TopologyVerify, Scope: []string{"rabbitmq-driver-verify-orphan-"}})
+	if diff.OrphanScanError != "" || len(diff.Orphaned) != 1 || diff.Orphaned[0].Name != q {
+		t.Fatalf("orphan diff = %#v", diff)
 	}
 }
 
 func TestVerifyTopologyReportsArgumentDrift(t *testing.T) {
-	requireBroker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-
-	const drifted = "rabbitmq-driver-verify-drift-queue"
-	const clean = "rabbitmq-driver-verify-drift-clean-queue"
-	raw, err := amqp.Dial(defaultEndpoint)
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
+	const drifted, clean = "rabbitmq-driver-verify-drift-queue", "rabbitmq-driver-verify-drift-clean-queue"
+	ch := openRawChannelWithCleanup(t, []string{drifted, clean})
+	if _, err := ch.QueueDeclare(drifted, true, false, false, false, amqp.Table{"x-queue-type": "quorum", "x-delivery-limit": int32(3)}); err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = raw.Close() })
-	rawChannel, err := raw.Channel()
-	if err != nil {
-		t.Fatalf("Channel: %v", err)
-	}
-	t.Cleanup(func() { _ = rawChannel.Close() })
-	_, _ = rawChannel.QueueDelete(drifted, false, false, false)
-	_, _ = rawChannel.QueueDelete(clean, false, false, false)
-	t.Cleanup(func() {
-		_, _ = rawChannel.QueueDelete(drifted, false, false, false)
-		_, _ = rawChannel.QueueDelete(clean, false, false, false)
-	})
-
-	// Declare the queue out of band with a delivery limit the spec below does
-	// not agree with. QueueDeclarePassive would not catch this: it checks the
-	// queue's name only. The management-API-backed drift check is what must
-	// catch it.
-	if _, err := rawChannel.QueueDeclare(drifted, true, false, false, false, amqp.Table{
-		"x-queue-type":     "quorum",
-		"x-delivery-limit": int32(3),
-	}); err != nil {
-		t.Fatalf("out-of-band QueueDeclare(%q): %v", drifted, err)
-	}
-
-	conn, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{defaultEndpoint}})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close(ctx) })
-
-	driftedSpec := driver.TopologySpec{
+	c := openIntegrationConn(t, ctx, nil)
+	diff := mustEnsureTopology(t, ctx, c, driver.TopologySpec{
 		Policy:       driver.TopologyVerify,
 		Destinations: []driver.DestinationSpec{{Name: drifted, Durable: true, DeliveryLimit: 7}},
-	}
-	diff, err := conn.Admin().EnsureTopology(ctx, driftedSpec)
-	if err != nil {
-		t.Fatalf("EnsureTopology(verify) for drifted queue: %v", err)
-	}
-	if len(diff.Drifted) == 0 {
-		t.Fatalf("Drifted = %v, want an entry naming x-delivery-limit", diff.Drifted)
-	}
-	found := false
-	for _, d := range diff.Drifted {
-		if d.Name == drifted && d.Argument == "x-delivery-limit" {
-			found = true
-			if d.Want != "7" || d.Got != "3" {
-				t.Fatalf("Drifted entry = %+v, want Want=7 Got=3", d)
-			}
-		}
-	}
-	if !found {
-		t.Fatalf("Drifted = %v, want an entry for %q naming x-delivery-limit", diff.Drifted, drifted)
-	}
-
-	// A queue declared to match the spec must report no drift, so the check
-	// is not simply always-fail.
-	cleanSpec := driver.TopologySpec{
-		Policy:       driver.TopologyDeclare,
-		Destinations: []driver.DestinationSpec{{Name: clean, Durable: true, DeliveryLimit: 7}},
-	}
-	if _, err := conn.Admin().EnsureTopology(ctx, cleanSpec); err != nil {
-		t.Fatalf("EnsureTopology(declare) for clean queue: %v", err)
-	}
-	cleanSpec.Policy = driver.TopologyVerify
-	cleanDiff, err := conn.Admin().EnsureTopology(ctx, cleanSpec)
-	if err != nil {
-		t.Fatalf("EnsureTopology(verify) for clean queue: %v", err)
-	}
-	if len(cleanDiff.Drifted) != 0 {
-		t.Fatalf("Drifted = %v, want empty for a correctly declared queue", cleanDiff.Drifted)
-	}
-}
-
-// TestEnsureTopologyParkQueueArgumentsReachBroker proves the at-least-once
-// dead-letter arguments reach the broker rather than only a Go map, and that
-// the parking queue carries no TTL of its own: it reads the queue back through
-// the management API, which is the only channel that reports a queue's real
-// arguments (AMQP passive declare checks the name only). A queue TTL would cap
-// every message's wait and could not follow a changed delay.
-func TestEnsureTopologyParkQueueArgumentsReachBroker(t *testing.T) {
-	requireBroker(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	const destination = "rabbitmq-driver-park-args-queue"
-	const delay = 2 * time.Second
-	parkQueue := parkQueueName(destination)
-	raw, err := amqp.Dial(defaultEndpoint)
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	t.Cleanup(func() { _ = raw.Close() })
-	rawChannel, err := raw.Channel()
-	if err != nil {
-		t.Fatalf("Channel: %v", err)
-	}
-	t.Cleanup(func() { _ = rawChannel.Close() })
-	deleteParkQueues(rawChannel, destination)
-	t.Cleanup(func() { deleteParkQueues(rawChannel, destination) })
-
-	conn, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{defaultEndpoint}})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close(ctx) })
-
-	if _, err := conn.Admin().EnsureTopology(ctx, driver.TopologySpec{
-		Destinations: []driver.DestinationSpec{{Name: destination, Durable: true, Delay: delay}},
-	}); err != nil {
-		t.Fatalf("EnsureTopology: %v", err)
-	}
-
-	mgmt, err := newManagementClient(defaultEndpoint, driver.Config{})
-	if err != nil {
-		t.Fatalf("newManagementClient: %v", err)
-	}
-	queue, err := mgmt.getQueue(ctx, parkQueue)
-	if err != nil {
-		t.Fatalf("getQueue(%q): %v", parkQueue, err)
-	}
-	parkArguments := map[string]string{
-		"x-queue-type":              "quorum",
-		"x-dead-letter-exchange":    "",
-		"x-dead-letter-routing-key": destination,
-		"x-dead-letter-strategy":    "at-least-once",
-		"x-overflow":                "reject-publish",
-	}
-	assertQueueArguments(t, "park", queue.Arguments, parkArguments, nil)
-	if value, present := queue.Arguments["x-message-ttl"]; present {
-		t.Fatalf("parking queue carries x-message-ttl=%v, want the wait on each message instead", value)
-	}
-}
-
-// TestVerifyTopologyReportsDriftOnStaleParkQueue is the deployability
-// control: it hand-declares a park queue with the pre-fix argument set (no
-// x-dead-letter-strategy, no x-overflow) so an upgraded driver's
-// TopologyVerify has to catch a queue that was never touched by this
-// change. AMQP passive declare cannot see this drift; only the
-// management-API-backed comparison can.
-func TestVerifyTopologyReportsDriftOnStaleParkQueue(t *testing.T) {
-	requireBroker(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	const destination = "rabbitmq-driver-stale-park-queue"
-	const delay = time.Second
-	park := parkQueueName(destination)
-	raw, err := amqp.Dial(defaultEndpoint)
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	t.Cleanup(func() { _ = raw.Close() })
-	rawChannel, err := raw.Channel()
-	if err != nil {
-		t.Fatalf("Channel: %v", err)
-	}
-	t.Cleanup(func() { _ = rawChannel.Close() })
-	deleteParkQueues(rawChannel, destination)
-	t.Cleanup(func() { deleteParkQueues(rawChannel, destination) })
-
-	conn, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{defaultEndpoint}})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close(ctx) })
-
-	// Declare the main destination through the driver so its arguments match
-	// the verify spec below and only the park queue is left stale.
-	if _, err := conn.Admin().EnsureTopology(ctx, driver.TopologySpec{
-		Destinations: []driver.DestinationSpec{{Name: destination, Durable: true}},
-	}); err != nil {
-		t.Fatalf("EnsureTopology(declare main): %v", err)
-	}
-
-	// Hand-declare the park queue with the pre-fix argument set: quorum type
-	// and the dead-letter route, but neither at-least-once argument.
-	if _, err := rawChannel.QueueDeclare(park, true, false, false, false, amqp.Table{
-		"x-queue-type":              "quorum",
-		"x-dead-letter-exchange":    "",
-		"x-dead-letter-routing-key": destination,
-	}); err != nil {
-		t.Fatalf("out-of-band QueueDeclare(%q): %v", park, err)
-	}
-
-	// Confirm through the management API that the hand-declared queue really
-	// lacks x-dead-letter-strategy before verifying. A typo here that
-	// accidentally included the key would turn the assertion below green for
-	// the wrong reason.
-	mgmt, err := newManagementClient(defaultEndpoint, driver.Config{})
-	if err != nil {
-		t.Fatalf("newManagementClient: %v", err)
-	}
-	staleQueue, err := mgmt.getQueue(ctx, park)
-	if err != nil {
-		t.Fatalf("getQueue(%q): %v", park, err)
-	}
-	if _, present := staleQueue.Arguments["x-dead-letter-strategy"]; present {
-		t.Fatalf("hand-declared park queue arguments = %+v, want x-dead-letter-strategy absent before verify", staleQueue.Arguments)
-	}
-
-	spec := driver.TopologySpec{
-		Policy:       driver.TopologyVerify,
-		Destinations: []driver.DestinationSpec{{Name: destination, Durable: true, Delay: delay}},
-	}
-	diff, err := conn.Admin().EnsureTopology(ctx, spec)
-	if err != nil {
-		t.Fatalf("EnsureTopology(verify): %v", err)
-	}
-	found := false
-	for _, d := range diff.Drifted {
-		if d.Name == park && d.Argument == "x-dead-letter-strategy" {
-			found = true
-			if d.Got != "<absent>" {
-				t.Fatalf("Drifted entry = %+v, want Got=<absent>", d)
-			}
-		}
-	}
-	if !found {
-		t.Fatalf("Drifted = %v, want an entry for %q naming x-dead-letter-strategy", diff.Drifted, park)
-	}
-}
-
-// TestEnsureTopologyParkQueueArgumentsClassicKind proves parkArguments
-// honours a classic-configured connection: the park queue's x-queue-type
-// must be classic, and neither at-least-once argument may appear, since
-// RabbitMQ's at-least-once dead-letter strategy applies to quorum queues
-// only.
-func TestEnsureTopologyParkQueueArgumentsClassicKind(t *testing.T) {
-	requireBroker(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	const destination = "rabbitmq-driver-park-args-classic-queue"
-	const delay = time.Second
-	park := parkQueueName(destination)
-	raw, err := amqp.Dial(defaultEndpoint)
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	t.Cleanup(func() { _ = raw.Close() })
-	rawChannel, err := raw.Channel()
-	if err != nil {
-		t.Fatalf("Channel: %v", err)
-	}
-	t.Cleanup(func() { _ = rawChannel.Close() })
-	deleteParkQueues(rawChannel, destination)
-	t.Cleanup(func() { deleteParkQueues(rawChannel, destination) })
-
-	conn, err := (Driver{}).Open(ctx, driver.Config{
-		Endpoints:     []string{defaultEndpoint},
-		DriverOptions: map[string]string{"rabbitmq.queueType": "classic"},
 	})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close(ctx) })
-
-	spec := driver.TopologySpec{
-		Destinations: []driver.DestinationSpec{{Name: destination, Durable: true, Delay: delay}},
-	}
-	if _, err := conn.Admin().EnsureTopology(ctx, spec); err != nil {
-		t.Fatalf("EnsureTopology: %v", err)
-	}
-
-	mgmt, err := newManagementClient(defaultEndpoint, driver.Config{})
-	if err != nil {
-		t.Fatalf("newManagementClient: %v", err)
-	}
-	queue, err := mgmt.getQueue(ctx, park)
-	if err != nil {
-		t.Fatalf("getQueue(%q): %v", park, err)
-	}
-	if got := fmt.Sprint(queue.Arguments["x-queue-type"]); got != "classic" {
-		t.Fatalf("park queue x-queue-type = %v, want classic", got)
-	}
-	for _, key := range []string{"x-dead-letter-strategy", "x-overflow"} {
-		if _, present := queue.Arguments[key]; present {
-			t.Fatalf("classic park queue arguments = %+v, want %q absent", queue.Arguments, key)
+	found := false
+	for _, d := range diff.Drifted {
+		if d.Name == drifted && d.Argument == "x-delivery-limit" && d.Want == "7" && d.Got == "3" {
+			found = true
 		}
+	}
+	if !found {
+		t.Fatalf("Drifted = %+v, want x-delivery-limit 3->7 on %q", diff.Drifted, drifted)
+	}
+	cleanSpec := driver.TopologySpec{Policy: driver.TopologyDeclare, Destinations: []driver.DestinationSpec{{Name: clean, Durable: true, DeliveryLimit: 7}}}
+	mustEnsureTopology(t, ctx, c, cleanSpec)
+	cleanSpec.Policy = driver.TopologyVerify
+	if cleanDiff := mustEnsureTopology(t, ctx, c, cleanSpec); len(cleanDiff.Drifted) != 0 {
+		t.Fatalf("clean Drifted = %+v", cleanDiff.Drifted)
 	}
 }
 
-// TestEnsureTopologyDeclaresConsumerTimeout proves rabbitmq.consumerTimeout
-// reaches the queue as x-consumer-timeout and that the value read back from the
-// broker is the configured one, rather than only having been passed to the
-// declare call. The classic case is a boundary, not a variant: RabbitMQ 4.3
-// refuses the argument on a classic queue with a 406 PRECONDITION_FAILED that
-// closes the channel, so a missing kind gate fails the declare outright. The
-// unset case pins the decision to declare nothing when the operator set
-// nothing, since a driver-chosen default here would cancel consumers that the
-// deployment never asked to bound.
+func TestEnsureTopologyParkQueueArguments(t *testing.T) {
+	t.Run("quorum", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		const dest = "rabbitmq-driver-park-args-queue"
+		c, _ := openParkTopology(t, ctx, dest, nil)
+		mustEnsureTopology(t, ctx, c, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: dest, Durable: true, Delay: 2 * time.Second}}})
+		q, err := mustManagement(t).getQueue(ctx, parkQueueName(dest))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertQueueArguments(t, "park", q.Arguments, map[string]string{
+			"x-queue-type": "quorum", "x-dead-letter-exchange": "",
+			"x-dead-letter-routing-key": dest, "x-dead-letter-strategy": "at-least-once",
+			"x-overflow": "reject-publish",
+		})
+		if v, ok := q.Arguments["x-message-ttl"]; ok {
+			t.Fatalf("unexpected x-message-ttl=%v", v)
+		}
+	})
+	t.Run("classic", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		const dest = "rabbitmq-driver-park-args-classic-queue"
+		c, _ := openParkTopology(t, ctx, dest, map[string]string{"rabbitmq.queueType": "classic"})
+		mustEnsureTopology(t, ctx, c, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: dest, Durable: true, Delay: time.Second}}})
+		q, err := mustManagement(t).getQueue(ctx, parkQueueName(dest))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fmt.Sprint(q.Arguments["x-queue-type"]) != "classic" {
+			t.Fatalf("x-queue-type = %v", q.Arguments["x-queue-type"])
+		}
+		for _, key := range []string{"x-dead-letter-strategy", "x-overflow"} {
+			if _, ok := q.Arguments[key]; ok {
+				t.Fatalf("classic park queue carried %q", key)
+			}
+		}
+	})
+}
+
+func TestVerifyTopologyReportsDriftOnStaleParkQueue(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	const dest = "rabbitmq-driver-stale-park-queue"
+	park := parkQueueName(dest)
+	c, ch := openParkTopology(t, ctx, dest, nil)
+	mustEnsureTopology(t, ctx, c, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: dest, Durable: true}}})
+	if _, err := ch.QueueDeclare(park, true, false, false, false, amqp.Table{
+		"x-queue-type": "quorum", "x-dead-letter-exchange": "", "x-dead-letter-routing-key": dest,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := mustManagement(t).getQueue(ctx, park)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := stale.Arguments["x-dead-letter-strategy"]; ok {
+		t.Fatalf("stale park queue unexpectedly has x-dead-letter-strategy: %+v", stale.Arguments)
+	}
+	diff := mustEnsureTopology(t, ctx, c, driver.TopologySpec{
+		Policy:       driver.TopologyVerify,
+		Destinations: []driver.DestinationSpec{{Name: dest, Durable: true, Delay: time.Second}},
+	})
+	found := false
+	for _, d := range diff.Drifted {
+		if d.Name == park && d.Argument == "x-dead-letter-strategy" && d.Got == "<absent>" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("Drifted = %+v, want missing x-dead-letter-strategy on %q", diff.Drifted, park)
+	}
+}
+
 func TestEnsureTopologyDeclaresConsumerTimeout(t *testing.T) {
-	requireBroker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-
-	raw, err := amqp.Dial(defaultEndpoint)
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	t.Cleanup(func() { _ = raw.Close() })
-	rawChannel, err := raw.Channel()
-	if err != nil {
-		t.Fatalf("Channel: %v", err)
-	}
-	t.Cleanup(func() { _ = rawChannel.Close() })
-
-	mgmt, err := newManagementClient(defaultEndpoint, driver.Config{})
-	if err != nil {
-		t.Fatalf("newManagementClient: %v", err)
-	}
-
-	cases := []struct {
-		name    string
-		queue   string
-		options map[string]string
-		want    any
+	mgmt := mustManagement(t)
+	for _, tc := range []struct {
+		name, queue string
+		options     map[string]string
+		want        any
 	}{
-		{
-			name:    "quorum declares the configured timeout",
-			queue:   "rabbitmq-driver-consumer-timeout-quorum",
-			options: map[string]string{"rabbitmq.consumerTimeout": "90s"},
-			want:    int64(90000),
-		},
-		{
-			name:    "classic omits the timeout",
-			queue:   "rabbitmq-driver-consumer-timeout-classic",
-			options: map[string]string{"rabbitmq.queueType": "classic", "rabbitmq.consumerTimeout": "90s"},
-		},
-		{
-			name:  "unset declares nothing",
-			queue: "rabbitmq-driver-consumer-timeout-unset",
-		},
-	}
-	for _, tc := range cases {
+		{"quorum", "rabbitmq-driver-consumer-timeout-quorum", map[string]string{"rabbitmq.consumerTimeout": "90s"}, int64(90000)},
+		{"classic omits", "rabbitmq-driver-consumer-timeout-classic", map[string]string{"rabbitmq.queueType": "classic", "rabbitmq.consumerTimeout": "90s"}, nil},
+		{"unset", "rabbitmq-driver-consumer-timeout-unset", nil, nil},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _ = rawChannel.QueueDelete(tc.queue, false, false, false)
-			t.Cleanup(func() { _, _ = rawChannel.QueueDelete(tc.queue, false, false, false) })
-
-			conn, err := (Driver{}).Open(ctx, driver.Config{
-				Endpoints:     []string{defaultEndpoint},
-				DriverOptions: tc.options,
-			})
+			_ = openRawChannelWithCleanup(t, []string{tc.queue})
+			c := openIntegrationConn(t, ctx, tc.options)
+			mustEnsureTopology(t, ctx, c, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: tc.queue, Durable: true}}})
+			q, err := mgmt.getQueue(ctx, tc.queue)
 			if err != nil {
-				t.Fatalf("Open: %v", err)
+				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = conn.Close(ctx) })
-
-			spec := driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: tc.queue, Durable: true}}}
-			if _, err := conn.Admin().EnsureTopology(ctx, spec); err != nil {
-				t.Fatalf("EnsureTopology: %v", err)
-			}
-
-			queue, err := mgmt.getQueue(ctx, tc.queue)
-			if err != nil {
-				t.Fatalf("getQueue(%q): %v", tc.queue, err)
-			}
-			got, present := queue.Arguments["x-consumer-timeout"]
+			got, ok := q.Arguments["x-consumer-timeout"]
 			if tc.want == nil {
-				if present {
-					t.Fatalf("declared queue arguments = %+v, want x-consumer-timeout absent", queue.Arguments)
+				if ok {
+					t.Fatalf("unexpected x-consumer-timeout = %v", got)
 				}
 				return
 			}
-			if !present {
-				t.Fatalf("declared queue arguments = %+v, want x-consumer-timeout %v", queue.Arguments, tc.want)
-			}
-			if !argumentValuesEqual(tc.want, got) {
-				t.Fatalf("declared x-consumer-timeout = %v (%T), want %v (%T)", got, got, tc.want, tc.want)
+			if !ok || !argumentValuesEqual(tc.want, got) {
+				t.Fatalf("x-consumer-timeout = (%v, %t), want %v", got, ok, tc.want)
 			}
 		})
 	}
 }
 
-// TestResolveConsumerTimeoutRejectsUnusableValues covers the values that cannot
-// be declared: an unparsable duration, and anything that the broker would read
-// as zero milliseconds, which cancels every consumer on the queue immediately.
 func TestResolveConsumerTimeoutRejectsUnusableValues(t *testing.T) {
-	cases := []struct {
+	for _, tc := range []struct {
 		name    string
 		options map[string]string
 		want    time.Duration
 		ok      bool
 	}{
-		{name: "absent declares nothing", options: nil, ok: true},
-		{name: "configured", options: map[string]string{"rabbitmq.consumerTimeout": "90s"}, want: 90 * time.Second, ok: true},
-		{name: "sub-millisecond", options: map[string]string{"rabbitmq.consumerTimeout": "500us"}},
-		{name: "zero", options: map[string]string{"rabbitmq.consumerTimeout": "0s"}},
-		{name: "negative", options: map[string]string{"rabbitmq.consumerTimeout": "-1s"}},
-		{name: "unparsable", options: map[string]string{"rabbitmq.consumerTimeout": "garbage"}},
-	}
-	for _, tc := range cases {
+		{"absent", nil, 0, true},
+		{"configured", map[string]string{"rabbitmq.consumerTimeout": "90s"}, 90 * time.Second, true},
+		{"sub-millisecond", map[string]string{"rabbitmq.consumerTimeout": "500us"}, 0, false},
+		{"zero", map[string]string{"rabbitmq.consumerTimeout": "0s"}, 0, false},
+		{"negative", map[string]string{"rabbitmq.consumerTimeout": "-1s"}, 0, false},
+		{"unparsable", map[string]string{"rabbitmq.consumerTimeout": "garbage"}, 0, false},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := resolveConsumerTimeout(tc.options)
-			if !tc.ok {
-				if err == nil || !strings.Contains(err.Error(), "rabbitmq.consumerTimeout") {
-					t.Fatalf("resolveConsumerTimeout(%v) error = %v, want error naming the option", tc.options, err)
-				}
-				return
+			if tc.ok && (err != nil || got != tc.want) {
+				t.Fatalf("resolveConsumerTimeout() = (%v, %v), want %v", got, err, tc.want)
 			}
-			if err != nil || got != tc.want {
-				t.Fatalf("resolveConsumerTimeout(%v) = %v, %v, want %v", tc.options, got, err, tc.want)
+			if !tc.ok && (err == nil || !strings.Contains(err.Error(), "rabbitmq.consumerTimeout")) {
+				t.Fatalf("resolveConsumerTimeout() = %v, want option name", err)
 			}
 		})
 	}
 }
 
-func containsString(values []string, want string) bool {
-	return slices.Contains(values, want)
-}
-
-func containsBinding(values []driver.BindingSpec, want driver.BindingSpec) bool {
-	return slices.Contains(values, want)
-}
-
-// TestEnsureTopologyDelayChangeReusesTheParkingQueue proves a retry tier
-// whose delay changes keeps its one parking queue: the redeclare reports the
-// queue as existing, creates nothing, orphans nothing, and a message published
-// afterwards waits the new delay. A delay carried as a queue argument would
-// instead need a second queue, because RabbitMQ refuses to redeclare a queue
-// with different arguments.
-func TestEnsureTopologyDelayChangeReusesTheParkingQueue(t *testing.T) {
-	requireBroker(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	const destination = "rabbitmq-driver-park-delay-change"
-	parkQueue := parkQueueName(destination)
-	raw, err := amqp.Dial(defaultEndpoint)
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	t.Cleanup(func() { _ = raw.Close() })
-	rawChannel, err := raw.Channel()
-	if err != nil {
-		t.Fatalf("Channel: %v", err)
-	}
-	t.Cleanup(func() { _ = rawChannel.Close() })
-	deleteParkQueues(rawChannel, destination)
-	t.Cleanup(func() { deleteParkQueues(rawChannel, destination) })
-
-	conn, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{defaultEndpoint}})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close(ctx) })
-
-	if _, err := conn.Admin().EnsureTopology(ctx, driver.TopologySpec{
-		Destinations: []driver.DestinationSpec{{Name: destination, Durable: true, Delay: 25 * time.Second}},
-	}); err != nil {
-		t.Fatalf("EnsureTopology(25s): %v", err)
-	}
-	diff, err := conn.Admin().EnsureTopology(ctx, driver.TopologySpec{
-		Destinations: []driver.DestinationSpec{{Name: destination, Durable: true, Delay: time.Second}},
-		Scope:        []string{destination},
+func TestEnsureTopologyDelayChangeReusesAndDeclaresOneParkingQueue(t *testing.T) {
+	t.Run("delay change reuses parking queue", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		const dest = "rabbitmq-driver-park-delay-change"
+		park := parkQueueName(dest)
+		c, ch := openParkTopology(t, ctx, dest, nil)
+		mustEnsureTopology(t, ctx, c, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: dest, Durable: true, Delay: 25 * time.Second}}})
+		diff := mustEnsureTopology(t, ctx, c, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: dest, Durable: true, Delay: time.Second}}, Scope: []string{dest}})
+		if len(diff.CreatedDestinations) != 0 || !slices.Contains(diff.ExistingDestinations, park) || len(diff.Orphaned) != 0 {
+			t.Fatalf("delay change diff = %+v", diff)
+		}
+		deliveries, err := ch.Consume(dest, "park-delay-change", false, false, false, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := c.Producer(ctx, driver.ProducerConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close(ctx) })
+		publishedAt := time.Now()
+		if err := p.Publish(ctx, driver.OutboundMessage{Destination: dest, Body: []byte("new-delay")}); err != nil {
+			t.Fatal(err)
+		}
+		dlCtx, dlCancel := context.WithDeadline(ctx, publishedAt.Add(5*time.Second))
+		defer dlCancel()
+		d := mustReceiveAMQP(t, dlCtx, deliveries)
+		if time.Since(publishedAt) < time.Second {
+			t.Fatalf("delivery arrived before 1s delay")
+		}
+		if err := d.Ack(false); err != nil {
+			t.Fatal(err)
+		}
 	})
-	if err != nil {
-		t.Fatalf("EnsureTopology(1s): %v", err)
-	}
-	if len(diff.CreatedDestinations) != 0 {
-		t.Fatalf("CreatedDestinations = %v, want none after a delay change", diff.CreatedDestinations)
-	}
-	if !slices.Contains(diff.ExistingDestinations, parkQueue) {
-		t.Fatalf("ExistingDestinations = %v, want the parking queue %q", diff.ExistingDestinations, parkQueue)
-	}
-	if len(diff.Orphaned) != 0 {
-		t.Fatalf("Orphaned = %v, want none after a delay change", diff.Orphaned)
-	}
-
-	deliveries, err := rawChannel.Consume(destination, "park-delay-change", false, false, false, false, nil)
-	if err != nil {
-		t.Fatalf("Consume: %v", err)
-	}
-	producer, err := conn.Producer(ctx, driver.ProducerConfig{})
-	if err != nil {
-		t.Fatalf("Producer: %v", err)
-	}
-	t.Cleanup(func() { _ = producer.Close(ctx) })
-	publishedAt := time.Now() //nolint:forbidigo // the timing assertion uses the real broker clock
-	if err := producer.Publish(ctx, driver.OutboundMessage{Destination: destination, Body: []byte("new-delay")}); err != nil {
-		t.Fatalf("Publish: %v", err)
-	}
-	deadlineCtx, deadlineCancel := context.WithDeadline(ctx, publishedAt.Add(5*time.Second))
-	defer deadlineCancel()
-	select {
-	case delivery := <-deliveries:
-		if elapsed := time.Since(publishedAt); elapsed < time.Second { //nolint:forbidigo // the timing assertion uses the real broker clock
-			t.Fatalf("delivery after %s, want at least the new 1s delay", elapsed)
+	t.Run("declares one parking queue", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		const dest = "rabbitmq-driver-fixed-park-queue"
+		park := parkQueueName(dest)
+		c, _ := openParkTopology(t, ctx, dest, nil)
+		diff := mustEnsureTopology(t, ctx, c, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: dest, Durable: true, Delay: 5 * time.Second}}})
+		if !slices.Equal(diff.CreatedDestinations, []string{dest, park}) {
+			t.Fatalf("CreatedDestinations = %v", diff.CreatedDestinations)
 		}
-		if err := delivery.Ack(false); err != nil {
-			t.Fatalf("Ack: %v", err)
+		mgmt := mustManagement(t)
+		pq, err := mgmt.getQueue(ctx, park)
+		if err != nil {
+			t.Fatal(err)
 		}
-	case <-deadlineCtx.Done():
-		t.Fatalf("delivery did not arrive within 5s under the new 1s delay: %v", deadlineCtx.Err())
-	}
-}
-
-// TestEnsureTopologyDelayDeclaresOneParkingQueue proves a delayed destination
-// gets exactly one parking queue, named for the destination alone, and no
-// delay-tagged queue beside it.
-func TestEnsureTopologyDelayDeclaresOneParkingQueue(t *testing.T) {
-	requireBroker(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	const destination = "rabbitmq-driver-fixed-park-queue"
-	const delay = 5 * time.Second
-	parkQueue := parkQueueName(destination)
-	raw, err := amqp.Dial(defaultEndpoint)
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	t.Cleanup(func() { _ = raw.Close() })
-	rawChannel, err := raw.Channel()
-	if err != nil {
-		t.Fatalf("Channel: %v", err)
-	}
-	t.Cleanup(func() { _ = rawChannel.Close() })
-	deleteParkQueues(rawChannel, destination)
-	t.Cleanup(func() { deleteParkQueues(rawChannel, destination) })
-
-	conn, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{defaultEndpoint}})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close(ctx) })
-
-	diff, err := conn.Admin().EnsureTopology(ctx, driver.TopologySpec{
-		Destinations: []driver.DestinationSpec{{Name: destination, Durable: true, Delay: delay}},
+		if v, ok := pq.Arguments["x-message-ttl"]; ok {
+			t.Fatalf("unexpected x-message-ttl=%v", v)
+		}
+		for _, absent := range []string{dest + ".park.fixed-5000ms", dest + ".park.8s"} {
+			if _, err := mgmt.getQueue(ctx, absent); err == nil {
+				t.Fatalf("unexpected queue %q exists", absent)
+			}
+		}
 	})
-	if err != nil {
-		t.Fatalf("EnsureTopology: %v", err)
-	}
-	if want := []string{destination, parkQueue}; !slices.Equal(diff.CreatedDestinations, want) {
-		t.Fatalf("CreatedDestinations = %v, want %v", diff.CreatedDestinations, want)
-	}
-
-	mgmt, err := newManagementClient(defaultEndpoint, driver.Config{})
-	if err != nil {
-		t.Fatalf("newManagementClient: %v", err)
-	}
-	park, err := mgmt.getQueue(ctx, parkQueue)
-	if err != nil {
-		t.Fatalf("getQueue(%q): %v", parkQueue, err)
-	}
-	if value, present := park.Arguments["x-message-ttl"]; present {
-		t.Fatalf("parking queue x-message-ttl = %v, want none", value)
-	}
-	for _, absent := range []string{destination + ".park.fixed-5000ms", destination + ".park.8s"} {
-		if _, err := mgmt.getQueue(ctx, absent); err == nil {
-			t.Fatalf("getQueue(%q) succeeded, want no such queue", absent)
-		}
-	}
 }
 
-// assertQueueArguments fails unless arguments carries every entry of each want
-// map, compared as printed values.
-func assertQueueArguments(t *testing.T, queue string, arguments map[string]any, wants ...map[string]string) {
+func assertQueueArguments(t *testing.T, queue string, args map[string]any, want map[string]string) {
 	t.Helper()
-	for _, want := range wants {
-		for key, wantValue := range want {
-			got, present := arguments[key]
-			if !present {
-				t.Fatalf("%s queue arguments %+v missing %q", queue, arguments, key)
-			}
-			if fmt.Sprint(got) != wantValue {
-				t.Fatalf("%s queue argument %q = %v, want %q", queue, key, got, wantValue)
-			}
+	for k, w := range want {
+		got, ok := args[k]
+		if !ok || fmt.Sprint(got) != w {
+			t.Fatalf("%s queue argument %q = (%v, %t), want %q", queue, k, got, ok, w)
 		}
 	}
 }

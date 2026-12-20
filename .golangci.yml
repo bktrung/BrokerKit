@@ -26,9 +26,10 @@ linters:
     - errorlint
     # Context propagation.
     - contextcheck
-    # Database resource handling.
-    - sqlclosecheck
-    - rowserrcheck
+    # HTTP response and error hygiene.
+    - bodyclose
+    - nilerr
+    - durationcheck
     # Require a specific linter and an explanation for every suppression.
     - nolintlint
     # Standard-library constants and adjacent hygiene.
@@ -152,6 +153,7 @@ linters:
             - github.com/twmb/franz-go
             - github.com/bktrung/brokerkit/driver
             - github.com/bktrung/brokerkit/internal/clock
+            - github.com/bktrung/brokerkit/internal/driverutil
             - github.com/bktrung/brokerkit/internal/kafka
             - github.com/bktrung/brokerkit/internal/version
           deny:
@@ -179,6 +181,7 @@ linters:
             - github.com/rabbitmq/amqp091-go
             - github.com/bktrung/brokerkit/driver
             - github.com/bktrung/brokerkit/internal/clock
+            - github.com/bktrung/brokerkit/internal/driverutil
             - github.com/bktrung/brokerkit/internal/wire
           deny:
             - pkg: github.com/bktrung/brokerkit/drivers
@@ -204,13 +207,13 @@ linters:
             - $gostd
             - github.com/bktrung/brokerkit/driver
             - github.com/bktrung/brokerkit/internal/clock
+            - github.com/bktrung/brokerkit/internal/driverutil
             - github.com/bktrung/brokerkit/internal/testhook
-            - github.com/stretchr/testify
           deny:
             - pkg: github.com/bktrung/brokerkit/drivers
               desc: "a driver must not import another driver"
             - pkg: $all
-              desc: "the in-memory driver may import only the standard library, port, clock, test hook, and test assertions"
+              desc: "the in-memory driver may import only the standard library, port, clock, driverutil, and test hook"
 
         drivers-inmem-tests:
           list-mode: lax
@@ -252,6 +255,15 @@ linters:
     rules:
       # Exempt only clock API diagnostics inside the clock implementation.
       - path: internal/clock/
+        linters:
+          - forbidigo
+        text: "use a clock.Clock's"
+      # Tests and the stdlib-only conformance suite may use wall-clock time APIs.
+      - path: _test\.go$
+        linters:
+          - forbidigo
+        text: "use a clock.Clock's"
+      - path: driver/conformance/
         linters:
           - forbidigo
         text: "use a clock.Clock's"

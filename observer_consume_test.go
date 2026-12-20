@@ -3,87 +3,16 @@ package brokerkit
 import (
 	"context"
 	"errors"
-	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/bktrung/brokerkit/driver"
 	//nolint:depguard // consume observer tests exercise the runner through the in-memory driver.
 	"github.com/bktrung/brokerkit/drivers/inmem"
-	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/dispatch"
 )
-
-type consumeRecordingObserver struct {
-	mu       sync.Mutex
-	records  []PointEvent
-	starts   []StartEvent
-	finishes []FinishEvent
-	order    []string
-}
-
-type consumeObserverKey struct{}
-
-func (o *consumeRecordingObserver) Start(_ context.Context, event StartEvent) (context.Context, Token) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.starts = append(o.starts, event)
-	o.order = append(o.order, "start "+string(event.Kind))
-	token := Token{Kind: event.Kind, Start: event.At, Handle: uint64(len(o.starts))}
-	return context.WithValue(context.Background(), consumeObserverKey{}, len(o.starts)), token
-}
-
-func (o *consumeRecordingObserver) Finish(token Token, event FinishEvent) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.finishes = append(o.finishes, event)
-	o.order = append(o.order, "finish "+string(event.Kind)+"/"+string(event.Outcome))
-	_ = token
-}
-
-func (o *consumeRecordingObserver) Record(event PointEvent) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.records = append(o.records, event)
-	o.order = append(o.order, "record "+string(event.Kind))
-}
-
-func (o *consumeRecordingObserver) snapshot() (records []PointEvent, starts []StartEvent, finishes []FinishEvent, order []string) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	records = append([]PointEvent(nil), o.records...)
-	starts = append([]StartEvent(nil), o.starts...)
-	finishes = append([]FinishEvent(nil), o.finishes...)
-	order = append([]string(nil), o.order...)
-	return records, starts, finishes, order
-}
-
-func (o *consumeRecordingObserver) processFinishes() []FinishEvent {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	var out []FinishEvent
-	for _, f := range o.finishes {
-		if f.Kind == ObserverProcess {
-			out = append(out, f)
-		}
-	}
-	return out
-}
-
-func (o *consumeRecordingObserver) settlePairs() (starts []StartEvent, finishes []FinishEvent) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	for _, s := range o.starts {
-		if s.Kind == ObserverSettle {
-			starts = append(starts, s)
-		}
-	}
-	for _, f := range o.finishes {
-		if f.Kind == ObserverSettle {
-			finishes = append(finishes, f)
-		}
-	}
-	return starts, finishes
-}
 
 func newConsumeObserverClient(t *testing.T, rec Observer) *Client {
 	t.Helper()
@@ -97,9 +26,7 @@ func newConsumeObserverClientWithTopics(t *testing.T, rec Observer, topics ...st
 		WithObserver(rec),
 		WithPublishTopics(topics...),
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close(context.Background()) })
 	return client
 }
@@ -129,9 +56,11 @@ func startConsumeRunner(t *testing.T, client *Client, sub Subscription) (context
 	go func() { runDone <- runner.Run(ctx) }()
 	t.Cleanup(func() {
 		cancel()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
 		select {
 		case <-runDone:
-		case <-clock.NewReal().Timer(5 * time.Second).C:
+		case <-timer.C:
 		}
 	})
 	return ctx, cancel, runner, runDone
@@ -140,562 +69,255 @@ func startConsumeRunner(t *testing.T, client *Client, sub Subscription) (context
 func publishConsumeOne(t *testing.T, client *Client, ctx context.Context, payload any, opts ...PublishOption) string {
 	t.Helper()
 	msgs := []Message{{EventType: "orders.created", Payload: payload, Opts: opts}}
-	deadline := clock.NewReal().Timer(5 * time.Second)
+	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		result, err := client.Publisher().PublishBatch(ctx, msgs)
-		if err != nil {
-			t.Fatalf("PublishBatch() error = %v", err)
-		}
+		require.NoError(t, err)
 		if len(failedIndexes(result)) == 0 {
 			return result.Results[0].ID
 		}
-		tick := clock.NewReal().Timer(10 * time.Millisecond)
 		select {
 		case <-deadline.C:
-			tick.Stop()
 			t.Fatalf("publish did not reach the topology: %v", result.Results[failedIndexes(result)[0]].Err)
 			return ""
-		case <-tick.C:
-			tick.Stop()
-		}
-	}
-}
-
-func waitConsumeCondition(t *testing.T, msg string, cond func() bool) {
-	t.Helper()
-	deadline := clock.NewReal().Timer(5 * time.Second)
-	defer deadline.Stop()
-	for {
-		if cond() {
-			return
-		}
-		tick := clock.NewReal().Timer(10 * time.Millisecond)
-		select {
-		case <-deadline.C:
-			tick.Stop()
-			t.Fatal(msg)
-			return
-		case <-tick.C:
-			tick.Stop()
+		case <-ticker.C:
 		}
 	}
 }
 
 func TestObserverConsumeHandledDelivery(t *testing.T) {
-	rec := &consumeRecordingObserver{}
+	rec := &stubObserver{}
 	client := newConsumeObserverClient(t, rec)
-	handled := make(chan struct{})
-	sub := consumeTestSubscription("orders", func(_ context.Context, _ *Event) error {
+	handled := make(chan struct{}, 1)
+	ctx, _, _, _ := startConsumeRunner(t, client, consumeTestSubscription("orders", func(context.Context, *Event) error {
 		select {
-		case <-handled:
+		case handled <- struct{}{}:
 		default:
-			close(handled)
 		}
 		return nil
-	})
-	ctx, _, _, _ := startConsumeRunner(t, client, sub)
+	}))
 	id := publishConsumeOne(t, client, ctx, map[string]string{"id": "42"})
-	select {
-	case <-handled:
-	case <-clock.NewReal().Timer(5 * time.Second).C:
-		t.Fatal("handler did not run")
-	}
-	waitConsumeCondition(t, "consume events did not arrive", func() bool {
-		_, _, _, order := rec.snapshot()
-		kept := 0
-		for _, entry := range order {
-			switch entry {
-			case "record delivery_received", "start process", "finish process/ok", "start settle", "finish settle/ok":
-				kept++
-			}
-		}
-		return kept >= 5
+	waitSignal(t, handled, 5*time.Second, "handler did not run")
+	rec.waitFor(t, 5*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
+		return len(rec.pointsOf(ObserverDeliveryReceived)) >= 1 && len(rec.finishesOf(ObserverSettle)) >= 1
 	})
-	_, starts, finishes, order := rec.snapshot()
 	var kept []string
-	for _, entry := range order {
+	for _, entry := range rec.orders() {
 		switch entry {
-		case "record delivery_received", "start process", "finish process/ok", "start settle", "finish settle/ok":
+		case "record delivery_received", "start process", "finish process", "start settle", "finish settle":
 			kept = append(kept, entry)
 		}
 	}
-	want := []string{"record delivery_received", "start process", "finish process/ok", "start settle", "finish settle/ok"}
-	if len(kept) != len(want) {
-		t.Fatalf("consume order = %v, want %v (full order %v)", kept, want, order)
-	}
-	for i := range want {
-		if kept[i] != want[i] {
-			t.Fatalf("consume order = %v, want %v", kept, want)
-		}
-	}
-	var processStart *StartEvent
-	for i := range starts {
-		if starts[i].Kind == ObserverProcess {
-			processStart = &starts[i]
-			break
-		}
-	}
-	if processStart == nil {
-		t.Fatal("no process start")
-	}
-	if processStart.MessageID != id {
-		t.Fatalf("process MessageID = %q, want %q", processStart.MessageID, id)
-	}
-	if processStart.EventType != "orders.created" {
-		t.Fatalf("process EventType = %q, want orders.created", processStart.EventType)
-	}
-	if processStart.Topic != "orders.created" {
-		t.Fatalf("process Topic = %q, want orders.created", processStart.Topic)
-	}
-	if processStart.Subscription != "orders" {
-		t.Fatalf("process Subscription = %q, want orders", processStart.Subscription)
-	}
-	if processStart.Priority != PriorityMedium {
-		t.Fatalf("process Priority = %v, want medium", processStart.Priority)
-	}
-	if processStart.Attempt != 1 {
-		t.Fatalf("process Attempt = %d, want 1", processStart.Attempt)
-	}
-	if processStart.TraceParent != "" || processStart.TraceState != "" {
-		t.Fatalf("process trace = %q/%q, want empty", processStart.TraceParent, processStart.TraceState)
-	}
-	var processFinish *FinishEvent
-	for i := range finishes {
-		if finishes[i].Kind == ObserverProcess {
-			processFinish = &finishes[i]
-			break
-		}
-	}
-	if processFinish == nil {
-		t.Fatal("no process finish")
-	}
-	if processFinish.Outcome != ObserverOutcomeOK || !processFinish.Terminal {
-		t.Fatalf("process finish = %q terminal=%v, want ok true", processFinish.Outcome, processFinish.Terminal)
-	}
-	if processFinish.ErrorClass != "" {
-		t.Fatalf("process class = %q, want empty", processFinish.ErrorClass)
-	}
+	require.Equal(t, []string{"record delivery_received", "start process", "finish process", "start settle", "finish settle"}, kept)
+	ps := rec.startsOf(ObserverProcess)[0]
+	require.Equal(t, id, ps.MessageID)
+	require.Equal(t, "orders.created", ps.EventType)
+	require.Equal(t, "orders.created", ps.Topic)
+	require.Equal(t, "orders", ps.Subscription)
+	require.Equal(t, PriorityMedium, ps.Priority)
+	require.Equal(t, 1, ps.Attempt)
+	require.Empty(t, ps.TraceParent)
+	require.Empty(t, ps.TraceState)
+	pf := rec.finishesOf(ObserverProcess)[0]
+	require.Equal(t, ObserverOutcomeOK, pf.Outcome)
+	require.True(t, pf.Terminal)
+	require.Empty(t, pf.ErrorClass)
 }
 
 func TestObserverDeliveryReceivedIDs(t *testing.T) {
-	rec := &consumeRecordingObserver{}
-	client := newConsumeObserverClient(t, rec)
-	sub := consumeTestSubscription("orders", func(context.Context, *Event) error {
-		return nil
+	t.Run("present headers", func(t *testing.T) {
+		rec := &stubObserver{}
+		client := newConsumeObserverClient(t, rec)
+		ctx, _, _, _ := startConsumeRunner(t, client, consumeTestSubscription("orders", func(context.Context, *Event) error { return nil }))
+		rootID := publishConsumeOne(t, client, ctx, "root")
+		corrID := publishConsumeOne(t, client, ctx, "correlated", WithCorrelationID("corr-explicit"))
+		rec.waitFor(t, 5*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
+			return len(rec.pointsOf(ObserverDeliveryReceived)) >= 2
+		})
+		records := rec.pointsOf(ObserverDeliveryReceived)
+		require.Len(t, records, 2)
+		for _, r := range records {
+			switch r.MessageID {
+			case rootID:
+				require.Equal(t, rootID, r.CorrelationID)
+			case corrID:
+				require.Equal(t, "corr-explicit", r.CorrelationID)
+			default:
+				t.Fatalf("unexpected MessageID %q", r.MessageID)
+			}
+		}
 	})
-	ctx, _, _, _ := startConsumeRunner(t, client, sub)
-
-	rootID := publishConsumeOne(t, client, ctx, "root")
-	correlatedID := publishConsumeOne(t, client, ctx, "correlated", WithCorrelationID("corr-explicit"))
-
-	waitConsumeCondition(t, "delivery_received events did not arrive", func() bool {
-		records, _, _, _ := rec.snapshot()
-		count := 0
-		for _, record := range records {
-			if record.Kind == ObserverDeliveryReceived {
-				count++
-			}
-		}
-		return count >= 2
+	t.Run("missing headers", func(t *testing.T) {
+		rec := &stubObserver{}
+		_, runner, _ := successorObserverRunner(t, nil, rec, nil)
+		runner.inflight = dispatch.NewRegistry()
+		ch := make(chan delivery, 1)
+		require.True(t, enqueueDelivery(runner, context.Background(), ch, driver.InboundMessage{}))
+		runner.inflight.Remove((<-ch).id)
+		records := rec.pointsOf(ObserverDeliveryReceived)
+		require.Len(t, records, 1)
+		require.Empty(t, records[0].MessageID)
+		require.Empty(t, records[0].CorrelationID)
 	})
-
-	records, _, _, _ := rec.snapshot()
-	received := 0
-	for _, record := range records {
-		if record.Kind != ObserverDeliveryReceived {
-			continue
-		}
-		received++
-		switch record.MessageID {
-		case rootID:
-			if record.CorrelationID != rootID {
-				t.Fatalf("root delivery correlation = %q, want %q", record.CorrelationID, rootID)
-			}
-		case correlatedID:
-			if record.CorrelationID != "corr-explicit" {
-				t.Fatalf("explicit delivery correlation = %q, want corr-explicit", record.CorrelationID)
-			}
-		default:
-			t.Fatalf("delivery_received MessageID = %q, want %q or %q", record.MessageID, rootID, correlatedID)
-		}
-	}
-	if received != 2 {
-		t.Fatalf("delivery_received count = %d, want 2", received)
-	}
-}
-
-func TestObserverDeliveryReceivedIDsMissingHeaders(t *testing.T) {
-	rec := &consumeRecordingObserver{}
-	_, runner, _ := successorObserverRunner(t, nil, rec, nil)
-	runner.inflight = newInflightRegistry()
-	dispatch := make(chan delivery, 1)
-	if !enqueueDelivery(runner, context.Background(), dispatch, driver.InboundMessage{}) {
-		t.Fatal("enqueueDelivery returned false")
-	}
-	item := <-dispatch
-	runner.inflight.Remove(item.id)
-
-	records, _, _, _ := rec.snapshot()
-	for _, record := range records {
-		if record.Kind != ObserverDeliveryReceived {
-			continue
-		}
-		if record.MessageID != "" || record.CorrelationID != "" {
-			t.Fatalf("delivery_received identity = %q/%q, want empty fields", record.MessageID, record.CorrelationID)
-		}
-		return
-	}
-	t.Fatal("no delivery_received event")
-}
-
-type ctxValueConsumeObserver struct {
-	consumeRecordingObserver
-	key   any
-	value any
-}
-
-func (o *ctxValueConsumeObserver) Start(ctx context.Context, event StartEvent) (context.Context, Token) {
-	_, token := o.consumeRecordingObserver.Start(ctx, event)
-	return context.WithValue(ctx, o.key, o.value), token
 }
 
 func TestObserverConsumeHandlerContext(t *testing.T) {
 	type runnerKey struct{}
 	type obsKey struct{}
-	rec := &ctxValueConsumeObserver{key: obsKey{}, value: "observer-value"}
+	rec := &stubObserver{onStart: func(ctx context.Context, _ StartEvent, _ Token) context.Context {
+		return context.WithValue(ctx, obsKey{}, "observer-value")
+	}}
 	client := newConsumeObserverClient(t, rec)
 	const timeout = 2 * time.Second
-	runnerCtx := context.WithValue(context.Background(), runnerKey{}, "runner-value")
-	runner := &Runner{client: client, subscription: Subscription{Name: "orders", HandlerTimeout: timeout}, handlerCtx: runnerCtx}
-	gotRunner := make(chan string, 1)
-	gotObserver := make(chan string, 1)
-	gotTimeout := make(chan time.Duration, 1)
-	handlerStart := time.Now() //nolint:forbidigo // the handler deadline is wall-clock time from context.WithTimeout.
-	result := invokeHandler(runner, context.Background(), HandlerFunc(func(ctx context.Context, _ *Event) error {
-		runnerValue, _ := ctx.Value(runnerKey{}).(string)
-		gotRunner <- runnerValue
-		observerValue, _ := ctx.Value(obsKey{}).(string)
-		gotObserver <- observerValue
-		deadline, ok := ctx.Deadline()
+	runner := &Runner{client: client, subscription: Subscription{Name: "orders", HandlerTimeout: timeout}, handlerCtx: context.WithValue(context.Background(), runnerKey{}, "runner-value")}
+	gotRunner, gotObs, gotTimeout := make(chan string, 1), make(chan string, 1), make(chan time.Duration, 1)
+	start := time.Now()
+	res := invokeHandler(runner, context.Background(), HandlerFunc(func(ctx context.Context, _ *Event) error {
+		v, _ := ctx.Value(runnerKey{}).(string)
+		gotRunner <- v
+		o, _ := ctx.Value(obsKey{}).(string)
+		gotObs <- o
+		dl, ok := ctx.Deadline()
 		if !ok {
 			gotTimeout <- -1
-			return nil
+		} else {
+			gotTimeout <- dl.Sub(start)
 		}
-		gotTimeout <- deadline.Sub(handlerStart)
 		return nil
 	}), &Event{}, "", 0)
-	if result.stuck || result.err != nil || result.panic != nil {
-		t.Fatalf("invokeHandler() = %#v, want ok", result)
-	}
-	select {
-	case value := <-gotRunner:
-		if value != "runner-value" {
-			t.Fatalf("handler runner value = %q, want runner-value", value)
-		}
-	case <-clock.NewReal().Timer(5 * time.Second).C:
-		t.Fatal("handler did not run")
-	}
-	select {
-	case value := <-gotObserver:
-		if value != "observer-value" {
-			t.Fatalf("handler observer value = %q, want observer-value", value)
-		}
-	case <-clock.NewReal().Timer(5 * time.Second).C:
-		t.Fatal("handler did not report observer value")
-	}
-	select {
-	case remaining := <-gotTimeout:
-		if remaining < 0 {
-			t.Fatal("handler ctx has no deadline")
-		}
-		if remaining < timeout-500*time.Millisecond || remaining > timeout+500*time.Millisecond {
-			t.Fatalf("handler timeout = %v, want about %v", remaining, timeout)
-		}
-	case <-clock.NewReal().Timer(5 * time.Second).C:
-		t.Fatal("no deadline signal")
-	}
-	waitConsumeCondition(t, "process finish did not arrive", func() bool {
-		return len(rec.processFinishes()) >= 1
+	require.False(t, res.stuck)
+	require.NoError(t, res.err)
+	require.Nil(t, res.panic)
+	require.Equal(t, "runner-value", waitCh(t, gotRunner, 5*time.Second, "runner ctx"))
+	require.Equal(t, "observer-value", waitCh(t, gotObs, 5*time.Second, "observer ctx"))
+	rem := waitCh(t, gotTimeout, 5*time.Second, "deadline")
+	require.InDelta(t, timeout, rem, float64(500*time.Millisecond))
+	rec.waitFor(t, 5*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
+		return len(rec.finishesOf(ObserverProcess)) >= 1
 	})
 }
 
 func TestObserverConsumeProcessOutcomes(t *testing.T) {
-	t.Run("retryable below max", func(t *testing.T) {
-		rec := &consumeRecordingObserver{}
-		client := newConsumeObserverClient(t, rec)
-		sub := consumeTestSubscription("orders-retryable", func(context.Context, *Event) error {
-			return errors.New("boom")
+	for _, tc := range []struct {
+		name     string
+		sub      string
+		retry    RetryConfig
+		handler  HandlerFunc
+		wantCls  ErrorClass
+		wantTerm bool
+	}{
+		{"retryable below max", "orders-retryable", RetryConfig{MaxAttempts: 3, Tiers: []time.Duration{time.Millisecond}}, func(context.Context, *Event) error { return errors.New("boom") }, ErrorClassRetryable, false},
+		{"terminal", "orders-terminal", RetryConfig{MaxAttempts: 3, Tiers: []time.Duration{time.Millisecond}}, func(context.Context, *Event) error { return Terminal(errors.New("boom")) }, ErrorClassTerminal, true},
+		{"dropped", "orders-dropped", RetryConfig{MaxAttempts: 1}, func(context.Context, *Event) error { return Drop(errors.New("boom")) }, ErrorClassDropped, true},
+		{"panic", "orders-panic", RetryConfig{MaxAttempts: 1}, func(context.Context, *Event) error { panic("boom") }, ErrorClassPanic, true},
+		{"max attempts", "orders-max", RetryConfig{MaxAttempts: 1}, func(context.Context, *Event) error { return errors.New("boom") }, ErrorClassMaxAttempts, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &stubObserver{}
+			client := newConsumeObserverClient(t, rec)
+			sub := consumeTestSubscription(tc.sub, tc.handler)
+			sub.Retry = tc.retry
+			ctx, _, _, _ := startConsumeRunner(t, client, sub)
+			publishConsumeOne(t, client, ctx, "payload")
+			rec.waitFor(t, 5*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
+				return len(rec.finishesOf(ObserverProcess)) >= 1
+			})
+			f := rec.finishesOf(ObserverProcess)[0]
+			require.Equal(t, ObserverOutcomeError, f.Outcome)
+			require.Equal(t, tc.wantCls, f.ErrorClass)
+			require.Equal(t, tc.wantTerm, f.Terminal)
 		})
-		sub.Retry = RetryConfig{MaxAttempts: 3, Tiers: []time.Duration{time.Millisecond}}
-		ctx, _, _, _ := startConsumeRunner(t, client, sub)
-		publishConsumeOne(t, client, ctx, "payload")
-		waitConsumeCondition(t, "process finish did not arrive", func() bool {
-			return len(rec.processFinishes()) >= 1
-		})
-		finish := rec.processFinishes()[0]
-		if finish.Outcome != ObserverOutcomeError || finish.ErrorClass != ErrorClassRetryable || finish.Terminal {
-			t.Fatalf("finish = %q/%q terminal=%v, want error/brokerkit_retryable false", finish.Outcome, finish.ErrorClass, finish.Terminal)
-		}
-	})
-	t.Run("terminal", func(t *testing.T) {
-		rec := &consumeRecordingObserver{}
-		client := newConsumeObserverClient(t, rec)
-		sub := consumeTestSubscription("orders-terminal", func(context.Context, *Event) error {
-			return Terminal(errors.New("boom"))
-		})
-		sub.Retry = RetryConfig{MaxAttempts: 3, Tiers: []time.Duration{time.Millisecond}}
-		ctx, _, _, _ := startConsumeRunner(t, client, sub)
-		publishConsumeOne(t, client, ctx, "payload")
-		waitConsumeCondition(t, "process finish did not arrive", func() bool {
-			return len(rec.processFinishes()) >= 1
-		})
-		finish := rec.processFinishes()[0]
-		if finish.Outcome != ObserverOutcomeError || finish.ErrorClass != ErrorClassTerminal || !finish.Terminal {
-			t.Fatalf("finish = %q/%q terminal=%v, want error/brokerkit_terminal true", finish.Outcome, finish.ErrorClass, finish.Terminal)
-		}
-	})
-	t.Run("dropped", func(t *testing.T) {
-		rec := &consumeRecordingObserver{}
-		client := newConsumeObserverClient(t, rec)
-		sub := consumeTestSubscription("orders-dropped", func(context.Context, *Event) error {
-			return Drop(errors.New("boom"))
-		})
-		ctx, _, _, _ := startConsumeRunner(t, client, sub)
-		publishConsumeOne(t, client, ctx, "payload")
-		waitConsumeCondition(t, "process finish did not arrive", func() bool {
-			return len(rec.processFinishes()) >= 1
-		})
-		finish := rec.processFinishes()[0]
-		if finish.Outcome != ObserverOutcomeError || finish.ErrorClass != ErrorClassDropped || !finish.Terminal {
-			t.Fatalf("finish = %q/%q terminal=%v, want error/brokerkit_dropped true", finish.Outcome, finish.ErrorClass, finish.Terminal)
-		}
-	})
-	t.Run("panic", func(t *testing.T) {
-		rec := &consumeRecordingObserver{}
-		client := newConsumeObserverClient(t, rec)
-		sub := consumeTestSubscription("orders-panic", func(context.Context, *Event) error {
-			panic("boom")
-		})
-		ctx, _, _, _ := startConsumeRunner(t, client, sub)
-		publishConsumeOne(t, client, ctx, "payload")
-		waitConsumeCondition(t, "process finish did not arrive", func() bool {
-			return len(rec.processFinishes()) >= 1
-		})
-		finish := rec.processFinishes()[0]
-		if finish.Outcome != ObserverOutcomeError || finish.ErrorClass != ErrorClassPanic || !finish.Terminal {
-			t.Fatalf("finish = %q/%q terminal=%v, want error/brokerkit_panic true", finish.Outcome, finish.ErrorClass, finish.Terminal)
-		}
-	})
-	t.Run("max attempts", func(t *testing.T) {
-		rec := &consumeRecordingObserver{}
-		client := newConsumeObserverClient(t, rec)
-		sub := consumeTestSubscription("orders-max", func(context.Context, *Event) error {
-			return errors.New("boom")
-		})
-		sub.Retry = RetryConfig{MaxAttempts: 1}
-		ctx, _, _, _ := startConsumeRunner(t, client, sub)
-		publishConsumeOne(t, client, ctx, "payload")
-		waitConsumeCondition(t, "process finish did not arrive", func() bool {
-			return len(rec.processFinishes()) >= 1
-		})
-		finish := rec.processFinishes()[0]
-		if finish.Outcome != ObserverOutcomeError || finish.ErrorClass != ErrorClassMaxAttempts || !finish.Terminal {
-			t.Fatalf("finish = %q/%q terminal=%v, want error/brokerkit_max_attempts true", finish.Outcome, finish.ErrorClass, finish.Terminal)
-		}
-	})
+	}
 }
 
 func TestObserverConsumeStuckAbandoned(t *testing.T) {
-	rec := &consumeRecordingObserver{}
+	rec := &stubObserver{}
 	client := newConsumeObserverClient(t, rec)
 	release := make(chan struct{})
-	t.Cleanup(func() {
-		select {
-		case <-release:
-		default:
-			close(release)
-		}
-	})
 	runner := &Runner{client: client, subscription: Subscription{Name: "orders", HandlerTimeout: 10 * time.Millisecond}}
-	result := invokeHandler(runner, context.Background(), HandlerFunc(func(context.Context, *Event) error {
+	res := invokeHandler(runner, context.Background(), HandlerFunc(func(context.Context, *Event) error {
 		<-release
 		return nil
 	}), &Event{}, "", 0)
-	select {
-	case <-release:
-	default:
-		close(release)
-	}
-	if !result.stuck {
-		t.Fatalf("invokeHandler() = %#v, want stuck", result)
-	}
-	_, starts, _, _ := rec.snapshot()
-	processStarts := 0
-	for _, s := range starts {
-		if s.Kind == ObserverProcess {
-			processStarts++
-		}
-	}
-	processFinishes := rec.processFinishes()
-	if processStarts != 1 {
-		t.Fatalf("process starts = %d, want 1", processStarts)
-	}
-	if len(processFinishes) != 1 {
-		t.Fatalf("process finishes = %d, want 1", len(processFinishes))
-	}
-	if processFinishes[0].Outcome != ObserverOutcomeAbandoned {
-		t.Fatalf("process outcome = %q, want abandoned", processFinishes[0].Outcome)
-	}
+	close(release)
+	require.True(t, res.stuck)
+	require.Len(t, rec.startsOf(ObserverProcess), 1)
+	pf := rec.finishesOf(ObserverProcess)
+	require.Len(t, pf, 1)
+	require.Equal(t, ObserverOutcomeAbandoned, pf[0].Outcome)
 }
 
-type flakyConsumeSettler struct {
-	mu      sync.Mutex
-	calls   int
-	failErr error
-}
-
-func (s *flakyConsumeSettler) Ack(context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.calls++
-	if s.calls == 1 {
-		return s.failErr
-	}
-	return nil
-}
-
-func (s *flakyConsumeSettler) Nack(context.Context, driver.NackOptions) error {
-	return errors.New("unexpected nack")
-}
-
-func TestObserverConsumeTopicOverride(t *testing.T) {
-	rec := &consumeRecordingObserver{}
-	client := newConsumeObserverClientWithTopics(t, rec, "orders.created", "orders.custom")
-	handled := make(chan struct{})
-	sub := consumeTestSubscription("orders-custom", func(_ context.Context, _ *Event) error {
-		select {
-		case <-handled:
-		default:
-			close(handled)
-		}
-		return nil
+func TestObserverConsumeTopicAndTrace(t *testing.T) {
+	t.Run("topic override", func(t *testing.T) {
+		rec := &stubObserver{}
+		client := newConsumeObserverClientWithTopics(t, rec, "orders.created", "orders.custom")
+		sub := consumeTestSubscription("orders-custom", func(context.Context, *Event) error { return nil })
+		sub.Topics = []string{"orders.custom"}
+		ctx, _, _, _ := startConsumeRunner(t, client, sub)
+		publishConsumeOne(t, client, ctx, map[string]string{"id": "42"}, WithTopic("orders.custom"))
+		rec.waitFor(t, 5*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
+			return len(rec.finishesOf(ObserverProcess)) >= 1
+		})
+		require.Equal(t, "orders.custom", rec.startsOf(ObserverProcess)[0].Topic)
+		require.Equal(t, "orders.custom", rec.finishesOf(ObserverProcess)[0].Topic)
 	})
-	sub.Topics = []string{"orders.custom"}
-	ctx, _, _, _ := startConsumeRunner(t, client, sub)
-	publishConsumeOne(t, client, ctx, map[string]string{"id": "42"}, WithTopic("orders.custom"))
-	select {
-	case <-handled:
-	case <-clock.NewReal().Timer(5 * time.Second).C:
-		t.Fatal("handler did not run")
-	}
-	waitConsumeCondition(t, "process finish did not arrive", func() bool {
-		_, _, finishes, _ := rec.snapshot()
-		for _, f := range finishes {
-			if f.Kind == ObserverProcess {
-				return true
-			}
-		}
-		return false
+	t.Run("extracts trace", func(t *testing.T) {
+		rec := &stubObserver{}
+		client := newConsumeObserverClient(t, rec)
+		ctx, _, _, _ := startConsumeRunner(t, client, consumeTestSubscription("orders-trace", func(context.Context, *Event) error { return nil }))
+		parent := &Event{envelope: Envelope{ID: "cause-1", TraceParent: "00-abc-def-01", TraceState: "rojo=1", CorrelationID: "corr-parent"}}
+		publishConsumeOne(t, client, ctx, map[string]string{"id": "43"}, WithCausedBy(parent))
+		rec.waitFor(t, 5*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
+			return len(rec.startsOf(ObserverProcess)) >= 1
+		})
+		ps := rec.startsOf(ObserverProcess)[0]
+		require.Equal(t, "00-abc-def-01", ps.TraceParent)
+		require.Equal(t, "rojo=1", ps.TraceState)
 	})
-	_, starts, finishes, _ := rec.snapshot()
-	var processStart *StartEvent
-	for i := range starts {
-		if starts[i].Kind == ObserverProcess {
-			processStart = &starts[i]
-			break
-		}
-	}
-	if processStart == nil {
-		t.Fatal("no process start")
-	}
-	if processStart.Topic != "orders.custom" {
-		t.Fatalf("process Topic = %q, want orders.custom", processStart.Topic)
-	}
-	var processFinish *FinishEvent
-	for i := range finishes {
-		if finishes[i].Kind == ObserverProcess {
-			processFinish = &finishes[i]
-			break
-		}
-	}
-	if processFinish == nil {
-		t.Fatal("no process finish")
-	}
-	if processFinish.Topic != "orders.custom" {
-		t.Fatalf("process finish Topic = %q, want orders.custom", processFinish.Topic)
-	}
-}
-
-func TestObserverConsumeExtractsTrace(t *testing.T) {
-	rec := &consumeRecordingObserver{}
-	client := newConsumeObserverClient(t, rec)
-	handled := make(chan struct{})
-	sub := consumeTestSubscription("orders-trace", func(_ context.Context, _ *Event) error {
-		select {
-		case <-handled:
-		default:
-			close(handled)
-		}
-		return nil
-	})
-	ctx, _, _, _ := startConsumeRunner(t, client, sub)
-	parent := &Event{envelope: Envelope{ID: "cause-1", TraceParent: "00-abc-def-01", TraceState: "rojo=1", CorrelationID: "corr-parent"}}
-	publishConsumeOne(t, client, ctx, map[string]string{"id": "43"}, WithCausedBy(parent))
-	select {
-	case <-handled:
-	case <-clock.NewReal().Timer(5 * time.Second).C:
-		t.Fatal("handler did not run")
-	}
-	waitConsumeCondition(t, "process start did not arrive", func() bool {
-		_, starts, _, _ := rec.snapshot()
-		for _, s := range starts {
-			if s.Kind == ObserverProcess {
-				return true
-			}
-		}
-		return false
-	})
-	_, starts, _, _ := rec.snapshot()
-	var processStart *StartEvent
-	for i := range starts {
-		if starts[i].Kind == ObserverProcess {
-			processStart = &starts[i]
-			break
-		}
-	}
-	if processStart == nil {
-		t.Fatal("no process start")
-	}
-	if processStart.TraceParent != "00-abc-def-01" {
-		t.Fatalf("process TraceParent = %q, want 00-abc-def-01", processStart.TraceParent)
-	}
-	if processStart.TraceState != "rojo=1" {
-		t.Fatalf("process TraceState = %q, want rojo=1", processStart.TraceState)
-	}
 }
 
 func TestObserverConsumeSettleRetry(t *testing.T) {
-	rec := &consumeRecordingObserver{}
+	rec := &stubObserver{}
 	client := newConsumeObserverClient(t, rec)
 	runner := &Runner{client: client, subscription: Subscription{Name: "orders"}}
 	failErr := &driver.Error{Driver: "test", Op: "ack", K: driver.KindTransient, Err: errors.New("flaky")}
-	settler := &flakyConsumeSettler{failErr: failErr}
-	message := driver.InboundMessage{Destination: "orders.in", Settle: settler}
-	if ackDeliveryAs(runner, context.Background(), message, true, &deliveryState{}) {
-		t.Fatal("first ack settled, want failure")
+	calls := 0
+	settler := &stubDelivery{
+		onAck: func(context.Context) error {
+			calls++
+			if calls == 1 {
+				return failErr
+			}
+			return nil
+		},
+		onNack: func(context.Context, driver.NackOptions) error { return errors.New("unexpected nack") },
 	}
-	if !ackDeliveryAs(runner, context.Background(), message, true, &deliveryState{}) {
-		t.Fatal("second ack did not settle")
-	}
-	starts, finishes := rec.settlePairs()
-	if len(starts) != 2 || len(finishes) != 2 {
-		t.Fatalf("settle pairs = %d/%d, want 2/2", len(starts), len(finishes))
-	}
-	if finishes[0].Outcome != ObserverOutcomeError || finishes[0].ErrorClass != ErrorClassDriverTransient {
-		t.Fatalf("first settle = %q/%q, want error/driver_transient", finishes[0].Outcome, finishes[0].ErrorClass)
-	}
-	if finishes[1].Outcome != ObserverOutcomeOK || finishes[1].ErrorClass != "" {
-		t.Fatalf("second settle = %q/%q, want ok/empty", finishes[1].Outcome, finishes[1].ErrorClass)
-	}
+	msg := driver.InboundMessage{Destination: "orders.in", Settle: settler}
+	require.False(t, ackDeliveryAs(runner, context.Background(), msg, true, &deliveryState{}))
+	require.True(t, ackDeliveryAs(runner, context.Background(), msg, true, &deliveryState{}))
+	finishes := rec.finishesOf(ObserverSettle)
+	require.Len(t, rec.startsOf(ObserverSettle), 2)
+	require.Len(t, finishes, 2)
+	require.Equal(t, ObserverOutcomeError, finishes[0].Outcome)
+	require.Equal(t, ErrorClassDriverTransient, finishes[0].ErrorClass)
+	require.Equal(t, ObserverOutcomeOK, finishes[1].Outcome)
+	require.Empty(t, finishes[1].ErrorClass)
+}
+
+func TestInvokeHandlerMessageSkipsProcessObserveWhenLeftoverLatched(t *testing.T) {
+	rec := &stubObserver{}
+	client := newConsumeObserverClient(t, rec)
+	runner := &Runner{client: client, subscription: Subscription{Name: "orders", HandlerTimeout: time.Second}, handlerCtx: context.Background(), leftoverFailed: true}
+	called := false
+	res := invokeHandlerMessage(runner, context.Background(), HandlerFunc(func(context.Context, *Event) error {
+		called = true
+		return nil
+	}), &Event{envelope: Envelope{ID: "evt-1", Type: "orders.created.v1", Priority: PriorityHigh, Attempt: 1}}, driver.InboundMessage{Destination: "orders.in"})
+	require.True(t, res.stuck)
+	require.False(t, called)
+	require.Empty(t, rec.startsOf(ObserverProcess))
+	require.Empty(t, rec.finishesOf(ObserverProcess))
 }

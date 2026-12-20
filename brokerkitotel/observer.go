@@ -194,13 +194,13 @@ func (o *Observer) Finish(token brokerkit.Token, event brokerkit.FinishEvent) {
 		return
 	}
 
-	if o.metrics != nil {
+	if o.metrics != nil && metricStartKind(event.Kind) {
 		endpoint := o.endpoint.Load()
 		attrs := o.attrs(event.Kind, event.Topic, resolvedConsumerGroup(event.ConsumerGroup, event.Subscription), event.Priority, event.PriorityKnown, event.ErrorClass, "", endpoint)
 		system := messagingconv.SystemAttr(o.systemAttr(endpoint))
 		seconds := event.At.Sub(token.Start).Seconds()
 		recordingCtx := context.Background()
-		if start.span != nil && metricStartKind(event.Kind) {
+		if start.span != nil {
 			recordingCtx = trace.ContextWithSpan(recordingCtx, start.span)
 		}
 		switch event.Kind {
@@ -254,11 +254,38 @@ func (o *Observer) Record(event brokerkit.PointEvent) {
 	if o.metrics == nil {
 		return
 	}
+	switch event.Kind {
+	case brokerkit.ObserverDeliveryReceived:
+		if o.metrics.consumed == nil && (o.metrics.brokerWait == nil || event.EnqueuedAtSource != brokerkit.EnqueuedAtBroker || event.EnqueuedAt.IsZero()) {
+			return
+		}
+	case brokerkit.ObserverBacklogSampled:
+		if o.metrics.backlogMessages == nil && (o.metrics.backlogOldestAge == nil || event.EnqueuedAtSource != brokerkit.EnqueuedAtBroker || !event.HeadAgeKnown) {
+			return
+		}
+	case brokerkit.ObserverDeadlinePromoted:
+		if o.metrics.deadlinePromotions == nil && o.metrics.laneWait == nil {
+			return
+		}
+	case brokerkit.ObserverRetryScheduled:
+		if o.metrics.retries == nil {
+			return
+		}
+	case brokerkit.ObserverDeadLetterPublished:
+		if o.metrics.deadLetters == nil {
+			return
+		}
+	case brokerkit.ObserverPoisonRejected:
+		if o.metrics.poisonDropped == nil {
+			return
+		}
+	default:
+		return
+	}
 
 	endpoint := o.endpoint.Load()
 	attrs := o.attrs(event.Kind, event.Topic, resolvedConsumerGroup(event.ConsumerGroup, event.Subscription), event.Priority, true, event.ErrorClass, event.Reason, endpoint)
 	system := messagingconv.SystemAttr(o.systemAttr(endpoint))
-	customAttrs := customMetricAttributes(attrs, system)
 	ctx := context.Background()
 	switch event.Kind {
 	case brokerkit.ObserverDeliveryReceived:
@@ -266,9 +293,11 @@ func (o *Observer) Record(event brokerkit.PointEvent) {
 			o.metrics.consumed.Add(ctx, 1, "receive", system, attrs...)
 		}
 		if o.metrics.brokerWait != nil && event.EnqueuedAtSource == brokerkit.EnqueuedAtBroker && !event.EnqueuedAt.IsZero() {
+			customAttrs := customMetricAttributes(attrs, system)
 			o.metrics.brokerWait.Record(ctx, event.At.Sub(event.EnqueuedAt).Seconds(), metric.WithAttributes(customAttrs...))
 		}
 	case brokerkit.ObserverBacklogSampled:
+		customAttrs := customMetricAttributes(attrs, system)
 		if o.metrics.backlogMessages != nil {
 			o.metrics.backlogMessages.Record(ctx, event.Backlog, metric.WithAttributes(customAttrs...))
 		}
@@ -276,6 +305,7 @@ func (o *Observer) Record(event brokerkit.PointEvent) {
 			o.metrics.backlogOldestAge.Record(ctx, event.HeadAge.Seconds(), metric.WithAttributes(customAttrs...))
 		}
 	case brokerkit.ObserverDeadlinePromoted:
+		customAttrs := customMetricAttributes(attrs, system)
 		if o.metrics.deadlinePromotions != nil {
 			o.metrics.deadlinePromotions.Add(ctx, int64(1+event.Suppressed), metric.WithAttributes(customAttrs...))
 		}
@@ -283,14 +313,17 @@ func (o *Observer) Record(event brokerkit.PointEvent) {
 			o.metrics.laneWait.Record(ctx, event.LaneWait.Seconds(), metric.WithAttributes(customAttrs...))
 		}
 	case brokerkit.ObserverRetryScheduled:
+		customAttrs := customMetricAttributes(attrs, system)
 		if o.metrics.retries != nil {
 			o.metrics.retries.Add(ctx, 1, metric.WithAttributes(customAttrs...))
 		}
 	case brokerkit.ObserverDeadLetterPublished:
+		customAttrs := customMetricAttributes(attrs, system)
 		if o.metrics.deadLetters != nil {
 			o.metrics.deadLetters.Add(ctx, 1, metric.WithAttributes(customAttrs...))
 		}
 	case brokerkit.ObserverPoisonRejected:
+		customAttrs := customMetricAttributes(attrs, system)
 		if o.metrics.poisonDropped != nil {
 			o.metrics.poisonDropped.Add(ctx, 1, metric.WithAttributes(customAttrs...))
 		}

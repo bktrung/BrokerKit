@@ -40,28 +40,17 @@ func (c *Client) observeRecord(event PointEvent) {
 	})
 }
 
-// callObserver runs call against the client's observer and contains any
-// panic, reporting it once per kind through the client logger. The message
-// outcome is unchanged.
 func callObserver(c *Client, kind ObserverKind, phase string, call func(Observer)) {
-	observer := c.observerRef()
-	if observer == nil {
+	if c == nil || c.observer == nil {
 		return
 	}
+	observer := c.observer
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			c.recordObserverPanic(kind, phase, recovered)
 		}
 	}()
 	call(observer)
-}
-
-// observerRef returns the client's observer, or nil when none is set.
-func (c *Client) observerRef() Observer {
-	if c == nil {
-		return nil
-	}
-	return c.observer
 }
 
 // recordObserverPanic logs the first panic per kind. It takes c.mu and never

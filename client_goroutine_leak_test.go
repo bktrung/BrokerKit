@@ -4,7 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,7 +13,6 @@ import (
 
 	//nolint:depguard // the lifecycle test exercises the public client through the in-memory driver.
 	"github.com/bktrung/brokerkit/drivers/inmem"
-	"github.com/bktrung/brokerkit/internal/clock"
 
 	//nolint:depguard // provider construction is part of the brokerkitotel lifecycle check.
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -108,21 +107,44 @@ func TestClientGoroutineLeak(t *testing.T) {
 
 func assertNoClientGoroutineLeak(t *testing.T, run func(*testing.T)) {
 	t.Helper()
-	baseline := runtime.NumGoroutine()
+	before := map[string]struct{}{}
+	if stacks := brokerkit.ModuleGoroutineStacks(); stacks != "<none>" {
+		for block := range strings.SplitSeq(stacks, "\n\n") {
+			if header, _, ok := strings.Cut(block, "\n"); ok {
+				if rest, ok := strings.CutPrefix(header, "goroutine "); ok {
+					if id, _, ok := strings.Cut(rest, " "); ok {
+						before[id] = struct{}{}
+					}
+				}
+			}
+		}
+	}
 	run(t)
-
-	deadline := clock.NewReal().Timer(2 * time.Second)
+	deadline := time.NewTimer(2 * time.Second)
 	defer deadline.Stop()
-	poll := clock.NewReal().Ticker(5 * time.Millisecond)
+	poll := time.NewTicker(5 * time.Millisecond)
 	defer poll.Stop()
 	for {
-		current := runtime.NumGoroutine()
-		if current <= baseline {
+		var leaked []string
+		if stacks := brokerkit.ModuleGoroutineStacks(); stacks != "<none>" {
+			for block := range strings.SplitSeq(stacks, "\n\n") {
+				if header, _, ok := strings.Cut(block, "\n"); ok {
+					if rest, ok := strings.CutPrefix(header, "goroutine "); ok {
+						if id, _, ok := strings.Cut(rest, " "); ok {
+							if _, existed := before[id]; !existed {
+								leaked = append(leaked, block)
+							}
+						}
+					}
+				}
+			}
+		}
+		if len(leaked) == 0 {
 			return
 		}
 		select {
 		case <-deadline.C:
-			t.Fatalf("goroutines after close = %d, baseline = %d\nmodule-owned goroutine stacks:\n%s", current, baseline, brokerkit.ModuleGoroutineStacks())
+			t.Fatalf("module-owned goroutines outlived close:\n%s", strings.Join(leaked, "\n\n"))
 		case <-poll.C:
 		}
 	}
@@ -217,7 +239,7 @@ func drainGoroutineLeakRunner(runner *brokerkit.Runner) error {
 
 func waitGoroutineLeakSignal(t *testing.T, signal <-chan struct{}, message string) {
 	t.Helper()
-	timer := clock.NewReal().Timer(2 * time.Second)
+	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
 	select {
 	case <-signal:
@@ -228,7 +250,7 @@ func waitGoroutineLeakSignal(t *testing.T, signal <-chan struct{}, message strin
 
 func waitGoroutineLeakRun(t *testing.T, runDone <-chan error) {
 	t.Helper()
-	timer := clock.NewReal().Timer(2 * time.Second)
+	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
 	select {
 	case <-runDone:

@@ -190,19 +190,11 @@ type subscriptionEnvReads struct {
 	err    error
 }
 
-// get reads the variable for key under the subscription prefix and records the
-// token the namespace check compares against.
+// get reads the variable for key under the subscription prefix and records its
+// token so checkSubscriptionEnvNamespace recognizes it.
 func (r *subscriptionEnvReads) get(key string) (string, bool) {
 	r.tokens = append(r.tokens, envToken(key))
-	return lookupSubscriptionEnv(r.prefix, key)
-}
-
-// lookupSubscriptionEnv reads one variable without recording it, for a caller
-// outside the overlay. Such a caller must read a key the overlay reads too: only
-// the overlay's keys reach the namespace check, which would reject a variable
-// this package honours but the overlay never reads.
-func lookupSubscriptionEnv(prefix, key string) (string, bool) {
-	return os.LookupEnv(envKey(prefix, key))
+	return os.LookupEnv(envKey(r.prefix, key))
 }
 
 func envKey(prefix, key string) string {

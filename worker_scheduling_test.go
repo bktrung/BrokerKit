@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/bktrung/brokerkit"
 	"github.com/bktrung/brokerkit/driver"
 
@@ -19,34 +21,16 @@ import (
 )
 
 const (
-	schedulingWindow  = 100
-	schedulingBacklog = 200
-	// schedulingPace keeps the handler slower than the in-memory pump's refill,
-	// so both lanes stay backlogged for the whole window and the window measures
-	// the scheduler's choice. Unpaced, the runner drains the lane the pump
-	// prefers first and the window measures the feed instead: the same weights
-	// measured 53:47 to 78:22 across runs, against a deterministic 89:11 paced.
-	schedulingPace = 50 * time.Microsecond
-	// schedulingShareTolerance is 5 points around the weight ratio. One deficit
-	// round is 9 picks (8 favoured, 1 other) and 100 picks is 11 rounds plus one,
-	// so the measured count is 88 or 89 depending on where the cursor starts and
-	// which lane fills first. The pre-change pipeline measured 64:36 here, which
-	// stays outside the band.
-	schedulingShareTolerance = 5
-	// schedulingPromotionAdvance is the clock step the deadline promotion test
-	// applies per handled message: larger than the low priority's budget and far
-	// smaller than the high priority's, so exactly the low item can be promoted.
+	schedulingWindow           = 100
+	schedulingBacklog          = 200
+	schedulingPace             = 50 * time.Microsecond
+	schedulingShareTolerance   = 5
 	schedulingPromotionAdvance = 200 * time.Millisecond
-	// schedulingPromotionBound is how many dispatches the overdue low item may sit
-	// behind: the pick after the advance that makes it overdue is the dispatch
-	// after next, and the feed can take up to two dispatches to place it in a lane.
-	// Measured 3-4 over 40 runs with promotion, against 9-10 without it, where
-	// the item waits for the high slot's 8-pick deficit round instead.
-	schedulingPromotionBound = 6
+	schedulingPromotionBound   = 6
 )
 
 func TestRunnerSchedulerWeightedShare(t *testing.T) {
-	for _, test := range []struct {
+	for _, tc := range []struct {
 		name     string
 		weights  map[brokerkit.Priority]int
 		favoured brokerkit.Priority
@@ -54,14 +38,14 @@ func TestRunnerSchedulerWeightedShare(t *testing.T) {
 		{name: "high 8 low 1", weights: map[brokerkit.Priority]int{brokerkit.PriorityHigh: 8, brokerkit.PriorityLow: 1}, favoured: brokerkit.PriorityHigh},
 		{name: "high 1 low 8", weights: map[brokerkit.Priority]int{brokerkit.PriorityHigh: 1, brokerkit.PriorityLow: 8}, favoured: brokerkit.PriorityLow},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			first := runPriorityShare(t, test.weights)
+		t.Run(tc.name, func(t *testing.T) {
+			first := runPriorityShare(t, tc.weights)
 			high := countPriority(first, brokerkit.PriorityHigh)
 			low := countPriority(first, brokerkit.PriorityLow)
-			favoured := countPriority(first, test.favoured)
+			favoured := countPriority(first, tc.favoured)
 			const want = 89
 			if favoured < want-schedulingShareTolerance || favoured > want+schedulingShareTolerance || high+low != schedulingWindow {
-				t.Fatalf("first %d priorities = high:%d low:%d, want %s:%d +/- %d", schedulingWindow, high, low, test.favoured, want, schedulingShareTolerance)
+				t.Fatalf("first %d priorities = high:%d low:%d, want %s:%d +/- %d", schedulingWindow, high, low, tc.favoured, want, schedulingShareTolerance)
 			}
 		})
 	}
@@ -72,60 +56,36 @@ func TestRunnerSchedulerPromotesOverdueLowPriorityWork(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	lowQueued := make(chan struct{})
-	client, err := brokerkit.New(ctx, schedulingConfig(), brokerkit.WithDriver(&promotionDriver{
-		Driver:    testhook.Driver(fake),
-		lowQueued: lowQueued,
-	}), testhook.ClientOption(fake).(brokerkit.Option))
-	if err != nil {
-		t.Fatal(err)
-	}
+	client, err := brokerkit.New(ctx, schedulingConfig(),
+		brokerkit.WithDriver(&promotionDriver{Driver: testhook.Driver(fake), lowQueued: lowQueued}),
+		testhook.ClientOption(fake).(brokerkit.Option),
+	)
+	require.NoError(t, err)
 	defer func() { _ = client.Close(context.Background()) }()
 
 	const highBacklog = 32
-	started := make(chan struct{})
-	release := make(chan struct{})
-	allHighHandled := make(chan struct{})
-	var allHighOnce sync.Once
+	started, release, allHighHandled := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var allHighOnce, firstOnce sync.Once
 	dispatched := make(chan brokerkit.Priority, schedulingPromotionBound)
-	var highHandled atomic.Int64
-	var position atomic.Int64
-	var firstOnce sync.Once
-	sub := schedulingSubscription(map[brokerkit.Priority]int{
-		brokerkit.PriorityHigh: 8,
-		brokerkit.PriorityLow:  1,
-	}, map[brokerkit.Priority]time.Duration{
-		brokerkit.PriorityHigh: time.Hour,
-		brokerkit.PriorityLow:  schedulingPromotionAdvance / 2,
-	}, func(_ context.Context, event *brokerkit.Event) error {
-		firstOnce.Do(func() {
-			close(started)
-			// Held until the low item is in the scheduler lane and the backlog
-			// below is published, so the clock move ages the queued low item.
-			<-release
-		})
-		if event.Priority() == brokerkit.PriorityHigh {
-			handled := highHandled.Add(1)
-			if handled >= highBacklog+1 {
+	var highHandled, position atomic.Int64
+	sub := schedulingSubscription(
+		map[brokerkit.Priority]int{brokerkit.PriorityHigh: 8, brokerkit.PriorityLow: 1},
+		map[brokerkit.Priority]time.Duration{brokerkit.PriorityHigh: time.Hour, brokerkit.PriorityLow: schedulingPromotionAdvance / 2},
+		func(_ context.Context, event *brokerkit.Event) error {
+			firstOnce.Do(func() { close(started); <-release })
+			if event.Priority() == brokerkit.PriorityHigh && highHandled.Add(1) >= highBacklog+1 {
 				allHighOnce.Do(func() { close(allHighHandled) })
 			}
-		}
-		if position.Add(1) <= schedulingPromotionBound {
-			dispatched <- event.Priority()
-		}
-		// The runner stamps EnqueuedAt from this clock, and the pick for the
-		// next dispatch happens after this handler returns. Advancing here
-		// therefore makes the low item overdue after it is queued, before that pick.
-		fake.Advance(schedulingPromotionAdvance)
-		return nil
-	})
-	// Lane capacity 8 covers the high slot's whole deficit round, so an
-	// unpromoted low item waits for the round to spend itself instead of
-	// arriving early because the high lane ran dry.
+			if position.Add(1) <= schedulingPromotionBound {
+				dispatched <- event.Priority()
+			}
+			fake.Advance(schedulingPromotionAdvance)
+			return nil
+		},
+	)
 	sub.Fairness.PrefetchFactor = 4
 	runner, err := client.Subscribe(ctx, sub)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	runDone := make(chan error, 1)
 	go func() { runDone <- runner.Run(ctx) }()
 
@@ -136,28 +96,25 @@ func TestRunnerSchedulerPromotesOverdueLowPriorityWork(t *testing.T) {
 	waitSchedulingSignalOrRunner(t, lowQueued, runDone, "low-priority item did not reach its scheduler lane")
 	close(release)
 
-	timer := clock.NewReal().Timer(5 * time.Second)
-	defer timer.Stop()
+	deadline := time.After(5 * time.Second)
 	for range schedulingPromotionBound {
 		select {
 		case got := <-dispatched:
 			if got != brokerkit.PriorityLow {
 				continue
 			}
-			if remaining := highBacklog - int(highHandled.Load()); remaining <= 0 {
-				t.Fatalf("high backlog had %d items unhandled when the overdue low item ran, want the low item ahead of backlogged %d-item high work", remaining, highBacklog)
-			}
+			require.Greater(t, highBacklog-int(highHandled.Load()), 0)
 			waitSchedulingSignal(t, allHighHandled, "high backlog did not drain after overdue low item ran")
 			cancel()
 			waitRunnerDone(t, runDone)
 			return
 		case err := <-runDone:
 			t.Fatalf("overdue low item: Runner.Run() error = %v", err)
-		case <-timer.C:
+		case <-deadline:
 			t.Fatal("overdue item was not dispatched")
 		}
 	}
-	t.Fatalf("overdue low item was not dispatched within the first %d dispatches, want it ahead of the %d-item high backlog", schedulingPromotionBound, highBacklog)
+	t.Fatalf("overdue low item was not dispatched within the first %d dispatches", schedulingPromotionBound)
 }
 
 type promotionDriver struct {
@@ -183,12 +140,7 @@ func (c *promotionConn) Consumer(ctx context.Context, cfg driver.ConsumerConfig)
 	if err != nil {
 		return nil, err
 	}
-	return &promotionConsumer{
-		Consumer:  consumer,
-		lowQueued: c.lowQueued,
-		stopRelay: make(chan struct{}),
-		relayDone: make(chan struct{}),
-	}, nil
+	return &promotionConsumer{Consumer: consumer, lowQueued: c.lowQueued, stopRelay: make(chan struct{}), relayDone: make(chan struct{})}, nil
 }
 
 type promotionConsumer struct {
@@ -222,7 +174,6 @@ func (c *promotionConsumer) Messages() <-chan driver.InboundMessage {
 					if low {
 						c.lowSeen.Store(true)
 					}
-					// Three following handoffs force the pipeline to enqueue the low item before it can receive the second following high item.
 					if high && c.lowSeen.Load() && c.highAfterLow.Add(1) == 3 {
 						close(c.lowQueued)
 					}
@@ -274,9 +225,7 @@ func TestRunnerSchedulerPreservesOrderedKeys(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	client, err := brokerkit.New(ctx, schedulingConfig(), brokerkit.WithDriver(inmem.New()))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer func() { _ = client.Close(context.Background()) }()
 
 	var mu sync.Mutex
@@ -284,10 +233,8 @@ func TestRunnerSchedulerPreservesOrderedKeys(t *testing.T) {
 	handledDone := make(chan struct{})
 	var handledOnce sync.Once
 	var active atomic.Int64
-	overlap := atomic.Bool{}
-	runner, err := client.Subscribe(ctx, schedulingSubscriptionWithMode(brokerkit.OrderedByKey, map[brokerkit.Priority]int{
-		brokerkit.PriorityHigh: 1,
-	}, nil, func(_ context.Context, event *brokerkit.Event) error {
+	var overlap atomic.Bool
+	runner, err := client.Subscribe(ctx, schedulingSubscriptionWithMode(brokerkit.OrderedByKey, map[brokerkit.Priority]int{brokerkit.PriorityHigh: 1}, nil, func(_ context.Context, event *brokerkit.Event) error {
 		if active.Add(1) != 1 {
 			overlap.Store(true)
 		}
@@ -307,34 +254,24 @@ func TestRunnerSchedulerPreservesOrderedKeys(t *testing.T) {
 		}
 		return nil
 	}))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	runDone := make(chan error, 1)
 	go func() { runDone <- runner.Run(ctx) }()
 
-	messages := make([]brokerkit.Message, 10)
-	for i := range messages {
-		messages[i] = brokerkit.Message{
+	for i := range 10 {
+		publishMessages(t, client, ctx, []brokerkit.Message{{
 			EventType: "orders.created",
 			Payload:   map[string]int{"sequence": i},
 			Opts:      []brokerkit.PublishOption{brokerkit.WithPriority(brokerkit.PriorityHigh), brokerkit.WithKey("same-key")},
-		}
+		}})
 	}
-	publishOneByOne(t, client, ctx, messages)
 	waitSchedulingSignalOrRunner(t, handledDone, runDone, "ordered messages were not handled")
 	cancel()
 	waitRunnerDone(t, runDone)
-	if overlap.Load() {
-		t.Fatal("equal-key handlers overlapped")
-	}
+	require.False(t, overlap.Load())
 	mu.Lock()
 	defer mu.Unlock()
-	for i, got := range sequence {
-		if got != i {
-			t.Fatalf("ordered sequence = %v, first mismatch at %d", sequence, i)
-		}
-	}
+	require.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, sequence)
 }
 
 func TestRunnerSchedulerRetriesThroughPipeline(t *testing.T) {
@@ -342,49 +279,42 @@ func TestRunnerSchedulerRetriesThroughPipeline(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	client, err := brokerkit.New(ctx, schedulingConfig(), brokerkit.WithDriver(testhook.Driver(fake)), testhook.ClientOption(fake).(brokerkit.Option))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer func() { _ = client.Close(context.Background()) }()
 
 	first := make(chan struct{})
 	second := make(chan int, 1)
 	var firstOnce sync.Once
-	runner, err := client.Subscribe(ctx, schedulingSubscriptionWithRetry(func(_ context.Context, event *brokerkit.Event) error {
+	sub := schedulingSubscription(map[brokerkit.Priority]int{brokerkit.PriorityHigh: 1}, nil, func(_ context.Context, event *brokerkit.Event) error {
 		if event.Attempt() == 1 {
 			firstOnce.Do(func() { close(first) })
 			return errors.New("retry me")
 		}
 		second <- event.Attempt()
 		return nil
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
+	})
+	sub.Priorities = []brokerkit.Priority{brokerkit.PriorityHigh}
+	sub.Retry = brokerkit.RetryConfig{MaxAttempts: 2, Tiers: []time.Duration{time.Second}}
+	runner, err := client.Subscribe(ctx, sub)
+	require.NoError(t, err)
 	runDone := make(chan error, 1)
 	go func() { runDone <- runner.Run(ctx) }()
 	publishPriorityBatch(t, client, ctx, []brokerkit.Priority{brokerkit.PriorityHigh})
 	waitSchedulingSignalOrRunner(t, first, runDone, "initial retry attempt did not run")
-	// The retry publish stamps its due time from this same clock, and it runs
-	// after the first attempt fails, so the delay has to be stepped past rather
-	// than advanced once: a single advance could land before the stamp and leave
-	// the retry waiting on a timer nothing will fire again.
-	timer := clock.NewReal().Timer(5 * time.Second)
-	ticker := clock.NewReal().Ticker(time.Millisecond)
-	defer timer.Stop()
+
+	deadline := time.After(5 * time.Second)
+	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
 		case attempt := <-second:
-			if attempt != 2 {
-				t.Fatalf("retry attempt = %d, want 2", attempt)
-			}
+			require.Equal(t, 2, attempt)
 			cancel()
 			waitRunnerDone(t, runDone)
 			return
 		case err := <-runDone:
 			t.Fatalf("retry destination: Runner.Run() error = %v", err)
-		case <-timer.C:
+		case <-deadline:
 			t.Fatal("retry destination did not return through the pipeline")
 		case <-ticker.C:
 			fake.Advance(2 * time.Second)
@@ -397,31 +327,27 @@ func runPriorityShare(t *testing.T, weights map[brokerkit.Priority]int) []broker
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	client, err := brokerkit.New(ctx, schedulingConfig(), brokerkit.WithDriver(inmem.New()))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer func() { _ = client.Close(context.Background()) }()
 	var mu sync.Mutex
 	first := make([]brokerkit.Priority, 0, schedulingWindow)
 	windowDone := make(chan struct{})
 	var windowOnce sync.Once
-	runner, err := client.Subscribe(ctx, schedulingSubscription(weights, nil, func(handlerCtx context.Context, event *brokerkit.Event) error {
+	runner, err := client.Subscribe(ctx, schedulingSubscription(weights, nil, func(_ context.Context, event *brokerkit.Event) error {
 		mu.Lock()
 		first = append(first, event.Priority())
-		position := len(first)
+		pos := len(first)
 		mu.Unlock()
-		if position == schedulingWindow {
+		if pos == schedulingWindow {
 			windowOnce.Do(func() { close(windowDone) })
 		}
-		return clock.NewReal().Sleep(handlerCtx, schedulingPace)
+		time.Sleep(schedulingPace)
+		return nil
 	}))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	runDone := make(chan error, 1)
 	go func() { runDone <- runner.Run(ctx) }()
-	priorities := append(repeatPriority(brokerkit.PriorityLow, schedulingBacklog), repeatPriority(brokerkit.PriorityHigh, schedulingBacklog)...)
-	publishPriorityBatch(t, client, ctx, priorities)
+	publishPriorityBatch(t, client, ctx, append(repeatPriority(brokerkit.PriorityLow, schedulingBacklog), repeatPriority(brokerkit.PriorityHigh, schedulingBacklog)...))
 	waitSchedulingSignalOrRunner(t, windowDone, runDone, "priority backlog did not fill the window")
 	cancel()
 	waitRunnerDone(t, runDone)
@@ -439,24 +365,12 @@ func schedulingSubscription(weights map[brokerkit.Priority]int, budgets map[brok
 
 func schedulingSubscriptionWithMode(mode brokerkit.Mode, weights map[brokerkit.Priority]int, budgets map[brokerkit.Priority]time.Duration, handler brokerkit.HandlerFunc) brokerkit.Subscription {
 	return brokerkit.Subscription{
-		Name:           "scheduler-test",
-		Topics:         []string{"orders.created"},
-		Mode:           mode,
-		Concurrency:    1,
-		Prefetch:       64,
-		Priorities:     []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityLow},
-		Fairness:       brokerkit.FairnessConfig{Weights: weights, Budgets: budgets, DisableDeadlinePromotion: budgets == nil, PrefetchFactor: 2},
-		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
-		HandlerTimeout: time.Second,
-		Handlers:       map[string]brokerkit.Handler{"orders.created": handler},
+		Name: "scheduler-test", Topics: []string{"orders.created"}, Mode: mode, Concurrency: 1, Prefetch: 64,
+		Priorities: []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityLow},
+		Fairness:   brokerkit.FairnessConfig{Weights: weights, Budgets: budgets, DisableDeadlinePromotion: budgets == nil, PrefetchFactor: 2},
+		Retry:      brokerkit.RetryConfig{MaxAttempts: 1}, HandlerTimeout: time.Second,
+		Handlers: map[string]brokerkit.Handler{"orders.created": handler},
 	}
-}
-
-func schedulingSubscriptionWithRetry(handler brokerkit.HandlerFunc) brokerkit.Subscription {
-	sub := schedulingSubscription(map[brokerkit.Priority]int{brokerkit.PriorityHigh: 1}, nil, handler)
-	sub.Priorities = []brokerkit.Priority{brokerkit.PriorityHigh}
-	sub.Retry = brokerkit.RetryConfig{MaxAttempts: 2, Tiers: []time.Duration{time.Second}}
-	return sub
 }
 
 func schedulingConfig() brokerkit.Config {
@@ -469,118 +383,86 @@ func schedulingConfig() brokerkit.Config {
 	}
 }
 
-// publishPriorityBatch publishes one message per priority against the topology
-// the runner declares inside Run.
 func publishPriorityBatch(t *testing.T, client *brokerkit.Client, ctx context.Context, priorities []brokerkit.Priority) {
 	t.Helper()
 	messages := make([]brokerkit.Message, len(priorities))
-	for i, priority := range priorities {
-		messages[i] = brokerkit.Message{EventType: "orders.created", Payload: map[string]int{"sequence": i}, Opts: []brokerkit.PublishOption{brokerkit.WithPriority(priority)}}
+	for i, p := range priorities {
+		messages[i] = brokerkit.Message{EventType: "orders.created", Payload: map[string]int{"sequence": i}, Opts: []brokerkit.PublishOption{brokerkit.WithPriority(p)}}
 	}
 	publishMessages(t, client, ctx, messages)
 }
 
-// publishMessages publishes against the topology the runner declares inside Run.
-// A publish that lands before that declaration fails per message
-// (ErrDestinationMissing) with no batch-level error, so the helper retries only
-// the failed messages to a deadline and then fails loudly: a silent miss turns
-// into a delivery that never arrives, which reads as a scheduling failure.
 func publishMessages(t *testing.T, client *brokerkit.Client, ctx context.Context, messages []brokerkit.Message) {
 	t.Helper()
-	deadline := clock.NewReal().Timer(5 * time.Second)
-	ticker := clock.NewReal().Ticker(time.Millisecond)
-	defer deadline.Stop()
-	defer ticker.Stop()
+	deadline := time.Now().Add(5 * time.Second)
 	for pending := messages; ; {
 		result, err := client.Publisher().PublishBatch(ctx, pending)
-		if err != nil {
-			t.Fatalf("publish batch: %v", err)
-		}
-		failed := make([]int, 0)
-		for index, message := range result.Results {
-			if message.Err != nil {
-				failed = append(failed, index)
+		require.NoError(t, err)
+		var retry []brokerkit.Message
+		var firstErr error
+		for i, m := range result.Results {
+			if m.Err != nil {
+				if firstErr == nil {
+					firstErr = m.Err
+				}
+				retry = append(retry, pending[i])
 			}
 		}
-		if len(failed) == 0 {
+		if len(retry) == 0 {
 			return
 		}
-		retry := make([]brokerkit.Message, 0, len(failed))
-		for _, index := range failed {
-			retry = append(retry, pending[index])
-		}
-		firstErr := result.Results[failed[0]].Err
-		pending = retry
-		select {
-		case <-deadline.C:
+		if time.Now().After(deadline) {
 			t.Fatalf("publish did not reach the topology: %v", firstErr)
-		case <-ticker.C:
 		}
-	}
-}
-
-// publishOneByOne publishes each message in its own call, waiting for each to
-// land before the next. A batch that partially fails is retried by
-// republishing only the failures, after the ones that landed, so a partial
-// first attempt can put a later message ahead of an earlier one. The ordered
-// test asserts the handled order equals the index order, so it cannot publish
-// in a way that lets that happen.
-func publishOneByOne(t *testing.T, client *brokerkit.Client, ctx context.Context, messages []brokerkit.Message) {
-	t.Helper()
-	for i := range messages {
-		publishMessages(t, client, ctx, messages[i:i+1])
+		pending = retry
+		time.Sleep(time.Millisecond)
 	}
 }
 
 func repeatPriority(priority brokerkit.Priority, count int) []brokerkit.Priority {
-	priorities := make([]brokerkit.Priority, count)
-	for i := range priorities {
-		priorities[i] = priority
+	out := make([]brokerkit.Priority, count)
+	for i := range out {
+		out[i] = priority
 	}
-	return priorities
+	return out
 }
 
 func countPriority(priorities []brokerkit.Priority, wanted brokerkit.Priority) int {
-	count := 0
-	for _, priority := range priorities {
-		if priority == wanted {
-			count++
+	n := 0
+	for _, p := range priorities {
+		if p == wanted {
+			n++
 		}
 	}
-	return count
+	return n
 }
 
 func waitSchedulingSignal(t *testing.T, signal <-chan struct{}, message string) {
 	t.Helper()
-	timer := clock.NewReal().Timer(5 * time.Second)
 	select {
 	case <-signal:
-	case <-timer.C:
+	case <-time.After(5 * time.Second):
 		t.Fatal(message)
 	}
 }
 
 func waitSchedulingSignalOrRunner(t *testing.T, signal <-chan struct{}, done <-chan error, message string) {
 	t.Helper()
-	timer := clock.NewReal().Timer(5 * time.Second)
 	select {
 	case <-signal:
 	case err := <-done:
 		t.Fatalf("%s: Runner.Run() error = %v", message, err)
-	case <-timer.C:
+	case <-time.After(5 * time.Second):
 		t.Fatal(message)
 	}
 }
 
 func waitRunnerDone(t *testing.T, done <-chan error) {
 	t.Helper()
-	timer := clock.NewReal().Timer(5 * time.Second)
 	select {
 	case err := <-done:
-		if err != nil {
-			t.Fatalf("Runner.Run() error = %v", err)
-		}
-	case <-timer.C:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
 		t.Fatal("Runner.Run() did not return")
 	}
 }

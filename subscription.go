@@ -8,6 +8,7 @@ import (
 	"maps"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bktrung/brokerkit/driver"
@@ -104,9 +105,7 @@ const (
 	DiscardDropped DiscardReason = "dropped"
 )
 
-func discardUnmatched(envelope Envelope, body []byte) Discarded {
-	return Discarded{Envelope: envelope, Body: body, Reason: DiscardUnmatched}
-}
+const retryDestinationSegment = "retry"
 
 // Runner executes the validated Subscription returned by Client.Subscribe.
 // Call Run once to start delivery and Drain to stop it gracefully. Its zero
@@ -114,34 +113,22 @@ func discardUnmatched(envelope Envelope, body []byte) Discarded {
 type Runner struct {
 	client       *Client
 	subscription Subscription
-	config       SubscriptionConfig
 	mu           sync.Mutex
 	consumer     driver.Consumer
 	// consumerEpoch is the connection incarnation the stored consumer was
-	// opened on. A failed Release keeps the consumer against that connection,
-	// because that is the one the driver still carries it on.
+	// opened on; a failed Release keeps the consumer against that epoch.
 	consumerEpoch uint64
-	// teardown is the one teardown the stored consumer gets: the first of the
-	// terminal drain, a reconnect abandon, a lane-repair release and a
-	// successor-handoff release claims it, and the rest join its result. The
-	// run loop clears it when it admits a consumer, so an attempt always names
-	// the driver object whose sequence must happen once and never a consumer
-	// the runner has replaced. It is guarded by mu.
+	// teardown is the single teardown claimed for the stored consumer; cleared
+	// when a new consumer is admitted. Guarded by mu.
 	teardown *consumerTeardown
 	group    *sync.WaitGroup
 	// asyncGroup owns handler and terminal-callback goroutines. finishRunner
-	// cancels their contexts but does not wait: a non-cooperative handler or
-	// callback cannot be force-stopped, and waiting would violate drain's bound.
+	// cancels their contexts without waiting so shutdown stays bounded.
 	asyncGroup *sync.WaitGroup
-	// Leftover accounting belongs to the runner, not a consumer generation:
-	// a rebuilt consumer cannot release user goroutines from its predecessor.
-	leftoverCount  int
-	leftoverFailed bool
-	leftoverLimit  chan struct{}
-	// errorSlots bounds error-handler notifications: a notification holds one
-	// slot while its handler runs. Nothing waits for the slots to empty, because
-	// a non-cooperative callback cannot be force-stopped without extending
-	// shutdown.
+	// Leftover accounting belongs to the runner, not a consumer generation.
+	leftoverCount         int
+	leftoverFailed        bool
+	leftoverLimit         chan struct{}
 	errorSlots            chan struct{}
 	handlerCtx            context.Context
 	handlerCancel         context.CancelFunc
@@ -151,32 +138,20 @@ type Runner struct {
 	settleCancel          context.CancelFunc
 	cancel                context.CancelFunc
 	done                  chan struct{}
-	// events carries every report the runner's other goroutines make to the
-	// one goroutine that owns its state. Run creates it before any source
-	// starts and never replaces it, so a source always has somewhere to report
-	// and the owner always has exactly one thing to read.
-	events       chan runnerEvent
-	started      bool
-	draining     bool
-	drainStarted chan struct{}
-	finished     bool
-	runErr       error
-	// recordedFailure reports whether this runner has already recorded a
-	// failure against its subscription name. It is guarded by client.mu, not
-	// by mu: every record site holds that lock, and Run refuses a second start,
-	// so a runner records at most once. The exit record reads it in the same
-	// critical section that decides whether the entry it would replace is still
-	// this runner's.
-	recordedFailure     bool
-	inflight            *inflightRegistry
-	destinationMetadata map[string]destinationMetadata
-	// lanePlan is the lane plan the runner's consumer open established: its
-	// destinations are the ones that open declared and its capacities are the
-	// ones the driver's per-destination caps were keyed on. It is nil until the
-	// first open, so a runner that has not opened derives a plan from the
-	// client's live capabilities instead.
-	lanePlan  []runnerLane
-	lifecycle *lifecycle.Machine
+	events                chan runnerEvent
+	started               bool
+	draining              bool
+	drainStarted          chan struct{}
+	finished              bool
+	runErr                error
+	// recordedFailure is guarded by client.mu; a runner records at most once.
+	recordedFailure             bool
+	inflight                    *dispatch.Registry
+	destinationMetadata         map[string]destinationMetadata
+	destinationMetadataSnapshot atomic.Pointer[map[string]destinationMetadata]
+	headerMaxBytes              atomic.Int64
+	lanePlan                    []runnerLane
+	lifecycle                   *lifecycle.Machine
 }
 
 const terminalNotificationTimeout = time.Second
@@ -187,52 +162,45 @@ type userInvocation struct {
 	leftover bool
 }
 
-// startUserInvocation admits one piece of user work and launches it on group,
-// returning the state its caller marks as abandoned or completes. It returns nil
-// once the leftover threshold has latched, so every handler and terminal
-// callback funnels its admission decision through here.
-//
-// group must be non-nil: both call sites resolve one, and a runner built without
-// Run gets its throwaway group from the caller, which is where that fallback
-// belongs. A nil is a caller bug, not a state to absorb here.
-func (r *Runner) startUserInvocation(group *sync.WaitGroup, run func(*userInvocation)) *userInvocation {
+// admitUserInvocation checks the leftover latch and registers work on group
+// under r.mu. Returns nil once the threshold has latched. group must be non-nil.
+func (r *Runner) admitUserInvocation(group *sync.WaitGroup) *userInvocation {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.leftoverFailed {
 		return nil
 	}
-	inv := new(userInvocation)
-	// Launch under mu so admission and the failure latch have one ordering.
-	// Already-admitted work may run after the latch; no user code holds mu.
-	group.Go(func() {
+	group.Add(1)
+	return new(userInvocation)
+}
+
+func (r *Runner) launchUserInvocation(group *sync.WaitGroup, inv *userInvocation, run func(*userInvocation)) {
+	go func() {
+		defer group.Done()
 		defer r.completeUserInvocation(inv)
 		run(inv)
-	})
+	}()
+}
+
+func (r *Runner) startUserInvocation(group *sync.WaitGroup, run func(*userInvocation)) *userInvocation {
+	inv := r.admitUserInvocation(group)
+	if inv == nil {
+		return nil
+	}
+	r.launchUserInvocation(group, inv, run)
 	return inv
 }
 
-// markUserLeftover records that user code has outlived the runner's patience
-// with it: a handler abandoned at four times its timeout, or a terminal callback
-// whose context ended. It counts at most once per invocation, and it is where
-// the threshold latches.
+// markUserLeftover records user code that outlived its timeout budget, at most
+// once per invocation, and latches failure when the count reaches Concurrency.
 func (r *Runner) markUserLeftover(inv *userInvocation) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	// A timeout watcher can select expiry just as user code returns. If the
-	// user's completion acquires mu first, returned prevents a stale increment.
-	// If this watcher acquires it first, completion removes that increment.
 	if inv.returned || inv.leftover {
 		return
 	}
-	// A runner that is already stopping takes no further messages, so a
-	// leftover appearing now cannot make it consume less than it will anyway,
-	// and counting it would fail a subscription that is merely shutting down:
-	// Drain and Close abandon in-flight handlers on their own budget, and those
-	// exits must stay successful. The count that means something is the one a
-	// consuming runner accumulates. Drain sets draining under this same mutex
-	// before it cancels anything, so a mark that interleaves with the start of
-	// a drain sees either the whole count or no drain at all, never a count the
-	// drain itself caused.
+	// Do not fail a runner that is already stopping/draining: Drain and Close
+	// abandon in-flight work on their own budget and must exit cleanly.
 	if r.runnerStoppingLocked() {
 		return
 	}
@@ -248,20 +216,9 @@ func (r *Runner) markUserLeftover(inv *userInvocation) {
 	}
 }
 
-// runnerStoppingLocked reports that this runner is ending, so it will consume
-// nothing further and a leftover cannot be a reason to stop it. The caller holds
-// r.mu.
-//
-// Four ways in, and each covers a stop the others miss. Drain sets draining
-// before it cancels anything. The lifecycle reaches Draining on the runner's own
-// end-of-run drain, which the exported flag never marks, and reaches Failed when
-// the runner already has a reason to stop. Run's cancellation and the exit of
-// Run reach the two handler contexts, which is the only signal left once the
-// lifecycle has stopped moving.
-//
-// A generation that ends while the runner still expects to consume - a consumer
-// error awaiting repair, or a stream that closed - is deliberately not in this
-// set: its leftovers are exactly what the threshold exists to count.
+// runnerStoppingLocked reports that the runner is ending and will not consume
+// further messages. Consumer errors awaiting repair are intentionally excluded.
+// Caller holds r.mu.
 func (r *Runner) runnerStoppingLocked() bool {
 	if r.draining {
 		return true
@@ -278,10 +235,8 @@ func (r *Runner) runnerStoppingLocked() bool {
 	return r.handlerShutdownCtx != nil && r.handlerShutdownCtx.Err() != nil
 }
 
-// completeUserInvocation records that user code actually returned. It is
-// idempotent, because both the launch wrapper and the user path call it, and it
-// releases a leftover's slot exactly once. It never clears the failure latch:
-// work that returns after the threshold does not reopen admission.
+// completeUserInvocation is idempotent and releases a leftover slot once.
+// Returning after the threshold latches never reopens admission.
 func (r *Runner) completeUserInvocation(inv *userInvocation) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -332,18 +287,7 @@ func runnerNotifyDiscarded(r *Runner, parent context.Context, payload Discarded)
 	runnerNotify(r, parent, func(ctx context.Context) { r.subscription.OnDiscarded(ctx, payload) }, "discarded")
 }
 
-// runnerNotifyError delivers an asynchronous error to the client's
-// WithErrorHandler callback, if one is configured. event is nil for a
-// connection-level error that belongs to no message.
-//
-// Unlike runnerNotify above, this call never waits on the handler: one of
-// its two call sites is failSuccessorHandoff, on the synchronous
-// delivery/settlement path, so waiting even briefly here would let a slow
-// handler stall a delivery. The handler holds one of r.errorSlots and runs on
-// its own goroutine, with panic recovery and a terminalNotificationTimeout
-// deadline passed through its context; the deadline is advisory (Go cannot
-// force-stop a goroutine that ignores ctx), but the caller itself never blocks
-// on it.
+// runnerNotifyError delivers an async error to WithErrorHandler without blocking.
 func runnerNotifyError(r *Runner, parent context.Context, event *Event, cause error) {
 	if r == nil || r.client == nil || r.client.options.errorHandler == nil || cause == nil || parent == nil {
 		return
@@ -502,7 +446,7 @@ func (c *Client) Subscribe(ctx context.Context, sub Subscription) (*Runner, erro
 	effective.HandlerTimeout = resolved.HandlerTimeout
 	effective.UnmatchedPolicy = resolved.UnmatchedPolicy
 	effective.Handlers = wrapHandlers(c.options.middleware, sub.Handlers)
-	runner := &Runner{client: c, subscription: effective, config: resolved}
+	runner := &Runner{client: c, subscription: effective}
 	c.mu.Lock()
 	if err := c.admit(workSubscribe, 0); err != nil {
 		c.mu.Unlock()
@@ -527,17 +471,21 @@ func wrapHandlers(middleware []Middleware, handlers map[string]Handler) map[stri
 func resolveSubscription(c *Client, sub Subscription) (SubscriptionConfig, error) {
 	resolved := defaultSubscription()
 	if loaded, ok := c.config.Subscriptions[sub.Name]; ok {
-		overlayLoadedSubscription(&resolved, loaded)
+		overlaySubscription(&resolved, loaded)
 	}
 	if err := applySubscriptionEnvironment(sub.Name, &resolved); err != nil {
 		return SubscriptionConfig{}, err
 	}
-	overlayExplicitSubscription(&resolved, sub)
+	overlaySubscription(&resolved, SubscriptionConfig{
+		Topics: sub.Topics, Mode: sub.Mode, Concurrency: sub.Concurrency,
+		Prefetch: sub.Prefetch, Priorities: sub.Priorities, Fairness: sub.Fairness,
+		Retry: sub.Retry, HandlerTimeout: sub.HandlerTimeout, UnmatchedPolicy: sub.UnmatchedPolicy,
+	})
 	resolved.Prefetch = resolvePrefetch(resolved.Prefetch, c.config.Broker.DefaultPrefetch)
 	return resolved, nil
 }
 
-func overlayLoadedSubscription(dst *SubscriptionConfig, src SubscriptionConfig) {
+func overlaySubscription(dst *SubscriptionConfig, src SubscriptionConfig) {
 	p := src.presence
 	if p.Topics || len(src.Topics) > 0 {
 		dst.Topics = append([]string(nil), src.Topics...)
@@ -554,59 +502,22 @@ func overlayLoadedSubscription(dst *SubscriptionConfig, src SubscriptionConfig) 
 	if p.Priorities || len(src.Priorities) > 0 {
 		dst.Priorities = append([]Priority(nil), src.Priorities...)
 	}
-	// A YAML-named fairness or retry block is decoded over the full defaults,
-	// so the struct is complete and replaces the default wholesale, which is
-	// what preserves an explicit YAML zero. A Go-built config sets no presence
-	// and its struct is partial, so it merges field by field, the rule the
-	// explicit subscription overlay already uses.
-	if p.Fairness || !fairnessZero(src.Fairness) {
-		if p.Fairness {
-			dst.Fairness = cloneFairness(src.Fairness)
-		} else {
-			dst.Fairness = mergeFairness(dst.Fairness, src.Fairness)
-		}
+	// A YAML-named fairness or retry block is decoded over defaults, so presence
+	// replaces wholesale to preserve explicit zeros; Go structs merge partial fields.
+	if p.Fairness {
+		dst.Fairness = cloneFairness(src.Fairness)
+	} else if !fairnessZero(src.Fairness) {
+		dst.Fairness = mergeFairness(dst.Fairness, src.Fairness)
 	}
-	if p.Retry || !retryZero(src.Retry) {
-		if p.Retry {
-			dst.Retry = cloneRetry(src.Retry)
-		} else {
-			dst.Retry = mergeRetry(dst.Retry, src.Retry)
-		}
+	if p.Retry {
+		dst.Retry = cloneRetry(src.Retry)
+	} else if !retryZero(src.Retry) {
+		dst.Retry = mergeRetry(dst.Retry, src.Retry)
 	}
 	if p.HandlerTimeout || src.HandlerTimeout != 0 {
 		dst.HandlerTimeout = src.HandlerTimeout
 	}
 	if p.UnmatchedPolicy || src.UnmatchedPolicy != Ignore {
-		dst.UnmatchedPolicy = src.UnmatchedPolicy
-	}
-}
-
-func overlayExplicitSubscription(dst *SubscriptionConfig, src Subscription) {
-	if len(src.Topics) > 0 {
-		dst.Topics = append([]string(nil), src.Topics...)
-	}
-	if src.Mode != Unordered {
-		dst.Mode = src.Mode
-	}
-	if src.Concurrency != 0 {
-		dst.Concurrency = src.Concurrency
-	}
-	if src.Prefetch != 0 {
-		dst.Prefetch = src.Prefetch
-	}
-	if len(src.Priorities) > 0 {
-		dst.Priorities = append([]Priority(nil), src.Priorities...)
-	}
-	if !fairnessZero(src.Fairness) {
-		dst.Fairness = mergeFairness(dst.Fairness, src.Fairness)
-	}
-	if !retryZero(src.Retry) {
-		dst.Retry = mergeRetry(dst.Retry, src.Retry)
-	}
-	if src.HandlerTimeout != 0 {
-		dst.HandlerTimeout = src.HandlerTimeout
-	}
-	if src.UnmatchedPolicy != Ignore {
 		dst.UnmatchedPolicy = src.UnmatchedPolicy
 	}
 }
@@ -719,10 +630,20 @@ func cloneRetry(value RetryConfig) RetryConfig {
 
 func mergeFairness(base, override FairnessConfig) FairnessConfig {
 	if override.Weights != nil {
-		base.Weights = maps.Clone(override.Weights)
+		merged := maps.Clone(base.Weights)
+		if merged == nil {
+			merged = make(map[Priority]int, len(override.Weights))
+		}
+		maps.Copy(merged, override.Weights)
+		base.Weights = merged
 	}
 	if override.Budgets != nil {
-		base.Budgets = maps.Clone(override.Budgets)
+		merged := maps.Clone(base.Budgets)
+		if merged == nil {
+			merged = make(map[Priority]time.Duration, len(override.Budgets))
+		}
+		maps.Copy(merged, override.Budgets)
+		base.Budgets = merged
 	}
 	if override.RetryWeightDivisor != 0 {
 		base.RetryWeightDivisor = override.RetryWeightDivisor

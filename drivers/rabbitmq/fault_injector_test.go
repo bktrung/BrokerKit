@@ -80,7 +80,7 @@ func rabbitCloseLane(ctx context.Context, conn *conn) error {
 	if err := candidate.lane.channel.Ack(0, false); err != nil && !errors.Is(err, amqp.ErrClosed) {
 		return fmt.Errorf("close lane %q: %w", candidate.destination, err)
 	}
-	ticker := time.NewTicker(5 * time.Millisecond) //nolint:forbidigo // the live fixture waits for a broker event
+	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for !candidate.lane.channel.IsClosed() {
 		select {

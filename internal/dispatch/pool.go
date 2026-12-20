@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"sync"
 	"unsafe"
 )
@@ -66,6 +65,21 @@ type Pool struct {
 // Reducing before narrowing keeps the result in [0, queueCount).
 func queueIndex(hash, queueCount uint32) uint32 {
 	return hash % queueCount
+}
+
+// hashKey computes the 32-bit FNV-1a hash of key without heap-allocating a
+// hash.Hash32 interface value.
+func hashKey(key []byte) uint32 {
+	const (
+		offset32 uint32 = 2166136261
+		prime32  uint32 = 16777619
+	)
+	h := offset32
+	for _, b := range key {
+		h ^= uint32(b)
+		h *= prime32
+	}
+	return h
 }
 
 // NewPool creates a worker pool. Ordered mode hashes each key to one worker;
@@ -160,9 +174,7 @@ func (p *Pool) Submit(ctx context.Context, work Work) error {
 	// another queue and drift the counts.
 	worker := 0
 	if p.ordered {
-		hash := fnv.New32a()
-		_, _ = hash.Write(work.Key)
-		worker = int(queueIndex(hash.Sum32(), uint32(len(p.queues)))) //nolint:gosec // queue count is the configured worker count, far below MaxUint32.
+		worker = int(queueIndex(hashKey(work.Key), uint32(len(p.queues)))) //nolint:gosec // queue count is the configured worker count, far below MaxUint32.
 		queue = p.queues[worker]
 	}
 	p.mu.Lock()

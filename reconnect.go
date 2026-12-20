@@ -20,35 +20,19 @@ var reconnectPolicy = retry.Config{
 	MaxInterval:     reconnectDriverMaxInterval,
 }
 
-// retirementCeiling is the number of owned retirements at which a reconnect is
-// refused. Every retired connection and every discarded producer whose teardown
-// has not succeeded is one entry, so the ceiling bounds the handles the client
-// can hold on a broker that refuses to close them. Past it the client gives up
-// the connection and stays that way until a restart, which is the trade the
-// design accepted over an unbounded leak.
-const retirementCeiling = 8
+const (
+	// retirementCeiling caps owned failed retirements before reconnect is refused.
+	retirementCeiling = 8
+	// maxRetirementRetryInterval caps doubling retry backoff.
+	maxRetirementRetryInterval = time.Minute
+)
 
-// maxRetirementRetryInterval caps the doubling retry backoff. A minute keeps a
-// broker that is briefly unable to close from being hammered while still
-// releasing a handle soon after it recovers.
-const maxRetirementRetryInterval = time.Minute
-
-// errRetirementsExhausted is the reason half of the error a refused reconnect
-// retains, so a caller can test for the ceiling with errors.Is without
-// depending on the count.
 var errRetirementsExhausted = errors.New("retirement ceiling reached")
 
-// retireCeilingError is the retained error the refused reconnect leaves and
-// Health reports, for example "brokerkit: 8 retired connections failed to close:
-// retirement ceiling reached".
 func retireCeilingError(count int) error {
 	return fmt.Errorf("brokerkit: %d retired connections failed to close: %w", count, errRetirementsExhausted)
 }
 
-// retirementBackoff is how long after a failure the next attempt waits. retries
-// is the number of attempts that have already failed: the first retry waits one
-// Lifecycle.CloseTimeout, and each later one waits twice the last, capped at a
-// minute.
 func retirementBackoff(retries int, closeTimeout time.Duration) time.Duration {
 	d := closeTimeout
 	for range retries {
@@ -81,6 +65,13 @@ func (c *Client) reconnectSupervisor() {
 			// answer to it: the caller was released by that swap, and running
 			// an attempt now would rebuild a connection nobody holds.
 			c.mu.Lock()
+			if request.claim != nil {
+				if request.claim.released {
+					c.mu.Unlock()
+					continue
+				}
+				request.claim.claimed = true
+			}
 			stale := c.staleClaimLocked(request.epoch)
 			c.mu.Unlock()
 			if stale {
@@ -121,42 +112,35 @@ func (c *Client) reconnectSupervisor() {
 	}
 }
 
+// rebuildAttempt pairs one wake channel with the outcome of the attempt that
+// closes it, so consecutive attempts never overwrite each other's error.
+type rebuildAttempt struct {
+	done chan struct{}
+	err  error
+}
+
 // wakeLocked returns the wake a waiter parks on, creating it for a client that
 // has not released one yet. The zero Client is a shape this package's tests
-// build directly, and a nil channel could not be released.
-func (c *Client) wakeLocked() chan struct{} {
-	if c.attemptEnded == nil {
-		c.attemptEnded = make(chan struct{})
+// build directly, and a nil attempt could not be released.
+func (c *Client) wakeLocked() *rebuildAttempt {
+	if c.attempt == nil {
+		c.attempt = &rebuildAttempt{done: make(chan struct{})}
 	}
-	return c.attemptEnded
+	return c.attempt
 }
 
-// wakeWaitersLocked stores err as the outcome of the attempt that is ending and
-// releases every waiter parked on the current wake, then installs the next one.
-// The caller holds c.mu, so a waiter that observes the release reads an
-// attemptErr that belongs to the change that released it and not to a later
-// one.
-//
-// It is called from the two places a waiter's view of the client changes: the
-// swap, which moves the epoch in the same critical section, and the end of
-// every attempt, which is where an attempt that failed gives up no connection
-// at all and the waiter must read the connection state instead of waiting
-// again.
+// wakeWaitersLocked stores err on the ending attempt, closes its channel, and
+// installs a fresh attempt. Caller holds c.mu.
 func (c *Client) wakeWaitersLocked(err error) {
 	c.attemptErr = err
-	close(c.wakeLocked())
-	c.attemptEnded = make(chan struct{})
+	ended := c.wakeLocked()
+	ended.err = err
+	close(ended.done)
+	c.attempt = &rebuildAttempt{done: make(chan struct{})}
 }
 
-// requestReconnect asks the supervisor to rebuild the connection the caller
-// holds, naming that connection by the epoch it was read with.
-//
-// A nil error means the caller's wait on the client's wake is the answer,
-// whether the request was delivered or not: a request whose epoch a swap has
-// already replaced, and a request made while an attempt is rebuilding the
-// connection, are both answered by the wake that ends that change. A non-nil
-// error is the client's gate refusing the request, and is what the caller
-// returns.
+// requestReconnect asks the supervisor to rebuild the connection at epoch.
+// Returns nil when the caller should wait on the active rebuild wake.
 func (c *Client) requestReconnect(cause error, epoch uint64) error {
 	if cause == nil {
 		cause = errClientReconnecting
@@ -180,8 +164,9 @@ func (c *Client) requestReconnect(cause error, epoch uint64) error {
 	c.conn = connReconnecting
 	c.mu.Unlock()
 
+	claim := &reconnectClaim{}
 	select {
-	case c.reconnectRequests <- reconnectRequest{cause: cause, epoch: epoch}:
+	case c.reconnectRequests <- reconnectRequest{cause: cause, epoch: epoch, claim: claim}:
 		// The request is in the channel, and a supervisor still running will
 		// serve it. One that is already leaving will not: it cannot be told
 		// apart from a request that arrived after its last receive, and a
@@ -190,24 +175,30 @@ func (c *Client) requestReconnect(cause error, epoch uint64) error {
 		if err := c.supervisorCtx.Err(); err == nil {
 			return nil
 		} else {
-			c.releaseUnservedRequest(epoch, err)
+			c.releaseUnservedRequest(epoch, claim, err)
 			return err
 		}
 	case <-c.supervisorCtx.Done():
 		err := c.supervisorCtx.Err()
-		c.releaseUnservedRequest(epoch, err)
+		c.releaseUnservedRequest(epoch, claim, err)
 		return err
 	}
 }
 
 // releaseUnservedRequest undoes the reconnect claim a request that no
 // supervisor will serve recorded, and releases the callers waiting on it. The
-// epoch guards the claim: a connection installed since the request was made
-// means the claim belongs to a change that already ended, and clearing it here
-// would report the client live while an attempt is rebuilding it.
-func (c *Client) releaseUnservedRequest(epoch uint64, err error) {
+// claim guards against a supervisor that already received the request and
+// started reconnectOnce, and the epoch guards against a swap that replaced the
+// connection since the request was made.
+func (c *Client) releaseUnservedRequest(epoch uint64, claim *reconnectClaim, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if claim != nil {
+		if claim.claimed {
+			return
+		}
+		claim.released = true
+	}
 	if c.staleClaimLocked(epoch) {
 		return
 	}
@@ -220,32 +211,14 @@ func (c *Client) finishReconnect(err error) {
 	c.finishReconnectLocked(err)
 }
 
-// finishReconnectLocked ends the attempt in flight: the client stops reporting
-// a reconnect, and every waiter parked on the attempt's wake is released with
-// err. The caller holds c.mu.
-//
-// Every path out of reconnectOnce ends here, and the supervisor's exit ends
-// here too, so no outcome of an attempt leaves a caller waiting. It runs even
-// when nothing is rebuilding the connection, because a caller parks as soon as
-// it has asked and the supervisor's exit is then the only thing left that can
-// release it: that is the window between a delivered request and the attempt
-// that would have served it.
+// finishReconnectLocked clears connReconnecting and wakes waiters. Caller holds c.mu.
 func (c *Client) finishReconnectLocked(err error) {
 	c.conn = connLive
-	// A waiter that parked during the attempt learns how the attempt ended
-	// here. One that failed leaves the epoch alone, and the waiter reads the
-	// connection state and this error rather than waiting for a connection that
-	// is not coming.
 	c.wakeWaitersLocked(err)
 }
 
-// reconnectRefusedAtCeiling reports the refusal error when the client already
-// holds the ceiling's worth of failed retirements, and nil otherwise. The
-// reconnect supervisor calls it at the start of every attempt, before the
-// replacement is opened, so a broker that will not close connections cannot
-// make the client accumulate more of them. It is also what moves the client
-// into its failed connection state: the retained error is the connection axis
-// value that Health and every publish read.
+// reconnectRefusedAtCeiling latches reconnectErr and returns it once failed
+// retirements reach retirementCeiling.
 func (c *Client) reconnectRefusedAtCeiling() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -352,33 +325,14 @@ func (c *Client) reconnectOnce(ctx context.Context, cause error) error {
 	}
 }
 
-// awaitRebuild asks the supervisor to rebuild the connection the caller holds
-// and waits until that attempt ends, then reports what the state the wake
-// carries says the caller does next.
-//
-// epoch is the incarnation the caller holds, and it is what the request names;
-// the zero value is a caller that holds no connection and asks no question
-// about one, which is a caller that only needs the connection to be live. cause
-// is the caller's own failure, and it is what a request reports. A nil cause,
-// or a claim the swap has already replaced, asks for nothing: a caller that was
-// abandoned by an attempt in flight, and one whose connection was rebuilt while
-// it was not looking, both have a change to wait for rather than a request to
-// make. drain ends the wait for a runner that is drained before it owns a
-// consumer, and is nil for the waits inside a running generation.
-//
-// The caller names no attempt. The epoch and the wake that belongs to it are
-// captured under one hold of the client's lock, and the supervisor releases
-// that wake at every attempt's end, at the swap, and at its own exit, so the
-// wait ends. What happens next is read from the state and never from an
-// attempt: a replaced claim is a rebuilt connection to reopen on, a failed
-// connection is the retained error, an ended attempt is its own outcome, and a
-// client that has begun closing stops the caller.
+// awaitRebuild optionally requests a reconnect for epoch and waits on the
+// rebuild wake until it ends, ctx cancels, or drain closes.
 func (c *Client) awaitRebuild(ctx context.Context, cause error, epoch uint64, drain <-chan struct{}) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	c.mu.Lock()
-	ended := c.wakeLocked()
+	attempt := c.wakeLocked()
 	reconnecting := c.conn == connReconnecting
 	if epoch == 0 {
 		// A caller with no incarnation of its own holds the current one: the
@@ -399,9 +353,12 @@ func (c *Client) awaitRebuild(ctx context.Context, cause error, epoch uint64, dr
 	// neither, nothing would ever release the park, so the state is read
 	// instead: that is a caller arriving after the change it would have waited
 	// for has already happened.
-	if reconnecting || ask {
+	var attemptErr error
+	waited := reconnecting || ask
+	if waited {
 		select {
-		case <-ended:
+		case <-attempt.done:
+			attemptErr = attempt.err
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-drain:
@@ -412,7 +369,9 @@ func (c *Client) awaitRebuild(ctx context.Context, cause error, epoch uint64, dr
 	moved := c.staleClaimLocked(epoch)
 	state := c.connStateLocked()
 	life := c.lifecycleLocked()
-	attemptErr := c.attemptErr
+	if !waited {
+		attemptErr = c.attemptErr
+	}
 	reconnectErr := c.reconnectErr
 	c.mu.Unlock()
 	switch {
@@ -474,32 +433,10 @@ func (c *Client) abandonRunners(ctx context.Context) {
 	}
 }
 
-// topologyReplayConcurrency bounds how many subscription topologies one
-// reconnect replays at once. The replay is the longest step of a swap on a
-// broker that opens a channel per destination, and it is bounded because every
-// replay call opens broker resources on the connection the swap is about to
-// install.
+// ensureSubscriptionTopologiesOn replays every subscription topology on conn
+// before swap so in-flight handlers route retry/DLQ copies properly.
 const topologyReplayConcurrency = 4
 
-// ensureSubscriptionTopologiesOn replays every subscription's topology on a
-// replacement connection before it is installed. A driver learns how to route
-// a delayed destination, such as a retry tier's parking queue, from the
-// EnsureTopology call made on that connection, and a handler still running
-// when the swap lands publishes its retry or dead-letter successor on the new
-// connection before its runner reopens and replays the topology itself.
-// Without this replay that successor is routed as if the destination had no
-// declared delay and can reach a queue that was never declared.
-//
-// The replays run concurrently, at most topologyReplayConcurrency at a time,
-// because the swap rebrands one destination at a time otherwise and the
-// downtime grows with the subscription count. The outcome is the one the
-// serial replay gave: a refusal the broker makes for one subscription is
-// logged and skipped, leaving that subscription to fail its own reopen, and a
-// transient failure ends the attempt with the error that names its
-// subscription. That failure stops further replays from starting and cancels
-// the ones in flight, so an aborted attempt does not keep declaring topology
-// on the connection it is about to throw away; the first such failure is the
-// one reported.
 func (c *Client) ensureSubscriptionTopologiesOn(ctx context.Context, conn driver.Conn, effective driver.Capabilities) error {
 	c.mu.Lock()
 	runners := make([]*Runner, 0, len(c.runners))
@@ -561,43 +498,27 @@ func (c *Client) ensureSubscriptionTopologiesOn(ctx context.Context, conn driver
 	return failed
 }
 
-// retiredConnection stays owned until its sequential teardown succeeds. c.mu
-// guards progress and the attempt; only the running attempt advances handles.
+// retiredConnection stays owned until teardown succeeds. Guarded by c.mu.
 type retiredConnection struct {
 	epoch    uint64
 	producer driver.Producer
 	conn     driver.Conn
 	attempt  *retirementAttempt
 	err      error
-	// retries counts the completed attempts this entry's teardown has needed,
-	// and retryAt is when the next one may start. Both are set by
-	// completeRetirement when an attempt fails and the failure is recorded for
-	// the first time, and are read by the retry loop. A zero retryAt means no
-	// retry is scheduled, which is the state while an attempt is running or
-	// before the first failure. c.mu guards both.
-	retries int
-	retryAt time.Time
+	retries  int
+	retryAt  time.Time
 }
 
-// retirementAttempt broadcasts actual completion, not the bounded wait's
-// outcome. A publisher can time out while its Close is still at the driver;
-// the supervisor must then observe the same result without consuming it before
-// Client.Close rejoins. c.mu guards installation and result acknowledgement.
+// retirementAttempt broadcasts actual driver completion so timed-out callers
+// can rejoin the same attempt. Guarded by c.mu.
 type retirementAttempt struct {
-	done   chan struct{}
-	err    error
-	cancel context.CancelFunc
-	// accounted records that the entry's retry state was updated for this
-	// attempt's failure. A publisher and the reaper can both acknowledge the
-	// same completion, so the update has to happen once per attempt rather
-	// than once per reader. c.mu guards it.
+	done      chan struct{}
+	err       error
+	cancel    context.CancelFunc
 	accounted bool
 }
 
-// retirementWakeLocked wakes the retirement retry loop after the list it reads
-// changed. The channel holds one pending signal, so many changes across one
-// pass collapse into the single wake that makes the loop rebuild its view. The
-// caller holds c.mu.
+// retirementWakeLocked sends a non-blocking wake to retirementRetryLoop. Caller holds c.mu.
 func (c *Client) retirementWakeLocked() {
 	if c.retirementWake == nil {
 		c.retirementWake = make(chan struct{}, 1)
@@ -608,138 +529,63 @@ func (c *Client) retirementWakeLocked() {
 	}
 }
 
-// retirementRetryLoop retries failed retirements while the client runs. It
-// owns no entry: it starts an attempt under c.mu only where attempt is nil and
-// the entry's backoff has elapsed, so Close's closeRetirements and this loop
-// cannot both start one. It exits when the supervisor context is cancelled,
-// which is the first thing Close does, so Close's closeRetirements is the only
-// retry driver once shutdown begins.
-//
-// The loop retries while the client is in its failed connection state as well
-// as while it is live: the entries are still held there, and releasing them is
-// the only thing that shrinks the count. It never clears that state; a refused
-// client stays refused until a restart.
+// retirementRetryLoop retries failed retirements while the client is Ready,
+// including in the failed connection state. It exits when supervisorCtx cancels
+// at the start of Close, handing ownership to closeRetirements.
 func (c *Client) retirementRetryLoop() {
 	defer close(c.retirementLoopDone)
 	ctx := c.supervisorCtx
 	for {
-		if ctx.Err() != nil || !c.retirementRetryShouldRun() {
+		if ctx.Err() != nil {
 			return
 		}
 		c.reapRetirements()
-		c.startDueRetirements(ctx)
-		wait, scheduled := c.nextRetirementRetryWait()
-		if !scheduled {
-			if c.hasHeldRetirements() {
-				// Entries are held but none has a retry time yet: an attempt is
-				// already running, or one was just started. Wait for its
-				// completion to signal the wake rather than spin on the clock.
-				select {
-				case <-c.retirementWaker():
-				case <-ctx.Done():
-					return
-				}
+		c.mu.Lock()
+		if c.lifecycleLocked() != lifecycle.Ready {
+			c.mu.Unlock()
+			return
+		}
+		if c.retirementWake == nil {
+			c.retirementWake = make(chan struct{}, 1)
+		}
+		wake := c.retirementWake
+		now := c.options.clock.Now()
+		var wait time.Duration
+		scheduled := false
+		for _, entry := range c.retirements {
+			if entry.attempt != nil || entry.retryAt.IsZero() {
 				continue
 			}
-			// Nothing is held: block until an entry is appended.
+			if !now.Before(entry.retryAt) {
+				entry.retries++
+				entry.retryAt = time.Time{}
+				c.startRetirementLocked(context.WithoutCancel(ctx), entry)
+				continue
+			}
+			if d := entry.retryAt.Sub(now); !scheduled || d < wait {
+				wait, scheduled = d, true
+			}
+		}
+		c.mu.Unlock()
+
+		if !scheduled {
 			select {
-			case <-c.retirementWaker():
+			case <-wake:
 			case <-ctx.Done():
 				return
 			}
 			continue
 		}
-		if wait == 0 {
-			// A retry is due now; the next pass starts it.
-			continue
-		}
 		timer := c.options.clock.Timer(wait)
 		select {
 		case <-timer.C:
-		case <-c.retirementWaker():
+		case <-wake:
 		case <-ctx.Done():
 			timer.Stop()
 			return
 		}
 		timer.Stop()
 	}
-}
-
-// hasHeldRetirements reports whether the client owns any retirement.
-func (c *Client) hasHeldRetirements() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.retirements) > 0
-}
-
-// retirementRetryShouldRun reports that retries belong to a live client. It
-// reads the lifecycle and not the connection axis, because a failed connection
-// still owns its retirements and still needs them released.
-func (c *Client) retirementRetryShouldRun() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.lifecycleLocked() == lifecycle.Ready
-}
-
-// retirementWaker returns the loop's wake channel under c.mu.
-func (c *Client) retirementWaker() <-chan struct{} {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.retirementWake == nil {
-		c.retirementWake = make(chan struct{}, 1)
-	}
-	return c.retirementWake
-}
-
-// startDueRetirements starts an attempt for every entry whose retry is due. It
-// starts one per lock acquisition, so an attempt that completes while this runs
-// is reaped by the next pass rather than missed, and the retry counter advances
-// only where an attempt is actually started.
-func (c *Client) startDueRetirements(ctx context.Context) {
-	for {
-		c.mu.Lock()
-		now := c.options.clock.Now()
-		var due *retiredConnection
-		for _, entry := range c.retirements {
-			if entry.attempt != nil || entry.retryAt.IsZero() || now.Before(entry.retryAt) {
-				continue
-			}
-			due = entry
-			break
-		}
-		if due == nil {
-			c.mu.Unlock()
-			return
-		}
-		// Clear the due time in the same section that decides to start, so the
-		// next pass cannot count this attempt again.
-		due.retries++
-		due.retryAt = time.Time{}
-		c.mu.Unlock()
-		c.startRetirement(context.WithoutCancel(ctx), due)
-	}
-}
-
-// nextRetirementRetryWait is when the earliest scheduled retry may start, and
-// whether one is scheduled at all. An entry whose attempt is running has no
-// scheduled retry and is skipped: the loop is not waiting for that attempt here,
-// it is waiting for the reaping pass that follows it.
-func (c *Client) nextRetirementRetryWait() (time.Duration, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	now := c.options.clock.Now()
-	var wait time.Duration
-	scheduled := false
-	for _, entry := range c.retirements {
-		if entry.attempt != nil || entry.retryAt.IsZero() {
-			continue
-		}
-		d := max(entry.retryAt.Sub(now), 0)
-		if !scheduled || d < wait {
-			wait, scheduled = d, true
-		}
-	}
-	return wait, scheduled
 }
 
 // closeOrRetain owns one teardown of a connection or producer the client gave
@@ -778,24 +624,23 @@ func (c *Client) retireConnection(ctx context.Context, producer driver.Producer,
 
 func (c *Client) startRetirement(ctx context.Context, retired *retiredConnection) {
 	c.mu.Lock()
+	c.startRetirementLocked(ctx, retired)
+	c.mu.Unlock()
+}
+
+func (c *Client) startRetirementLocked(ctx context.Context, retired *retiredConnection) {
 	if retired.attempt != nil || !slices.Contains(c.retirements, retired) {
-		c.mu.Unlock()
 		return
 	}
 	closeCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	attempt := &retirementAttempt{done: make(chan struct{}), cancel: cancel}
 	retired.attempt = attempt
-	c.mu.Unlock()
 	go func() {
 		err := c.teardownRetirement(closeCtx, retired)
 		cancel()
 		c.mu.Lock()
 		attempt.err = err
 		close(attempt.done)
-		// Wake the retry loop so it reaps this completion. A watcher that
-		// joined the attempt also records the result, but a retry the loop
-		// started itself has no watcher, and without this wake its entry would
-		// stay held until the next unrelated change to the list.
 		c.retirementWakeLocked()
 		c.mu.Unlock()
 	}()
@@ -965,15 +810,8 @@ func (c *Client) closeRetirements(ctx context.Context) error {
 	}
 }
 
-// abandonForReconnect hands this runner's consumer back to the connection the
-// attempt is replacing, and is how a runner still on that connection is told
-// the generation is over. It reports the abandon to the owner and cancels the
-// generation before it runs the release, and the release itself is the
-// runner's one teardown: if the terminal drain, a lane repair or a handoff
-// claimed the consumer first, this joins that claim and reports its result
-// rather than releasing a consumer someone else already owns. The claim is
-// bounded by the caller's context and Lifecycle.CloseTimeout, which is what
-// keeps a driver that ignores its context from holding a reconnect open.
+// abandonForReconnect marks the runner Reconnecting, notifies its owner,
+// cancels the generation, and joins or runs the consumer release.
 func (r *Runner) abandonForReconnect(ctx context.Context) error {
 	r.mu.Lock()
 	if r.lifecycle != nil && r.lifecycle.State() == lifecycle.Failed {
@@ -1021,20 +859,9 @@ func (r *Runner) transitionToReconnecting() {
 	}
 }
 
-// drainAfterRun releases a runner at the end of Run: it waits for in-flight
-// deliveries to leave the registry within DrainTimeout and then stops or
-// releases the consumer, bounding each teardown call by CloseTimeout.
-//
-// The stop is the runner's one consumer teardown. An abandon, a lane repair or
-// a handoff that claimed the consumer first owns it instead, and this joins
-// that claim and reports its result without touching the driver; a successful
-// join ends the runner Closed the way its own completed Stop would.
-//
-// The release runs even when the wait fails. A consumer left open past the
-// wait keeps redelivering work that nothing is settling, so the failure path
-// releases on a context detached from the settlement context: the wait ended
-// because that context was cancelled or its deadline passed, and the release
-// must not inherit the cancellation that ended the wait and return at once.
+// drainAfterRun waits for in-flight deliveries within DrainTimeout and stops
+// or releases the consumer within CloseTimeout. On wait timeout, release runs
+// on a detached context so redelivery still occurs.
 func (r *Runner) drainAfterRun(runCtx context.Context) error {
 	shutdownCtx := runnerSettlementContext(r, runCtx)
 	machine := r.lifecycle

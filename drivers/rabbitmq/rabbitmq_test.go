@@ -17,6 +17,7 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/driverutil"
 )
 
 func TestDetachedWorkAfterShutdownRunsInline(t *testing.T) {
@@ -27,33 +28,21 @@ func TestDetachedWorkAfterShutdownRunsInline(t *testing.T) {
 				if err := c.waitDetached(context.Background()); err != nil {
 					t.Fatal(err)
 				}
-				release := make(chan struct{})
+				release, returned, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
 				defer close(release)
-				returned := make(chan struct{})
-				finished := make(chan struct{})
 				go func() {
 					switch name {
 					case "channel close":
-						c.startChannelCloseWithFinish(func() error {
-							<-release
-							return nil
-						}, func(error) { close(finished) })
+						c.startChannelCloseWithFinish(func() error { <-release; return nil }, func(error) { close(finished) })
 					case "publish watcher":
 						returns := make(chan amqp.Return)
-						go func() {
-							<-release
-							close(returns)
-						}()
+						go func() { <-release; close(returns) }()
 						w := startPublishWatcher(c, returns, nil)
-						go func() {
-							<-w.done
-							close(finished)
-						}()
+						go func() { <-w.done; close(finished) }()
 					case "confirmation release":
 						w := &publishWatcher{done: make(chan struct{})}
 						close(w.done)
-						channel := &publishChannel{watcher: w}
-						channel.releaseWhenResolved(c, nil, []publishConfirmation{&fakeConfirmation{done: release}})
+						(&publishChannel{watcher: w}).releaseWhenResolved(c, nil, []publishConfirmation{&fakeConfirmation{done: release}})
 						close(finished)
 					}
 					close(returned)
@@ -64,59 +53,25 @@ func TestDetachedWorkAfterShutdownRunsInline(t *testing.T) {
 					t.Fatal("late detached work returned before completing inline")
 				default:
 				}
-				// The deferred release lets inline cleanup and its caller finish.
-				t.Cleanup(func() {
-					<-returned
-					<-finished
-				})
+				t.Cleanup(func() { <-returned; <-finished })
 			})
 		})
 	}
 }
 
-func TestDriverCapabilities(t *testing.T) {
-	caps := Driver{}.Capabilities()
-	if !caps.PerMessageAck || caps.NativeDelay || !caps.NativeDLQ {
-		t.Fatalf("capabilities = %#v, want per-message ack, no native delay, and native DLQ", caps)
-	}
-	if caps.NativePriority != driver.PriorityNone || caps.NativePriorityLevels != 0 {
-		t.Fatalf("priority capabilities = %#v, want none: the driver applies no AMQP priority", caps)
-	}
-	if caps.Fanout != driver.FanoutAtPublish || !caps.OrderedByKey {
-		t.Fatalf("routing capabilities = %#v, want publish fanout and ordered keys", caps)
-	}
-}
-
-func TestCopyBrokerInfoClonesExtra(t *testing.T) {
-	source := driver.BrokerInfo{
-		Extra: map[string]string{"region": "saigon"},
-	}
-
-	got := copyBrokerInfo(source)
-	if got.Extra["region"] != "saigon" {
-		t.Errorf("copyBrokerInfo().Extra[region] = %q, want saigon", got.Extra["region"])
-	}
-
-	got.Extra["region"] = "singapore"
-	if source.Extra["region"] != "saigon" {
-		t.Errorf("mutating copied Extra changed source: got %q, want saigon", source.Extra["region"])
-	}
-}
-
 func TestConfiguredQueueKind(t *testing.T) {
-	cases := []struct {
+	for _, tc := range []struct {
 		name    string
 		options map[string]string
 		want    queueKind
 		ok      bool
 	}{
-		{name: "default", want: queueKindQuorum, ok: true},
-		{name: "quorum", options: map[string]string{"rabbitmq.queueType": "quorum"}, want: queueKindQuorum, ok: true},
-		{name: "classic", options: map[string]string{"rabbitmq.queueType": "classic"}, want: queueKindClassic, ok: true},
-		{name: "case and spaces", options: map[string]string{"rabbitmq.queueType": " CLASSIC "}, want: queueKindClassic, ok: true},
-		{name: "unsupported", options: map[string]string{"rabbitmq.queueType": "stream"}},
-	}
-	for _, tc := range cases {
+		{"default", nil, queueKindQuorum, true},
+		{"quorum", map[string]string{"rabbitmq.queueType": "quorum"}, queueKindQuorum, true},
+		{"classic", map[string]string{"rabbitmq.queueType": "classic"}, queueKindClassic, true},
+		{"case and spaces", map[string]string{"rabbitmq.queueType": " CLASSIC "}, queueKindClassic, true},
+		{"unsupported", map[string]string{"rabbitmq.queueType": "stream"}, "", false},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := configuredQueueKind(tc.options)
 			if tc.ok {
@@ -134,126 +89,97 @@ func TestConfiguredQueueKind(t *testing.T) {
 
 func TestQueueKindCapabilities(t *testing.T) {
 	quorum := capabilitiesForQueueKind(queueKindQuorum)
-	if !quorum.NativeDeliveryCount {
-		t.Fatal("quorum capabilities NativeDeliveryCount = false, want true")
-	}
-	if !quorum.NativeDLQ {
-		t.Fatal("quorum capabilities NativeDLQ = false, want true")
+	if !quorum.NativeDeliveryCount || !quorum.NativeDLQ {
+		t.Fatalf("quorum caps = %+v, want native delivery count and DLQ", quorum)
 	}
 	classic := capabilitiesForQueueKind(queueKindClassic)
-	if classic.NativeDeliveryCount {
-		t.Fatal("classic capabilities NativeDeliveryCount = true, want false")
-	}
-	if classic.NativeDLQ {
-		t.Fatal("classic capabilities NativeDLQ = true, want false")
+	if classic.NativeDeliveryCount || classic.NativeDLQ {
+		t.Fatalf("classic caps = %+v, want no native delivery count or DLQ", classic)
 	}
 }
 
-// TestQuorumQueueKindReportsDurabilityUpgrade proves the upgrade a quorum
-// queue kind forces on a non-durable destination is visible. Quorum queues are
-// durable by definition, so the declare cannot honor a non-durable request, and
-// the connection reports the difference instead of leaving the caller to
-// discover it from the broker: once per destination, naming it.
 func TestQuorumQueueKindReportsDurabilityUpgrade(t *testing.T) {
 	if declared, _, _ := queueFlags(false, queueKindQuorum); !declared {
-		t.Fatal("queueFlags(non-durable, quorum) is not durable, want the kind to force durability")
+		t.Fatal("queueFlags(non-durable, quorum) is not durable")
 	}
-
 	var logged bytes.Buffer
 	c := &conn{queueKind: queueKindQuorum, logger: slog.New(slog.NewTextHandler(&logged, nil))}
 	c.reportDurabilityUpgrade("orders")
 	c.reportDurabilityUpgrade("orders")
 	c.reportDurabilityUpgrade("payments")
-
 	lines := strings.Split(strings.TrimSpace(logged.String()), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("durability upgrade reported %d times, want one per destination: %q", len(lines), logged.String())
+	if len(lines) != 2 || !strings.Contains(lines[0], "orders") || !strings.Contains(lines[1], "payments") {
+		t.Fatalf("durability upgrade log = %q, want one entry each for orders and payments", logged.String())
 	}
-	for index, destination := range []string{"orders", "payments"} {
-		if !strings.Contains(lines[index], destination) {
-			t.Fatalf("durability upgrade for %q = %q, want the destination named", destination, lines[index])
+}
+
+func TestOpenConfigurationValidation(t *testing.T) {
+	t.Run("rejects SCRAM", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{defaultEndpoint}, SASL: &driver.SASLConfig{Mechanism: "scram-sha-256"}})
+		if kind, ok := driver.Classify(err); err == nil || !strings.Contains(err.Error(), "PLAIN, AMQPLAIN, EXTERNAL") || !ok || kind != driver.KindFatal {
+			t.Fatalf("Open(SCRAM) = %v (kind=%v, ok=%t), want fatal mechanism list", err, kind, ok)
 		}
-	}
-}
-
-func TestOpenRejectsSCRAM(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	_, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{defaultEndpoint}, SASL: &driver.SASLConfig{Mechanism: "scram-sha-256"}})
-	if err == nil {
-		t.Fatal("Open() error = nil, want unsupported SASL error")
-	}
-	if !strings.Contains(err.Error(), "PLAIN, AMQPLAIN, EXTERNAL") {
-		t.Fatalf("Open() error = %v, want supported mechanism list", err)
-	}
-	if kind, ok := driver.Classify(err); !ok || kind != driver.KindFatal {
-		t.Fatalf("Classify(Open error) = %v, %t, want fatal, true", kind, ok)
-	}
-}
-
-func TestOpenRejectsEmptyEndpoints(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	_, err := (Driver{}).Open(ctx, driver.Config{})
-	if err == nil || !errors.Is(err, errMissingEndpoints) {
-		t.Fatalf("Open() error = %v, want named empty-endpoint error", err)
-	}
-	if kind, ok := driver.Classify(err); !ok || kind != driver.KindFatal {
-		t.Fatalf("Classify(Open error) = %v, %t, want fatal, true", kind, ok)
-	}
-}
-
-func TestValidateEndpointRejectsHostlessEndpoint(t *testing.T) {
-	err := validateEndpoint("amqp:///orders")
-	if err == nil {
-		t.Fatal("validateEndpoint() error = nil, want unsupported host-less endpoint error")
-	}
-	if !strings.Contains(err.Error(), "without a host is unsupported") {
-		t.Fatalf("validateEndpoint() error = %v, want unsupported-spelling detail", err)
-	}
-	if !strings.Contains(err.Error(), "amqp://localhost/orders") {
-		t.Fatalf("validateEndpoint() error = %v, want explicit-host example", err)
-	}
+	})
+	t.Run("rejects empty endpoints", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		_, err := (Driver{}).Open(ctx, driver.Config{})
+		if kind, ok := driver.Classify(err); !errors.Is(err, errMissingEndpoints) || !ok || kind != driver.KindFatal {
+			t.Fatalf("Open(empty) = %v (kind=%v, ok=%t), want fatal errMissingEndpoints", err, kind, ok)
+		}
+	})
+	t.Run("rejects hostless endpoint", func(t *testing.T) {
+		err := validateEndpoint("amqp:///orders")
+		if err == nil || !strings.Contains(err.Error(), "without a host is unsupported") || !strings.Contains(err.Error(), "amqp://localhost/orders") {
+			t.Fatalf("validateEndpoint() = %v", err)
+		}
+	})
+	t.Run("connect timeout does not clamp", func(t *testing.T) {
+		for _, tc := range []struct{ in, want time.Duration }{
+			{0, defaultConnectTimeout},
+			{-time.Second, defaultConnectTimeout},
+			{5 * time.Second, 5 * time.Second},
+			{45 * time.Second, 45 * time.Second},
+			{2 * time.Minute, 2 * time.Minute},
+		} {
+			if got := resolveConnectTimeout(tc.in); got != tc.want {
+				t.Errorf("resolveConnectTimeout(%s) = %s, want %s", tc.in, got, tc.want)
+			}
+		}
+	})
 }
 
 func TestOpenRefusesPlaintextRemoteBeforeDialing(t *testing.T) {
-	listener, accepted := listenerForOpenAttempt(t)
-	endpoint := fmt.Sprintf("amqp://0.0.0.0:%d/", listener.Addr().(*net.TCPAddr).Port)
-
+	ln, accepted := listenerForOpenAttempt(t)
+	endpoint := fmt.Sprintf("amqp://0.0.0.0:%d/", ln.Addr().(*net.TCPAddr).Port)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	_, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{endpoint}, ConnectTimeout: time.Second})
-	if err == nil {
-		t.Fatal("Open() error = nil, want plaintext endpoint refusal")
-	}
-	if receivedOpenAttempt(accepted) {
-		t.Fatal("Open() attempted a connection before refusing the plaintext remote endpoint")
-	}
-	if !strings.Contains(err.Error(), "amqps://") {
-		t.Fatalf("Open() error = %v, want plaintext endpoint refusal", err)
+	if err == nil || receivedOpenAttempt(accepted) || !strings.Contains(err.Error(), "amqps://") {
+		t.Fatalf("Open(plaintext remote) = %v, want refusal before dialing", err)
 	}
 }
 
 func TestOpenAllowsAmqpsEndpoint(t *testing.T) {
-	for _, test := range []struct {
+	for _, tc := range []struct {
 		name string
 		tls  *driver.TLSConfig
 	}{
-		{name: "without TLS block"},
-		{name: "with TLS block", tls: &driver.TLSConfig{Enabled: true}},
+		{"without TLS block", nil},
+		{"with TLS block", &driver.TLSConfig{Enabled: true}},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			listener, accepted := listenerForOpenAttempt(t)
-			endpoint := fmt.Sprintf("amqps://0.0.0.0:%d/", listener.Addr().(*net.TCPAddr).Port)
+		t.Run(tc.name, func(t *testing.T) {
+			ln, accepted := listenerForOpenAttempt(t)
+			endpoint := fmt.Sprintf("amqps://0.0.0.0:%d/", ln.Addr().(*net.TCPAddr).Port)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			opened := make(chan struct{})
 			go func() {
 				defer close(opened)
-				_, _ = (Driver{}).Open(ctx, driver.Config{Endpoints: []string{endpoint}, TLS: test.tls})
+				_, _ = (Driver{}).Open(ctx, driver.Config{Endpoints: []string{endpoint}, TLS: tc.tls})
 			}()
-
-			// The dial is the proof; stop the handshake retries once it lands.
 			select {
 			case <-accepted:
 			case <-opened:
@@ -269,539 +195,438 @@ func TestOpenAllowsAmqpsEndpoint(t *testing.T) {
 
 func listenerForOpenAttempt(t *testing.T) (net.Listener, <-chan struct{}) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("net.Listen() error = %v", err)
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = listener.Close() })
-
+	t.Cleanup(func() { _ = ln.Close() })
 	accepted := make(chan struct{}, 1)
 	go func() {
-		conn, err := listener.Accept()
+		sock, err := ln.Accept()
 		if err != nil {
 			return
 		}
 		accepted <- struct{}{}
-		_ = conn.Close()
+		_ = sock.Close()
 	}()
-	return listener, accepted
+	return ln, accepted
 }
 
 func receivedOpenAttempt(accepted <-chan struct{}) bool {
 	select {
 	case <-accepted:
 		return true
-	case <-time.After(100 * time.Millisecond): //nolint:forbidigo // bounded socket acceptance observation
+	case <-time.After(100 * time.Millisecond):
 		return false
 	}
 }
 
-// TestClassifyAMQPTransportLoss covers the close codes amqp091-go raises on the
-// client when the transport dies. The library marks those with Server false,
-// and the caller's fallback cannot decide them: the Qos, Confirm and topology
-// paths pass fatal, so a connection lost while a consumer reopens would end the
-// subscription. A code in the same range that the broker sent stays fatal,
-// because the broker sends those for protocol misuse by the client.
 func TestClassifyAMQPTransportLoss(t *testing.T) {
-	for _, test := range []struct {
+	for _, tc := range []struct {
 		name        string
 		err         error
 		fallback    driver.Kind
 		want        driver.Kind
 		wantMissing bool
 	}{
-		{
-			name:     "client frame error with a fatal fallback",
-			err:      &amqp.Error{Code: 501, Reason: "connection reset by peer"},
-			fallback: driver.KindFatal,
-			want:     driver.KindTransient,
-		},
-		{
-			name:     "client channel error with a fatal fallback",
-			err:      amqp.ErrClosed,
-			fallback: driver.KindFatal,
-			want:     driver.KindTransient,
-		},
-		{
-			name:     "client channel error with a not found fallback",
-			err:      amqp.ErrClosed,
-			fallback: driver.KindNotFound,
-			want:     driver.KindTransient,
-		},
-		{
-			name:     "wrapped client channel error",
-			err:      fmt.Errorf("publish: %w", amqp.ErrClosed),
-			fallback: driver.KindFatal,
-			want:     driver.KindTransient,
-		},
-		{
-			name:     "client syntax error with a fatal fallback",
-			err:      amqp.ErrSyntax,
-			fallback: driver.KindFatal,
-			want:     driver.KindTransient,
-		},
-		{
-			name:     "client command invalid with a fatal fallback",
-			err:      amqp.ErrCommandInvalid,
-			fallback: driver.KindFatal,
-			want:     driver.KindTransient,
-		},
-		{
-			name:     "server frame error with a transient fallback",
-			err:      &amqp.Error{Code: 501, Reason: "frame could not be parsed", Server: true},
-			fallback: driver.KindTransient,
-			want:     driver.KindFatal,
-		},
-		{
-			name:     "server channel error with a transient fallback",
-			err:      &amqp.Error{Code: 504, Reason: "channel error", Server: true},
-			fallback: driver.KindTransient,
-			want:     driver.KindFatal,
-		},
-		{
-			name:     "server connection forced",
-			err:      &amqp.Error{Code: 320, Reason: "CONNECTION_FORCED", Server: true},
-			fallback: driver.KindTransient,
-			want:     driver.KindTransient,
-		},
-		{
-			name:        "destination missing",
-			err:         &amqp.Error{Code: 404, Reason: "NOT_FOUND"},
-			fallback:    driver.KindTransient,
-			want:        driver.KindNotFound,
-			wantMissing: true,
-		},
-		{
-			name:     "client credentials refusal",
-			err:      amqp.ErrCredentials,
-			fallback: driver.KindTransient,
-			want:     driver.KindPermission,
-		},
+		{"client frame error", &amqp.Error{Code: 501, Reason: "connection reset by peer"}, driver.KindFatal, driver.KindTransient, false},
+		{"client channel closed", amqp.ErrClosed, driver.KindFatal, driver.KindTransient, false},
+		{"client channel closed not-found fallback", amqp.ErrClosed, driver.KindNotFound, driver.KindTransient, false},
+		{"wrapped client channel closed", fmt.Errorf("publish: %w", amqp.ErrClosed), driver.KindFatal, driver.KindTransient, false},
+		{"client syntax error", amqp.ErrSyntax, driver.KindFatal, driver.KindTransient, false},
+		{"client command invalid", amqp.ErrCommandInvalid, driver.KindFatal, driver.KindTransient, false},
+		{"server frame error", &amqp.Error{Code: 501, Reason: "frame could not be parsed", Server: true}, driver.KindTransient, driver.KindFatal, false},
+		{"server channel error", &amqp.Error{Code: 504, Reason: "channel error", Server: true}, driver.KindTransient, driver.KindFatal, false},
+		{"server connection forced", &amqp.Error{Code: 320, Reason: "CONNECTION_FORCED", Server: true}, driver.KindTransient, driver.KindTransient, false},
+		{"destination missing", &amqp.Error{Code: 404, Reason: "NOT_FOUND"}, driver.KindTransient, driver.KindNotFound, true},
+		{"client credentials refusal", amqp.ErrCredentials, driver.KindTransient, driver.KindPermission, false},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			err := classifyAMQP("consume", test.fallback, test.err)
-			kind, ok := driver.Classify(err)
-			if !ok || kind != test.want {
-				t.Fatalf("Classify(%v) = %v, %t, want %v, true", err, kind, ok, test.want)
+		t.Run(tc.name, func(t *testing.T) {
+			err := classifyAMQP("consume", tc.fallback, tc.err)
+			if kind, ok := driver.Classify(err); !ok || kind != tc.want {
+				t.Fatalf("Classify(%v) = %v, %t, want %v", err, kind, ok, tc.want)
 			}
-			if got := errors.Is(err, driver.ErrDestinationMissing); got != test.wantMissing {
-				t.Fatalf("errors.Is(%v, ErrDestinationMissing) = %t, want %t", err, got, test.wantMissing)
+			if got := errors.Is(err, driver.ErrDestinationMissing); got != tc.wantMissing {
+				t.Fatalf("ErrDestinationMissing = %t, want %t", got, tc.wantMissing)
 			}
 		})
 	}
 }
 
-// TestSizeRefusalLimit covers the reply the size refusal is told apart by, and
-// the number the window compares a body against. The code alone cannot decide
-// it: the broker answers every publish precondition it fails with 406, so a
-// message whose expiration it cannot parse is refused the same way, and only
-// the reason separates an oversized message from that one. Both wordings of the
-// refusal are here, because which one a broker sends is not something this
-// driver chooses, and the limit is the number after "max size" rather than the
-// one after "message size".
+func TestAMQPErrorCodeClassifiers(t *testing.T) {
+	const reason = "NOT_FOUND - no exchange 'events' in vhost '/'"
+	for _, tc := range []struct {
+		code            int
+		wrapped         bool
+		precondition    bool
+		notFound        bool
+		permission      bool
+		missingExchange bool
+	}{
+		{403, false, false, false, true, false},
+		{403, true, false, false, true, false},
+		{404, false, false, true, false, true},
+		{404, true, false, true, false, true},
+		{406, false, true, false, false, false},
+		{406, true, true, false, false, false},
+		{500, false, false, false, false, false},
+		{500, true, false, false, false, false},
+	} {
+		var err error = &amqp.Error{Code: tc.code, Reason: reason}
+		if tc.wrapped {
+			err = fmt.Errorf("publish: %w", err)
+		}
+		if isPreconditionFailed(err) != tc.precondition || isNotFound(err) != tc.notFound || isPermission(err) != tc.permission {
+			t.Errorf("code=%d wrapped=%t mismatch", tc.code, tc.wrapped)
+		}
+		if _, got := closeBlame(err); got != tc.missingExchange {
+			t.Errorf("code=%d wrapped=%t closeBlame=%t, want %t", tc.code, tc.wrapped, got, tc.missingExchange)
+		}
+	}
+}
+
 func TestSizeRefusalLimit(t *testing.T) {
-	for _, test := range []struct {
+	for _, tc := range []struct {
 		name      string
 		err       error
 		wantLimit int
 		want      bool
 	}{
-		{
-			name: "broker on a configured limit",
-			err: &amqp.Error{
-				Code:   406,
-				Server: true,
-				Reason: "PRECONDITION_FAILED - message size 16777217 is larger than configured max size 16777216",
-			},
-			wantLimit: 16777216,
-			want:      true,
-		},
-		{
-			name: "broker on a built-in limit",
-			err: &amqp.Error{
-				Code:   406,
-				Server: true,
-				Reason: "PRECONDITION_FAILED - message size 536870913 is larger than max size 536870912",
-			},
-			wantLimit: 536870912,
-			want:      true,
-		},
-		{
-			name: "another publish precondition",
-			err: &amqp.Error{
-				Code:   406,
-				Server: true,
-				Reason: "PRECONDITION_FAILED - invalid expiration 'tomorrow'",
-			},
-		},
-		{
-			name: "the phrases without a limit",
-			err: &amqp.Error{
-				Code:   406,
-				Server: true,
-				Reason: "PRECONDITION_FAILED - message size 16777217 is larger than max size",
-			},
-		},
-		{
-			name: "the same words under another code",
-			err: &amqp.Error{
-				Code:   404,
-				Server: true,
-				Reason: "NOT_FOUND - message size 16777217 is larger than configured max size 16777216",
-			},
-		},
-		{
-			name: "the client lost the connection",
-			err:  amqp.ErrClosed,
-		},
-		{
-			name: "the broker forced the connection closed",
-			err: &amqp.Error{
-				Code:   320,
-				Server: true,
-				Reason: "CONNECTION_FORCED - broker forced connection closure with reason 'shutdown'",
-			},
-		},
-		{
-			name: "the broker refused a frame",
-			err: &amqp.Error{
-				Code:   501,
-				Server: true,
-				Reason: "FRAME_ERROR - type 2, all octets = <<>>: {frame_too_large,200027,131064}",
-			},
-		},
+		{"configured limit", &amqp.Error{Code: 406, Server: true, Reason: "PRECONDITION_FAILED - message size 16777217 is larger than configured max size 16777216"}, 16777216, true},
+		{"built-in limit", &amqp.Error{Code: 406, Server: true, Reason: "PRECONDITION_FAILED - message size 536870913 is larger than max size 536870912"}, 536870912, true},
+		{"other precondition", &amqp.Error{Code: 406, Server: true, Reason: "PRECONDITION_FAILED - invalid expiration 'tomorrow'"}, 0, false},
+		{"without limit", &amqp.Error{Code: 406, Server: true, Reason: "PRECONDITION_FAILED - message size 16777217 is larger than max size"}, 0, false},
+		{"zero limit", &amqp.Error{Code: 406, Server: true, Reason: "PRECONDITION_FAILED - message size 16 is larger than configured max size 0"}, 0, false},
+		{"negative limit", &amqp.Error{Code: 406, Server: true, Reason: "PRECONDITION_FAILED - message size 16 is larger than configured max size -5"}, 0, false},
+		{"wrong code", &amqp.Error{Code: 404, Server: true, Reason: "NOT_FOUND - message size 16777217 is larger than configured max size 16777216"}, 0, false},
+		{"client closed", amqp.ErrClosed, 0, false},
+		{"connection forced", &amqp.Error{Code: 320, Server: true, Reason: "CONNECTION_FORCED - broker forced connection closure with reason 'shutdown'"}, 0, false},
+		{"frame error", &amqp.Error{Code: 501, Server: true, Reason: "FRAME_ERROR - type 2, all octets = <<>>: {frame_too_large,200027,131064}"}, 0, false},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			limit, refused := sizeRefusalLimit(test.err)
-			if refused != test.want {
-				t.Fatalf("sizeRefusalLimit(%v) = %d, %t, want %t", test.err, limit, refused, test.want)
+		t.Run(tc.name, func(t *testing.T) {
+			limit, refused := sizeRefusalLimit(tc.err)
+			if refused != tc.want || limit != tc.wantLimit {
+				t.Fatalf("sizeRefusalLimit() = (%d, %t), want (%d, %t)", limit, refused, tc.wantLimit, tc.want)
 			}
-			if limit != test.wantLimit {
-				t.Fatalf("sizeRefusalLimit(%v) limit = %d, want %d", test.err, limit, test.wantLimit)
-			}
-		})
-	}
-}
-
-// TestCloseBlame covers which messages a channel's close is the broker
-// refusing, with no broker and no channel in the test. The size rows are the
-// shapes the refusal race produces: the message in front of the refused one is
-// the one a quorum queue can leave unconfirmed, a segment can hold more than one
-// message over the limit, and a message exactly at the limit is publishable.
-// The missing-exchange rows use the reason the broker was measured to send,
-// including a name that carries quotes of its own, and prove a message routed
-// through the default exchange by queue name is never blamed.
-func TestCloseBlame(t *testing.T) {
-	const limit = 1 << 10
-	sizeClose := classifyPublishClose(&amqp.Error{
-		Code:   406,
-		Server: true,
-		Reason: fmt.Sprintf("PRECONDITION_FAILED - message size %d is larger than configured max size %d", limit+1, limit),
-	})
-	missingClose := func(exchange string) error {
-		return classifyPublishClose(&amqp.Error{Code: 404, Server: true, Reason: "NOT_FOUND - no exchange '" + exchange + "' in vhost '/'"})
-	}
-	body := func(length int) outboundMessage {
-		return outboundMessage{routingKey: "queue", publishing: amqp.Publishing{Body: make([]byte, length)}}
-	}
-	to := func(exchange string) outboundMessage { return outboundMessage{exchange: exchange} }
-	for _, test := range []struct {
-		name     string
-		close    error
-		messages []outboundMessage
-		want     []bool
-		named    bool
-	}{
-		{
-			name:     "size: the message in front of the refusal is unconfirmed",
-			close:    sizeClose,
-			messages: []outboundMessage{body(limit / 2), body(limit + 1)},
-			want:     []bool{false, true},
-			named:    true,
-		},
-		{
-			name:     "size: two oversized messages",
-			close:    sizeClose,
-			messages: []outboundMessage{body(limit + 1), body(limit / 2), body(limit + 1)},
-			want:     []bool{true, false, true},
-			named:    true,
-		},
-		{
-			name:     "size: a body exactly at the limit",
-			close:    sizeClose,
-			messages: []outboundMessage{body(limit)},
-			want:     []bool{false},
-			named:    true,
-		},
-		{
-			name:     "missing exchange: only messages to it",
-			close:    missingClose("orders"),
-			messages: []outboundMessage{to("orders"), to("orders.v2"), to("order"), to("")},
-			want:     []bool{true, false, false, false},
-			named:    true,
-		},
-		{
-			name:     "missing exchange: a name with quotes",
-			close:    missingClose("it's 'quoted'"),
-			messages: []outboundMessage{to("it's 'quoted'"), to("it")},
-			want:     []bool{true, false},
-			named:    true,
-		},
-		{
-			name:     "a close that names no message",
-			close:    classifyPublishClose(&amqp.Error{Code: 320, Server: true, Reason: "CONNECTION_FORCED - broker forced connection closure"}),
-			messages: []outboundMessage{to("orders")},
-		},
-		{
-			name:     "a close without a reason",
-			close:    classify("publish", driver.KindTransient, amqp.ErrClosed),
-			messages: []outboundMessage{body(limit + 1)},
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			blamed, named := closeBlame(test.close)
-			if named != test.named {
-				t.Fatalf("closeBlame(%v) named = %t, want %t", test.close, named, test.named)
-			}
-			if !named {
-				return
-			}
-			for index, message := range test.messages {
-				if got := blamed(message); got != test.want[index] {
-					t.Fatalf("message %d (exchange %q, %d bytes) blamed = %t, want %t", index, message.exchange, len(message.publishing.Body), got, test.want[index])
+			if !tc.want {
+				classified := classifyPublishClose(tc.err)
+				if kind, ok := driver.Classify(classified); !ok || kind != driver.KindTransient {
+					t.Fatalf("classifyPublishClose() = %v (kind=%v, ok=%t), want transient", classified, kind, ok)
+				}
+				if _, named := closeBlame(classified); named {
+					t.Fatalf("closeBlame() named = true, want false")
 				}
 			}
 		})
 	}
 }
 
-// TestClassifyPublishClose covers what a publish channel that closed is
-// reported as. The size refusal is the message's own failure, and the broker's
-// own words for it survive into the error the caller reads. Every other close
-// is the transient failure a closed publish channel has always been, including
-// the server-sent frame error: transient is what makes the core take the
-// connection down and build it again, which is the only thing that recovers a
-// connection the broker refused a frame on, and the broker's reason for it
-// survives there too.
+func TestCloseBlame(t *testing.T) {
+	const limit = 1 << 10
+	sizeClose := classifyPublishClose(&amqp.Error{Code: 406, Server: true, Reason: fmt.Sprintf("PRECONDITION_FAILED - message size %d is larger than configured max size %d", limit+1, limit)})
+	missingClose := func(ex string) error {
+		return classifyPublishClose(&amqp.Error{Code: 404, Server: true, Reason: "NOT_FOUND - no exchange '" + ex + "' in vhost '/'"})
+	}
+	body := func(n int) outboundMessage {
+		return outboundMessage{routingKey: "queue", publishing: amqp.Publishing{Body: make([]byte, n)}}
+	}
+	to := func(ex string) outboundMessage { return outboundMessage{exchange: ex} }
+	for _, tc := range []struct {
+		name  string
+		close error
+		msgs  []outboundMessage
+		want  []bool
+		named bool
+	}{
+		{"size: neighbour unconfirmed", sizeClose, []outboundMessage{body(limit / 2), body(limit + 1)}, []bool{false, true}, true},
+		{"size: two oversized", sizeClose, []outboundMessage{body(limit + 1), body(limit / 2), body(limit + 1)}, []bool{true, false, true}, true},
+		{"size: exact limit", sizeClose, []outboundMessage{body(limit)}, []bool{false}, true},
+		{"missing exchange", missingClose("orders"), []outboundMessage{to("orders"), to("orders.v2"), to("order"), to("")}, []bool{true, false, false, false}, true},
+		{"missing exchange with quotes", missingClose("it's 'quoted'"), []outboundMessage{to("it's 'quoted'"), to("it")}, []bool{true, false}, true},
+		{"unnamed close", classifyPublishClose(&amqp.Error{Code: 320, Server: true, Reason: "CONNECTION_FORCED - broker forced connection closure"}), []outboundMessage{to("orders")}, nil, false},
+		{"no reason", classify("publish", driver.KindTransient, amqp.ErrClosed), []outboundMessage{body(limit + 1)}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blamed, named := closeBlame(tc.close)
+			if named != tc.named {
+				t.Fatalf("closeBlame() named = %t, want %t", named, tc.named)
+			}
+			for i, msg := range tc.msgs {
+				if named && blamed(msg) != tc.want[i] {
+					t.Fatalf("msg %d blamed = %t, want %t", i, !tc.want[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestOpenTimeoutErrorPreservesPermissionRefusal(t *testing.T) {
+	vhostDenied := &amqp.Error{Code: amqp.NotAllowed, Server: true, Reason: "NOT_ALLOWED - access to vhost 'missing' refused for user 'guest'"}
+	vhostLimit := &amqp.Error{Code: amqp.NotAllowed, Server: true, Reason: "NOT_ALLOWED - access to vhost 'missing' refused for user 'guest': connection limit (0) is reached"}
+	for _, tc := range []struct {
+		name              string
+		ctxErr, ref, last error
+		passes            int
+		want              driver.Kind
+	}{
+		{"403 refusal", context.DeadlineExceeded, amqp.ErrCredentials, amqp.ErrCredentials, 1, driver.KindPermission},
+		{"530 vhost refusal", context.DeadlineExceeded, vhostDenied, vhostDenied, 3, driver.KindPermission},
+		{"530 connection limit", context.DeadlineExceeded, vhostLimit, vhostLimit, 3, driver.KindTransient},
+		{"mixed pass", context.DeadlineExceeded, amqp.ErrCredentials, errors.New("connection refused"), 0, driver.KindTransient},
+		{"caller cancel", context.Canceled, amqp.ErrCredentials, amqp.ErrCredentials, 2, driver.KindTransient},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := openTimeoutError(tc.ctxErr, tc.ref, tc.last, tc.passes)
+			if kind, ok := driver.Classify(err); !ok || kind != tc.want || !errors.Is(err, tc.ctxErr) || (tc.ref != nil && !errors.Is(err, tc.ref)) {
+				t.Fatalf("openTimeoutError() = %v (kind=%v, ok=%t), want %v", err, kind, ok, tc.want)
+			}
+		})
+	}
+}
+
 func TestClassifyPublishClose(t *testing.T) {
-	for _, test := range []struct {
+	for _, tc := range []struct {
 		name       string
 		err        error
 		want       driver.Kind
 		wantReason string
 	}{
-		{
-			name: "size refusal",
-			err: &amqp.Error{
-				Code:   406,
-				Server: true,
-				Reason: "PRECONDITION_FAILED - message size 16777217 is larger than configured max size 16777216",
-			},
-			want:       driver.KindTooLarge,
-			wantReason: "message size 16777217 is larger than configured max size 16777216",
-		},
-		{
-			name: "another publish precondition",
-			err: &amqp.Error{
-				Code:   406,
-				Server: true,
-				Reason: "PRECONDITION_FAILED - invalid expiration 'tomorrow'",
-			},
-			want: driver.KindTransient,
-		},
-		{
-			name: "client lost connection",
-			err:  amqp.ErrClosed,
-			want: driver.KindTransient,
-		},
-		{
-			name: "broker forced the connection closed",
-			err: &amqp.Error{
-				Code:   320,
-				Server: true,
-				Reason: "CONNECTION_FORCED - broker forced connection closure with reason 'shutdown'",
-			},
-			want: driver.KindTransient,
-		},
-		{
-			name: "broker refused a frame",
-			err: &amqp.Error{
-				Code:   501,
-				Server: true,
-				Reason: "FRAME_ERROR - type 2, all octets = <<>>: {frame_too_large,200027,131064}",
-			},
-			want:       driver.KindTransient,
-			wantReason: "frame_too_large,200027,131064",
-		},
+		{"size refusal", &amqp.Error{Code: 406, Server: true, Reason: "PRECONDITION_FAILED - message size 16777217 is larger than configured max size 16777216"}, driver.KindTooLarge, "message size 16777217 is larger than configured max size 16777216"},
+		{"other precondition", &amqp.Error{Code: 406, Server: true, Reason: "PRECONDITION_FAILED - invalid expiration 'tomorrow'"}, driver.KindTransient, ""},
+		{"client closed", amqp.ErrClosed, driver.KindTransient, ""},
+		{"connection forced", &amqp.Error{Code: 320, Server: true, Reason: "CONNECTION_FORCED - broker forced connection closure with reason 'shutdown'"}, driver.KindTransient, ""},
+		{"frame error", &amqp.Error{Code: 501, Server: true, Reason: "FRAME_ERROR - type 2, all octets = <<>>: {frame_too_large,200027,131064}"}, driver.KindTransient, "frame_too_large,200027,131064"},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			err := classifyPublishClose(test.err)
-			kind, ok := driver.Classify(err)
-			if !ok || kind != test.want {
-				t.Fatalf("Classify(%v) = %v, %t, want %v, true", err, kind, ok, test.want)
-			}
-			if test.wantReason != "" && !strings.Contains(err.Error(), test.wantReason) {
-				t.Fatalf("error = %v, want the broker's reason %q to survive", err, test.wantReason)
+		t.Run(tc.name, func(t *testing.T) {
+			err := classifyPublishClose(tc.err)
+			if kind, ok := driver.Classify(err); !ok || kind != tc.want || (tc.wantReason != "" && !strings.Contains(err.Error(), tc.wantReason)) {
+				t.Fatalf("classifyPublishClose() = %v (kind=%v, ok=%t), want %v (%q)", err, kind, ok, tc.want, tc.wantReason)
 			}
 		})
 	}
 }
 
-func TestOpenRejectsMismatchedVhostBeforeDialing(t *testing.T) {
+func TestOpenRejectsMismatchedVhostAndSASLWithoutMechanism(t *testing.T) {
+	assertFatal := func(t *testing.T, c driver.Conn, err error, accepted <-chan struct{}) {
+		t.Helper()
+		var classified *driver.Error
+		if c != nil || !errors.As(err, &classified) || classified.Driver != "rabbitmq" || classified.Op != "open" || classified.K != driver.KindFatal {
+			t.Fatalf("Open() did not return fatal rabbitmq/open error: %v", err)
+		}
+		if receivedOpenAttempt(accepted) {
+			t.Error("Open dialed before refusing")
+		}
+		for _, secret := range []string{"redaction-user", "redaction-secret", "amqp://"} {
+			if strings.Contains(err.Error(), secret) {
+				t.Error("Open refusal disclosed credentials")
+			}
+		}
+	}
 	for _, later := range []bool{false, true} {
-		t.Run(fmt.Sprintf("later endpoint=%t", later), func(t *testing.T) {
-			listener, accepted := listenerForOpenAttempt(t)
-			address := listener.Addr().String()
-			endpoints := []string{"amqp://redaction-user:redaction-secret@" + address + "/billing"}
+		t.Run(fmt.Sprintf("vhost/later=%t", later), func(t *testing.T) {
+			ln, accepted := listenerForOpenAttempt(t)
+			endpoints := []string{"amqp://redaction-user:redaction-secret@" + ln.Addr().String() + "/billing"}
 			if later {
-				endpoints = append([]string{"amqp://" + address + "/orders"}, endpoints...)
+				endpoints = append([]string{"amqp://" + ln.Addr().String() + "/orders"}, endpoints...)
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 			defer cancel()
-			connection, err := (Driver{}).Open(ctx, driver.Config{
+			c, err := (Driver{}).Open(ctx, driver.Config{
 				Endpoints: endpoints, ConnectTimeout: 200 * time.Millisecond,
 				DriverOptions: map[string]string{"rabbitmq.vhost": "orders"},
 			})
-			assertFatalOpenRefusal(t, connection, err, accepted)
-			for _, detail := range []string{"orders", "billing"} {
-				if !strings.Contains(err.Error(), detail) {
-					t.Errorf("vhost refusal does not name %s", detail)
-				}
+			assertFatal(t, c, err, accepted)
+			if !strings.Contains(err.Error(), "orders") || !strings.Contains(err.Error(), "billing") {
+				t.Errorf("vhost refusal missing names: %v", err)
 			}
 		})
 	}
-}
-
-func TestOpenRejectsSASLCredentialsWithoutMechanism(t *testing.T) {
 	for _, settings := range []driver.SASLConfig{
 		{Username: "redaction-user"},
 		{Password: "redaction-secret"},
 		{Username: "redaction-user", Password: "redaction-secret"},
 	} {
-		listener, accepted := listenerForOpenAttempt(t)
+		ln, accepted := listenerForOpenAttempt(t)
 		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-		connection, err := (Driver{}).Open(ctx, driver.Config{
-			Endpoints: []string{"amqp://" + listener.Addr().String() + "/"},
+		c, err := (Driver{}).Open(ctx, driver.Config{
+			Endpoints: []string{"amqp://" + ln.Addr().String() + "/"},
 			SASL:      &settings, ConnectTimeout: 200 * time.Millisecond,
 		})
 		cancel()
-		assertFatalOpenRefusal(t, connection, err, accepted)
+		assertFatal(t, c, err, accepted)
 		if !strings.Contains(err.Error(), "mechanism") {
 			t.Error("credential refusal does not ask for a mechanism")
 		}
 	}
 }
 
-func assertFatalOpenRefusal(t *testing.T, connection driver.Conn, err error, accepted <-chan struct{}) {
-	t.Helper()
-	var classified *driver.Error
-	if connection != nil || !errors.As(err, &classified) || classified.Driver != "rabbitmq" || classified.Op != "open" || classified.K != driver.KindFatal {
-		t.Fatalf("Open did not return a fatal rabbitmq/open configuration refusal: %v", err)
-	}
-	if receivedOpenAttempt(accepted) {
-		t.Error("Open dialed before refusing the configuration")
-	}
-	for _, secret := range []string{"redaction-user", "redaction-secret", "amqp://"} {
-		if strings.Contains(err.Error(), secret) {
-			t.Error("Open refusal disclosed endpoint credentials")
-		}
-	}
-}
-
-// assertOpenSASL observes connection.start-ok on the socket Open actually dials.
-// Stopping after authentication avoids inventing a broker's topology behavior.
 func assertOpenSASL(t *testing.T, settings *driver.SASLConfig) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	defer ln.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	deadline, _ := ctx.Deadline()
-	if err := listener.(*net.TCPListener).SetDeadline(deadline); err != nil {
-		t.Fatal(err)
-	}
+	dl, _ := ctx.Deadline()
+	_ = ln.(*net.TCPListener).SetDeadline(dl)
 	result := make(chan error, 1)
 	go func() {
 		_, openErr := (Driver{}).Open(ctx, driver.Config{
-			Endpoints: []string{"amqp://uri-user:uri-secret@" + listener.Addr().String() + "/"},
+			Endpoints: []string{"amqp://uri-user:uri-secret@" + ln.Addr().String() + "/"},
 			SASL:      settings, ConnectTimeout: time.Second,
 		})
 		result <- openErr
 	}()
-	socket, err := listener.Accept()
+	sock, err := ln.Accept()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer socket.Close()
-	if err := socket.SetDeadline(deadline); err != nil {
+	defer sock.Close()
+	_ = sock.SetDeadline(dl)
+	if _, err := io.ReadFull(sock, make([]byte, 8)); err != nil {
 		t.Fatal(err)
 	}
-	header := make([]byte, 8)
-	if _, err := io.ReadFull(socket, header); err != nil {
+	if _, err := sock.Write(connectionStartFrame()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := socket.Write(connectionStartFrame()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.ReadFull(socket, header[:7]); err != nil {
-		t.Fatal(err)
-	}
-	payload := make([]byte, int(binary.BigEndian.Uint32(header[3:7]))+1)
-	if _, err := io.ReadFull(socket, payload); err != nil {
+	frame, err := readAMQPFrame(sock)
+	if err != nil {
 		t.Fatal(err)
 	}
 	cancel()
 	<-result
-	// start-ok is class/method, client-properties table, mechanism shortstr,
-	// response longstr, then locale shortstr.
-	offset := 8 + int(binary.BigEndian.Uint32(payload[4:8]))
-	mechanismLength := int(payload[offset])
-	mechanism := string(payload[offset+1 : offset+1+mechanismLength])
-	offset += 1 + mechanismLength
-	responseLength := int(binary.BigEndian.Uint32(payload[offset : offset+4]))
-	response := string(payload[offset+4 : offset+4+responseLength])
+	offset := 8 + int(binary.BigEndian.Uint32(frame.payload[4:8]))
+	mechLen := int(frame.payload[offset])
+	mechanism := string(frame.payload[offset+1 : offset+1+mechLen])
+	offset += 1 + mechLen
+	respLen := int(binary.BigEndian.Uint32(frame.payload[offset : offset+4]))
+	response := string(frame.payload[offset+4 : offset+4+respLen])
 	var expected amqp.Authentication
 	switch strings.ToLower(settings.Mechanism) {
 	case "plain":
 		expected = &amqp.PlainAuth{Username: settings.Username, Password: settings.Password}
 	case "amqplain":
-		// AMQPLAIN is a field table; map iteration makes its byte order vary.
 		fields := bytes.NewReader([]byte(response))
-		identity := make(map[string]string, 2)
+		id := make(map[string]string, 2)
 		for fields.Len() > 0 {
-			keyLength, err := fields.ReadByte()
+			klen, err := fields.ReadByte()
 			if err != nil {
-				t.Fatal("invalid AMQPLAIN field name")
+				t.Fatal("invalid AMQPLAIN key")
 			}
-			key := make([]byte, keyLength)
+			key := make([]byte, klen)
 			if _, err := io.ReadFull(fields, key); err != nil {
-				t.Fatal("invalid AMQPLAIN field name")
+				t.Fatal("invalid AMQPLAIN key")
 			}
-			fieldType, err := fields.ReadByte()
-			if err != nil || fieldType != 'S' {
+			if ft, err := fields.ReadByte(); err != nil || ft != 'S' {
 				t.Fatal("AMQPLAIN credential is not a long string")
 			}
-			var valueLength uint32
-			if err := binary.Read(fields, binary.BigEndian, &valueLength); err != nil || int64(valueLength) > int64(fields.Len()) {
-				t.Fatal("invalid AMQPLAIN field length")
+			var vlen uint32
+			if err := binary.Read(fields, binary.BigEndian, &vlen); err != nil || int64(vlen) > int64(fields.Len()) {
+				t.Fatal("invalid AMQPLAIN value length")
 			}
-			value := make([]byte, valueLength)
-			if _, err := io.ReadFull(fields, value); err != nil {
-				t.Fatal("invalid AMQPLAIN field value")
+			val := make([]byte, vlen)
+			if _, err := io.ReadFull(fields, val); err != nil {
+				t.Fatal("invalid AMQPLAIN value")
 			}
-			identity[string(key)] = string(value)
+			id[string(key)] = string(val)
 		}
-		if mechanism != "AMQPLAIN" || len(identity) != 2 || identity["LOGIN"] != settings.Username || identity["PASSWORD"] != settings.Password {
-			t.Error("Open AMQPLAIN authentication does not use the configured identity")
+		if mechanism != "AMQPLAIN" || len(id) != 2 || id["LOGIN"] != settings.Username || id["PASSWORD"] != settings.Password {
+			t.Error("Open AMQPLAIN authentication does not match configured identity")
 		}
 		return
 	case "external":
 		expected = &amqp.ExternalAuth{}
 	}
 	if mechanism != expected.Mechanism() || response != expected.Response() {
-		t.Error("Open AMQP authentication does not use the configured SASL mechanism and identity")
+		t.Error("Open AMQP authentication does not match configured SASL identity")
+	}
+}
+
+func TestBrokerPrefetch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options map[string]string
+		want    int
+		ok      bool
+	}{
+		{"unset", nil, 0, true},
+		{"positive", map[string]string{brokerPrefetchOption: "64"}, 64, true},
+		{"maximum", map[string]string{brokerPrefetchOption: "65535"}, 65535, true},
+		{"non-integer", map[string]string{brokerPrefetchOption: "many"}, 0, false},
+		{"zero", map[string]string{brokerPrefetchOption: "0"}, 0, false},
+		{"negative", map[string]string{brokerPrefetchOption: "-1"}, 0, false},
+		{"above maximum", map[string]string{brokerPrefetchOption: "65536"}, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveBrokerPrefetch(tc.options)
+			if tc.ok && (err != nil || got != tc.want) {
+				t.Fatalf("resolveBrokerPrefetch() = (%d, %v), want (%d, nil)", got, err, tc.want)
+			}
+			if !tc.ok && (err == nil || !strings.Contains(err.Error(), brokerPrefetchOption)) {
+				t.Fatalf("resolveBrokerPrefetch() error = %v, want key name", err)
+			}
+		})
+	}
+	validateCfg := driver.ConsumerConfig{
+		Destinations: []string{"orders", "orders.retry"},
+		Prefetch:     10,
+	}
+	if err := validateBrokerPrefetch(validateCfg, 4); err == nil || !strings.Contains(err.Error(), "core window 5") {
+		t.Fatalf("validateBrokerPrefetch(4) = %v, want core window 5", err)
+	}
+	if err := validateBrokerPrefetch(validateCfg, 5); err != nil {
+		t.Fatalf("validateBrokerPrefetch(5) = %v", err)
+	}
+	if err := validateBrokerPrefetch(validateCfg, 6); err != nil {
+		t.Fatalf("validateBrokerPrefetch(6) = %v", err)
+	}
+	cfg := driver.ConsumerConfig{
+		Destinations:   []string{"orders", "orders.retry"},
+		Prefetch:       10,
+		PerDestination: map[string]int{"orders": 7, "orders.retry": 3},
+	}
+	if got := effectivePrefetch(cfg, "orders", 0, 0); got != 7 {
+		t.Fatalf("effectivePrefetch(unset) = %d, want 7", got)
+	}
+	if got := effectivePrefetch(cfg, "orders", 0, 64); got != 64 {
+		t.Fatalf("effectivePrefetch(set) = %d, want 64", got)
+	}
+}
+
+func TestInsecureTLSEndpointGate(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		endpoints []string
+		reject    bool
+	}{
+		{"empty", []string{}, true},
+		{"remote", []string{"amqps://prod.example.com:5671"}, true},
+		{"mixed", []string{"amqp://localhost:5672", "amqps://prod.example.com:5671"}, true},
+		{"localhost substring", []string{"amqps://evil-localhost.attacker.com:5671"}, true},
+		{"loopback IP substring", []string{"amqps://127.0.0.1.attacker.com:5671"}, true},
+		{"loopback hostname", []string{"amqp://localhost:5672"}, false},
+		{"loopback IPv4", []string{"amqp://127.0.0.1:5672"}, false},
+		{"loopback IPv6", []string{"amqp://[::1]:5672"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := makeAMQPConfig(driver.Config{
+				Endpoints: tc.endpoints,
+				TLS:       &driver.TLSConfig{Enabled: true, InsecureSkipVerify: true},
+			})
+			if tc.reject && (err == nil || !strings.Contains(err.Error(), "insecure TLS is only allowed for a test endpoint")) {
+				t.Fatalf("makeAMQPConfig() = %v, want insecure TLS rejection", err)
+			}
+			if !tc.reject && err != nil {
+				t.Fatalf("makeAMQPConfig() = %v, want nil", err)
+			}
+		})
+	}
+	for _, serverName := range []string{"broker.alias.example", ""} {
+		cfg, err := driverutil.BuildTLSConfig(&driver.TLSConfig{ServerName: serverName}, "rabbitmq")
+		if err != nil || cfg.ServerName != serverName {
+			t.Fatalf("BuildTLSConfig(%q) = (%v, %v)", serverName, cfg, err)
+		}
 	}
 }

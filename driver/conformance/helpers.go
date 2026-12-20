@@ -14,12 +14,25 @@ import (
 
 func assertCancelled(t *testing.T, operation string, err error) {
 	t.Helper()
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("%s() error=%v, want context.Canceled", operation, err)
+	assertErrIsAndKind(t, operation, err, context.Canceled, driver.KindTransient)
+}
+
+func assertClassification(t *testing.T, operation string, err error, wantKind driver.Kind) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s() error=nil, want %s", operation, wantKind)
 	}
-	if kind, ok := driver.Classify(err); !ok || kind != driver.KindTransient {
-		t.Fatalf("%s() classification=(%v,%t), want transient,true", operation, kind, ok)
+	if kind, ok := driver.Classify(err); !ok || kind != wantKind {
+		t.Fatalf("%s() classification=(%v,%t), want (%v,true)", operation, kind, ok, wantKind)
 	}
+}
+
+func assertErrIsAndKind(t *testing.T, operation string, err, target error, wantKind driver.Kind) {
+	t.Helper()
+	if !errors.Is(err, target) {
+		t.Fatalf("%s() error=%v, want %v", operation, err, target)
+	}
+	assertClassification(t, operation, err, wantKind)
 }
 
 func (g *groupContext) maintenance(t *testing.T) driver.Maintenance {
@@ -371,9 +384,14 @@ func profileDestinationsForCall(group *groupContext, destinations []string) []st
 
 func newProducer(t *testing.T, group *groupContext, destination string, config driver.ProducerConfig) driver.Producer {
 	t.Helper()
-	logicalDestination := unprofileDestination(group, destination)
+	return newProducerForSpec(t, group, driver.DestinationSpec{Name: destination}, config)
+}
+
+func newProducerForSpec(t *testing.T, group *groupContext, spec driver.DestinationSpec, config driver.ProducerConfig) driver.Producer {
+	t.Helper()
+	logicalDestination := unprofileDestination(group, spec.Name)
 	if _, err := group.conn.Admin().EnsureTopology(group.ctx, driver.TopologySpec{
-		Destinations: []driver.DestinationSpec{{Name: destination}},
+		Destinations: []driver.DestinationSpec{spec},
 		Effective:    group.effective,
 	}); err != nil {
 		t.Fatalf("EnsureTopology(%q): %v", logicalDestination, err)
@@ -388,11 +406,125 @@ func newProducer(t *testing.T, group *groupContext, destination string, config d
 		}
 	})
 	t.Cleanup(func() {
-		if err := purgeIfSupported(group.ctx, group.conn, destination); err != nil {
+		if err := purgeIfSupported(group.ctx, group.conn, spec.Name); err != nil {
 			t.Errorf("purge destination %q: %v", logicalDestination, err)
 		}
 	})
-	return &profileProducer{group: group, producer: producer, scoped: destination != unprofileDestination(group, destination)}
+	return &profileProducer{group: group, producer: producer, scoped: spec.Name != logicalDestination}
+}
+
+func openProducer(t *testing.T, group *groupContext, destination string) driver.Producer {
+	t.Helper()
+	return newProducer(t, group, profileDestination(group, destination), driver.ProducerConfig{Effective: group.effective})
+}
+
+func openConsumer(t *testing.T, group *groupContext, destination string, prefetch int) driver.Consumer {
+	t.Helper()
+	return newConsumer(t, group, profileDestination(group, destination), prefetch)
+}
+
+func openPair(t *testing.T, group *groupContext, destination string, prefetch int) (driver.Producer, driver.Consumer) {
+	t.Helper()
+	return openProducer(t, group, destination), openConsumer(t, group, destination, prefetch)
+}
+
+func newConsumerFor(t *testing.T, group *groupContext, cfg driver.ConsumerConfig) driver.Consumer {
+	t.Helper()
+	cfg, logical := profileConsumerConfig(group, cfg)
+	consumer, err := group.conn.Consumer(group.ctx, cfg)
+	if err != nil {
+		t.Fatalf("Consumer(%v): %v", cfg.Destinations, err)
+	}
+	wrapped := newProfileConsumer(group, consumer, logical)
+	t.Cleanup(func() {
+		if err := wrapped.Stop(group.ctx); err != nil {
+			t.Errorf("stop consumer %v: %v", cfg.Destinations, err)
+		}
+	})
+	return wrapped
+}
+
+func mustPublish(t *testing.T, group *groupContext, producer driver.Producer, destination string, body ...byte) {
+	t.Helper()
+	if err := producer.Publish(group.ctx, driver.OutboundMessage{Destination: destination, Body: body}); err != nil {
+		t.Fatalf("Publish(%q): %v", destination, err)
+	}
+}
+
+func mustPublishMsgs(t *testing.T, group *groupContext, producer driver.Producer, messages ...driver.OutboundMessage) {
+	t.Helper()
+	if err := producer.Publish(group.ctx, messages...); err != nil {
+		t.Fatalf("Publish(): %v", err)
+	}
+}
+
+func receiveBody(t *testing.T, group *groupContext, consumer driver.Consumer, want string) driver.InboundMessage {
+	t.Helper()
+	message := receiveMessage(t, group, consumer)
+	if string(message.Body) != want {
+		t.Fatalf("body=%q, want %q", message.Body, want)
+	}
+	return message
+}
+
+func waitForView(t *testing.T, group *groupContext, what, destination string, pred func(BrokerView) bool) {
+	t.Helper()
+	waitFor(t, group, what, func() (bool, string) {
+		view := inspectDestination(t, group, destination)
+		return pred(view), fmt.Sprintf("view=%+v", view)
+	})
+}
+
+func waitForDrained(t *testing.T, group *groupContext, destination string) {
+	t.Helper()
+	waitForView(t, group, destination+" to drain", destination, func(v BrokerView) bool {
+		return v.Ready == 0 && v.Unsettled == 0
+	})
+}
+
+func assertNoDelivery(t *testing.T, group *groupContext, consumer driver.Consumer, what string) {
+	t.Helper()
+	assertNoDeliveryFor(t, group, consumer, stabilityWindow, what)
+}
+
+func assertNoDeliveryFor(t *testing.T, group *groupContext, consumer driver.Consumer, window time.Duration, what string) {
+	t.Helper()
+	waitForStableFor(t, group, what, window, func() (bool, string) {
+		select {
+		case message, ok := <-consumer.Messages():
+			if !ok {
+				return false, "Messages channel closed"
+			}
+			if message.Settle != nil {
+				_ = message.Settle.Ack(group.ctx)
+			}
+			return false, fmt.Sprintf("received destination=%q body=%q", message.Destination, message.Body)
+		default:
+			return true, "no delivery"
+		}
+	})
+}
+
+func assertClosedChannel(t *testing.T, group *groupContext, what string, ch <-chan driver.InboundMessage) {
+	t.Helper()
+	waitFor(t, group, what, func() (bool, string) {
+		select {
+		case _, ok := <-ch:
+			return !ok, "Messages channel remains open"
+		default:
+			return false, "Messages channel remains open"
+		}
+	})
+}
+
+func mustNack(t *testing.T, group *groupContext, message driver.InboundMessage, opts driver.NackOptions) {
+	t.Helper()
+	if message.Settle == nil {
+		t.Fatal("message has nil settler")
+	}
+	if err := message.Settle.Nack(group.ctx, opts); err != nil {
+		t.Fatalf("Nack() error = %v", err)
+	}
 }
 
 func newConsumer(t *testing.T, group *groupContext, destination string, prefetch int) driver.Consumer {
@@ -475,7 +607,7 @@ func waitForUntil(t *testing.T, group *groupContext, what string, condition func
 	t.Helper()
 	deadline, cancel := context.WithTimeout(group.ctx, timeout)
 	defer cancel()
-	ticker := time.NewTicker(waitInterval) //nolint:forbidigo // conformance is stdlib-only and cannot import internal/clock
+	ticker := time.NewTicker(waitInterval)
 	defer ticker.Stop()
 	var lastObservation string
 	for {

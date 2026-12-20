@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/url"
 	"os"
@@ -254,36 +255,155 @@ func normalizeConfig(cfg Config) Config {
 	subscriptions := make(map[string]SubscriptionConfig, len(cfg.Subscriptions))
 	subDefaults := defaultSubscription()
 	for name, subscription := range cfg.Subscriptions {
-		subscription.Concurrency = cmp.Or(subscription.Concurrency, subDefaults.Concurrency)
-		if len(subscription.Priorities) == 0 {
+		p := subscription.presence
+		if !p.Concurrency {
+			subscription.Concurrency = cmp.Or(subscription.Concurrency, subDefaults.Concurrency)
+		}
+		if !p.Priorities && len(subscription.Priorities) == 0 {
 			subscription.Priorities = append([]Priority(nil), subDefaults.Priorities...)
 		}
-		subscription.Retry.MaxAttempts = cmp.Or(subscription.Retry.MaxAttempts, subDefaults.Retry.MaxAttempts)
-		subscription.Fairness = mergeFairness(subDefaults.Fairness, subscription.Fairness)
-		subscription.Prefetch = resolvePrefetch(subscription.Prefetch, cfg.Broker.DefaultPrefetch)
-		subscription.HandlerTimeout = cmp.Or(subscription.HandlerTimeout, subDefaults.HandlerTimeout)
+		if !p.Retry {
+			subscription.Retry = mergeRetry(subDefaults.Retry, subscription.Retry)
+		}
+		if !p.Fairness {
+			subscription.Fairness = mergeFairness(subDefaults.Fairness, subscription.Fairness)
+		}
+		if !p.Prefetch {
+			subscription.Prefetch = resolvePrefetch(subscription.Prefetch, cfg.Broker.DefaultPrefetch)
+		}
+		if !p.HandlerTimeout {
+			subscription.HandlerTimeout = cmp.Or(subscription.HandlerTimeout, subDefaults.HandlerTimeout)
+		}
 		subscriptions[name] = subscription
 	}
 	cfg.Subscriptions = subscriptions
 	return cfg
 }
 
+// rawNode captures a YAML subtree without tripping yaml.Decoder.KnownFields.
+type rawNode struct{ node *yaml.Node }
+
+func (n *rawNode) UnmarshalYAML(value *yaml.Node) error {
+	n.node = value
+	return nil
+}
+
+// decodeConfig decodes YAML into cfg, preserving defaults for omitted fields
+// and rejecting unknown keys at every level.
 func decodeConfig(data []byte, cfg *Config) error {
-	raw := rawConfig{BrokerKit: rawFromConfig(*cfg)}
+	var top struct {
+		BrokerKit rawNode `yaml:"brokerkit"`
+	}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
-	if err := decoder.Decode(&raw); err != nil {
+	if err := decoder.Decode(&top); err != nil {
 		return fmt.Errorf("brokerkit: invalid config: %w", err)
 	}
-	if raw.BrokerKit == nil {
+	if top.BrokerKit.node == nil || top.BrokerKit.node.Kind == 0 || top.BrokerKit.node.Tag == "!!null" {
 		return fmt.Errorf("brokerkit: missing brokerkit configuration")
 	}
-	resolved, err := raw.BrokerKit.config()
-	if err != nil {
+	return decodeBrokerKit(top.BrokerKit.node, cfg)
+}
+
+func decodeBrokerKit(node *yaml.Node, cfg *Config) error {
+	if err := requireKnownKeys(node, "env", "service", "instanceId", "broker", "topology", "codec", "lifecycle", "subscriptions"); err != nil {
+		return fmt.Errorf("brokerkit: invalid config: %w", err)
+	}
+	var raw struct {
+		Env           string             `yaml:"env"`
+		Service       string             `yaml:"service"`
+		InstanceID    string             `yaml:"instanceId"`
+		Broker        rawNode            `yaml:"broker"`
+		Topology      rawNode            `yaml:"topology"`
+		Codec         rawNode            `yaml:"codec"`
+		Lifecycle     rawNode            `yaml:"lifecycle"`
+		Subscriptions map[string]rawNode `yaml:"subscriptions"`
+	}
+	raw.Env, raw.Service, raw.InstanceID = cfg.Env, cfg.Service, cfg.InstanceID
+	if err := node.Decode(&raw); err != nil {
+		return fmt.Errorf("brokerkit: invalid config: %w", err)
+	}
+	cfg.Env, cfg.Service, cfg.InstanceID = raw.Env, raw.Service, raw.InstanceID
+	if raw.Codec.node != nil && raw.Codec.node.Tag != "!!null" {
+		if err := requireKnownKeys(raw.Codec.node, "default", "maxHeaderBytes", "maxBodyBytes"); err != nil {
+			return fmt.Errorf("brokerkit: invalid config: %w", err)
+		}
+		if err := raw.Codec.node.Decode(&cfg.Codec); err != nil {
+			return fmt.Errorf("brokerkit: invalid config: %w", err)
+		}
+	}
+	if raw.Lifecycle.node != nil && raw.Lifecycle.node.Tag != "!!null" {
+		if err := requireKnownKeys(raw.Lifecycle.node, "drainTimeout", "handlerGrace", "consumerDrainTimeout", "closeTimeout", "rebalanceDrainTimeout"); err != nil {
+			return fmt.Errorf("brokerkit: invalid config: %w", err)
+		}
+		if err := raw.Lifecycle.node.Decode(&cfg.Lifecycle); err != nil {
+			return fmt.Errorf("brokerkit: invalid config: %w", err)
+		}
+	}
+	if raw.Broker.node != nil && raw.Broker.node.Tag != "!!null" {
+		if err := decodeBroker(raw.Broker.node, &cfg.Broker); err != nil {
+			return fmt.Errorf("brokerkit: invalid config: %w", err)
+		}
+	}
+	if raw.Topology.node != nil && raw.Topology.node.Tag != "!!null" {
+		if err := decodeTopology(raw.Topology.node, &cfg.Topology); err != nil {
+			return fmt.Errorf("brokerkit: invalid config: %w", err)
+		}
+	}
+	if raw.Subscriptions != nil {
+		subs := make(map[string]SubscriptionConfig, len(raw.Subscriptions))
+		for name, subRaw := range raw.Subscriptions {
+			sub := defaultSubscription()
+			if subRaw.node != nil && subRaw.node.Tag != "!!null" {
+				if err := decodeSubscription(subRaw.node, &sub); err != nil {
+					return fmt.Errorf("brokerkit: subscriptions.%s: %w", name, err)
+				}
+			}
+			subs[name] = sub
+		}
+		cfg.Subscriptions = subs
+	}
+	return nil
+}
+
+func decodeTopology(node *yaml.Node, dst *TopologyConfig) error {
+	if err := requireKnownKeys(node, "autoCreate", "verifyOnStart", "priorities"); err != nil {
 		return err
 	}
-	*cfg = resolved
+	var raw struct {
+		AutoCreate    bool          `yaml:"autoCreate"`
+		VerifyOnStart bool          `yaml:"verifyOnStart"`
+		Priorities    []rawPriority `yaml:"priorities"`
+	}
+	raw.AutoCreate, raw.VerifyOnStart = dst.AutoCreate, dst.VerifyOnStart
+	if err := node.Decode(&raw); err != nil {
+		return err
+	}
+	dst.AutoCreate, dst.VerifyOnStart = raw.AutoCreate, raw.VerifyOnStart
+	if hasMappingKey(node, "priorities") {
+		dst.Priorities = toPriorities(raw.Priorities)
+	}
 	return nil
+}
+
+func hasMappingKey(node *yaml.Node, key string) bool {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i < len(node.Content); i += 2 {
+		if node.Content[i].Value == key {
+			return true
+		}
+	}
+	return false
+}
+
+func toPriorities(raw []rawPriority) []Priority {
+	out := make([]Priority, len(raw))
+	for i, p := range raw {
+		out[i] = Priority(p)
+	}
+	return out
 }
 
 func applyEnvironment(cfg *Config) {
@@ -310,13 +430,8 @@ func applyEnvironment(cfg *Config) {
 	}
 }
 
-// isNameSegment reports whether name can stand as one segment of a
-// destination name: letters, digits, '-' and '_'. Destination names join the
-// environment, topic, subscription and priority with dots and read the
-// environment back as the first segment, so a dot or a slash inside the
-// environment or a subscription name would let two different configurations
-// name the same queue: "prod/us" would share "prod"'s destinations while
-// skipping its production checks.
+// isNameSegment reports whether name contains only [A-Za-z0-9-_] so it can
+// safely serve as one dot-separated destination segment.
 func isNameSegment(name string) bool {
 	if name == "" {
 		return false
@@ -559,57 +674,6 @@ func durationOption(options map[string]string, key string, fallback time.Duratio
 	return duration, nil
 }
 
-type rawConfig struct {
-	BrokerKit *rawBrokerKit `yaml:"brokerkit"`
-}
-type rawBrokerKit struct {
-	Env           string                     `yaml:"env"`
-	Service       string                     `yaml:"service"`
-	InstanceID    string                     `yaml:"instanceId"`
-	Broker        rawBroker                  `yaml:"broker"`
-	Topology      rawTopology                `yaml:"topology"`
-	Codec         CodecConfig                `yaml:"codec"`
-	Lifecycle     LifecycleConfig            `yaml:"lifecycle"`
-	Subscriptions map[string]rawSubscription `yaml:"subscriptions"`
-}
-
-func rawFromConfig(cfg Config) *rawBrokerKit {
-	topologyPriorities := make([]rawPriority, len(cfg.Topology.Priorities))
-	for i, priority := range cfg.Topology.Priorities {
-		topologyPriorities[i] = rawPriority(priority)
-	}
-	subscriptions := make(map[string]rawSubscription, len(cfg.Subscriptions))
-	for name, subscription := range cfg.Subscriptions {
-		subscriptions[name] = rawSubscriptionFromConfig(subscription)
-	}
-	return &rawBrokerKit{
-		Env: cfg.Env, Service: cfg.Service, InstanceID: cfg.InstanceID,
-		Broker:   rawBroker(cfg.Broker),
-		Topology: rawTopology{AutoCreate: cfg.Topology.AutoCreate, VerifyOnStart: cfg.Topology.VerifyOnStart, Priorities: topologyPriorities},
-		Codec:    cfg.Codec, Lifecycle: cfg.Lifecycle, Subscriptions: subscriptions,
-	}
-}
-
-func (y rawBrokerKit) config() (Config, error) {
-	cfg := Config{
-		Env: y.Env, Service: y.Service, InstanceID: y.InstanceID,
-		Broker: y.Broker.config(), Topology: y.Topology.config(), Codec: y.Codec,
-		Lifecycle:     y.Lifecycle,
-		Subscriptions: map[string]SubscriptionConfig{},
-	}
-	if y.Subscriptions != nil {
-		cfg.Subscriptions = make(map[string]SubscriptionConfig, len(y.Subscriptions))
-		for name, subscription := range y.Subscriptions {
-			subscriptionConfig, err := subscription.config()
-			if err != nil {
-				return Config{}, fmt.Errorf("brokerkit: subscriptions.%s: %w", name, err)
-			}
-			cfg.Subscriptions[name] = subscriptionConfig
-		}
-	}
-	return cfg, nil
-}
-
 type rawMode Mode
 
 func (m *rawMode) UnmarshalYAML(value *yaml.Node) error {
@@ -649,53 +713,6 @@ func (p *rawPriority) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
-type rawRetry RetryConfig
-
-func (r *rawRetry) UnmarshalYAML(value *yaml.Node) error {
-	if err := requireKnownKeys(value, "maxAttempts", "initialInterval", "multiplier", "maxInterval", "tiers"); err != nil {
-		return err
-	}
-	raw := struct {
-		MaxAttempts     int             `yaml:"maxAttempts"`
-		InitialInterval time.Duration   `yaml:"initialInterval"`
-		Multiplier      float64         `yaml:"multiplier"`
-		MaxInterval     time.Duration   `yaml:"maxInterval"`
-		Tiers           []time.Duration `yaml:"tiers"`
-	}{MaxAttempts: r.MaxAttempts, InitialInterval: r.InitialInterval, Multiplier: r.Multiplier, MaxInterval: r.MaxInterval, Tiers: r.Tiers}
-	if err := value.Decode(&raw); err != nil {
-		return err
-	}
-	*r = rawRetry(RetryConfig(raw))
-	return nil
-}
-
-type rawTopology struct {
-	AutoCreate    bool          `yaml:"autoCreate"`
-	VerifyOnStart bool          `yaml:"verifyOnStart"`
-	Priorities    []rawPriority `yaml:"priorities"`
-}
-
-func (y rawTopology) config() TopologyConfig {
-	priorities := make([]Priority, len(y.Priorities))
-	for i, priority := range y.Priorities {
-		priorities[i] = Priority(priority)
-	}
-	return TopologyConfig{AutoCreate: y.AutoCreate, VerifyOnStart: y.VerifyOnStart, Priorities: priorities}
-}
-
-type rawSubscription struct {
-	Topics          []string      `yaml:"topics"`
-	Mode            rawMode       `yaml:"mode"`
-	Concurrency     int           `yaml:"concurrency"`
-	Prefetch        int           `yaml:"prefetch"`
-	Priorities      []rawPriority `yaml:"priorities"`
-	Fairness        rawFairness   `yaml:"fairness"`
-	Retry           rawRetry      `yaml:"retry"`
-	HandlerTimeout  time.Duration `yaml:"handlerTimeout"`
-	UnmatchedPolicy rawPolicy     `yaml:"unmatchedPolicy"`
-	presence        subscriptionPresence
-}
-
 func defaultSubscription() SubscriptionConfig {
 	return SubscriptionConfig{
 		Concurrency: 16, Priorities: []Priority{PriorityHigh, PriorityMedium, PriorityLow},
@@ -704,46 +721,114 @@ func defaultSubscription() SubscriptionConfig {
 	}
 }
 
-func (y *rawSubscription) UnmarshalYAML(value *yaml.Node) error {
-	if err := requireKnownKeys(value, "topics", "mode", "concurrency", "prefetch", "priorities", "fairness", "retry", "handlerTimeout", "unmatchedPolicy"); err != nil {
+func decodeSubscription(node *yaml.Node, dst *SubscriptionConfig) error {
+	if err := requireKnownKeys(node, "topics", "mode", "concurrency", "prefetch", "priorities", "fairness", "retry", "handlerTimeout", "unmatchedPolicy"); err != nil {
 		return err
 	}
-	type rawSubscriptionInput rawSubscription
-	input := rawSubscriptionInput(rawSubscriptionFromConfig(defaultSubscription()))
-	if err := value.Decode(&input); err != nil {
+	var raw struct {
+		Topics          []string      `yaml:"topics"`
+		Mode            rawMode       `yaml:"mode"`
+		Concurrency     int           `yaml:"concurrency"`
+		Prefetch        int           `yaml:"prefetch"`
+		Priorities      []rawPriority `yaml:"priorities"`
+		Fairness        rawNode       `yaml:"fairness"`
+		Retry           rawNode       `yaml:"retry"`
+		HandlerTimeout  time.Duration `yaml:"handlerTimeout"`
+		UnmatchedPolicy rawPolicy     `yaml:"unmatchedPolicy"`
+	}
+	raw.Topics = dst.Topics
+	raw.Mode = rawMode(dst.Mode)
+	raw.Concurrency = dst.Concurrency
+	raw.Prefetch = dst.Prefetch
+	raw.HandlerTimeout = dst.HandlerTimeout
+	raw.UnmatchedPolicy = rawPolicy(dst.UnmatchedPolicy)
+	if err := node.Decode(&raw); err != nil {
 		return err
 	}
-	input.presence = subscriptionPresenceFromNode(value)
-	*y = rawSubscription(input)
+	dst.Topics = raw.Topics
+	dst.Mode = Mode(raw.Mode)
+	dst.Concurrency = raw.Concurrency
+	dst.Prefetch = raw.Prefetch
+	dst.HandlerTimeout = raw.HandlerTimeout
+	dst.UnmatchedPolicy = UnmatchedPolicy(raw.UnmatchedPolicy)
+	if hasMappingKey(node, "priorities") {
+		dst.Priorities = toPriorities(raw.Priorities)
+	}
+	if raw.Fairness.node != nil && raw.Fairness.node.Tag != "!!null" {
+		if err := decodeFairness(raw.Fairness.node, &dst.Fairness); err != nil {
+			return err
+		}
+	}
+	if raw.Retry.node != nil && raw.Retry.node.Tag != "!!null" {
+		if err := decodeRetry(raw.Retry.node, &dst.Retry); err != nil {
+			return err
+		}
+	}
+	dst.presence = subscriptionPresenceFromNode(node)
 	return nil
 }
 
-func (y rawSubscription) config() (SubscriptionConfig, error) {
-	priorities := make([]Priority, len(y.Priorities))
-	for i, priority := range y.Priorities {
-		priorities[i] = Priority(priority)
+func decodeRetry(node *yaml.Node, dst *RetryConfig) error {
+	if err := requireKnownKeys(node, "maxAttempts", "initialInterval", "multiplier", "maxInterval", "tiers"); err != nil {
+		return err
 	}
-	fairness, err := y.Fairness.config()
-	if err != nil {
-		return SubscriptionConfig{}, err
+	raw := struct {
+		MaxAttempts     int             `yaml:"maxAttempts"`
+		InitialInterval time.Duration   `yaml:"initialInterval"`
+		Multiplier      float64         `yaml:"multiplier"`
+		MaxInterval     time.Duration   `yaml:"maxInterval"`
+		Tiers           []time.Duration `yaml:"tiers"`
+	}{dst.MaxAttempts, dst.InitialInterval, dst.Multiplier, dst.MaxInterval, dst.Tiers}
+	if err := node.Decode(&raw); err != nil {
+		return err
 	}
-	return SubscriptionConfig{Topics: y.Topics, Mode: Mode(y.Mode), Concurrency: y.Concurrency, Prefetch: y.Prefetch, Priorities: priorities, Fairness: fairness, Retry: RetryConfig(y.Retry), HandlerTimeout: y.HandlerTimeout, UnmatchedPolicy: UnmatchedPolicy(y.UnmatchedPolicy), presence: y.presence}, nil
+	*dst = RetryConfig(raw)
+	return nil
 }
 
-func rawSubscriptionFromConfig(subscription SubscriptionConfig) rawSubscription {
-	priorities := make([]rawPriority, len(subscription.Priorities))
-	for i, priority := range subscription.Priorities {
-		priorities[i] = rawPriority(priority)
+func mergePriorityMap[V any](dst *map[Priority]V, raw map[string]V, path string) error {
+	if raw == nil {
+		return nil
 	}
-	weights := make(map[string]int, len(subscription.Fairness.Weights))
-	for priority, weight := range subscription.Fairness.Weights {
-		weights[priority.String()] = weight
+	merged := maps.Clone(*dst)
+	if merged == nil {
+		merged = make(map[Priority]V, len(raw))
 	}
-	budgets := make(map[string]time.Duration, len(subscription.Fairness.Budgets))
-	for priority, budget := range subscription.Fairness.Budgets {
-		budgets[priority.String()] = budget
+	for name, val := range raw {
+		priority, err := ParsePriority(name)
+		if err != nil {
+			return fmt.Errorf("brokerkit: %s.%s: %w", path, name, err)
+		}
+		merged[priority] = val
 	}
-	return rawSubscription{Topics: subscription.Topics, Mode: rawMode(subscription.Mode), Concurrency: subscription.Concurrency, Prefetch: subscription.Prefetch, Priorities: priorities, Fairness: rawFairness{Weights: weights, Budgets: budgets, RetryWeightDivisor: subscription.Fairness.RetryWeightDivisor, PrefetchFactor: subscription.Fairness.PrefetchFactor, DisableDeadlinePromotion: subscription.Fairness.DisableDeadlinePromotion}, Retry: rawRetry(subscription.Retry), HandlerTimeout: subscription.HandlerTimeout, UnmatchedPolicy: rawPolicy(subscription.UnmatchedPolicy), presence: subscription.presence}
+	*dst = merged
+	return nil
+}
+
+func decodeFairness(node *yaml.Node, dst *FairnessConfig) error {
+	if err := requireKnownKeys(node, "weights", "budgets", "retryWeightDivisor", "prefetchFactor", "disableDeadlinePromotion"); err != nil {
+		return err
+	}
+	var raw struct {
+		Weights                  map[string]int           `yaml:"weights"`
+		Budgets                  map[string]time.Duration `yaml:"budgets"`
+		RetryWeightDivisor       int                      `yaml:"retryWeightDivisor"`
+		PrefetchFactor           int                      `yaml:"prefetchFactor"`
+		DisableDeadlinePromotion bool                     `yaml:"disableDeadlinePromotion"`
+	}
+	raw.RetryWeightDivisor = dst.RetryWeightDivisor
+	raw.PrefetchFactor = dst.PrefetchFactor
+	raw.DisableDeadlinePromotion = dst.DisableDeadlinePromotion
+	if err := node.Decode(&raw); err != nil {
+		return err
+	}
+	dst.RetryWeightDivisor = raw.RetryWeightDivisor
+	dst.PrefetchFactor = raw.PrefetchFactor
+	dst.DisableDeadlinePromotion = raw.DisableDeadlinePromotion
+	if err := mergePriorityMap(&dst.Weights, raw.Weights, "fairness.weights"); err != nil {
+		return err
+	}
+	return mergePriorityMap(&dst.Budgets, raw.Budgets, "fairness.budgets")
 }
 
 func subscriptionPresenceFromNode(node *yaml.Node) subscriptionPresence {
@@ -774,58 +859,6 @@ func subscriptionPresenceFromNode(node *yaml.Node) subscriptionPresence {
 		}
 	}
 	return presence
-}
-
-type rawFairness struct {
-	Weights                  map[string]int           `yaml:"weights"`
-	Budgets                  map[string]time.Duration `yaml:"budgets"`
-	RetryWeightDivisor       int                      `yaml:"retryWeightDivisor"`
-	PrefetchFactor           int                      `yaml:"prefetchFactor"`
-	DisableDeadlinePromotion bool                     `yaml:"disableDeadlinePromotion"`
-}
-
-func (r *rawFairness) UnmarshalYAML(value *yaml.Node) error {
-	if err := requireKnownKeys(value, "weights", "budgets", "retryWeightDivisor", "prefetchFactor", "disableDeadlinePromotion"); err != nil {
-		return err
-	}
-	input := struct {
-		Weights                  map[string]int           `yaml:"weights"`
-		Budgets                  map[string]time.Duration `yaml:"budgets"`
-		RetryWeightDivisor       int                      `yaml:"retryWeightDivisor"`
-		PrefetchFactor           int                      `yaml:"prefetchFactor"`
-		DisableDeadlinePromotion bool                     `yaml:"disableDeadlinePromotion"`
-	}{RetryWeightDivisor: r.RetryWeightDivisor, PrefetchFactor: r.PrefetchFactor, DisableDeadlinePromotion: r.DisableDeadlinePromotion}
-	if err := value.Decode(&input); err != nil {
-		return err
-	}
-	if input.Weights == nil {
-		input.Weights = r.Weights
-	}
-	if input.Budgets == nil {
-		input.Budgets = r.Budgets
-	}
-	*r = rawFairness(input)
-	return nil
-}
-
-func (r rawFairness) config() (FairnessConfig, error) {
-	weights := make(map[Priority]int, len(r.Weights))
-	for name, weight := range r.Weights {
-		priority, err := ParsePriority(name)
-		if err != nil {
-			return FairnessConfig{}, fmt.Errorf("brokerkit: fairness.weights.%s: %w", name, err)
-		}
-		weights[priority] = weight
-	}
-	budgets := make(map[Priority]time.Duration, len(r.Budgets))
-	for name, budget := range r.Budgets {
-		priority, err := ParsePriority(name)
-		if err != nil {
-			return FairnessConfig{}, fmt.Errorf("brokerkit: fairness.budgets.%s: %w", name, err)
-		}
-		budgets[priority] = budget
-	}
-	return FairnessConfig{Weights: weights, Budgets: budgets, RetryWeightDivisor: r.RetryWeightDivisor, PrefetchFactor: r.PrefetchFactor, DisableDeadlinePromotion: r.DisableDeadlinePromotion}, nil
 }
 
 func requireKnownKeys(node *yaml.Node, keys ...string) error {

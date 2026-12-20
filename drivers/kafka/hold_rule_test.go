@@ -16,129 +16,101 @@ const (
 	holdRuleTimeout     = time.Second
 )
 
-func TestConsumerDeliverHeadClearsPoppedSlot(t *testing.T) {
-	c, key := newHoldRuleConsumer(t, holdRuleBudget)
-	first := holdRuleRecord(key, 0)
-	second := holdRuleRecord(key, 1)
-	third := holdRuleRecord(key, 2)
-	c.tagRecord(first)
-	c.tagRecord(second)
-	c.tagRecord(third)
-	seedQueuedRecords(c, first, second, third)
-	c.mu.Lock()
-	original := c.pending[key]
-	c.mu.Unlock()
+func TestConsumerHoldRule(t *testing.T) {
+	t.Run("deliverHead clears popped slot", func(t *testing.T) {
+		c, key := newHoldRuleConsumer(t, holdRuleBudget)
+		first, second, third := holdRuleRecord(key, 0), holdRuleRecord(key, 1), holdRuleRecord(key, 2)
+		seedQueuedRecords(c, first, second, third)
+		orig := c.pending[key]
+		if got := c.deliverHead(key); got != headDelivered {
+			t.Fatalf("deliverHead = %v, want headDelivered", got)
+		}
+		if orig[0] != nil || len(c.pending[key]) != 2 || c.pending[key][0] != second || c.pending[key][1] != third {
+			t.Fatalf("slot=%v pending=%v", orig[0], c.pending[key])
+		}
+	})
+	t.Run("refuses second record until settled", func(t *testing.T) {
+		c, key := newHoldRuleConsumer(t, holdRuleBudget)
+		second := holdRuleRecord(key, 1)
+		seedQueuedRecords(c, holdRuleRecord(key, 0), second)
+		if !c.flushPending() || len(queuedRecords(c, key)) != 1 || queuedRecords(c, key)[0] != second {
+			t.Fatalf("pending = %v, want [second]", queuedRecords(c, key))
+		}
+		c.completeSettlement(holdRuleDelivery(t, c).Settle.(*settler), false)
+		if !c.flushPending() || len(queuedRecords(c, key)) != 0 {
+			t.Fatalf("pending after settlement = %v, want empty", queuedRecords(c, key))
+		}
+	})
+	t.Run("read-ahead hold skips and releases on requeue", func(t *testing.T) {
+		for _, preHold := range []bool{false, true} {
+			c, key := newHoldRuleConsumer(t, holdRuleBudget)
+			limit := c.readAheadLimit(key.destination)
+			recs := make([]*kgo.Record, limit)
+			for i := range int64(limit) {
+				recs[i] = holdRuleRecord(key, i)
+			}
+			seedQueuedRecords(c, recs...)
+			if preHold {
+				c.syncReadAheadPauses()
+				if _, held := c.partitionPauses[key][partitionPauseReadAhead]; !held {
+					t.Fatal("read-ahead hold not set at limit")
+				}
+			}
+			c.mu.Lock()
+			c.requeued[key] = 1
+			c.mu.Unlock()
+			c.syncReadAheadPauses()
+			if _, held := c.partitionPauses[key][partitionPauseReadAhead]; held {
+				t.Fatalf("read-ahead hold remained with requeue pending (preHold=%t)", preHold)
+			}
+		}
+	})
+	t.Run("dropTracker releases buffered and keeps in-flight charged", func(t *testing.T) {
+		c, key := newHoldRuleConsumer(t, holdRuleBudget)
+		seedQueuedRecords(c, holdRuleRecord(key, 0))
+		c.flushPending()
+		c.dropTracker(key.destination, key.partition)
+		if c.outstanding[key] != 0 {
+			t.Fatalf("buffered drop outstanding = %d, want 0", c.outstanding[key])
+		}
 
-	if outcome := c.deliverHead(key); outcome != headDelivered {
-		t.Fatalf("deliverHead = %v, want headDelivered", outcome)
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if original[0] != nil {
-		t.Fatal("popped slot still retains the delivered record")
-	}
-	if queued := c.pending[key]; len(queued) != 2 || queued[0] != second || queued[1] != third {
-		t.Fatalf("pending = %v, want the second and third records in order", queued)
-	}
+		c2, key2 := newHoldRuleConsumer(t, holdRuleBudget)
+		seedQueuedRecords(c2, holdRuleRecord(key2, 0), holdRuleRecord(key2, 1))
+		c2.flushPending()
+		d := holdRuleDelivery(t, c2)
+		c2.dropTracker(key2.destination, key2.partition)
+		if c2.outstanding[key2] != 1 {
+			t.Fatalf("in-flight drop outstanding = %d, want 1", c2.outstanding[key2])
+		}
+		c2.completeSettlement(d.Settle.(*settler), false)
+		if c2.outstanding[key2] != 0 {
+			t.Fatalf("post-settlement outstanding = %d, want 0", c2.outstanding[key2])
+		}
+	})
 }
 
-func TestConsumerHoldRuleRefusesSecondRecordOfPartition(t *testing.T) {
-	c, key := newHoldRuleConsumer(t, holdRuleBudget)
-	first := holdRuleRecord(key, 0)
-	second := holdRuleRecord(key, 1)
-	c.tagRecord(first)
-	c.tagRecord(second)
-	seedQueuedRecords(c, first, second)
-	if !c.flushPending() {
-		t.Fatal("flushPending returned false")
-	}
-	if queued := queuedRecords(c, key); len(queued) != 1 || queued[0] != second {
-		t.Fatalf("pending = %v, want the second record", queued)
-	}
-	delivery := holdRuleDelivery(t, c)
-	c.completeSettlement(delivery.Settle.(*settler), false)
-	if !c.flushPending() {
-		t.Fatal("flushPending returned false")
-	}
-	if queued := queuedRecords(c, key); len(queued) != 0 {
-		t.Fatalf("pending after settlement = %v, want empty", queued)
-	}
-}
-
-func TestConsumerHoldRuleKeepsARequeuePendingPartitionOffTheHold(t *testing.T) {
-	c, key := newHoldRuleConsumer(t, holdRuleBudget)
-	limit := c.readAheadLimit(key.destination)
-	pending := make([]*kgo.Record, 0, limit)
-	for offset := range int64(limit) {
-		record := holdRuleRecord(key, offset)
-		c.tagRecord(record)
-		pending = append(pending, record)
-	}
-	seedQueuedRecords(c, pending...)
-	c.mu.Lock()
-	c.requeued[key] = 1
-	c.mu.Unlock()
-	c.syncReadAheadPauses()
-	if _, held := c.partitionPauses[key][partitionPauseReadAhead]; held {
-		t.Fatal("read-ahead hold set while a requeue is pending")
-	}
-}
-
-func TestConsumerHoldRuleReleasesAHeldPartitionWhenARequeueArrives(t *testing.T) {
-	c, key := newHoldRuleConsumer(t, holdRuleBudget)
-	limit := c.readAheadLimit(key.destination)
-	pending := make([]*kgo.Record, 0, limit)
-	for offset := range int64(limit) {
-		record := holdRuleRecord(key, offset)
-		c.tagRecord(record)
-		pending = append(pending, record)
-	}
-	seedQueuedRecords(c, pending...)
-	c.syncReadAheadPauses()
-	if _, held := c.partitionPauses[key][partitionPauseReadAhead]; !held {
-		t.Fatal("read-ahead hold not set at its limit")
-	}
-	c.mu.Lock()
-	c.requeued[key] = 1
-	c.mu.Unlock()
-	c.syncReadAheadPauses()
-	if _, held := c.partitionPauses[key][partitionPauseReadAhead]; held {
-		t.Fatal("read-ahead hold survived a pending requeue")
-	}
-}
-
-func TestConsumerHoldRuleReleasesADroppedBufferedDelivery(t *testing.T) {
-	c, key := newHoldRuleConsumer(t, holdRuleBudget)
-	record := holdRuleRecord(key, 0)
-	c.tagRecord(record)
-	seedQueuedRecords(c, record)
-	if !c.flushPending() {
-		t.Fatal("flushPending returned false")
-	}
-	c.dropTracker(key.destination, key.partition)
-	if got := c.outstanding[key]; got != 0 {
-		t.Fatalf("outstanding after drop = %d, want 0", got)
-	}
-}
-
-func TestConsumerHoldRuleKeepsADeliveryStillOutChargedAcrossARevoke(t *testing.T) {
-	c, key := newHoldRuleConsumer(t, holdRuleBudget)
-	first := holdRuleRecord(key, 0)
-	second := holdRuleRecord(key, 1)
-	c.tagRecord(first)
-	c.tagRecord(second)
-	seedQueuedRecords(c, first, second)
-	if !c.flushPending() {
-		t.Fatal("flushPending returned false")
-	}
-	delivery := holdRuleDelivery(t, c)
-	c.dropTracker(key.destination, key.partition)
-	if got := c.outstanding[key]; got != 1 {
-		t.Fatalf("outstanding after revoke = %d, want 1", got)
-	}
-	c.completeSettlement(delivery.Settle.(*settler), false)
-	if got := c.outstanding[key]; got != 0 {
-		t.Fatalf("outstanding after settlement = %d, want 0", got)
+func TestSettlementDoesNotRaceADrainingRevoke(t *testing.T) {
+	for range 20 {
+		c, key := newHoldRuleConsumer(t, holdRuleBudget)
+		seedQueuedRecords(c, holdRuleRecord(key, 0))
+		if !c.flushPending() {
+			t.Fatal("flushPending returned false")
+		}
+		d := holdRuleDelivery(t, c)
+		c.mu.Lock()
+		c.draining = true
+		c.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		started, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			close(started)
+			_ = d.Settle.Ack(ctx)
+		}()
+		<-started
+		c.dropTracker(key.destination, key.partition)
+		<-done
+		cancel()
 	}
 }
 
@@ -149,23 +121,19 @@ func newHoldRuleConsumer(t *testing.T, budget int) (*consumer, partitionKey) {
 	return c, partitionKey{destination: holdRuleDestination, partition: 0}
 }
 
-// seedQueuedRecords seeds a consumer's per-partition queues with records in fetch
-// order, which is the state the poll loop leaves them in before it flushes, and
-// marks their partitions for the next admission pass as a fetch does.
 func seedQueuedRecords(c *consumer, records ...*kgo.Record) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.pending == nil {
 		c.pending = make(map[partitionKey][]*kgo.Record)
 	}
-	for _, record := range records {
-		key := partitionKey{destination: record.Topic, partition: record.Partition}
-		c.pending[key] = append(c.pending[key], record)
-		c.markDirtyLocked(key)
+	for _, r := range records {
+		k := partitionKey{destination: r.Topic, partition: r.Partition}
+		c.pending[k] = append(c.pending[k], r)
+		c.markDirtyLocked(k)
 	}
 }
 
-// queuedRecords returns a partition's queued records.
 func queuedRecords(c *consumer, key partitionKey) []*kgo.Record {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -181,49 +149,10 @@ func holdRuleDelivery(t *testing.T, c *consumer) driver.InboundMessage {
 	ctx, cancel := context.WithTimeout(context.Background(), holdRuleTimeout)
 	defer cancel()
 	select {
-	case message := <-c.messages:
-		return message
+	case msg := <-c.messages:
+		return msg
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for hold-rule delivery")
 		return driver.InboundMessage{}
 	}
-}
-
-// TestSettlementDoesNotRaceADrainingRevoke settles a delivery while a revoke
-// of its partition lands during drain. The revoke clears the settler's
-// tracker under the consumer lock, so the settlement must read it under the
-// same lock; run with -race.
-func TestSettlementDoesNotRaceADrainingRevoke(t *testing.T) {
-	for range 20 {
-		c, key := newHoldRuleConsumer(t, holdRuleBudget)
-		record := holdRuleRecord(key, 0)
-		c.tagRecord(record)
-		seedQueuedRecords(c, record)
-		if !c.flushPending() {
-			t.Fatal("flushPending returned false")
-		}
-		delivery := holdRuleDelivery(t, c)
-		c.mu.Lock()
-		c.draining = true
-		c.mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		started := make(chan struct{})
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			close(started)
-			_ = delivery.Settle.Ack(ctx)
-		}()
-		<-started
-		c.dropTracker(key.destination, key.partition)
-		<-done
-		cancel()
-	}
-}
-
-// tagRecord is tagRecordLocked for a test that does not hold c.mu.
-func (c *consumer) tagRecord(record *kgo.Record) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.tagRecordLocked(record)
 }

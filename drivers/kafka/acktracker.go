@@ -27,16 +27,15 @@ func newAckTracker(base int64) *ackTracker {
 }
 
 // Ack commits offset+1 only when offset is the next unsettled cursor.
-// A failed commit restores the old cursor unless Drop won the race while the
-// broker call was in flight.
+// The cursor advances only after commit succeeds (and is not dropped).
 func (t *ackTracker) Ack(offset int64, commit func(int64) error) error {
 	return t.ack(offset, ackModeContiguous, commit)
 }
 
 // AckOwn lets the admitted delivery skip offsets franz-go did not deliver.
-// It rejects offsets below the cursor and commits offset+1, restoring the old
-// cursor after failure unless Drop revoked it. Callers must use it only on the
-// tracker that admitted the delivery.
+// It rejects offsets below the cursor and advances the cursor only after
+// commit succeeds. Callers must use it only on the tracker that admitted the
+// delivery.
 func (t *ackTracker) AckOwn(offset int64, commit func(int64) error) error {
 	return t.ack(offset, ackModeOwn, commit)
 }
@@ -61,25 +60,27 @@ func (t *ackTracker) ack(offset int64, mode ackMode, commit func(int64) error) e
 		t.mu.Unlock()
 		return errAckTrackerAlreadySettled
 	}
-	oldBase := t.base
-	t.base = offset + 1
-	t.mu.Unlock()
-
 	if commit == nil {
+		t.base = offset + 1
+		t.mu.Unlock()
 		return nil
 	}
+	t.mu.Unlock()
+
+	// Advance t.base only after commit confirms so CommitPoint never exposes an
+	// unconfirmed or failed offset while Drop or commitSettledPrefix runs.
 	if err := commit(offset + 1); err != nil {
 		t.mu.Lock()
 		revoked := t.revoked
-		if !revoked {
-			t.base = oldBase
-		}
 		t.mu.Unlock()
 		if revoked {
 			return ErrRevoked
 		}
 		return err
 	}
+	t.mu.Lock()
+	t.base = offset + 1
+	t.mu.Unlock()
 	return nil
 }
 

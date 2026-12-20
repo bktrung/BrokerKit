@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/bktrung/brokerkit/driver"
 	//nolint:depguard // promotion dispatch tests exercise the runner through the in-memory driver.
 	"github.com/bktrung/brokerkit/drivers/inmem"
@@ -37,179 +39,100 @@ func promotionTestSubscription() Subscription {
 	}
 }
 
-func TestPromotionLimiterRecordsFirstPromotion(t *testing.T) {
-	start := time.Unix(0, 0)
-	fake := clock.NewFake(start)
-	runner := promotionTestRunner(fake, &recordingObserver{}, promotionTestSubscription())
-	limiter := newPromotionLimiter(runner)
-	if limiter == nil {
-		t.Fatal("limiter is nil with observer set")
-	}
-	laneID := schedulerLaneID("orders.created", PriorityMedium, 0)
-	enqueuedAt := fake.Now()
-	fake.Advance(time.Second)
-	now := fake.Now()
-	event, ok := limiter.promotionEvent(sched.Promotion{LaneID: laneID, Depth: 3}, enqueuedAt, now)
-	if !ok {
-		t.Fatal("first promotion was not recorded")
-	}
-	if event.Kind != ObserverDeadlinePromoted {
-		t.Fatalf("kind = %q, want deadline_promoted", event.Kind)
-	}
-	if !event.At.Equal(now) {
-		t.Fatalf("at = %v, want %v", event.At, now)
-	}
-	if event.Topic != "orders.created" {
-		t.Fatalf("topic = %q, want orders.created", event.Topic)
-	}
-	if event.Priority != PriorityMedium {
-		t.Fatalf("priority = %v, want medium", event.Priority)
-	}
-	if event.Subscription != "orders" {
-		t.Fatalf("subscription = %q, want orders", event.Subscription)
-	}
-	if event.LaneWait != time.Second {
-		t.Fatalf("lane wait = %v, want 1s", event.LaneWait)
-	}
-	if event.LaneDepth != 3 {
-		t.Fatalf("lane depth = %d, want 3", event.LaneDepth)
-	}
-	if event.Suppressed != 0 {
-		t.Fatalf("suppressed = %d, want 0", event.Suppressed)
-	}
-}
+func TestPromotionLimiterBehavior(t *testing.T) {
+	t.Run("records_first_and_suppresses_inside_window_then_carries_and_resets", func(t *testing.T) {
+		fake := clock.NewFake(time.Unix(0, 0))
+		limiter := newPromotionLimiter(promotionTestRunner(fake, &stubObserver{}, promotionTestSubscription()))
+		require.NotNil(t, limiter)
+		laneID := schedulerLaneID("orders.created", PriorityMedium, 0)
+		enqueuedAt := fake.Now()
 
-func TestPromotionLimiterSuppressesInsideWindow(t *testing.T) {
-	start := time.Unix(0, 0)
-	fake := clock.NewFake(start)
-	runner := promotionTestRunner(fake, &recordingObserver{}, promotionTestSubscription())
-	limiter := newPromotionLimiter(runner)
-	laneID := schedulerLaneID("orders.created", PriorityMedium, 0)
-	enqueuedAt := fake.Now()
-	fake.Advance(time.Second)
-	firstAt := fake.Now()
-	if _, ok := limiter.promotionEvent(sched.Promotion{LaneID: laneID, Depth: 2}, enqueuedAt, firstAt); !ok {
-		t.Fatal("first promotion was not recorded")
-	}
-	fake.Advance(time.Second)
-	if _, ok := limiter.promotionEvent(sched.Promotion{LaneID: laneID, Depth: 2}, enqueuedAt, fake.Now()); ok {
-		t.Fatal("second promotion inside window was recorded")
-	}
-	fake.Advance(time.Second)
-	if _, ok := limiter.promotionEvent(sched.Promotion{LaneID: laneID, Depth: 1}, enqueuedAt, fake.Now()); ok {
-		t.Fatal("third promotion inside window was recorded")
-	}
-	fake.Advance(13 * time.Second)
-	now := fake.Now()
-	event, ok := limiter.promotionEvent(sched.Promotion{LaneID: laneID, Depth: 1}, enqueuedAt, now)
-	if !ok {
-		t.Fatal("promotion after window was not recorded")
-	}
-	if event.Suppressed != 2 {
-		t.Fatalf("suppressed = %d, want 2", event.Suppressed)
-	}
-	if !event.At.Equal(now) {
-		t.Fatalf("at = %v, want %v", event.At, now)
-	}
-	fake.Advance(time.Second)
-	event, ok = limiter.promotionEvent(sched.Promotion{LaneID: laneID, Depth: 1}, enqueuedAt, fake.Now())
-	if ok {
-		t.Fatal("promotion inside new window was recorded")
-	}
-	_ = event
-}
+		fake.Advance(time.Second)
+		firstAt := fake.Now()
+		ev, ok := limiter.promotionEvent(sched.Promotion{LaneID: laneID, Depth: 3}, enqueuedAt, firstAt)
+		require.True(t, ok)
+		require.Equal(t, ObserverDeadlinePromoted, ev.Kind)
+		require.True(t, ev.At.Equal(firstAt))
+		require.Equal(t, "orders.created", ev.Topic)
+		require.Equal(t, PriorityMedium, ev.Priority)
+		require.Equal(t, "orders", ev.Subscription)
+		require.Equal(t, time.Second, ev.LaneWait)
+		require.Equal(t, 3, ev.LaneDepth)
+		require.Zero(t, ev.Suppressed)
 
-func TestPromotionLimiterCarriesAndResetsSuppressed(t *testing.T) {
-	start := time.Unix(0, 0)
-	fake := clock.NewFake(start)
-	runner := promotionTestRunner(fake, &recordingObserver{}, promotionTestSubscription())
-	limiter := newPromotionLimiter(runner)
-	laneID := schedulerLaneID("orders.created", PriorityMedium, 0)
-	enqueuedAt := fake.Now()
-	fake.Advance(time.Second)
-	if _, ok := limiter.promotionEvent(sched.Promotion{LaneID: laneID, Depth: 1}, enqueuedAt, fake.Now()); !ok {
-		t.Fatal("first promotion was not recorded")
-	}
-	fake.Advance(time.Second)
-	if _, ok := limiter.promotionEvent(sched.Promotion{LaneID: laneID, Depth: 1}, enqueuedAt, fake.Now()); ok {
-		t.Fatal("suppressed promotion was recorded")
-	}
-	fake.Advance(14 * time.Second)
-	event, ok := limiter.promotionEvent(sched.Promotion{LaneID: laneID, Depth: 1}, enqueuedAt, fake.Now())
-	if !ok || event.Suppressed != 1 {
-		t.Fatalf("after window ok = %v suppressed = %d, want true 1", ok, event.Suppressed)
-	}
-	fake.Advance(15 * time.Second)
-	event, ok = limiter.promotionEvent(sched.Promotion{LaneID: laneID, Depth: 1}, enqueuedAt, fake.Now())
-	if !ok || event.Suppressed != 0 {
-		t.Fatalf("next window ok = %v suppressed = %d, want true 0", ok, event.Suppressed)
-	}
-}
+		fake.Advance(time.Second)
+		_, ok = limiter.promotionEvent(sched.Promotion{LaneID: laneID, Depth: 2}, enqueuedAt, fake.Now())
+		require.False(t, ok)
+		fake.Advance(time.Second)
+		_, ok = limiter.promotionEvent(sched.Promotion{LaneID: laneID, Depth: 1}, enqueuedAt, fake.Now())
+		require.False(t, ok)
 
-func TestPromotionLimiterLimitsLanesIndependently(t *testing.T) {
-	start := time.Unix(0, 0)
-	fake := clock.NewFake(start)
-	sub := promotionTestSubscription()
-	sub.Topics = []string{"orders.created"}
-	sub.Priorities = []Priority{PriorityHigh, PriorityLow}
-	sub.Fairness.Weights = map[Priority]int{PriorityHigh: 1, PriorityLow: 1}
-	sub.Fairness.Budgets = map[Priority]time.Duration{PriorityHigh: time.Second, PriorityLow: time.Second}
-	runner := promotionTestRunner(fake, &recordingObserver{}, sub)
-	limiter := newPromotionLimiter(runner)
-	highID := schedulerLaneID("orders.created", PriorityHigh, 0)
-	lowID := schedulerLaneID("orders.created", PriorityLow, 0)
-	enqueuedAt := fake.Now()
-	fake.Advance(2 * time.Second)
-	now := fake.Now()
-	if _, ok := limiter.promotionEvent(sched.Promotion{LaneID: highID, Depth: 1}, enqueuedAt, now); !ok {
-		t.Fatal("high promotion was not recorded")
-	}
-	if _, ok := limiter.promotionEvent(sched.Promotion{LaneID: lowID, Depth: 1}, enqueuedAt, now); !ok {
-		t.Fatal("low promotion was not recorded independently")
-	}
-	if _, ok := limiter.promotionEvent(sched.Promotion{LaneID: highID, Depth: 1}, enqueuedAt, now); ok {
-		t.Fatal("second high promotion inside window was recorded")
-	}
-	if _, ok := limiter.promotionEvent(sched.Promotion{LaneID: lowID, Depth: 1}, enqueuedAt, now); ok {
-		t.Fatal("second low promotion inside window was recorded")
-	}
-}
+		fake.Advance(13 * time.Second)
+		afterAt := fake.Now()
+		ev, ok = limiter.promotionEvent(sched.Promotion{LaneID: laneID, Depth: 1}, enqueuedAt, afterAt)
+		require.True(t, ok)
+		require.Equal(t, 2, ev.Suppressed)
+		require.True(t, ev.At.Equal(afterAt))
 
-func TestPromotionLimiterIgnoresNonPromotionAndUnknownLane(t *testing.T) {
-	start := time.Unix(0, 0)
-	fake := clock.NewFake(start)
-	runner := promotionTestRunner(fake, &recordingObserver{}, promotionTestSubscription())
-	limiter := newPromotionLimiter(runner)
-	if _, ok := limiter.promotionEvent(sched.Promotion{}, fake.Now(), fake.Now()); ok {
-		t.Fatal("zero promotion was recorded")
-	}
-	if _, ok := limiter.promotionEvent(sched.Promotion{LaneID: "no.such.lane", Depth: 1}, fake.Now(), fake.Now()); ok {
-		t.Fatal("unknown lane promotion was recorded")
-	}
-}
+		fake.Advance(time.Second)
+		_, ok = limiter.promotionEvent(sched.Promotion{LaneID: laneID, Depth: 1}, enqueuedAt, fake.Now())
+		require.False(t, ok)
 
-// TestPromotionDispatchLoopWithoutObserverStillDrains runs the promotion path
-// with no observer, where the dispatch loop builds no limiter: a promotion on
-// the hot path must not panic or stall, so the whole backlog is handled.
-func TestPromotionDispatchLoopWithoutObserverStillDrains(t *testing.T) {
-	rig := newPromotionDispatchRig(t, nil)
-	const highBacklog = 8
-	gate := make(chan struct{})
-	var once sync.Once
-	open := func() { once.Do(func() { close(gate) }) }
-	t.Cleanup(open)
-	rig.block.Store(&gate)
-	publishPromotionMessage(t, rig.client, rig.ctx, PriorityHigh)
-	waitPromotionSignal(t, rig.runDone, rig.blocked, "blocking handler did not start")
-	publishPromotionMessage(t, rig.client, rig.ctx, PriorityLow)
-	for range highBacklog {
-		publishPromotionMessage(t, rig.client, rig.ctx, PriorityHigh)
-	}
-	waitPromotionSignal(t, rig.runDone, rig.relayed, "low head did not reach the pipeline")
-	open()
-	rig.block.Store(nil)
-	waitPromotionCondition(t, rig.runDone, "backlog was not handled", func() bool {
-		return rig.handled.Load() == int64(2+highBacklog)
+		fake.Advance(14 * time.Second)
+		ev, ok = limiter.promotionEvent(sched.Promotion{LaneID: laneID, Depth: 1}, enqueuedAt, fake.Now())
+		require.True(t, ok)
+		require.Equal(t, 1, ev.Suppressed)
+
+		fake.Advance(15 * time.Second)
+		ev, ok = limiter.promotionEvent(sched.Promotion{LaneID: laneID, Depth: 1}, enqueuedAt, fake.Now())
+		require.True(t, ok)
+		require.Zero(t, ev.Suppressed)
+	})
+
+	t.Run("limits_lanes_independently", func(t *testing.T) {
+		fake := clock.NewFake(time.Unix(0, 0))
+		sub := promotionTestSubscription()
+		sub.Priorities = []Priority{PriorityHigh, PriorityLow}
+		sub.Fairness.Weights = map[Priority]int{PriorityHigh: 1, PriorityLow: 1}
+		sub.Fairness.Budgets = map[Priority]time.Duration{PriorityHigh: time.Second, PriorityLow: time.Second}
+		limiter := newPromotionLimiter(promotionTestRunner(fake, &stubObserver{}, sub))
+		highID := schedulerLaneID("orders.created", PriorityHigh, 0)
+		lowID := schedulerLaneID("orders.created", PriorityLow, 0)
+		enqueuedAt := fake.Now()
+		fake.Advance(2 * time.Second)
+		now := fake.Now()
+		_, ok := limiter.promotionEvent(sched.Promotion{LaneID: highID, Depth: 1}, enqueuedAt, now)
+		require.True(t, ok)
+		_, ok = limiter.promotionEvent(sched.Promotion{LaneID: lowID, Depth: 1}, enqueuedAt, now)
+		require.True(t, ok)
+		_, ok = limiter.promotionEvent(sched.Promotion{LaneID: highID, Depth: 1}, enqueuedAt, now)
+		require.False(t, ok)
+		_, ok = limiter.promotionEvent(sched.Promotion{LaneID: lowID, Depth: 1}, enqueuedAt, now)
+		require.False(t, ok)
+	})
+
+	t.Run("ignores_zero_and_unknown_lane", func(t *testing.T) {
+		fake := clock.NewFake(time.Unix(0, 0))
+		limiter := newPromotionLimiter(promotionTestRunner(fake, &stubObserver{}, promotionTestSubscription()))
+		_, ok := limiter.promotionEvent(sched.Promotion{}, fake.Now(), fake.Now())
+		require.False(t, ok)
+		_, ok = limiter.promotionEvent(sched.Promotion{LaneID: "no.such.lane", Depth: 1}, fake.Now(), fake.Now())
+		require.False(t, ok)
+	})
+
+	t.Run("retry_lane_reports_topic_and_priority", func(t *testing.T) {
+		fake := clock.NewFake(time.Unix(0, 0))
+		sub := promotionTestSubscription()
+		sub.Priorities = []Priority{PriorityHigh}
+		sub.Retry = RetryConfig{MaxAttempts: 2}
+		limiter := newPromotionLimiter(promotionTestRunner(fake, &stubObserver{}, sub))
+		retryID := schedulerLaneID("orders.created", PriorityHigh, 1)
+		enqueuedAt := fake.Now()
+		fake.Advance(time.Second)
+		ev, ok := limiter.promotionEvent(sched.Promotion{LaneID: retryID, Depth: 1}, enqueuedAt, fake.Now())
+		require.True(t, ok)
+		require.Equal(t, "orders.created", ev.Topic)
+		require.Equal(t, PriorityHigh, ev.Priority)
 	})
 }
 
@@ -228,79 +151,31 @@ func TestPromotionThroughRunnerScheduler(t *testing.T) {
 		},
 		Retry: RetryConfig{MaxAttempts: 1},
 	}
-	runner := promotionTestRunner(fake, &recordingObserver{}, sub)
+	runner := promotionTestRunner(fake, &stubObserver{}, sub)
 	scheduler, err := newRunnerScheduler(runner)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	limiter := newPromotionLimiter(runner)
-	if limiter == nil {
-		t.Fatal("limiter is nil with observer set")
-	}
+	require.NotNil(t, limiter)
 	lowID := schedulerLaneID("orders.created", PriorityLow, 0)
-	if err := scheduler.Enqueue(lowID, sched.Item{Value: "low", EnqueuedAt: start}); err != nil {
-		t.Fatal(err)
-	}
-	if err := scheduler.Enqueue(lowID, sched.Item{Value: "low2", EnqueuedAt: start}); err != nil {
-		t.Fatal(err)
-	}
-	highID := schedulerLaneID("orders.created", PriorityHigh, 0)
-	if err := scheduler.Enqueue(highID, sched.Item{Value: "high", EnqueuedAt: start}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, scheduler.Enqueue(lowID, sched.Item{Value: "low", EnqueuedAt: start}))
+	require.NoError(t, scheduler.Enqueue(lowID, sched.Item{Value: "low2", EnqueuedAt: start}))
+	require.NoError(t, scheduler.Enqueue(schedulerLaneID("orders.created", PriorityHigh, 0), sched.Item{Value: "high", EnqueuedAt: start}))
 	fake.Advance(2 * time.Second)
 	now := fake.Now()
 	item, prom, ok := scheduler.Next()
-	if !ok || item.Value != "low" {
-		t.Fatalf("promoted item = %#v, %v; want low", item.Value, ok)
-	}
-	if prom.LaneID != lowID {
-		t.Fatalf("promotion lane = %q, want %q", prom.LaneID, lowID)
-	}
-	if prom.Depth != 2 {
-		t.Fatalf("promotion depth = %d, want 2", prom.Depth)
-	}
-	event, ok := limiter.promotionEvent(prom, item.EnqueuedAt, now)
-	if !ok {
-		t.Fatal("runner promotion was not recorded")
-	}
-	if event.Topic != "orders.created" || event.Priority != PriorityLow || event.Subscription != "orders" {
-		t.Fatalf("event identity = %q %v %q, want orders.created low orders", event.Topic, event.Priority, event.Subscription)
-	}
-	if event.LaneWait != 2*time.Second {
-		t.Fatalf("lane wait = %v, want 2s", event.LaneWait)
-	}
-	if event.LaneDepth != 2 {
-		t.Fatalf("lane depth = %d, want 2", event.LaneDepth)
-	}
+	require.True(t, ok)
+	require.Equal(t, "low", item.Value)
+	require.Equal(t, lowID, prom.LaneID)
+	require.Equal(t, 2, prom.Depth)
+	ev, ok := limiter.promotionEvent(prom, item.EnqueuedAt, now)
+	require.True(t, ok)
+	require.Equal(t, "orders.created", ev.Topic)
+	require.Equal(t, PriorityLow, ev.Priority)
+	require.Equal(t, "orders", ev.Subscription)
+	require.Equal(t, 2*time.Second, ev.LaneWait)
+	require.Equal(t, 2, ev.LaneDepth)
 }
 
-func TestPromotionRetryLaneReportsTopicAndPriority(t *testing.T) {
-	start := time.Unix(0, 0)
-	fake := clock.NewFake(start)
-	sub := promotionTestSubscription()
-	sub.Topics = []string{"orders.created"}
-	sub.Priorities = []Priority{PriorityHigh}
-	sub.Retry = RetryConfig{MaxAttempts: 2}
-	runner := promotionTestRunner(fake, &recordingObserver{}, sub)
-	limiter := newPromotionLimiter(runner)
-	retryID := schedulerLaneID("orders.created", PriorityHigh, 1)
-	enqueuedAt := fake.Now()
-	fake.Advance(time.Second)
-	event, ok := limiter.promotionEvent(sched.Promotion{LaneID: retryID, Depth: 1}, enqueuedAt, fake.Now())
-	if !ok {
-		t.Fatal("retry promotion was not recorded")
-	}
-	if event.Topic != "orders.created" || event.Priority != PriorityHigh {
-		t.Fatalf("retry event identity = %q %v, want orders.created high", event.Topic, event.Priority)
-	}
-}
-
-// promotionRelayDriver wraps the in-memory driver so the dispatch test knows
-// when the low lane's head has reached the pipeline. Fetch hands messages to
-// the dispatch loop in channel order, so three high handoffs after the low
-// head prove the loop received the low head and queued it in its scheduler
-// lane before the test releases the blocking handler.
 type promotionRelayDriver struct {
 	driver.Driver
 	relayed chan struct{}
@@ -324,12 +199,7 @@ func (c *promotionRelayConn) Consumer(ctx context.Context, cfg driver.ConsumerCo
 	if err != nil {
 		return nil, err
 	}
-	return &promotionRelayConsumer{
-		Consumer: consumer,
-		relayed:  c.relayed,
-		stop:     make(chan struct{}),
-		done:     make(chan struct{}),
-	}, nil
+	return &promotionRelayConsumer{Consumer: consumer, relayed: c.relayed, stop: make(chan struct{}), done: make(chan struct{})}, nil
 }
 
 type promotionRelayConsumer struct {
@@ -413,10 +283,6 @@ func (c *promotionRelayConsumer) drain() {
 	}
 }
 
-// promotionDispatchRig runs a real runner on the fake clock with a handler
-// that blocks while the test queues a backlog, then advances the fake clock
-// past the low lane's budget on every invocation. The advances keep the queued
-// low head overdue while high work remains, so the dispatch loop promotes it.
 type promotionDispatchRig struct {
 	client  *Client
 	ctx     context.Context
@@ -424,38 +290,24 @@ type promotionDispatchRig struct {
 	runner  *Runner
 	runDone chan error
 	fake    *clock.Fake
-	rec     *consumeRecordingObserver
 	block   atomic.Pointer[chan struct{}]
 	blocked chan struct{}
 	relayed chan struct{}
 	handled atomic.Int64
 }
 
-func newPromotionDispatchRig(t *testing.T, rec *consumeRecordingObserver) *promotionDispatchRig {
+func newPromotionDispatchRig(t *testing.T, rec *stubObserver) *promotionDispatchRig {
 	t.Helper()
-	start := time.Unix(0, 0)
-	fake := clock.NewFake(start)
+	fake := clock.NewFake(time.Unix(0, 0))
 	relayed := make(chan struct{}, 16)
-	opts := []Option{
-		WithDriver(&promotionRelayDriver{Driver: inmem.New(), relayed: relayed}),
-		withClock(fake),
-		WithPublishTopics("orders.created"),
-	}
+	opts := []Option{WithDriver(&promotionRelayDriver{Driver: inmem.New(), relayed: relayed}), withClock(fake), WithPublishTopics("orders.created")}
 	if rec != nil {
 		opts = append(opts, WithObserver(rec))
 	}
 	client, err := New(context.Background(), testClientConfig(t), opts...)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	rig := &promotionDispatchRig{
-		client:  client,
-		fake:    fake,
-		rec:     rec,
-		blocked: make(chan struct{}, 16),
-		relayed: relayed,
-	}
+	rig := &promotionDispatchRig{client: client, fake: fake, blocked: make(chan struct{}, 16), relayed: relayed}
 	handler := HandlerFunc(func(ctx context.Context, _ *Event) error {
 		if ch := rig.block.Load(); ch != nil {
 			select {
@@ -467,10 +319,6 @@ func newPromotionDispatchRig(t *testing.T, rec *consumeRecordingObserver) *promo
 			case <-ctx.Done():
 			}
 		}
-		// One second per handled message: the queued low head is overdue on
-		// the second pick already, before its round-robin turn can arrive no
-		// matter the deficit the previous phase left behind. Twenty messages
-		// move the clock ten seconds per phase, inside one 15 s window.
 		rig.fake.Advance(time.Second)
 		rig.handled.Add(1)
 		return nil
@@ -493,170 +341,122 @@ func newPromotionDispatchRig(t *testing.T, rec *consumeRecordingObserver) *promo
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	runner, err := client.Subscribe(ctx, sub)
-	if err != nil {
-		cancel()
-		t.Fatal(err)
-	}
-	rig.ctx = ctx
-	rig.cancel = cancel
-	rig.runner = runner
-	rig.runDone = make(chan error, 1)
+	require.NoError(t, err)
+	rig.ctx, rig.cancel, rig.runner, rig.runDone = ctx, cancel, runner, make(chan error, 1)
 	go func() { rig.runDone <- runner.Run(ctx) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
 		case <-rig.runDone:
-		case <-clock.NewReal().Timer(5 * time.Second).C:
+		case <-time.After(5 * time.Second):
 		}
 	})
 	waitOwnerReady(t, runner)
 	return rig
 }
 
-func publishPromotionMessage(t *testing.T, client *Client, ctx context.Context, priority Priority) {
+func (r *promotionDispatchRig) publish(t *testing.T, priority Priority) {
 	t.Helper()
-	msgs := []Message{{
-		EventType: "orders.created",
-		Payload:   map[string]int{"priority": int(priority)},
-		Opts:      []PublishOption{WithPriority(priority)},
-	}}
-	deadline := clock.NewReal().Timer(5 * time.Second)
-	defer deadline.Stop()
-	ticker := clock.NewReal().Ticker(5 * time.Millisecond)
-	defer ticker.Stop()
+	msgs := []Message{{EventType: "orders.created", Payload: map[string]int{"priority": int(priority)}, Opts: []PublishOption{WithPriority(priority)}}}
+	deadline := time.Now().Add(5 * time.Second)
 	for {
-		result, err := client.Publisher().PublishBatch(ctx, msgs)
-		if err != nil {
-			t.Fatalf("PublishBatch() error = %v", err)
-		}
-		if len(failedIndexes(result)) == 0 {
+		res, err := r.client.Publisher().PublishBatch(r.ctx, msgs)
+		require.NoError(t, err)
+		if len(failedIndexes(res)) == 0 {
 			return
 		}
-		select {
-		case <-deadline.C:
-			t.Fatalf("publish did not reach the topology: %v", result.Results[failedIndexes(result)[0]].Err)
-			return
-		case <-ticker.C:
+		if time.Now().After(deadline) {
+			t.Fatalf("publish did not reach topology: %v", res.Results[failedIndexes(res)[0]].Err)
 		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
-func waitPromotionSignal(t *testing.T, runDone <-chan error, signal <-chan struct{}, msg string) {
+func (r *promotionDispatchRig) runPhase(t *testing.T, highBacklog int) {
 	t.Helper()
-	deadline := clock.NewReal().Timer(5 * time.Second)
-	defer deadline.Stop()
+	gate := make(chan struct{})
+	var once sync.Once
+	open := func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(open)
+	r.block.Store(&gate)
+	for {
+		select {
+		case <-r.relayed:
+		default:
+			goto drained
+		}
+	}
+drained:
+	r.publish(t, PriorityHigh)
+	r.waitSignal(t, r.blocked, "blocking handler did not start")
+	r.publish(t, PriorityLow)
+	for range highBacklog {
+		r.publish(t, PriorityHigh)
+	}
+	r.waitSignal(t, r.relayed, "low head did not reach the pipeline")
+	open()
+	r.block.Store(nil)
+}
+
+func (r *promotionDispatchRig) waitSignal(t *testing.T, sig <-chan struct{}, msg string) {
+	t.Helper()
 	select {
-	case <-signal:
-		return
-	case err := <-runDone:
+	case <-sig:
+	case err := <-r.runDone:
 		t.Fatalf("runner exited while waiting: %v", err)
-	case <-deadline.C:
+	case <-time.After(5 * time.Second):
 		t.Fatal(msg)
 	}
 }
 
-func waitPromotionCondition(t *testing.T, runDone <-chan error, msg string, cond func() bool) {
+func (r *promotionDispatchRig) waitCond(t *testing.T, msg string, cond func() bool) {
 	t.Helper()
-	deadline := clock.NewReal().Timer(10 * time.Second)
-	defer deadline.Stop()
-	ticker := clock.NewReal().Ticker(5 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		if cond() {
-			return
-		}
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
 		select {
-		case err := <-runDone:
+		case err := <-r.runDone:
 			t.Fatalf("runner exited while waiting for %s: %v", msg, err)
-		case <-deadline.C:
-			t.Fatal(msg)
-			return
-		case <-ticker.C:
-		}
-	}
-}
-
-func promotionPoints(rec *consumeRecordingObserver) []PointEvent {
-	records, _, _, _ := rec.snapshot()
-	var out []PointEvent
-	for _, event := range records {
-		if event.Kind == ObserverDeadlinePromoted {
-			out = append(out, event)
-		}
-	}
-	return out
-}
-
-func drainRelayed(relayed chan struct{}) {
-	for {
-		select {
-		case <-relayed:
 		default:
-			return
 		}
+		if time.Now().After(deadline) {
+			t.Fatal(msg)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
-// TestPromotionDispatchLoopRecordsOnePerWindow runs a real runner whose low
-// lane budget the fake clock overruns while high work stays backlogged. The
-// observer must see exactly one deadline_promoted for the low lane with its
-// topic, priority and subscription; promoting again inside 15 s adds none.
+func promotionPoints(rec *stubObserver) []PointEvent {
+	return rec.pointsOf(ObserverDeadlinePromoted)
+}
+
+func TestPromotionDispatchLoopWithoutObserverStillDrains(t *testing.T) {
+	rig := newPromotionDispatchRig(t, nil)
+	rig.runPhase(t, 8)
+	rig.waitCond(t, "backlog was not handled", func() bool { return rig.handled.Load() == 10 })
+}
+
 func TestPromotionDispatchLoopRecordsOnePerWindow(t *testing.T) {
-	rec := &consumeRecordingObserver{}
+	rec := &stubObserver{}
 	rig := newPromotionDispatchRig(t, rec)
-	const highBacklog = 8
-	const perPhase = 2 + highBacklog
+	const perPhase = 10
 
-	runPhase := func() {
-		gate := make(chan struct{})
-		var once sync.Once
-		open := func() { once.Do(func() { close(gate) }) }
-		t.Cleanup(open)
-		rig.block.Store(&gate)
-		drainRelayed(rig.relayed)
-		publishPromotionMessage(t, rig.client, rig.ctx, PriorityHigh)
-		waitPromotionSignal(t, rig.runDone, rig.blocked, "blocking handler did not start")
-		publishPromotionMessage(t, rig.client, rig.ctx, PriorityLow)
-		for range highBacklog {
-			publishPromotionMessage(t, rig.client, rig.ctx, PriorityHigh)
-		}
-		waitPromotionSignal(t, rig.runDone, rig.relayed, "low head did not reach the pipeline")
-		open()
-		rig.block.Store(nil)
-	}
-
-	runPhase()
-	waitPromotionCondition(t, rig.runDone, "first deadline_promoted did not arrive", func() bool {
+	rig.runPhase(t, 8)
+	rig.waitCond(t, "first deadline_promoted did not arrive", func() bool {
 		return len(promotionPoints(rec)) == 1 && rig.handled.Load() == perPhase
 	})
 	first := promotionPoints(rec)[0]
-	if first.Topic != "orders.created" || first.Priority != PriorityLow || first.Subscription != "orders" {
-		t.Fatalf("event identity = %q %v %q, want orders.created low orders", first.Topic, first.Priority, first.Subscription)
-	}
-	if first.LaneDepth != 1 {
-		t.Fatalf("lane depth = %d, want 1", first.LaneDepth)
-	}
-	if first.LaneWait < time.Second {
-		t.Fatalf("lane wait = %v, want at least 1s", first.LaneWait)
-	}
-	if first.Suppressed != 0 {
-		t.Fatalf("suppressed = %d, want 0", first.Suppressed)
-	}
+	require.Equal(t, "orders.created", first.Topic)
+	require.Equal(t, PriorityLow, first.Priority)
+	require.Equal(t, "orders", first.Subscription)
+	require.Equal(t, 1, first.LaneDepth)
+	require.GreaterOrEqual(t, first.LaneWait, time.Second)
+	require.Zero(t, first.Suppressed)
 
-	runPhase()
-	waitPromotionCondition(t, rig.runDone, "second phase did not drain", func() bool {
-		return rig.handled.Load() == 2*perPhase
-	})
-	waitPromotionCondition(t, rig.runDone, "suppressed promotion was recorded", func() bool {
-		return len(promotionPoints(rec)) == 1
-	})
-	if got := len(promotionPoints(rec)); got != 1 {
-		t.Fatalf("deadline_promoted count = %d, want 1", got)
-	}
-	records, _, _, _ := rec.snapshot()
-	for _, event := range records {
-		if event.Kind == "" {
-			t.Fatal("observer recorded an event with an empty kind")
-		}
+	rig.runPhase(t, 8)
+	rig.waitCond(t, "second phase did not drain", func() bool { return rig.handled.Load() == 2*perPhase })
+	require.Len(t, promotionPoints(rec), 1)
+	_, _, records := rec.snapshot()
+	for _, ev := range records {
+		require.NotEmpty(t, ev.Kind)
 	}
 }

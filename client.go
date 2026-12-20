@@ -26,42 +26,38 @@ const reconnectDriverInitialInterval = 500 * time.Millisecond
 
 const reconnectDriverMaxInterval = 30 * time.Second
 
-// reconnectRequest is a caller's ask: rebuild the connection that carried this
-// epoch. The epoch is what lets the supervisor drop a request the swap has
-// already answered, because the connection the caller asked about is no longer
-// the one the client is on.
+// reconnectClaim coordinates ownership of a queued reconnect request between
+// requestReconnect and reconnectSupervisor under Client.mu so a cancelled
+// caller never resets Client.conn after the supervisor has started serving it.
+type reconnectClaim struct {
+	claimed  bool
+	released bool
+}
+
+// reconnectRequest asks the supervisor to rebuild the connection at epoch.
 type reconnectRequest struct {
 	cause error
 	epoch uint64
+	claim *reconnectClaim
 }
 
-// A failedSubscription records one stopped subscription by name. owner is the
-// runner that wrote the entry. An exit record replaces an entry only while it
-// is still that runner's, so a runner that a newer runner of the same name has
-// superseded cannot put its failure back into Health.
+// failedSubscription records one stopped subscription by name. owner is the
+// runner that wrote the entry so a superseded runner cannot overwrite it.
 type failedSubscription struct {
 	name  string
 	err   error
 	owner *Runner
 }
 
-// currentConnection is the connection the client is on, together with the
-// number that names that incarnation. The two are one value because they are
-// one fact: the number counts the incarnations of the connection, and the
-// supervisor installs a new connection with its new number in a single critical
-// section. A reader that holds mu therefore takes the connection and the number
-// it will later compare against in one read, and no read of the client can pair
-// a connection with another incarnation's number.
+// currentConnection pairs the live connection with its incarnation epoch so
+// readers under c.mu always observe a consistent pair.
 type currentConnection struct {
 	conn  driver.Conn
 	epoch uint64
 }
 
-// unreleasedConsumer is a consumer whose Release failed, kept with the
-// connection epoch it was opened on. A driver keeps such a consumer
-// registered, so the connection it belongs to refuses to close until a later
-// Release succeeds: the client owes it one more attempt, on the next Client
-// close, and on the swap that retires the connection it belongs to.
+// unreleasedConsumer is a consumer whose Release failed, retained with its
+// connection epoch so a later Close or connection retirement retries Release.
 type unreleasedConsumer struct {
 	epoch    uint64
 	consumer driver.Consumer
@@ -77,8 +73,7 @@ type Client struct {
 	observer       Observer
 	traceInjector  TraceInjector
 	observerPanics map[ObserverKind]struct{}
-	// backlogPollInterval is the resolved poll interval. Zero never survives
-	// New: zero becomes 15s and a negative value disables the loop.
+	// backlogPollInterval is resolved in New (0 -> 15s, negative disables).
 	backlogPollInterval time.Duration
 	driverName          string
 	serverAddress       string
@@ -89,88 +84,41 @@ type Client struct {
 	producerHandle      driver.Producer
 
 	mu sync.Mutex
-	// lifecycle is the client's lifecycle, stored rather than derived from a
-	// set of Close flags: Ready until Close is entered, Draining while the
-	// Close attempt that entered it runs, Aborted when that attempt gave up
-	// part way, and Closed once its resources are released. Aborted is not
-	// terminal, because a failed Close may be retried and re-enters Draining,
-	// and Closed is: a Close that already finished succeeds again without
-	// moving anything.
+	// lifecycle tracks Ready -> Draining -> Closed (or Aborted if retryable).
 	lifecycle *lifecycle.Machine
-	// conn is the connection axis, stored rather than derived from a
-	// reconnecting flag: connReconnecting while an attempt is rebuilding the
-	// connection, connLive otherwise, which is the zero value. The other two
-	// axis values are not stored here. connNone is current.conn being nil, the
-	// one place that fact lives, and connFailed is the retained reconnectErr,
-	// which is the value a refused caller is returned.
+	// conn tracks connReconnecting vs connLive; connNone/connFailed derive from
+	// current.conn == nil and reconnectErr != nil.
 	conn            connState
 	activePublishes int
 	publishIdle     chan struct{}
-	// producerTeardown is guarded by mu, set once when the publish-idle wait
-	// observes zero in-flight publishes, and never cleared. Setting it in the
-	// same critical section as that observation closes admission for
-	// core-generated successor publishes, so flush and producer close can
-	// never run against a publish admitted after the wait gave its answer.
+	// producerTeardown is set under mu once activePublishes hits zero during Close,
+	// blocking new successor publishes before flush/producer close.
 	producerTeardown    bool
 	runners             map[*Runner]struct{}
 	failedSubscriptions []failedSubscription
-	// unreleasedConsumers holds the consumers whose Release failed and which
-	// the driver therefore still has registered, each with the connection
-	// epoch it was opened on. A kept consumer is released again before the
-	// connection that carries it is closed: by the next Client.Close for the
-	// live connection, and by the swap that retires the connection it belongs
-	// to.
 	unreleasedConsumers []unreleasedConsumer
 
-	// current is the connection the client is on and the number that names it.
-	// Its epoch is 1 for the connection New opened, and a nil conn means the
-	// client holds none.
-	current     currentConnection
-	retirements []*retiredConnection
-	// reconnectErr records a terminal reconnect decision for the current client
-	// state. It is guarded by mu and is the value the failed connection axis
-	// carries: reconnect exhaustion does not mean Close has been entered, and a
-	// swap clears it because the connection it describes is gone.
+	current           currentConnection
+	retirements       []*retiredConnection
 	reconnectErr      error
 	reconnectRequests chan reconnectRequest
 	reconnectRandom   func() float64
 	supervisorCtx     context.Context
 	supervisorCancel  context.CancelFunc
 	supervisorDone    chan struct{}
-	// attemptErr is the outcome of the attempt that last released
-	// attemptEnded, and is read only after that release.
+	// attempt is the active rebuild-attempt wake; attemptErr caches the last outcome.
+	attempt    *rebuildAttempt
 	attemptErr error
-	// attemptEnded is released, and immediately replaced, when the connection
-	// incarnation changes and when a reconnect attempt ends without changing
-	// it. A waiter captures it under mu beside the epoch and compares epochs
-	// after it fires: a moved epoch is a new connection, and an unchanged one
-	// means the attempt ended and the connection state is what it is.
-	attemptEnded chan struct{}
 
-	// retirementWake is how an entry appended to retirements, or an attempt
-	// that just failed, tells the retirement retry loop to look. It is a cap-1
-	// channel used as a level trigger: a signal already pending is dropped
-	// rather than blocking a caller under mu. It is guarded by mu like the
-	// list it announces.
-	retirementWake chan struct{}
-	// retirementLoopDone is closed when the retirement retry loop returns. The
-	// loop returns as soon as the supervisor context is cancelled, which is
-	// the first thing Close does, so Close's waitForSupervisor joins it.
+	// retirementWake is a cap-1 level trigger guarded by mu.
+	retirementWake     chan struct{}
 	retirementLoopDone chan struct{}
 
-	// producerCloseWait holds a still-running producer Close call from a
-	// prior Close attempt that did not return within its close timeout. A
-	// retried Close rejoins this same call instead of starting a second one
-	// against the same producer.
+	// Pending shutdown calls rejoined on retried Close instead of restarted.
 	producerCloseWait <-chan error
-	// connCloseWait holds a still-running connection Close call from a prior
-	// Close attempt. A retried Close rejoins this same call instead of starting
-	// a second one against the same connection.
-	connCloseWait <-chan error
+	connCloseWait     <-chan error
 
-	// observerUnbind releases the observer's ObserverBinder attachment. It is
-	// guarded by mu, set by New, and taken exactly once by the Close attempt
-	// that completes terminal shutdown.
+	// observerUnbind is taken once by terminal Close and run outside mu.
 	observerUnbind func()
 }
 
@@ -225,9 +173,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Client, error) {
 	if _, ok := options.codecsByName[cfg.Codec.Default]; !ok {
 		return nil, fmt.Errorf("brokerkit: codec.default %q is not registered", cfg.Codec.Default)
 	}
-	// Binding comes before Open so that a refused observer leaves nothing to
-	// undo: no connection, and no driver_selected event that would overwrite
-	// the endpoint the observer's current Client reports under.
+	// Bind before Open so a refused observer leaves no connection to tear down.
 	var observerUnbind func()
 	if binder, ok := options.observer.(ObserverBinder); ok {
 		unbind, err := binder.BindClient()
@@ -236,9 +182,6 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Client, error) {
 		}
 		observerUnbind = unbind
 	}
-	// One deferred rollback covers every later return, so a failed New never
-	// keeps the observer from a Client built after it. Ownership passes to the
-	// Client only on the successful return.
 	constructed := false
 	defer func() {
 		if !constructed && observerUnbind != nil {
@@ -274,7 +217,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Client, error) {
 		supervisorCtx:       supervisorCtx,
 		supervisorCancel:    supervisorCancel,
 		supervisorDone:      make(chan struct{}),
-		attemptEnded:        make(chan struct{}),
+		attempt:             &rebuildAttempt{done: make(chan struct{})},
 		retirementWake:      make(chan struct{}, 1),
 		retirementLoopDone:  make(chan struct{}),
 		runners:             make(map[*Runner]struct{}),
@@ -292,11 +235,6 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Client, error) {
 		}
 	}
 	client.limits = limitsFor(driverName, connection.BrokerInfo(), effective)
-	// The client owns a connection from here, so its lifecycle leaves the
-	// machine's Starting: everything admission reads is Ready until Close is
-	// entered. The client never visits Reconnecting or Failed, which are runner
-	// states; a connection being rebuilt is the connection axis, not the
-	// lifecycle.
 	_ = client.lifecycle.Transition(lifecycle.Ready)
 	logCapabilities(client)
 	if err := client.ensurePublisherTopology(ctx); err != nil {
@@ -315,7 +253,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Client, error) {
 		})
 	}
 	go client.reconnectSupervisor()
-	go client.retirementRetryLoop()
+	go client.retirementRetryLoop() //nolint:contextcheck // background loop uses c.supervisorCtx, not New's ctx.
 	constructed = true
 	return client, nil
 }
@@ -482,20 +420,8 @@ func failedRunnerHealthLocked(c *Client) error {
 	return errors.Join(errs...)
 }
 
-// Ready reports whether the client is ready to receive traffic. It is the
-// readiness probe: Ready returns nil only when Health returns nil and every
-// registered subscription's runner has started Run and admitted a consumer.
-// Otherwise it returns an error naming the subscriptions that are not
-// consuming, joined with Health's error when the client is also unhealthy.
-// A nil Client returns an error, like Health.
-//
-// Ready is not Health. Health is the liveness probe: it answers whether the
-// client still takes work and whether a subscription has stopped, so a client
-// whose runner has not opened its consumer yet, and one whose runner is
-// reconnecting, are live. Ready is the stricter question a load balancer asks
-// before it routes traffic, and it turns not-ready again for as long as a
-// runner has no admitted consumer, a reconnect included. A client with no
-// registered subscriptions is ready as soon as Health is.
+// Ready returns nil only when Health returns nil and every registered
+// subscription runner has entered lifecycle.Ready.
 func (c *Client) Ready(ctx context.Context) error {
 	if c == nil {
 		return fmt.Errorf("brokerkit: client is not connected")
@@ -543,14 +469,8 @@ func (c *Client) notConsuming() error {
 	return errors.Join(errs...)
 }
 
-// recordFailedSubscription records err against the subscription name, owned by
-// the runner that observed it. A name that is already recorded has its error
-// and owner replaced in place, so the early record taken at a fatal consumer
-// error and the record taken when a runner stops collapse into one entry, a
-// newer runner of that name takes the entry over from the runner it replaced,
-// and the list is bounded by the number of distinct subscription names.
-// Entries are kept ordered by name so Health's text does not depend on the
-// order in which runners stopped.
+// recordFailedSubscription records err for name, owned by owner, keeping the
+// slice sorted by name and bounded to one entry per subscription name.
 func (c *Client) recordFailedSubscription(name string, err error, owner *Runner) {
 	if c == nil || err == nil || owner == nil {
 		return
@@ -578,14 +498,8 @@ func (c *Client) recordFailedSubscriptionLocked(name string, err error, owner *R
 	c.failedSubscriptions = append(c.failedSubscriptions, failedSubscription{name: name, err: err, owner: owner})
 }
 
-// recordRunnerExitLocked writes the failure that stopped runner. A runner that
-// has not recorded before writes an entry as it always did. A runner that
-// already recorded has already told Health about this name, and may update
-// that entry only while the entry is still its own: it never inserts one, and
-// it never overwrites another runner's. So a runner whose name a newer runner
-// has cleared, or a newer runner whose failure has taken the entry over, keeps
-// the old exit from re-marking a subscription that is no longer it. The caller
-// holds c.mu.
+// recordRunnerExitLocked records runner's exit error without overwriting a
+// newer runner's entry or re-adding a cleared name. Caller holds c.mu.
 func (c *Client) recordRunnerExitLocked(runner *Runner, err error) {
 	if !runner.recordedFailure {
 		c.recordFailedSubscriptionLocked(runner.subscription.Name, err, runner)
@@ -600,10 +514,7 @@ func (c *Client) recordRunnerExitLocked(runner *Runner, err error) {
 	}
 }
 
-// clearFailedSubscription removes the recorded failure for name. A runner that
-// starts afresh under that name has replaced whatever stopped its predecessor,
-// so the record no longer describes the client. A runner rebuilding its
-// consumer through a reconnect has replaced nothing and does not clear.
+// clearFailedSubscription removes any recorded failure for name.
 func (c *Client) clearFailedSubscription(name string) {
 	if c == nil {
 		return
@@ -615,24 +526,10 @@ func (c *Client) clearFailedSubscription(name string) {
 	})
 }
 
-// Close drains active work and refuses new work after shutdown begins. It waits
-// for the reconnect supervisor and finishes retired teardowns before current
-// resources; nil requires every retired teardown to have succeeded. Running
-// teardowns are rejoined, not duplicated; each failed retirement gets one new
-// attempt per call, skipping successful stages, with no background retry.
-// Each wait is bounded by Lifecycle.CloseTimeout and ctx; multiple retirements
-// can make total shutdown exceed one CloseTimeout. A retirement error or timeout
-// leaves unfinished resources owned and stops shutdown before current teardown.
-// Discarded producers remain owned on failure and are retried before their
-// parent connection. A producer returned after terminal Close receives bounded
-// cleanup only; its failure is logged without reopening the closed Client.
-// A current producer-close error is returned but does not prevent current
-// connection shutdown. A current connection-close error leaves the Client
-// retryable. A concurrent call returns an error while shutdown is in progress.
-// A nil or fully closed Client returns nil. Terminal shutdown, including one
-// that returns a producer-close error, releases an [ObserverBinder] binding so
-// the observer can be bound to a new Client; a Close that leaves the Client
-// retryable keeps it.
+// Close drains active work, joins the reconnect supervisor and retired
+// teardowns, and releases the current producer and connection. Retrying Close
+// after a failure rejoins pending calls and keeps any ObserverBinder binding
+// until terminal shutdown succeeds.
 func (c *Client) Close(ctx context.Context) error {
 	if c == nil {
 		return nil
@@ -684,16 +581,11 @@ func (c *Client) waitForSupervisor(ctx context.Context) error {
 	})
 }
 
+// beginClose enters Draining and cancels the supervisor. Already-closed
+// clients return alreadyClosed=true; concurrent Close calls are rejected.
 func (c *Client) beginClose() ([]*Runner, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// A Close that has already finished succeeds again without doing anything,
-	// and one that is already running is refused so the caller keeps to one
-	// phase sequence at a time. Aborted proceeds: it is a Close that failed
-	// part way, either a bound expired or the connection close did not return,
-	// and a retried Close re-enters the drain. That is why the lifecycle keeps
-	// Aborted apart from Draining: a retried Close moves Aborted back to
-	// Draining, and only Closed is terminal.
 	switch c.lifecycleLocked() {
 	case lifecycle.Closed:
 		return nil, true, nil
@@ -702,34 +594,22 @@ func (c *Client) beginClose() ([]*Runner, bool, error) {
 	}
 	_ = c.lifecycle.Transition(lifecycle.Draining)
 	runners := make([]*Runner, 0, len(c.runners))
-	supervisorCancel := c.supervisorCancel
 	for runner := range c.runners {
 		runners = append(runners, runner)
 	}
-	if supervisorCancel != nil {
-		supervisorCancel()
+	if c.supervisorCancel != nil {
+		c.supervisorCancel()
 	}
 	return runners, false, nil
 }
 
 func (c *Client) failClose(err error) error {
 	c.mu.Lock()
-	// The attempt is over and its bound expired, so the lifecycle returns to
-	// the retryable state: admission stays shut and a later Close may enter the
-	// drain again. The resources this attempt did not release stay where they
-	// are, which is what makes the retry a continuation.
 	_ = c.lifecycle.Transition(lifecycle.Aborted)
 	c.mu.Unlock()
 	return err
 }
 
-// drainRunners waits for every subscription runner to finish draining. It is
-// the one Close phase whose budget is optional: ConsumerDrainTimeout bounds
-// the wait the same way runWithClockTimeout bounds its sibling phases, and a
-// zero value keeps the historical shape in which only the caller's context
-// can end it. The bound exists because a driver-side wedge between cancel
-// and finishRunner would otherwise hold Close open no matter what the rest
-// of the shutdown discipline promised.
 func (c *Client) drainRunners(ctx context.Context, runners []*Runner) error {
 	return runWithClockTimeout(ctx, c.options.clock, c.config.Lifecycle.ConsumerDrainTimeout, "consumer drain", func(drainCtx context.Context) error {
 		runnerErrors := make(chan error, len(runners))
@@ -751,14 +631,8 @@ func (c *Client) drainRunners(ctx context.Context, runners []*Runner) error {
 	})
 }
 
-// publishQuiescence waits until the client has no publish in flight. A
-// single observation of the idle channel goes stale twice over: it reads nil
-// when nothing is publishing yet, and a generation it holds is closed while
-// a successor publish immediately starts the next one. The wait therefore
-// re-reads the live publish state under c.mu after every generation closes,
-// so each answer names the state at that moment. onQuiescent, when set, runs
-// under c.mu at the instant zero is observed, letting the caller bar further
-// admissions atomically with the observation.
+// publishQuiescence waits until activePublishes reaches zero, re-checking
+// under c.mu after each idle generation closes. onQuiescent runs under c.mu.
 func (c *Client) publishQuiescence(waitCtx context.Context, onQuiescent func()) error {
 	for {
 		c.mu.Lock()
@@ -862,110 +736,83 @@ func (c *Client) retireKeptConsumers(ctx context.Context, epoch uint64) error {
 	return nil
 }
 
+// closeHandle starts fn once and rejoins *slot on retries so a timed-out
+// shutdown call is never duplicated.
+func (c *Client) closeHandle(ctx context.Context, slot *<-chan error, fn func(context.Context) error) (error, bool) {
+	c.mu.Lock()
+	wait := *slot
+	if wait == nil {
+		//nolint:contextcheck // shutdown call must outlive the attempt and is rejoined on retry.
+		wait = startPhase(context.Background(), fn)
+		*slot = wait
+	}
+	c.mu.Unlock()
+	err, resolved := joinPhase(ctx, c.options.clock, c.config.Lifecycle.CloseTimeout, "close", wait)
+	if resolved {
+		c.mu.Lock()
+		*slot = nil
+		c.mu.Unlock()
+	}
+	return err, resolved
+}
+
 func (c *Client) closeResources(ctx context.Context) error {
 	c.mu.Lock()
 	producer := c.producerHandle
 	conn := c.current.conn
 	c.mu.Unlock()
-	// A consumer whose Release failed is still registered on the driver, and a
-	// driver refuses to close a connection that still carries one. Attempting
-	// it here is what makes the close that failed on that release succeed on a
-	// later call; a release the driver still refuses keeps the entry and fails
-	// this close, which stays retryable.
 	if err := c.releaseKeptConsumers(ctx); err != nil {
 		return c.failClose(err)
 	}
-	if producer == nil {
-		return c.closeConnection(ctx, conn, nil)
-	}
-	producerCloseErr, resolved := c.closeProducer(ctx, producer)
-	if !resolved {
-		return c.failClose(producerCloseErr)
+	var producerCloseErr error
+	if producer != nil {
+		err, resolved := c.closeHandle(ctx, &c.producerCloseWait, producer.Close)
+		if !resolved {
+			if c.options.logger != nil {
+				c.options.logger.Warn("brokerkit producer close did not return in time", "error", err)
+			}
+			return c.failClose(err)
+		}
+		c.mu.Lock()
+		c.producerHandle = nil
+		c.mu.Unlock()
+		if err != nil && c.options.logger != nil {
+			c.options.logger.Warn("brokerkit producer close failed", "error", err)
+		}
+		producerCloseErr = err
 	}
 	return c.closeConnection(ctx, conn, producerCloseErr)
 }
 
-func (c *Client) closeProducer(ctx context.Context, producer driver.Producer) (error, bool) {
-	c.mu.Lock()
-	producerCloseWait := c.producerCloseWait
-	c.mu.Unlock()
-	if producerCloseWait == nil {
-		//nolint:contextcheck // this shutdown call must outlive the attempt and is rejoined on retry.
-		producerCloseWait = startPhase(context.Background(), producer.Close)
-		c.mu.Lock()
-		c.producerCloseWait = producerCloseWait
-		c.mu.Unlock()
-	}
-	producerCloseErr, resolved := c.joinShutdownPhase(ctx, c.config.Lifecycle.CloseTimeout, "close", producerCloseWait)
-	if !resolved {
-		// producer.Close has not returned. The driver's Close contract
-		// requires every Producer created from a connection to be closed
-		// first, so Conn.Close must not run while producer.Close may
-		// still be in flight against the same connection. Keep the
-		// pending call so a retried Close rejoins it instead of starting
-		// a second one, and report the failure without ever touching
-		// the connection.
-		if c.options.logger != nil {
-			c.options.logger.Warn("brokerkit producer close did not return in time", "error", producerCloseErr)
-		}
-		return producerCloseErr, false
-	}
-	c.mu.Lock()
-	c.producerCloseWait = nil
-	c.producerHandle = nil
-	c.mu.Unlock()
-	if producerCloseErr != nil && c.options.logger != nil {
-		c.options.logger.Warn("brokerkit producer close failed", "error", producerCloseErr)
-	}
-	return producerCloseErr, true
-}
-
 func (c *Client) closeConnection(ctx context.Context, conn driver.Conn, producerCloseErr error) error {
 	c.mu.Lock()
-	connCloseWait := c.connCloseWait
+	needRetirements := c.connCloseWait == nil && len(c.retirements) > 0
 	c.mu.Unlock()
-	if connCloseWait == nil {
-		//nolint:contextcheck // this shutdown call must outlive the attempt and is rejoined on retry.
-		connCloseWait = startPhase(context.Background(), conn.Close)
+	if needRetirements {
+		if err := c.closeRetirements(ctx); err != nil {
+			return c.failClose(errors.Join(producerCloseErr, err))
+		}
 		c.mu.Lock()
-		c.connCloseWait = connCloseWait
+		stillPending := c.connCloseWait == nil && len(c.retirements) > 0
 		c.mu.Unlock()
+		if stillPending {
+			return c.failClose(errors.Join(producerCloseErr, errors.New("brokerkit: discarded producer cleanup pending")))
+		}
 	}
-	connErr, resolved := c.joinShutdownPhase(ctx, c.config.Lifecycle.CloseTimeout, "close", connCloseWait)
+	connErr, resolved := c.closeHandle(ctx, &c.connCloseWait, conn.Close)
 	closeErr := connErr
 	if producerCloseErr != nil {
 		closeErr = errors.Join(producerCloseErr, connErr)
 	}
-	if !resolved {
-		return c.failClose(closeErr)
-	}
-	c.mu.Lock()
-	c.connCloseWait = nil
-	c.mu.Unlock()
-	if connErr != nil {
+	if !resolved || connErr != nil {
 		return c.failClose(closeErr)
 	}
 	return c.finishClose(producerCloseErr)
 }
 
 func (c *Client) finishClose(producerCloseErr error) error {
-	// The binding is released only here, on terminal shutdown: a Close that
-	// failed part way still owns resources and may be retried, so its observer
-	// is not yet free for another Client. The callback is user code and runs
-	// outside mu.
-	//
-	// The lifecycle stays Draining until unbind returns. Moving to Closed
-	// first opens this interleaving: the admitted Close goroutine G1 sets
-	// Closed and releases mu, but has not yet called unbind. A second Close
-	// on goroutine G2 now finds Closed and returns nil, and G2's caller builds
-	// a replacement Client with the same observer. That New calls BindClient
-	// while G1 still holds the binding, and is refused even though Close has
-	// already reported success. Kept in Draining, G2's Close is refused as
-	// in progress instead, and no Close returns nil before the release.
-	//
-	// The release does not wait for observer calls in flight: a publish
-	// finishing on another goroutine may still deliver its paired Finish
-	// after this, and dropping it would break the Start and Finish pairing.
+	// Keep lifecycle in Draining until unbind returns so a concurrent Close
+	// cannot report success and let a new Client call BindClient while held.
 	c.mu.Lock()
 	unbind := c.observerUnbind
 	c.observerUnbind = nil
@@ -977,10 +824,6 @@ func (c *Client) finishClose(producerCloseErr error) error {
 	_ = c.lifecycle.Transition(lifecycle.Closed)
 	c.mu.Unlock()
 	return producerCloseErr
-}
-
-func (c *Client) joinShutdownPhase(ctx context.Context, timeout time.Duration, phase string, done <-chan error) (error, bool) {
-	return joinPhase(ctx, c.options.clock, timeout, phase, done)
 }
 
 // errNilProducer is the refusal a driver that returned no producer gets. Each
@@ -1003,24 +846,9 @@ type producerResult struct {
 	buildErr error
 }
 
-// sharedProducer returns the client's shared producer for a publish of kind,
-// building it when the client holds none yet.
-//
-// claim is the incarnation the caller's own admission captured, or zero for a
-// caller that captured none. The build happens outside the lock, because it
-// reaches the broker, and the admission it must satisfy is taken again when it
-// is installed: a producer built across a swap, or one built while a Close
-// entered the drain, belongs to a client state that may no longer admit this
-// publish, so it is closed instead of installed. Two callers that build at the
-// same time install one winner and the loser is closed, which is why the
-// producer is installed at most once per client.
-//
-// onProducer, when set, runs under c.mu at the moment the producer is the
-// caller's to publish through, before the lock is released. publishMessages
-// passes beginPublish: its publish accounting has to start in the same critical
-// section as the admission of the producer it will publish through, or a Close
-// waiting for the publish-idle channel could observe zero in flight and tear
-// the producer down between the two.
+// sharedProducer returns the client's shared producer, building it outside c.mu
+// if absent. onProducer runs under c.mu upon admission so publish accounting
+// cannot race Close's publish-idle check.
 func (c *Client) sharedProducer(ctx context.Context, kind workKind, claim uint64, onProducer func(*Client)) producerResult {
 	c.mu.Lock()
 	if err := c.admit(kind, claim); err != nil {
@@ -1108,18 +936,19 @@ func closeDiscardedProducer(c *Client, producer driver.Producer, epoch uint64, c
 		return
 	}
 	c.mu.Lock()
-	closed := c.lifecycleLocked() == lifecycle.Closed
+	boundedOnly := c.lifecycleLocked() == lifecycle.Closed || c.connCloseWait != nil
 	var retired *retiredConnection
-	if !closed {
+	if !boundedOnly {
 		retired = &retiredConnection{epoch: epoch, producer: producer}
 		c.retirements = append(c.retirements, retired)
 		c.retirementWakeLocked()
 	}
 	c.mu.Unlock()
-	if closed {
-		// Close can finish while an uncounted core producer build is still at
-		// the driver. Its late result has no live owner to retry it; preserve
-		// bounded cleanup and logging rather than reopening the closed client.
+	if boundedOnly {
+		// Close can finish (or start closing its connection) while an uncounted
+		// core producer build is still at the driver. Its late result has no
+		// retirement owner left to retry it; preserve bounded cleanup and
+		// logging rather than reopening the client or orphaning a retirement.
 		if err := runWithClockTimeout(context.WithoutCancel(ctx), c.options.clock, c.config.Lifecycle.CloseTimeout, "close", producer.Close); err != nil {
 			lastResortClientLogger(c).Warn("brokerkit discarded producer close failed", "error", err)
 		}
@@ -1131,31 +960,9 @@ func closeDiscardedProducer(c *Client, producer driver.Producer, epoch uint64, c
 	}
 }
 
-// requestReconnectOnTransient requests a reconnect when err is evidence that
-// the connection is unhealthy, naming the connection the failed call was made
-// on by its epoch, so a request a swap has already answered is dropped.
-//
-// A *driver.PublishError is that evidence only when a failed message carries an
-// error the driver itself classified transient; a driver that said transient
-// for a message observed something about the connection. PublishError.Kind, by
-// contrast, reports the worst classification among the failed messages and
-// counts an untranslated cause as transient, so a batch whose causes are all
-// untranslated reports KindTransient and reports it as classified. That default
-// is a retry hint for the caller and says nothing about the socket, so it must
-// not bring the connection down.
-//
-// A call whose own context was canceled is not that evidence on its own: the
-// caller withdrew the call, so an error reporting that same cancellation is
-// about the caller, and a shutdown that cancels its in-flight publishes must
-// not start a reconnect. A driver error that reports something else is still
-// evidence, because a publish the caller gave up on can have failed on a
-// connection that was already broken when it was canceled. A context past its
-// deadline counts whenever the driver classified the error transient, because
-// a broker that stopped confirming is exactly what runs a publish out of time.
-//
-// The request itself carries no context: the attempt it starts runs on the
-// client's own supervisor context, so a request made from a canceled call is
-// already detached from that cancellation.
+// requestReconnectOnTransient triggers a reconnect when err signals an
+// unhealthy connection at epoch. Caller-canceled errors and PublishErrors
+// without a driver-classified transient cause are ignored.
 func requestReconnectOnTransient(ctx context.Context, c *Client, err error, epoch uint64) {
 	if c == nil || err == nil {
 		return

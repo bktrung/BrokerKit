@@ -13,9 +13,6 @@ import (
 )
 
 func (o *Observer) startSpan(ctx context.Context, event brokerkit.StartEvent) (context.Context, trace.Span, trace.Span) {
-	if o == nil || o.tracer == nil || !spanStartKind(event.Kind) {
-		return ctx, nil, nil
-	}
 	if ctx == nil {
 		ctx = context.Background()
 	}

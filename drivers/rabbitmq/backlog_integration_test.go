@@ -124,7 +124,7 @@ func TestRabbitMQBacklogClassicReportsHead(t *testing.T) {
 	publishBacklogMessages(t, ctx, channel, destination, first, second)
 
 	var sample driver.BacklogSample
-	ticker := time.NewTicker(100 * time.Millisecond) //nolint:forbidigo // bounded polling interval for broker statistics
+	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		backlog, err := consumer.Backlog(ctx)

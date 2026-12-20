@@ -73,8 +73,33 @@ func TestAckTrackerRevocationWinsFailedCommit(t *testing.T) {
 	if err := <-ackDone; !errors.Is(err, ErrRevoked) {
 		t.Fatalf("Ack after revoked commit failure = %v, want ErrRevoked", err)
 	}
-	if got := tracker.CommitPoint(); got != 1 {
-		t.Fatalf("CommitPoint after revoked commit failure = %d, want 1", got)
+	if got := tracker.CommitPoint(); got != 0 {
+		t.Fatalf("CommitPoint after revoked commit failure = %d, want 0", got)
+	}
+}
+
+func TestAckTrackerCommitPointStaysUnconfirmedUntilCommitReturns(t *testing.T) {
+	tracker := newAckTracker(5)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- tracker.Ack(5, func(int64) error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+	if got := tracker.CommitPoint(); got != 5 {
+		t.Fatalf("CommitPoint while commit in flight = %d, want 5", got)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("Ack(5) = %v, want nil", err)
+	}
+	if got := tracker.CommitPoint(); got != 6 {
+		t.Fatalf("CommitPoint after confirmed commit = %d, want 6", got)
 	}
 }
 

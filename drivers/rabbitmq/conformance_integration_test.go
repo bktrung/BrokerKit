@@ -30,8 +30,8 @@ func rabbitInspector(raw driver.Conn) (conformance.Inspect, error) {
 		if err := ctx.Err(); err != nil {
 			return conformance.BrokerView{}, err
 		}
-		admin := &adminOperations{conn: conn}
-		ready, err := admin.inspectQueue(ctx, destination)
+		a := &admin{conn: conn}
+		ready, err := a.inspectQueue(ctx, destination)
 		if err != nil {
 			return conformance.BrokerView{}, errors.Join(driver.ErrDestinationMissing, err)
 		}
@@ -43,7 +43,7 @@ func rabbitInspector(raw driver.Conn) (conformance.Inspect, error) {
 		}
 		conn.mu.RUnlock()
 		if parkName, isDeferred := conn.parkingOf(destination); isDeferred {
-			park, parkErr := admin.inspectQueue(ctx, parkName)
+			park, parkErr := a.inspectQueue(ctx, parkName)
 			if parkErr != nil && !isNotFound(parkErr) {
 				return conformance.BrokerView{}, parkErr
 			}
@@ -59,10 +59,8 @@ func rabbitInspector(raw driver.Conn) (conformance.Inspect, error) {
 			}
 			for _, lane := range item.lanes {
 				if lane.destination == destination {
-					lane.mu.Lock()
 					deliveries, _ := lane.deliveriesState()
-					unsettled += int64(len(lane.pending) + len(deliveries) + lane.emitting)
-					lane.mu.Unlock()
+					unsettled += int64(len(lane.pending)+len(deliveries)) + int64(lane.emitting.Load())
 				}
 			}
 			item.mu.Unlock()
