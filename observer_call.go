@@ -1,10 +1,10 @@
-package f1
+package brokerkit
 
 import (
 	"context"
 	"fmt"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 // observeStart invokes Start on the client's observer and falls back to the
@@ -77,7 +77,7 @@ func (c *Client) recordObserverPanic(kind ObserverKind, phase string, recovered 
 	}
 	c.observerPanics[kind] = struct{}{}
 	c.mu.Unlock()
-	lastResortClientLogger(c).Warn("f1 observer panicked", "kind", kind, "phase", phase, "panic", fmt.Sprint(recovered))
+	lastResortClientLogger(c).Warn("brokerkit observer panicked", "kind", kind, "phase", phase, "panic", fmt.Sprint(recovered))
 }
 
 // observerFinishGuard ties one Start to its exactly-once Finish. Hold it as
@@ -137,8 +137,8 @@ func (g *observerFinishGuard) abandon() {
 
 // errorClassOf maps err to the bounded ErrorClass carried on events. Nil
 // gives the empty class. It tests the handler's own classification first, in
-// the same order processOutcome uses: IsTerminal gives f1_terminal and
-// IsDropped gives f1_dropped, and an error carrying both a driver kind and one
+// the same order processOutcome uses: IsTerminal gives brokerkit_terminal and
+// IsDropped gives brokerkit_dropped, and an error carrying both a driver kind and one
 // of those markers reports the marker wherever it appears. Otherwise a
 // driver.Classify classified error gives driver_<kind>, and anything else
 // gives _OTHER. Death reasons ride on later consume-path events, not here.

@@ -1,7 +1,7 @@
-package f1
+package brokerkit
 
 import (
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 // Limits describes the selected driver's capabilities and the mode used for

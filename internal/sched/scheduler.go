@@ -4,7 +4,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 // Scheduler selects queued items using smooth weighted round robin and

@@ -1,4 +1,4 @@
-package f1otel_test
+package brokerkitotel_test
 
 import (
 	"context"
@@ -11,32 +11,32 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	metricdata "go.opentelemetry.io/otel/sdk/metric/metricdata"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/drivers/inmem"
-	"github.com/bktrung/edm_sdk/f1otel"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/brokerkitotel"
+	"github.com/bktrung/brokerkit/drivers/inmem"
 )
 
 func ExampleNew() {
 	ctx := context.Background()
 	reader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	observer, err := f1otel.New(f1otel.WithMeterProvider(provider))
+	observer, err := brokerkitotel.New(brokerkitotel.WithMeterProvider(provider))
 	if err != nil {
 		panic(err)
 	}
 
-	client, err := f1.New(ctx, f1.Config{
+	client, err := brokerkit.New(ctx, brokerkit.Config{
 		Env:     "example",
 		Service: "godoc",
-		Broker:  f1.BrokerConfig{Driver: "inmem"},
-		Topology: f1.TopologyConfig{
+		Broker:  brokerkit.BrokerConfig{Driver: "inmem"},
+		Topology: brokerkit.TopologyConfig{
 			AutoCreate: true,
 		},
 	},
-		f1.WithDriver(inmem.New()),
-		f1.WithPublishTopics("events.created"),
-		f1.WithObserver(observer),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+		brokerkit.WithDriver(inmem.New()),
+		brokerkit.WithPublishTopics("events.created"),
+		brokerkit.WithObserver(observer),
+		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 	)
 	if err != nil {
 		panic(err)

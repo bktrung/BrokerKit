@@ -9,9 +9,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/testhook"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/testhook"
 )
 
 // Driver opens in-memory broker connections. Its zero value and the value returned by New create an isolated broker for each Open call.

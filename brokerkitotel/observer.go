@@ -1,4 +1,4 @@
-package f1otel
+package brokerkitotel
 
 import (
 	"context"
@@ -6,8 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/internal/version"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/internal/version"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -17,15 +17,15 @@ import (
 )
 
 var (
-	_              f1.Observer       = (*Observer)(nil)
-	_              f1.ObserverBinder = (*Observer)(nil)
+	_              brokerkit.Observer       = (*Observer)(nil)
+	_              brokerkit.ObserverBinder = (*Observer)(nil)
 	observerHandle atomic.Uint64
 )
 
 // errObserverBound is the refusal a second live Client receives. It names the
 // supported shape because the endpoint an Observer reports is one value: two
 // Clients sharing it would relabel each other's telemetry.
-var errObserverBound = errors.New("f1otel: observer is already attached to a Client; create one f1otel.New per Client and share the OpenTelemetry providers")
+var errObserverBound = errors.New("brokerkitotel: observer is already attached to a Client; create one brokerkitotel.New per Client and share the OpenTelemetry providers")
 
 type endpointInfo struct {
 	system     string
@@ -33,7 +33,7 @@ type endpointInfo struct {
 	serverPort int
 }
 
-// Observer implements f1.Observer with OpenTelemetry metrics and spans. Observer
+// Observer implements brokerkit.Observer with OpenTelemetry metrics and spans. Observer
 // methods are safe for concurrent calls. The zero value and a nil *Observer
 // record no telemetry.
 //
@@ -57,13 +57,13 @@ type Observer struct {
 }
 
 type startState struct {
-	kind       f1.ObserverKind
+	kind       brokerkit.ObserverKind
 	span       trace.Span
 	parentSpan trace.Span
 }
 
 // instrumentationName names the meter and tracer this package creates.
-const instrumentationName = "github.com/bktrung/edm_sdk/f1otel"
+const instrumentationName = "github.com/bktrung/brokerkit/brokerkitotel"
 
 // New returns an Observer configured with application-owned providers. New
 // creates no exporter, never reads a global provider, and reports instrument
@@ -92,7 +92,7 @@ func New(opts ...Option) (*Observer, error) {
 	return observer, nil
 }
 
-// BindClient attaches Observer to one live F1 Client; f1.New calls it. A second
+// BindClient attaches Observer to one live BrokerKit Client; brokerkit.New calls it. A second
 // attachment fails, with an error naming the fix, until the returned unbind is
 // called. Concurrent calls are safe and at most one succeeds while the Observer
 // is free. Unbind is safe for concurrent and repeated calls and releases only
@@ -127,25 +127,25 @@ func (o *Observer) BindClient() (func(), error) {
 // that message_built spans can be disabled with [WithCreateSpans]. The returned
 // context carries a span when one is started. Process spans are roots linked
 // to valid inbound trace context. A nil receiver returns ctx and a zero token.
-func (o *Observer) Start(ctx context.Context, event f1.StartEvent) (context.Context, f1.Token) {
+func (o *Observer) Start(ctx context.Context, event brokerkit.StartEvent) (context.Context, brokerkit.Token) {
 	if o == nil {
-		return ctx, f1.Token{}
+		return ctx, brokerkit.Token{}
 	}
 	next := ctx
-	var token f1.Token
+	var token brokerkit.Token
 	if o.metrics != nil && metricStartKind(event.Kind) {
-		token = f1.Token{
+		token = brokerkit.Token{
 			Kind:   event.Kind,
 			Start:  event.At,
 			Handle: observerHandle.Add(1),
 		}
 	}
-	if o.tracer != nil && spanStartKind(event.Kind) && (event.Kind != f1.ObserverMessageBuilt || o.createSpans) {
+	if o.tracer != nil && spanStartKind(event.Kind) && (event.Kind != brokerkit.ObserverMessageBuilt || o.createSpans) {
 		var span trace.Span
 		var parentSpan trace.Span
 		next, span, parentSpan = o.startSpan(ctx, event)
 		if token.Handle == 0 {
-			token = f1.Token{
+			token = brokerkit.Token{
 				Kind:   event.Kind,
 				Start:  event.At,
 				Handle: observerHandle.Add(1),
@@ -173,7 +173,7 @@ func (o *Observer) Start(ctx context.Context, event f1.StartEvent) (context.Cont
 // are ignored. The first Finish call that finds a recorded start consumes it,
 // even if its kind mismatches; a mismatched span is then dropped without being
 // ended, so it is never exported, and no metric is recorded.
-func (o *Observer) Finish(token f1.Token, event f1.FinishEvent) {
+func (o *Observer) Finish(token brokerkit.Token, event brokerkit.FinishEvent) {
 	if o == nil || token.Handle == 0 {
 		return
 	}
@@ -204,7 +204,7 @@ func (o *Observer) Finish(token f1.Token, event f1.FinishEvent) {
 			recordingCtx = trace.ContextWithSpan(recordingCtx, start.span)
 		}
 		switch event.Kind {
-		case f1.ObserverPublish:
+		case brokerkit.ObserverPublish:
 			if o.metrics.sent != nil {
 				var successful int64
 				for _, result := range event.Results {
@@ -212,7 +212,7 @@ func (o *Observer) Finish(token f1.Token, event f1.FinishEvent) {
 						successful++
 					}
 				}
-				if successful == 0 && len(event.Results) == 0 && event.Outcome == f1.ObserverOutcomeOK {
+				if successful == 0 && len(event.Results) == 0 && event.Outcome == brokerkit.ObserverOutcomeOK {
 					successful = 1
 				}
 				if successful != 0 {
@@ -222,11 +222,11 @@ func (o *Observer) Finish(token f1.Token, event f1.FinishEvent) {
 			if o.metrics.operation != nil {
 				o.metrics.operation.Record(recordingCtx, seconds, "publish", system, attrs...)
 			}
-		case f1.ObserverProcess:
+		case brokerkit.ObserverProcess:
 			if o.metrics.process != nil {
 				o.metrics.process.Record(recordingCtx, seconds, "process", system, attrs...)
 			}
-		case f1.ObserverSettle:
+		case brokerkit.ObserverSettle:
 			if o.metrics.operation != nil {
 				o.metrics.operation.Record(recordingCtx, seconds, "settle", system, attrs...)
 			}
@@ -241,13 +241,13 @@ func (o *Observer) Finish(token f1.Token, event f1.FinishEvent) {
 // metadata omits the broker-wait histogram but not the delivery count. For
 // backlog samples, missing broker enqueue time or an unknown head age omits
 // only the age histogram, not the backlog message gauge.
-func (o *Observer) Record(event f1.PointEvent) {
+func (o *Observer) Record(event brokerkit.PointEvent) {
 	if o == nil {
 		return
 	}
 	// The endpoint is recorded whether or not metrics are configured: spans
 	// read it for server.address and server.port too.
-	if event.Kind == f1.ObserverDriverSelected {
+	if event.Kind == brokerkit.ObserverDriverSelected {
 		o.recordDriver(event)
 		return
 	}
@@ -261,46 +261,46 @@ func (o *Observer) Record(event f1.PointEvent) {
 	customAttrs := customMetricAttributes(attrs, system)
 	ctx := context.Background()
 	switch event.Kind {
-	case f1.ObserverDeliveryReceived:
+	case brokerkit.ObserverDeliveryReceived:
 		if o.metrics.consumed != nil {
 			o.metrics.consumed.Add(ctx, 1, "receive", system, attrs...)
 		}
-		if o.metrics.brokerWait != nil && event.EnqueuedAtSource == f1.EnqueuedAtBroker && !event.EnqueuedAt.IsZero() {
+		if o.metrics.brokerWait != nil && event.EnqueuedAtSource == brokerkit.EnqueuedAtBroker && !event.EnqueuedAt.IsZero() {
 			o.metrics.brokerWait.Record(ctx, event.At.Sub(event.EnqueuedAt).Seconds(), metric.WithAttributes(customAttrs...))
 		}
-	case f1.ObserverBacklogSampled:
+	case brokerkit.ObserverBacklogSampled:
 		if o.metrics.backlogMessages != nil {
 			o.metrics.backlogMessages.Record(ctx, event.Backlog, metric.WithAttributes(customAttrs...))
 		}
-		if o.metrics.backlogOldestAge != nil && event.EnqueuedAtSource == f1.EnqueuedAtBroker && event.HeadAgeKnown {
+		if o.metrics.backlogOldestAge != nil && event.EnqueuedAtSource == brokerkit.EnqueuedAtBroker && event.HeadAgeKnown {
 			o.metrics.backlogOldestAge.Record(ctx, event.HeadAge.Seconds(), metric.WithAttributes(customAttrs...))
 		}
-	case f1.ObserverDeadlinePromoted:
+	case brokerkit.ObserverDeadlinePromoted:
 		if o.metrics.deadlinePromotions != nil {
 			o.metrics.deadlinePromotions.Add(ctx, int64(1+event.Suppressed), metric.WithAttributes(customAttrs...))
 		}
 		if o.metrics.laneWait != nil {
 			o.metrics.laneWait.Record(ctx, event.LaneWait.Seconds(), metric.WithAttributes(customAttrs...))
 		}
-	case f1.ObserverRetryScheduled:
+	case brokerkit.ObserverRetryScheduled:
 		if o.metrics.retries != nil {
 			o.metrics.retries.Add(ctx, 1, metric.WithAttributes(customAttrs...))
 		}
-	case f1.ObserverDeadLetterPublished:
+	case brokerkit.ObserverDeadLetterPublished:
 		if o.metrics.deadLetters != nil {
 			o.metrics.deadLetters.Add(ctx, 1, metric.WithAttributes(customAttrs...))
 		}
-	case f1.ObserverPoisonRejected:
+	case brokerkit.ObserverPoisonRejected:
 		if o.metrics.poisonDropped != nil {
 			o.metrics.poisonDropped.Add(ctx, 1, metric.WithAttributes(customAttrs...))
 		}
 	}
 }
 
-func (o *Observer) recordDriver(event f1.PointEvent) {
-	system := "f1.unknown"
+func (o *Observer) recordDriver(event brokerkit.PointEvent) {
+	system := "brokerkit.unknown"
 	if event.DriverName != "" {
-		system = "f1." + event.DriverName
+		system = "brokerkit." + event.DriverName
 	}
 	o.endpoint.Store(&endpointInfo{
 		system:     system,
@@ -311,7 +311,7 @@ func (o *Observer) recordDriver(event f1.PointEvent) {
 
 func (o *Observer) systemAttr(endpoint *endpointInfo) string {
 	if endpoint == nil || endpoint.system == "" {
-		return "f1.unknown"
+		return "brokerkit.unknown"
 	}
 	return endpoint.system
 }
@@ -323,7 +323,7 @@ func resolvedConsumerGroup(consumerGroup, subscription string) string {
 	return subscription
 }
 
-func (o *Observer) attrs(kind f1.ObserverKind, topic, consumerGroup string, priority f1.Priority, priorityKnown bool, class f1.ErrorClass, reason f1.DeathReason, endpoint *endpointInfo) []attribute.KeyValue {
+func (o *Observer) attrs(kind brokerkit.ObserverKind, topic, consumerGroup string, priority brokerkit.Priority, priorityKnown bool, class brokerkit.ErrorClass, reason brokerkit.DeathReason, endpoint *endpointInfo) []attribute.KeyValue {
 	attrs := make([]attribute.KeyValue, 0, 6)
 	if topic != "" {
 		attrs = append(attrs, attribute.String("messaging.destination.name", topic))
@@ -332,7 +332,7 @@ func (o *Observer) attrs(kind f1.ObserverKind, topic, consumerGroup string, prio
 		attrs = append(attrs, attribute.String("messaging.consumer.group.name", consumerGroup))
 	}
 	if priorityKnown && metricCarriesPriority(kind) {
-		attrs = append(attrs, attribute.String("f1.priority", priority.String()))
+		attrs = append(attrs, attribute.String("brokerkit.priority", priority.String()))
 	}
 	if class == "" && reason != "" {
 		class = classForReason(reason)
@@ -340,7 +340,7 @@ func (o *Observer) attrs(kind f1.ObserverKind, topic, consumerGroup string, prio
 	if class != "" {
 		attrs = append(attrs, attribute.String("error.type", string(normalizeErrorClass(class))))
 	}
-	if (kind == f1.ObserverDeadLetterPublished || kind == f1.ObserverPoisonRejected) && reason != "" {
+	if (kind == brokerkit.ObserverDeadLetterPublished || kind == brokerkit.ObserverPoisonRejected) && reason != "" {
 		attrs = append(attrs, attribute.String("reason", reason.String()))
 	}
 
@@ -359,62 +359,62 @@ func customMetricAttributes(attrs []attribute.KeyValue, system messagingconv.Sys
 	return append(out, attribute.String("messaging.system", string(system)))
 }
 
-func metricStartKind(kind f1.ObserverKind) bool {
+func metricStartKind(kind brokerkit.ObserverKind) bool {
 	switch kind {
-	case f1.ObserverPublish, f1.ObserverProcess, f1.ObserverSettle:
+	case brokerkit.ObserverPublish, brokerkit.ObserverProcess, brokerkit.ObserverSettle:
 		return true
 	default:
 		return false
 	}
 }
 
-func metricCarriesPriority(kind f1.ObserverKind) bool {
+func metricCarriesPriority(kind brokerkit.ObserverKind) bool {
 	switch kind {
-	case f1.ObserverPublish, f1.ObserverProcess, f1.ObserverSettle,
-		f1.ObserverDeliveryReceived, f1.ObserverRetryScheduled,
-		f1.ObserverDeadLetterDecided, f1.ObserverDeadLetterPublished,
-		f1.ObserverDeadLetterFailed, f1.ObserverPoisonRejected,
-		f1.ObserverBacklogSampled, f1.ObserverDeadlinePromoted:
+	case brokerkit.ObserverPublish, brokerkit.ObserverProcess, brokerkit.ObserverSettle,
+		brokerkit.ObserverDeliveryReceived, brokerkit.ObserverRetryScheduled,
+		brokerkit.ObserverDeadLetterDecided, brokerkit.ObserverDeadLetterPublished,
+		brokerkit.ObserverDeadLetterFailed, brokerkit.ObserverPoisonRejected,
+		brokerkit.ObserverBacklogSampled, brokerkit.ObserverDeadlinePromoted:
 		return true
 	default:
 		return false
 	}
 }
 
-func classForReason(reason f1.DeathReason) f1.ErrorClass {
+func classForReason(reason brokerkit.DeathReason) brokerkit.ErrorClass {
 	switch reason {
-	case f1.ReasonDecode:
-		return f1.ErrorClassDecode
-	case f1.ReasonExpired:
-		return f1.ErrorClassExpired
-	case f1.ReasonMaxAttempts:
-		return f1.ErrorClassMaxAttempts
-	case f1.ReasonPanic:
-		return f1.ErrorClassPanic
-	case f1.ReasonPoison:
-		return f1.ErrorClassPoison
-	case f1.ReasonTerminal:
-		return f1.ErrorClassTerminal
-	case f1.ReasonUnmatched:
-		return f1.ErrorClassUnmatched
+	case brokerkit.ReasonDecode:
+		return brokerkit.ErrorClassDecode
+	case brokerkit.ReasonExpired:
+		return brokerkit.ErrorClassExpired
+	case brokerkit.ReasonMaxAttempts:
+		return brokerkit.ErrorClassMaxAttempts
+	case brokerkit.ReasonPanic:
+		return brokerkit.ErrorClassPanic
+	case brokerkit.ReasonPoison:
+		return brokerkit.ErrorClassPoison
+	case brokerkit.ReasonTerminal:
+		return brokerkit.ErrorClassTerminal
+	case brokerkit.ReasonUnmatched:
+		return brokerkit.ErrorClassUnmatched
 	default:
-		return f1.ErrorClassOther
+		return brokerkit.ErrorClassOther
 	}
 }
 
-func normalizeErrorClass(class f1.ErrorClass) f1.ErrorClass {
+func normalizeErrorClass(class brokerkit.ErrorClass) brokerkit.ErrorClass {
 	switch class {
 	case "":
 		return ""
-	case f1.ErrorClassRetryable, f1.ErrorClassTerminal, f1.ErrorClassDropped,
-		f1.ErrorClassDecode, f1.ErrorClassPanic, f1.ErrorClassExpired,
-		f1.ErrorClassUnmatched, f1.ErrorClassMaxAttempts, f1.ErrorClassPoison,
-		f1.ErrorClassDriverTransient, f1.ErrorClassDriverFatal,
-		f1.ErrorClassDriverNotFound, f1.ErrorClassDriverTooLarge,
-		f1.ErrorClassDriverPermission, f1.ErrorClassDriverNotification,
-		f1.ErrorClassOther:
+	case brokerkit.ErrorClassRetryable, brokerkit.ErrorClassTerminal, brokerkit.ErrorClassDropped,
+		brokerkit.ErrorClassDecode, brokerkit.ErrorClassPanic, brokerkit.ErrorClassExpired,
+		brokerkit.ErrorClassUnmatched, brokerkit.ErrorClassMaxAttempts, brokerkit.ErrorClassPoison,
+		brokerkit.ErrorClassDriverTransient, brokerkit.ErrorClassDriverFatal,
+		brokerkit.ErrorClassDriverNotFound, brokerkit.ErrorClassDriverTooLarge,
+		brokerkit.ErrorClassDriverPermission, brokerkit.ErrorClassDriverNotification,
+		brokerkit.ErrorClassOther:
 		return class
 	default:
-		return f1.ErrorClassOther
+		return brokerkit.ErrorClassOther
 	}
 }

@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/driver/conformance"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/driver/conformance"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 func newInspector(raw driver.Conn) (conformance.Inspect, error) {

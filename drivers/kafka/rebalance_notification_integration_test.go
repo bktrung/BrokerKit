@@ -12,28 +12,28 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 func TestPublicRunnerConsumesKafkaMessagesAfterAssignmentNotification(t *testing.T) {
 	requireBroker(t)
 	adminCtx, _, admin := openKafkaAdminTest(t)
 	topic := kafkaTestTopic(t, "public-runner")
-	physicalTopic := fmt.Sprintf("f1.test.%s.medium", topic)
+	physicalTopic := fmt.Sprintf("brokerkit.test.%s.medium", topic)
 	group := kafkaTestTopic(t, "public-runner-group")
-	deadLetterTopic := fmt.Sprintf("f1.test.%s.dlq.%s", topic, group)
-	unknownDeadLetterTopic := fmt.Sprintf("f1.test.unknown.dlq.%s", group)
+	deadLetterTopic := fmt.Sprintf("brokerkit.test.%s.dlq.%s", topic, group)
+	unknownDeadLetterTopic := fmt.Sprintf("brokerkit.test.unknown.dlq.%s", group)
 	cleanupKafkaTopics(t, admin, physicalTopic, deadLetterTopic, unknownDeadLetterTopic)
 	cleanupKafkaGroups(t, admin, group)
 	createKafkaTopic(t, admin, adminCtx, physicalTopic, 1)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	t.Cleanup(cancel)
-	client, err := f1.New(ctx, kafkaPublicTestConfig(),
-		f1.WithDriver(Driver{}),
-		f1.WithTopology(f1.TopologyDeclare),
-		f1.WithPublishTopics(topic),
+	client, err := brokerkit.New(ctx, kafkaPublicTestConfig(),
+		brokerkit.WithDriver(Driver{}),
+		brokerkit.WithTopology(brokerkit.TopologyDeclare),
+		brokerkit.WithPublishTopics(topic),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -56,19 +56,19 @@ func TestPublicRunnerConsumesKafkaMessagesAfterAssignmentNotification(t *testing
 		done       = make(chan struct{})
 		doneOnce   sync.Once
 	)
-	runner, err := client.Subscribe(ctx, f1.Subscription{
+	runner, err := client.Subscribe(ctx, brokerkit.Subscription{
 		Name:           group,
 		Topics:         []string{topic},
 		Concurrency:    1,
 		Prefetch:       1,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: 5 * time.Second,
-		Handlers: map[string]f1.Handler{
-			eventType: f1.HandlerFunc(func(_ context.Context, event *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			eventType: brokerkit.HandlerFunc(func(_ context.Context, event *brokerkit.Event) error {
 				var message rebalanceNotificationMessage
 				if err := event.Decode(&message); err != nil {
-					return f1.Terminal(err)
+					return brokerkit.Terminal(err)
 				}
 				receivedMu.Lock()
 				received[event.ID()]++
@@ -89,7 +89,7 @@ func TestPublicRunnerConsumesKafkaMessagesAfterAssignmentNotification(t *testing
 	expected := make(map[string]struct{}, published)
 	for sequence := range published {
 		message := rebalanceNotificationMessage{ID: fmt.Sprintf("message-%d", sequence)}
-		publishedID, err := client.Publisher().Publish(ctx, eventType, message, f1.WithTopic(topic), f1.WithIdempotencyKey(message.ID))
+		publishedID, err := client.Publisher().Publish(ctx, eventType, message, brokerkit.WithTopic(topic), brokerkit.WithIdempotencyKey(message.ID))
 		if err != nil {
 			t.Fatalf("Publish(%q): %v", message.ID, err)
 		}
@@ -140,16 +140,16 @@ func TestPublicRunnerReconnectsAfterTransientConsumerError(t *testing.T) {
 	requireBroker(t)
 	adminCtx, _, admin := openKafkaAdminTest(t)
 	topic := kafkaTestTopic(t, "public-reconnect")
-	physicalTopic := fmt.Sprintf("f1.test.%s.medium", topic)
+	physicalTopic := fmt.Sprintf("brokerkit.test.%s.medium", topic)
 	group := kafkaTestTopic(t, "public-reconnect-group")
 	cleanupKafkaTopics(t, admin, physicalTopic)
 	cleanupKafkaGroups(t, admin, group)
 	createKafkaTopic(t, admin, adminCtx, physicalTopic, 1)
 
 	driverUnderTest := &recordingKafkaDriver{created: make(chan *consumer, 8)}
-	client, err := f1.New(context.Background(), kafkaPublicTestConfig(),
-		f1.WithDriver(driverUnderTest),
-		f1.WithTopology(f1.TopologyNone),
+	client, err := brokerkit.New(context.Background(), kafkaPublicTestConfig(),
+		brokerkit.WithDriver(driverUnderTest),
+		brokerkit.WithTopology(brokerkit.TopologyNone),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -163,16 +163,16 @@ func TestPublicRunnerReconnectsAfterTransientConsumerError(t *testing.T) {
 		}
 	})
 
-	runner, err := client.Subscribe(runCtx, f1.Subscription{
+	runner, err := client.Subscribe(runCtx, brokerkit.Subscription{
 		Name:           group,
 		Topics:         []string{topic},
 		Concurrency:    1,
 		Prefetch:       1,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: 5 * time.Second,
-		Handlers: map[string]f1.Handler{
-			"kafka.rebalance.notification.v1": f1.HandlerFunc(func(context.Context, *f1.Event) error { return nil }),
+		Handlers: map[string]brokerkit.Handler{
+			"kafka.rebalance.notification.v1": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error { return nil }),
 		},
 	})
 	if err != nil {
@@ -229,25 +229,25 @@ type rebalanceNotificationMessage struct {
 	ID string `json:"id"`
 }
 
-func kafkaPublicTestConfig() f1.Config {
-	return f1.Config{
+func kafkaPublicTestConfig() brokerkit.Config {
+	return brokerkit.Config{
 		Env:     "test",
 		Service: "kafka-rebalance-notification",
-		Broker: f1.BrokerConfig{
+		Broker: brokerkit.BrokerConfig{
 			Driver:          "kafka",
 			Endpoints:       []string{kafkaEndpoint},
 			ConnectTimeout:  10 * time.Second,
 			DefaultPrefetch: 1,
 		},
-		Topology: f1.TopologyConfig{
-			Priorities: []f1.Priority{f1.PriorityMedium},
+		Topology: brokerkit.TopologyConfig{
+			Priorities: []brokerkit.Priority{brokerkit.PriorityMedium},
 		},
-		Codec: f1.CodecConfig{
+		Codec: brokerkit.CodecConfig{
 			Default:        "json",
-			MaxHeaderBytes: f1.CoreMaxHeaderBytes,
+			MaxHeaderBytes: brokerkit.CoreMaxHeaderBytes,
 			MaxBodyBytes:   1 << 20,
 		},
-		Lifecycle: f1.LifecycleConfig{
+		Lifecycle: brokerkit.LifecycleConfig{
 			DrainTimeout:          10 * time.Second,
 			HandlerGrace:          time.Second,
 			CloseTimeout:          time.Second,

@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"fmt"
@@ -8,10 +8,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/bktrung/edm_sdk/internal/wire"
+	"github.com/bktrung/brokerkit/internal/wire"
 )
 
-// Envelope carries the CloudEvents and F1 metadata serialized as message
+// Envelope carries the CloudEvents and BrokerKit metadata serialized as message
 // headers. Use EncodeHeaders and DecodeHeaders to cross the wire boundary. Its
 // zero Priority is PriorityMedium.
 type Envelope struct {
@@ -25,7 +25,7 @@ type Envelope struct {
 	Subject         string
 	DataSchema      string
 
-	// F1 attributes.
+	// BrokerKit attributes.
 	IdempotencyKey string
 	Priority       Priority // encoded as a string on the wire
 	Attempt        int
@@ -43,7 +43,7 @@ type Envelope struct {
 	DeathReason DeathReason // empty when live or no SDK-recorded reason
 	DeathTime   *time.Time
 	// DeathDetails holds handler-supplied diagnostic keys, written as one
-	// f1detail<key> header each and read back from them. A map rather than a
+	// brokerkitdetail<key> header each and read back from them. A map rather than a
 	// nested object because the whole point is that each key is addressable on
 	// the wire. Populated only on a dead-letter copy whose reason is terminal or
 	// max_attempts, and cleared on a retry copy: details that rode the retry
@@ -78,7 +78,7 @@ const CoreMaxHeaderBytes = 8 * 1024
 // fields, then removes tracestate, dataschema, subject, and traceparent in that
 // order. It then truncates DeathError without a floor. datacontenttype is never
 // removed because the consumer selects its decoder from it.
-// Required CloudEvents and F1 protocol headers are never removed. If the
+// Required CloudEvents and BrokerKit protocol headers are never removed. If the
 // remaining headers still exceed the cap, EncodeHeaders returns
 // ErrEnvelopeTooLarge. Invalid priorities and reserved extension keys return
 // errors.
@@ -178,7 +178,7 @@ func (e Envelope) EncodeHeaders(maxHeaderBytes int) (map[string]string, error) {
 	}
 	shrinkDeathError(h, limit)
 	if headerBytes(h) > limit {
-		return nil, fmt.Errorf("f1: envelope headers exceed cap for id=%q source=%q type=%q: %w", e.ID, e.Source, e.Type, ErrEnvelopeTooLarge)
+		return nil, fmt.Errorf("brokerkit: envelope headers exceed cap for id=%q source=%q type=%q: %w", e.ID, e.Source, e.Type, ErrEnvelopeTooLarge)
 	}
 	return h, nil
 }
@@ -205,12 +205,12 @@ func headerBytes(h map[string]string) int {
 
 const deathErrorFloor = 512
 
-// shrinkDeathError trims f1deatherror until h fits limit.
+// shrinkDeathError trims brokerkitdeatherror until h fits limit.
 func shrinkDeathError(h map[string]string, limit int) {
 	shrinkDeathErrorTo(h, limit, 0)
 }
 
-// shrinkDeathErrorTo trims f1deatherror until h fits limit or its value
+// shrinkDeathErrorTo trims brokerkitdeatherror until h fits limit or its value
 // cannot be trimmed below floor; a floor of zero means no lower bound.
 func shrinkDeathErrorTo(h map[string]string, limit, floor int) {
 	size := headerBytes(h)
@@ -258,7 +258,7 @@ func validDeathDetailKey(key string) bool {
 // DecodeHeaders parses canonical wire headers into an Envelope. It requires
 // specversion "1.0", id, source, and type, and returns errors for malformed
 // values or an invalid priority. Unknown broker-internal headers are dropped;
-// f1detail headers populate DeathDetails, other reserved-prefix headers are
+// brokerkitdetail headers populate DeathDetails, other reserved-prefix headers are
 // kept in Forwarded, and other unknown headers are stored in Extensions.
 // DeathReason is preserved as received.
 func DecodeHeaders(h map[string]string) (Envelope, error) {
@@ -268,24 +268,24 @@ func DecodeHeaders(h map[string]string) (Envelope, error) {
 	e.Source = h[wire.Source]
 	e.Type = h[wire.Type]
 	if e.SpecVersion == "" {
-		return Envelope{}, fmt.Errorf("f1: header specversion must not be empty")
+		return Envelope{}, fmt.Errorf("brokerkit: header specversion must not be empty")
 	}
 	if e.SpecVersion != "1.0" {
-		return Envelope{}, fmt.Errorf("f1: header specversion must be \"1.0\", got %q", e.SpecVersion)
+		return Envelope{}, fmt.Errorf("brokerkit: header specversion must be \"1.0\", got %q", e.SpecVersion)
 	}
 	if e.ID == "" {
-		return Envelope{}, fmt.Errorf("f1: header id must not be empty")
+		return Envelope{}, fmt.Errorf("brokerkit: header id must not be empty")
 	}
 	if e.Source == "" {
-		return Envelope{}, fmt.Errorf("f1: header source must not be empty")
+		return Envelope{}, fmt.Errorf("brokerkit: header source must not be empty")
 	}
 	if e.Type == "" {
-		return Envelope{}, fmt.Errorf("f1: header type must not be empty")
+		return Envelope{}, fmt.Errorf("brokerkit: header type must not be empty")
 	}
 	if v, ok := h[wire.Time]; ok {
 		t, err := time.Parse(timeLayout, v)
 		if err != nil {
-			return Envelope{}, fmt.Errorf("f1: header time: %w", err)
+			return Envelope{}, fmt.Errorf("brokerkit: header time: %w", err)
 		}
 		e.Time = t
 	}
@@ -304,17 +304,17 @@ func DecodeHeaders(h map[string]string) (Envelope, error) {
 	if v, ok := h[wire.Attempt]; ok {
 		n, err := strconv.Atoi(v)
 		if err != nil {
-			return Envelope{}, fmt.Errorf("f1: header f1attempt: %w", err)
+			return Envelope{}, fmt.Errorf("brokerkit: header brokerkitattempt: %w", err)
 		}
 		e.Attempt = n
 	}
 	if v, ok := h[wire.MaxAttempts]; ok {
 		n, err := strconv.Atoi(v)
 		if err != nil {
-			return Envelope{}, fmt.Errorf("f1: header f1maxattempts: %w", err)
+			return Envelope{}, fmt.Errorf("brokerkit: header brokerkitmaxattempts: %w", err)
 		}
 		if n < 0 {
-			return Envelope{}, fmt.Errorf("f1: header f1maxattempts: value must not be negative")
+			return Envelope{}, fmt.Errorf("brokerkit: header brokerkitmaxattempts: value must not be negative")
 		}
 		e.MaxAttempts = n
 	}
@@ -385,7 +385,7 @@ func parseOptTime(h map[string]string, key string) (*time.Time, error) {
 	}
 	t, err := time.Parse(timeLayout, v)
 	if err != nil {
-		return nil, fmt.Errorf("f1: header %s: %w", key, err)
+		return nil, fmt.Errorf("brokerkit: header %s: %w", key, err)
 	}
 	return &t, nil
 }

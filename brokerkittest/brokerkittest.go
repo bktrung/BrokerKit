@@ -1,6 +1,6 @@
-// Package f1test provides deterministic handler-test helpers backed by an
+// Package brokerkittest provides deterministic handler-test helpers backed by an
 // in-memory client, a manually advanced clock, and an observer recorder.
-package f1test
+package brokerkittest
 
 import (
 	"context"
@@ -10,19 +10,19 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/drivers/inmem"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/testhook"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/drivers/inmem"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/testhook"
 )
 
-// Client wraps an f1.Client backed by the in-memory driver and a fake clock. It
-// embeds f1.Client and adds deterministic delivery, capture, and fake-time
+// Client wraps an brokerkit.Client backed by the in-memory driver and a fake clock. It
+// embeds brokerkit.Client and adds deterministic delivery, capture, and fake-time
 // helpers for handler tests. Create clients with [NewClient]; the zero value is
 // not initialized.
 type Client struct {
-	*f1.Client
+	*brokerkit.Client
 
 	clock    *clock.Fake
 	captures *captureStore
@@ -41,16 +41,16 @@ type Captured struct {
 // NewClient returns a Client backed by the in-memory driver with a fake clock
 // and registers cleanup to close it when t completes. It fails the test if
 // initialization fails or closing the client fails during cleanup.
-func NewClient(t *testing.T, opts ...f1.Option) *Client {
+func NewClient(t *testing.T, opts ...brokerkit.Option) *Client {
 	t.Helper()
 
 	client, err := newClient(opts...)
 	if err != nil {
-		t.Fatalf("f1test: create client: %v", err)
+		t.Fatalf("brokerkittest: create client: %v", err)
 	}
 	t.Cleanup(func() {
 		if err := closeClient(client); err != nil {
-			t.Errorf("f1test: close client: %v", err)
+			t.Errorf("brokerkittest: close client: %v", err)
 		}
 	})
 	return client
@@ -60,7 +60,7 @@ func closeClient(client *Client) error {
 	return client.Close(context.Background())
 }
 
-func newClient(opts ...f1.Option) (*Client, error) {
+func newClient(opts ...brokerkit.Option) (*Client, error) {
 	fake := clock.NewFake(time.Unix(0, 0))
 	captures := &captureStore{signal: make(chan struct{})}
 	state := &captureState{
@@ -70,47 +70,47 @@ func newClient(opts ...f1.Option) (*Client, error) {
 		waiting:      make(chan string, 16),
 		released:     make(chan struct{}, 16),
 	}
-	options := append([]f1.Option(nil), opts...)
+	options := append([]brokerkit.Option(nil), opts...)
 	// These options are last so every helper always observes the same fake
 	// clock that the in-memory driver's deferred-delivery queue uses.
 	options = append(options,
-		f1.WithDriver(captureDriver{inner: testhook.Driver(fake).(inmem.Driver), captures: captures, state: state}),
-		testhook.ClientOption(fake).(f1.Option),
+		brokerkit.WithDriver(captureDriver{inner: testhook.Driver(fake).(inmem.Driver), captures: captures, state: state}),
+		testhook.ClientOption(fake).(brokerkit.Option),
 	)
-	core, err := f1.New(context.Background(), testConfig(), options...)
+	core, err := brokerkit.New(context.Background(), testConfig(), options...)
 	if err != nil {
 		return nil, err
 	}
 	return &Client{Client: core, clock: fake, captures: captures, state: state}, nil
 }
 
-func testConfig() f1.Config {
-	return f1.Config{
+func testConfig() brokerkit.Config {
+	return brokerkit.Config{
 		Env:        "test",
-		Service:    "f1test",
-		InstanceID: "f1test",
-		Broker: f1.BrokerConfig{
+		Service:    "brokerkittest",
+		InstanceID: "brokerkittest",
+		Broker: brokerkit.BrokerConfig{
 			Driver:          "inmem",
 			ConnectTimeout:  30 * time.Second,
 			DefaultPrefetch: 64,
 		},
-		Topology: f1.TopologyConfig{
+		Topology: brokerkit.TopologyConfig{
 			AutoCreate:    true,
 			VerifyOnStart: true,
-			Priorities:    []f1.Priority{f1.PriorityHigh, f1.PriorityMedium, f1.PriorityLow},
+			Priorities:    []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityMedium, brokerkit.PriorityLow},
 		},
-		Codec: f1.CodecConfig{
+		Codec: brokerkit.CodecConfig{
 			Default:        "json",
-			MaxHeaderBytes: f1.CoreMaxHeaderBytes,
+			MaxHeaderBytes: brokerkit.CoreMaxHeaderBytes,
 			MaxBodyBytes:   1 << 20,
 		},
-		Lifecycle: f1.LifecycleConfig{
+		Lifecycle: brokerkit.LifecycleConfig{
 			DrainTimeout:          time.Minute,
 			HandlerGrace:          5 * time.Second,
 			CloseTimeout:          10 * time.Second,
 			RebalanceDrainTimeout: 25 * time.Second,
 		},
-		Subscriptions: map[string]f1.SubscriptionConfig{},
+		Subscriptions: map[string]brokerkit.SubscriptionConfig{},
 	}
 }
 
@@ -119,18 +119,18 @@ func testConfig() f1.Config {
 // is required for its handler to receive the event; Deliver does not wait for
 // the handler to process it. Deliver fails the test if the destination is not
 // ready before the deadline or publishing fails.
-func (c *Client) Deliver(t *testing.T, eventType string, payload any, opts ...f1.PublishOption) {
+func (c *Client) Deliver(t *testing.T, eventType string, payload any, opts ...brokerkit.PublishOption) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if err := deliver(c, ctx, eventType, payload, opts...); err != nil {
-		t.Fatalf("f1test: deliver %q: %v", eventType, err)
+		t.Fatalf("brokerkittest: deliver %q: %v", eventType, err)
 	}
 }
 
-func deliver(c *Client, ctx context.Context, eventType string, payload any, opts ...f1.PublishOption) error {
+func deliver(c *Client, ctx context.Context, eventType string, payload any, opts ...brokerkit.PublishOption) error {
 	if c == nil || c.Client == nil {
-		return errors.New("f1test: nil client")
+		return errors.New("brokerkittest: nil client")
 	}
 	if _, err := c.Publisher().Publish(ctx, eventType, payload, opts...); err != nil {
 		return err
@@ -251,7 +251,7 @@ func (s *captureState) waitDestination(ctx context.Context, name string) error {
 	case <-gate:
 		return nil
 	case <-ctx.Done():
-		return fmt.Errorf("f1test: destination %q was not ready: %w", name, ctx.Err())
+		return fmt.Errorf("brokerkittest: destination %q was not ready: %w", name, ctx.Err())
 	}
 }
 

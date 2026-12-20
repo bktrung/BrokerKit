@@ -1,9 +1,9 @@
-package f1otel
+package brokerkitotel
 
 import (
 	"context"
 
-	f1 "github.com/bktrung/edm_sdk"
+	"github.com/bktrung/brokerkit"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -12,7 +12,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-func (o *Observer) startSpan(ctx context.Context, event f1.StartEvent) (context.Context, trace.Span, trace.Span) {
+func (o *Observer) startSpan(ctx context.Context, event brokerkit.StartEvent) (context.Context, trace.Span, trace.Span) {
 	if o == nil || o.tracer == nil || !spanStartKind(event.Kind) {
 		return ctx, nil, nil
 	}
@@ -26,12 +26,12 @@ func (o *Observer) startSpan(ctx context.Context, event f1.StartEvent) (context.
 		trace.WithTimestamp(event.At),
 		trace.WithAttributes(o.spanAttributes(event)...),
 	}
-	if event.Kind == f1.ObserverProcess {
+	if event.Kind == brokerkit.ObserverProcess {
 		options = append(options, trace.WithNewRoot())
 		if linkCtx := o.extractContext(event); trace.SpanContextFromContext(linkCtx).IsValid() {
 			options = append(options, trace.WithLinks(trace.LinkFromContext(linkCtx)))
 		}
-	} else if event.Kind == f1.ObserverPublish && event.Route != f1.PublishRoutePrimary {
+	} else if event.Kind == brokerkit.ObserverPublish && event.Route != brokerkit.PublishRoutePrimary {
 		options = append(options, trace.WithNewRoot())
 		if trace.SpanContextFromContext(ctx).IsValid() {
 			options = append(options, trace.WithLinks(trace.LinkFromContext(ctx)))
@@ -41,29 +41,29 @@ func (o *Observer) startSpan(ctx context.Context, event f1.StartEvent) (context.
 	return spanCtx, span, trace.SpanFromContext(ctx)
 }
 
-func (o *Observer) finishSpan(token f1.Token, event f1.FinishEvent, start startState) {
+func (o *Observer) finishSpan(token brokerkit.Token, event brokerkit.FinishEvent, start startState) {
 	if start.span == nil {
 		return
 	}
 
-	if event.Kind == f1.ObserverPublish && event.Topic != "" {
+	if event.Kind == brokerkit.ObserverPublish && event.Topic != "" {
 		start.span.SetName("send " + event.Topic)
 	}
-	if event.Kind == f1.ObserverPublish && event.PriorityKnown {
-		start.span.SetAttributes(attribute.String("f1.priority", event.Priority.String()))
+	if event.Kind == brokerkit.ObserverPublish && event.PriorityKnown {
+		start.span.SetAttributes(attribute.String("brokerkit.priority", event.Priority.String()))
 	}
 
-	if event.Kind == f1.ObserverMessageBuilt && start.parentSpan != nil && start.span.SpanContext().IsValid() {
+	if event.Kind == brokerkit.ObserverMessageBuilt && start.parentSpan != nil && start.span.SpanContext().IsValid() {
 		start.parentSpan.AddLink(trace.Link{SpanContext: start.span.SpanContext()})
 	}
 	if event.ErrorClass != "" {
 		class := normalizeErrorClass(event.ErrorClass)
 		start.span.SetAttributes(attribute.String("error.type", string(class)))
 	}
-	if event.Outcome == f1.ObserverOutcomeError {
+	if event.Outcome == brokerkit.ObserverOutcomeError {
 		class := normalizeErrorClass(event.ErrorClass)
 		if class == "" {
-			class = f1.ErrorClassOther
+			class = brokerkit.ErrorClassOther
 			start.span.SetAttributes(attribute.String("error.type", string(class)))
 		}
 		start.span.SetStatus(codes.Error, string(class))
@@ -71,47 +71,47 @@ func (o *Observer) finishSpan(token f1.Token, event f1.FinishEvent, start startS
 	start.span.End(trace.WithTimestamp(event.At))
 }
 
-func spanStartKind(kind f1.ObserverKind) bool {
+func spanStartKind(kind brokerkit.ObserverKind) bool {
 	switch kind {
-	case f1.ObserverPublish, f1.ObserverMessageBuilt, f1.ObserverProcess, f1.ObserverSettle:
+	case brokerkit.ObserverPublish, brokerkit.ObserverMessageBuilt, brokerkit.ObserverProcess, brokerkit.ObserverSettle:
 		return true
 	default:
 		return false
 	}
 }
 
-func spanKind(kind f1.ObserverKind) trace.SpanKind {
+func spanKind(kind brokerkit.ObserverKind) trace.SpanKind {
 	switch kind {
-	case f1.ObserverPublish, f1.ObserverMessageBuilt:
+	case brokerkit.ObserverPublish, brokerkit.ObserverMessageBuilt:
 		return trace.SpanKindProducer
-	case f1.ObserverProcess:
+	case brokerkit.ObserverProcess:
 		return trace.SpanKindConsumer
-	case f1.ObserverSettle:
+	case brokerkit.ObserverSettle:
 		return trace.SpanKindClient
 	default:
 		return trace.SpanKindInternal
 	}
 }
 
-func spanName(event f1.StartEvent) string {
+func spanName(event brokerkit.StartEvent) string {
 	switch event.Kind {
-	case f1.ObserverPublish:
+	case brokerkit.ObserverPublish:
 		if event.Topic != "" {
 			return "send " + event.Topic
 		}
 		return "send"
-	case f1.ObserverMessageBuilt:
+	case brokerkit.ObserverMessageBuilt:
 		return "create " + event.Topic
-	case f1.ObserverProcess:
+	case brokerkit.ObserverProcess:
 		return "process " + event.Topic
-	case f1.ObserverSettle:
+	case brokerkit.ObserverSettle:
 		return "settle"
 	default:
 		return string(event.Kind)
 	}
 }
 
-func (o *Observer) spanAttributes(event f1.StartEvent) []attribute.KeyValue {
+func (o *Observer) spanAttributes(event brokerkit.StartEvent) []attribute.KeyValue {
 	attrs := make([]attribute.KeyValue, 0, 10)
 	if event.Topic != "" {
 		attrs = append(attrs, attribute.String("messaging.destination.name", event.Topic))
@@ -126,17 +126,17 @@ func (o *Observer) spanAttributes(event f1.StartEvent) []attribute.KeyValue {
 	if operation := spanOperation(event); operation != "" {
 		attrs = append(attrs, attribute.String("messaging.operation.type", operation))
 	}
-	if event.Priority.Valid() && (event.Kind != f1.ObserverPublish || (event.Route != f1.PublishRoutePrimary && event.Route != "")) {
-		attrs = append(attrs, attribute.String("f1.priority", event.Priority.String()))
+	if event.Priority.Valid() && (event.Kind != brokerkit.ObserverPublish || (event.Route != brokerkit.PublishRoutePrimary && event.Route != "")) {
+		attrs = append(attrs, attribute.String("brokerkit.priority", event.Priority.String()))
 	}
 	if event.Attempt > 0 {
-		attrs = append(attrs, attribute.Int("f1.attempt", event.Attempt))
+		attrs = append(attrs, attribute.Int("brokerkit.attempt", event.Attempt))
 	}
 	if event.Route != "" {
-		attrs = append(attrs, attribute.String("f1.route", string(event.Route)))
+		attrs = append(attrs, attribute.String("brokerkit.route", string(event.Route)))
 	}
 	if event.Destination != "" {
-		attrs = append(attrs, attribute.String("f1.destination", event.Destination))
+		attrs = append(attrs, attribute.String("brokerkit.destination", event.Destination))
 	}
 
 	endpoint := o.endpoint.Load()
@@ -149,15 +149,15 @@ func (o *Observer) spanAttributes(event f1.StartEvent) []attribute.KeyValue {
 	return attrs
 }
 
-func spanOperation(event f1.StartEvent) string {
+func spanOperation(event brokerkit.StartEvent) string {
 	switch event.Kind {
-	case f1.ObserverPublish:
+	case brokerkit.ObserverPublish:
 		return string(messagingconv.OperationTypeSend)
-	case f1.ObserverMessageBuilt:
+	case brokerkit.ObserverMessageBuilt:
 		return string(messagingconv.OperationTypeCreate)
-	case f1.ObserverProcess:
+	case brokerkit.ObserverProcess:
 		return string(messagingconv.OperationTypeProcess)
-	case f1.ObserverSettle:
+	case brokerkit.ObserverSettle:
 		if event.Operation != "" {
 			return string(event.Operation)
 		}
@@ -167,7 +167,7 @@ func spanOperation(event f1.StartEvent) string {
 	}
 }
 
-func (o *Observer) extractContext(event f1.StartEvent) context.Context {
+func (o *Observer) extractContext(event brokerkit.StartEvent) context.Context {
 	if o == nil || o.propagator == nil || event.TraceParent == "" {
 		return context.Background()
 	}

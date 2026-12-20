@@ -15,8 +15,8 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 func TestPartitionCountResolution(t *testing.T) {

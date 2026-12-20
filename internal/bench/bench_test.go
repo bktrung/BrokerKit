@@ -11,9 +11,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 // stubDriver is a driver value nothing here opens. A test that asks the
@@ -375,11 +375,11 @@ func newCleanupHarness(t *testing.T, refuse map[string]bool) (*Harness, *cleanup
 	wrapped := &countingAdmin{Admin: admin, onSpec: harness.noteDeclared}
 	_, err = wrapped.EnsureTopology(context.Background(), driver.TopologySpec{
 		Exchanges: []driver.ExchangeSpec{
-			{Name: "f1.bench.exchange"},
+			{Name: "brokerkit.bench.exchange"},
 			{Name: "outside.exchange"},
 		},
 		Destinations: []driver.DestinationSpec{
-			{Name: "f1.bench.queue"},
+			{Name: "brokerkit.bench.queue"},
 			{Name: "outside.queue"},
 		},
 	})
@@ -395,8 +395,8 @@ func newCleanupHarness(t *testing.T, refuse map[string]bool) (*Harness, *cleanup
 // undeletable destination remains an error.
 func TestHarnessCloseRoutesDeclaredNames(t *testing.T) {
 	const (
-		exchange    = "f1.bench.exchange"
-		destination = "f1.bench.queue"
+		exchange    = "brokerkit.bench.exchange"
+		destination = "brokerkit.bench.queue"
 	)
 
 	t.Run("deletes both declared names", func(t *testing.T) {
@@ -495,15 +495,15 @@ func TestSubscriptionCarriesConfiguredPriorities(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name       string
-		priorities []f1.Priority
-		want       []f1.Priority
+		priorities []brokerkit.Priority
+		want       []brokerkit.Priority
 	}{
 		{
 			name:       "configured",
-			priorities: []f1.Priority{f1.PriorityHigh, f1.PriorityLow},
-			want:       []f1.Priority{f1.PriorityHigh, f1.PriorityLow},
+			priorities: []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityLow},
+			want:       []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityLow},
 		},
-		{name: "unset keeps one lane", want: []f1.Priority{lane}},
+		{name: "unset keeps one lane", want: []brokerkit.Priority{lane}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -539,7 +539,7 @@ func TestNewRefusesDuplicatePriority(t *testing.T) {
 		Namespace:  "bench-priorities-duplicate",
 		Messages:   1,
 		Publishers: 1,
-		Priorities: []f1.Priority{f1.PriorityHigh, f1.PriorityHigh},
+		Priorities: []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityHigh},
 		Timeout:    time.Second,
 	})
 	if err == nil {
@@ -630,7 +630,7 @@ func TestTrackerSettleLatencyWindow(t *testing.T) {
 // continues to see every settle latency.
 func TestResultSettlePercentileForPriority(t *testing.T) {
 	t.Parallel()
-	priorities := []f1.Priority{f1.PriorityHigh, f1.PriorityLow}
+	priorities := []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityLow}
 	result := Result{
 		SettleLatencies: []time.Duration{
 			time.Millisecond, 9 * time.Millisecond,
@@ -639,10 +639,10 @@ func TestResultSettlePercentileForPriority(t *testing.T) {
 		},
 		SettleSequences: []int{0, 1, 2, 3, 4, 5},
 	}
-	if got, want := result.SettlePercentileForPriority(f1.PriorityHigh, priorities, 50), 2*time.Millisecond; got != want {
+	if got, want := result.SettlePercentileForPriority(brokerkit.PriorityHigh, priorities, 50), 2*time.Millisecond; got != want {
 		t.Fatalf("high settle p50 = %s, want %s", got, want)
 	}
-	if got, want := result.SettlePercentileForPriority(f1.PriorityLow, priorities, 50), 10*time.Millisecond; got != want {
+	if got, want := result.SettlePercentileForPriority(brokerkit.PriorityLow, priorities, 50), 10*time.Millisecond; got != want {
 		t.Fatalf("low settle p50 = %s, want %s", got, want)
 	}
 	if got, want := result.SettlePercentile(50), 3*time.Millisecond; got != want {

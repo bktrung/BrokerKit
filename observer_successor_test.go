@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 type successorRecordingObserver struct {
@@ -207,7 +207,7 @@ func TestObserverSuccessorRetryHop(t *testing.T) {
 		t.Fatalf("Backoff = %v, want 1s", scheduled.Backoff)
 	}
 	if scheduled.ErrorClass != ErrorClassRetryable {
-		t.Fatalf("class = %q, want f1_retryable", scheduled.ErrorClass)
+		t.Fatalf("class = %q, want brokerkit_retryable", scheduled.ErrorClass)
 	}
 	if scheduled.MessageID != "retry-hop-1" || scheduled.CorrelationID != "corr-retry-hop-1" {
 		t.Fatalf("identity = %q/%q, want retry-hop-1/corr-retry-hop-1", scheduled.MessageID, scheduled.CorrelationID)
@@ -421,7 +421,7 @@ func TestObserverSuccessorOversizedDeadLetterDropsOnce(t *testing.T) {
 		t.Fatalf("rejected reason = %q, want terminal", rejected.Reason)
 	}
 	if rejected.ErrorClass != ErrorClassTerminal {
-		t.Fatalf("rejected class = %q, want f1_terminal", rejected.ErrorClass)
+		t.Fatalf("rejected class = %q, want brokerkit_terminal", rejected.ErrorClass)
 	}
 }
 
@@ -451,7 +451,7 @@ func TestObserverSuccessorPoisonWithoutRoute(t *testing.T) {
 		t.Fatalf("reason = %q, want poison", rejected.Reason)
 	}
 	if rejected.ErrorClass != ErrorClassPoison {
-		t.Fatalf("class = %q, want f1_poison", rejected.ErrorClass)
+		t.Fatalf("class = %q, want brokerkit_poison", rejected.ErrorClass)
 	}
 }
 
@@ -611,7 +611,7 @@ func TestObserverSuccessorRetryClassMatchesProcess(t *testing.T) {
 		t.Fatal("no retry_scheduled")
 	}
 	if scheduled.ErrorClass != ErrorClassRetryable {
-		t.Fatalf("retry class = %q, want f1_retryable", scheduled.ErrorClass)
+		t.Fatalf("retry class = %q, want brokerkit_retryable", scheduled.ErrorClass)
 	}
 	if scheduled.ErrorClass != processFinish.ErrorClass {
 		t.Fatalf("retry class = %q, process class = %q, want equal", scheduled.ErrorClass, processFinish.ErrorClass)

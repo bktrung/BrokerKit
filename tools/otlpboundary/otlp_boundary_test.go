@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/f1otel"
-	"github.com/bktrung/edm_sdk/f1test"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/brokerkitotel"
+	"github.com/bktrung/brokerkit/brokerkittest"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -49,18 +49,18 @@ func TestOTLPBoundaryRecordsWireMetrics(t *testing.T) {
 		}
 	})
 
-	observer, err := f1otel.New(f1otel.WithMeterProvider(provider))
+	observer, err := brokerkitotel.New(brokerkitotel.WithMeterProvider(provider))
 	if err != nil {
 		t.Fatal(err)
 	}
-	recorder := f1test.NewRecorder()
-	client := f1test.NewClient(t,
-		f1.WithObserver(&recordingObserver{
+	recorder := brokerkittest.NewRecorder()
+	client := brokerkittest.NewClient(t,
+		brokerkit.WithObserver(&recordingObserver{
 			metrics:  observer,
 			recorder: recorder,
 			tokens:   make(map[uint64]recordedTokens),
 		}),
-		f1.WithBacklogPollInterval(time.Second),
+		brokerkit.WithBacklogPollInterval(time.Second),
 	)
 	driveInMemoryScenarios(t, client, recorder)
 
@@ -116,40 +116,40 @@ func TestOTLPBoundaryAttachesProcessExemplarToOperationSpan(t *testing.T) {
 		}
 	})
 
-	observer, err := f1otel.New(
-		f1otel.WithMeterProvider(meterProvider),
-		f1otel.WithTracerProvider(tracerProvider),
+	observer, err := brokerkitotel.New(
+		brokerkitotel.WithMeterProvider(meterProvider),
+		brokerkitotel.WithTracerProvider(tracerProvider),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	base := time.Unix(100, 0)
-	_, publishToken := observer.Start(context.Background(), f1.StartEvent{
-		Kind:  f1.ObserverPublish,
+	_, publishToken := observer.Start(context.Background(), brokerkit.StartEvent{
+		Kind:  brokerkit.ObserverPublish,
 		At:    base,
 		Topic: "orders.created",
 	})
-	observer.Finish(publishToken, f1.FinishEvent{
-		Kind:    f1.ObserverPublish,
+	observer.Finish(publishToken, brokerkit.FinishEvent{
+		Kind:    brokerkit.ObserverPublish,
 		At:      base.Add(time.Second),
 		Topic:   "orders.created",
-		Outcome: f1.ObserverOutcomeOK,
-		Results: []f1.ObserverMessageResult{{ID: "published"}},
+		Outcome: brokerkit.ObserverOutcomeOK,
+		Results: []brokerkit.ObserverMessageResult{{ID: "published"}},
 	})
 	processCtx, parentSpan := tracerProvider.Tracer("test").Start(context.Background(), "parent")
-	_, processToken := observer.Start(processCtx, f1.StartEvent{
-		Kind:         f1.ObserverProcess,
+	_, processToken := observer.Start(processCtx, brokerkit.StartEvent{
+		Kind:         brokerkit.ObserverProcess,
 		At:           base,
 		Topic:        "orders.created",
 		Subscription: "orders",
 	})
-	observer.Finish(processToken, f1.FinishEvent{
-		Kind:         f1.ObserverProcess,
+	observer.Finish(processToken, brokerkit.FinishEvent{
+		Kind:         brokerkit.ObserverProcess,
 		At:           base.Add(time.Second),
 		Topic:        "orders.created",
 		Subscription: "orders",
-		Outcome:      f1.ObserverOutcomeOK,
+		Outcome:      brokerkit.ObserverOutcomeOK,
 	})
 	parentSpan.End()
 
@@ -265,7 +265,7 @@ func receiveRequest(t *testing.T, received <-chan *collectormetricspb.ExportMetr
 	}
 }
 
-func driveInMemoryScenarios(t *testing.T, client *f1test.Client, recorder *f1test.Recorder) {
+func driveInMemoryScenarios(t *testing.T, client *brokerkittest.Client, recorder *brokerkittest.Recorder) {
 	t.Helper()
 
 	started := make(chan struct{})
@@ -273,28 +273,28 @@ func driveInMemoryScenarios(t *testing.T, client *f1test.Client, recorder *f1tes
 	lowHandled := make(chan struct{})
 	var highOnce sync.Once
 	var lowOnce sync.Once
-	waitSubscription := f1.Subscription{
+	waitSubscription := brokerkit.Subscription{
 		Name:        "waiters",
 		Topics:      []string{"wait.created"},
 		Concurrency: 1,
 		Prefetch:    12,
-		Priorities:  []f1.Priority{f1.PriorityHigh, f1.PriorityLow},
-		Fairness: f1.FairnessConfig{
-			Weights: map[f1.Priority]int{
-				f1.PriorityHigh: 8,
-				f1.PriorityLow:  1,
+		Priorities:  []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityLow},
+		Fairness: brokerkit.FairnessConfig{
+			Weights: map[brokerkit.Priority]int{
+				brokerkit.PriorityHigh: 8,
+				brokerkit.PriorityLow:  1,
 			},
-			Budgets: map[f1.Priority]time.Duration{
-				f1.PriorityHigh: time.Hour,
-				f1.PriorityLow:  time.Second,
+			Budgets: map[brokerkit.Priority]time.Duration{
+				brokerkit.PriorityHigh: time.Hour,
+				brokerkit.PriorityLow:  time.Second,
 			},
 			PrefetchFactor: 2,
 		},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: 10 * time.Second,
-		Handlers: map[string]f1.Handler{
-			"wait.created.v1": f1.HandlerFunc(func(_ context.Context, event *f1.Event) error {
-				if event.Priority() == f1.PriorityHigh {
+		Handlers: map[string]brokerkit.Handler{
+			"wait.created.v1": brokerkit.HandlerFunc(func(_ context.Context, event *brokerkit.Event) error {
+				if event.Priority() == brokerkit.PriorityHigh {
 					highOnce.Do(func() {
 						close(started)
 						<-release
@@ -307,11 +307,11 @@ func driveInMemoryScenarios(t *testing.T, client *f1test.Client, recorder *f1tes
 		},
 	}
 	startRunner(t, client, waitSubscription)
-	client.Deliver(t, "wait.created.v1", map[string]string{"id": "high"}, f1.WithPriority(f1.PriorityHigh))
+	client.Deliver(t, "wait.created.v1", map[string]string{"id": "high"}, brokerkit.WithPriority(brokerkit.PriorityHigh))
 	waitForSignal(t, started, "high-priority handler did not start")
-	client.Deliver(t, "wait.created.v1", map[string]string{"id": "low"}, f1.WithPriority(f1.PriorityLow))
+	client.Deliver(t, "wait.created.v1", map[string]string{"id": "low"}, brokerkit.WithPriority(brokerkit.PriorityLow))
 	for range 8 {
-		client.Deliver(t, "wait.created.v1", map[string]string{"id": "high-queued"}, f1.WithPriority(f1.PriorityHigh))
+		client.Deliver(t, "wait.created.v1", map[string]string{"id": "high-queued"}, brokerkit.WithPriority(brokerkit.PriorityHigh))
 	}
 	// The runner takes deliveries into its lanes on its own goroutine, and a
 	// lane stamps a delivery's wait clock when it enters. Advancing the fake
@@ -322,23 +322,23 @@ func driveInMemoryScenarios(t *testing.T, client *f1test.Client, recorder *f1tes
 	client.Advance(2 * time.Second)
 	close(release)
 	waitForSignal(t, lowHandled, "low-priority handler did not run")
-	waitForObserverKind(t, recorder, f1.ObserverDeadlinePromoted, "deadline promotion did not arrive")
+	waitForObserverKind(t, recorder, brokerkit.ObserverDeadlinePromoted, "deadline promotion did not arrive")
 
 	backlogStarted := make(chan struct{})
 	backlogRelease := make(chan struct{})
 	backlogSecond := make(chan struct{})
 	var backlogMu sync.Mutex
 	backlogCalls := 0
-	backlogSubscription := f1.Subscription{
+	backlogSubscription := brokerkit.Subscription{
 		Name:           "backlogers",
 		Topics:         []string{"backlog.created"},
 		Concurrency:    1,
 		Prefetch:       1,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: 10 * time.Second,
-		Handlers: map[string]f1.Handler{
-			"backlog.created.v1": f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			"backlog.created.v1": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				backlogMu.Lock()
 				backlogCalls++
 				call := backlogCalls
@@ -366,7 +366,7 @@ func driveInMemoryScenarios(t *testing.T, client *f1test.Client, recorder *f1tes
 	retrySecond := make(chan struct{})
 	var retryMu sync.Mutex
 	retryAttempts := 0
-	retrySubscription := singleSubscription("retryers", "retry.created", 2, f1.HandlerFunc(func(context.Context, *f1.Event) error {
+	retrySubscription := singleSubscription("retryers", "retry.created", 2, brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 		retryMu.Lock()
 		retryAttempts++
 		attempt := retryAttempts
@@ -381,35 +381,35 @@ func driveInMemoryScenarios(t *testing.T, client *f1test.Client, recorder *f1tes
 	startRunner(t, client, retrySubscription)
 	client.Deliver(t, "retry.created.v1", map[string]string{"id": "retry"})
 	waitForSignal(t, retryFirst, "retry handler did not fail first attempt")
-	waitForObserverKind(t, recorder, f1.ObserverRetryScheduled, "retry schedule did not arrive")
+	waitForObserverKind(t, recorder, brokerkit.ObserverRetryScheduled, "retry schedule did not arrive")
 	client.Advance(time.Second)
 	waitForSignal(t, retrySecond, "retry handler did not complete second attempt")
 
 	deadLettered := make(chan struct{})
-	deadSubscription := singleSubscription("dead-letterers", "dead.created", 1, f1.HandlerFunc(func(context.Context, *f1.Event) error {
+	deadSubscription := singleSubscription("dead-letterers", "dead.created", 1, brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 		close(deadLettered)
 		return errors.New("dead letter")
 	}))
 	startRunner(t, client, deadSubscription)
 	client.Deliver(t, "dead.created.v1", map[string]string{"id": "dead"})
 	waitForSignal(t, deadLettered, "dead-letter handler did not run")
-	waitForObserverKind(t, recorder, f1.ObserverDeadLetterPublished, "dead-letter publication did not arrive")
+	waitForObserverKind(t, recorder, brokerkit.ObserverDeadLetterPublished, "dead-letter publication did not arrive")
 }
 
-func singleSubscription(name, topic string, maxAttempts int, handler f1.Handler) f1.Subscription {
-	return f1.Subscription{
+func singleSubscription(name, topic string, maxAttempts int, handler brokerkit.Handler) brokerkit.Subscription {
+	return brokerkit.Subscription{
 		Name:           name,
 		Topics:         []string{topic},
 		Concurrency:    1,
 		Prefetch:       4,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: maxAttempts, Tiers: []time.Duration{time.Second}},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: maxAttempts, Tiers: []time.Duration{time.Second}},
 		HandlerTimeout: time.Second,
-		Handlers:       map[string]f1.Handler{topic + ".v1": handler},
+		Handlers:       map[string]brokerkit.Handler{topic + ".v1": handler},
 	}
 }
 
-func startRunner(t *testing.T, client *f1test.Client, subscription f1.Subscription) {
+func startRunner(t *testing.T, client *brokerkittest.Client, subscription brokerkit.Subscription) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	runner, err := client.Subscribe(ctx, subscription)
@@ -450,20 +450,20 @@ func waitForSignal(t *testing.T, signal <-chan struct{}, message string) {
 }
 
 type recordedTokens struct {
-	metrics  f1.Token
-	recorder f1.Token
+	metrics  brokerkit.Token
+	recorder brokerkit.Token
 }
 
 type recordingObserver struct {
-	metrics  f1.Observer
-	recorder *f1test.Recorder
+	metrics  brokerkit.Observer
+	recorder *brokerkittest.Recorder
 
 	mu     sync.Mutex
 	next   uint64
 	tokens map[uint64]recordedTokens
 }
 
-func (o *recordingObserver) Start(ctx context.Context, event f1.StartEvent) (context.Context, f1.Token) {
+func (o *recordingObserver) Start(ctx context.Context, event brokerkit.StartEvent) (context.Context, brokerkit.Token) {
 	ctx, metricsToken := o.metrics.Start(ctx, event)
 	ctx, recorderToken := o.recorder.Start(ctx, event)
 	o.mu.Lock()
@@ -471,10 +471,10 @@ func (o *recordingObserver) Start(ctx context.Context, event f1.StartEvent) (con
 	handle := o.next
 	o.tokens[handle] = recordedTokens{metrics: metricsToken, recorder: recorderToken}
 	o.mu.Unlock()
-	return ctx, f1.Token{Kind: event.Kind, Start: event.At, Handle: handle}
+	return ctx, brokerkit.Token{Kind: event.Kind, Start: event.At, Handle: handle}
 }
 
-func (o *recordingObserver) Finish(token f1.Token, event f1.FinishEvent) {
+func (o *recordingObserver) Finish(token brokerkit.Token, event brokerkit.FinishEvent) {
 	o.mu.Lock()
 	tokens, ok := o.tokens[token.Handle]
 	if ok {
@@ -488,18 +488,18 @@ func (o *recordingObserver) Finish(token f1.Token, event f1.FinishEvent) {
 	o.recorder.Finish(tokens.recorder, event)
 }
 
-func (o *recordingObserver) Record(event f1.PointEvent) {
+func (o *recordingObserver) Record(event brokerkit.PointEvent) {
 	o.metrics.Record(event)
 	o.recorder.Record(event)
 }
 
-func waitForObserverKind(t *testing.T, recorder *f1test.Recorder, kind f1.ObserverKind, message string) {
+func waitForObserverKind(t *testing.T, recorder *brokerkittest.Recorder, kind brokerkit.ObserverKind, message string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := recorder.Wait(ctx, func(calls []f1test.ObserverCall) bool {
+	err := recorder.Wait(ctx, func(calls []brokerkittest.ObserverCall) bool {
 		for _, call := range calls {
-			if call.Op == f1test.ObserverOpRecord && call.Kind == kind {
+			if call.Op == brokerkittest.ObserverOpRecord && call.Kind == kind {
 				return true
 			}
 		}
@@ -510,14 +510,14 @@ func waitForObserverKind(t *testing.T, recorder *f1test.Recorder, kind f1.Observ
 	}
 }
 
-func waitForBacklogAge(t *testing.T, recorder *f1test.Recorder) {
+func waitForBacklogAge(t *testing.T, recorder *brokerkittest.Recorder) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := recorder.Wait(ctx, func(calls []f1test.ObserverCall) bool {
+	err := recorder.Wait(ctx, func(calls []brokerkittest.ObserverCall) bool {
 		for _, call := range calls {
-			if call.Op == f1test.ObserverOpRecord &&
-				call.Kind == f1.ObserverBacklogSampled &&
+			if call.Op == brokerkittest.ObserverOpRecord &&
+				call.Kind == brokerkit.ObserverBacklogSampled &&
 				call.Point.HeadAgeKnown {
 				return true
 			}

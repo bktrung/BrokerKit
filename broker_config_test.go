@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -138,7 +138,7 @@ func TestRemovedRabbitMQOptionsFailToLoad(t *testing.T) {
 	} {
 		t.Run(test.key, func(t *testing.T) {
 			t.Parallel()
-			path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      "+test.key+": "+test.value+"\n")
+			path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      "+test.key+": "+test.value+"\n")
 			_, err := LoadConfig(path)
 			if err == nil || !strings.Contains(err.Error(), "broker.rabbitmq."+test.key) {
 				t.Fatalf("LoadConfig() with %s set error = %v, want an error naming broker.rabbitmq.%s", test.key, err, test.key)
@@ -147,7 +147,7 @@ func TestRemovedRabbitMQOptionsFailToLoad(t *testing.T) {
 	}
 	t.Run("the keys that are read still load", func(t *testing.T) {
 		t.Parallel()
-		path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      vhost: /orders\n      queueType: quorum\n      consumerTimeout: 90s\n      trustBrokerTimestamp: true\n      brokerPrefetch: 64\n      managementPort: 15672\n")
+		path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      vhost: /orders\n      queueType: quorum\n      consumerTimeout: 90s\n      trustBrokerTimestamp: true\n      brokerPrefetch: 64\n      managementPort: 15672\n")
 		if _, err := LoadConfig(path); err != nil {
 			t.Fatalf("LoadConfig() with the live RabbitMQ keys error = %v", err)
 		}
@@ -171,7 +171,7 @@ func TestUnknownKafkaOptionsFailToLoad(t *testing.T) {
 	} {
 		t.Run(test.key, func(t *testing.T) {
 			t.Parallel()
-			path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [localhost:19092]\n    kafka:\n      "+test.key+": "+test.value+"\n")
+			path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [localhost:19092]\n    kafka:\n      "+test.key+": "+test.value+"\n")
 			_, err := LoadConfig(path)
 			if err == nil || !strings.Contains(err.Error(), "broker.kafka."+test.key) {
 				t.Fatalf("LoadConfig() with %s set error = %v, want an error naming broker.kafka.%s", test.key, err, test.key)
@@ -184,7 +184,7 @@ func TestUnknownKafkaOptionsFailToLoad(t *testing.T) {
 // value survives configuration loading in the map passed to the driver.
 func TestKafkaFetchMaxWaitLoadsIntoDriverOptions(t *testing.T) {
 	const key = "kafka.fetchMaxWait"
-	path := writeConfig(t, `f1:
+	path := writeConfig(t, `brokerkit:
   env: test
   service: orders
   broker:
@@ -243,7 +243,7 @@ func TestNewRefusesUnknownDriverOptions(t *testing.T) {
 				_ = client.Close(context.Background())
 				t.Fatalf("New() with %s in BrokerConfig.DriverOptions error = nil, want a refusal naming broker.%s", test.key, test.key)
 			}
-			if !strings.Contains(err.Error(), "f1: unknown broker."+test.key) {
+			if !strings.Contains(err.Error(), "brokerkit: unknown broker."+test.key) {
 				t.Fatalf("New() error = %v, want an error naming broker.%s", err, test.key)
 			}
 		})
@@ -294,9 +294,9 @@ func TestNewRefusesUnknownDriverOptions(t *testing.T) {
 func TestRemovedKafkaOptionsFailToLoad(t *testing.T) {
 	t.Parallel()
 	removedKey := "maxAckGap"
-	path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [localhost:19092]\n    kafka:\n      "+removedKey+": 10000\n")
+	path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [localhost:19092]\n    kafka:\n      "+removedKey+": 10000\n")
 	_, err := LoadConfig(path)
-	want := "f1: unknown broker.kafka." + removedKey
+	want := "brokerkit: unknown broker.kafka." + removedKey
 	if err == nil || !strings.Contains(err.Error(), want) {
 		t.Fatalf("LoadConfig() with removed Kafka key set error = %v, want %s", err, want)
 	}
@@ -305,7 +305,7 @@ func TestRemovedKafkaOptionsFailToLoad(t *testing.T) {
 func TestLoadConfigMapsTLSServerName(t *testing.T) {
 	t.Parallel()
 	path := writeConfig(t, `
-f1:
+brokerkit:
   env: test
   service: orders
   broker:

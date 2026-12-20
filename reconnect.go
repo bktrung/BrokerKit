@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/lifecycle"
-	"github.com/bktrung/edm_sdk/internal/retry"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
+	"github.com/bktrung/brokerkit/internal/retry"
 )
 
 var reconnectPolicy = retry.Config{
@@ -39,10 +39,10 @@ const maxRetirementRetryInterval = time.Minute
 var errRetirementsExhausted = errors.New("retirement ceiling reached")
 
 // retireCeilingError is the retained error the refused reconnect leaves and
-// Health reports, for example "f1: 8 retired connections failed to close:
+// Health reports, for example "brokerkit: 8 retired connections failed to close:
 // retirement ceiling reached".
 func retireCeilingError(count int) error {
-	return fmt.Errorf("f1: %d retired connections failed to close: %w", count, errRetirementsExhausted)
+	return fmt.Errorf("brokerkit: %d retired connections failed to close: %w", count, errRetirementsExhausted)
 }
 
 // retirementBackoff is how long after a failure the next attempt waits. retries
@@ -99,7 +99,7 @@ func (c *Client) reconnectSupervisor() {
 					ServerPort:    c.serverPort,
 				})
 			}
-			lastResortClientLogger(c).Warn("f1 reconnect started", "error", request.cause)
+			lastResortClientLogger(c).Warn("brokerkit reconnect started", "error", request.cause)
 			reconnectErr := c.reconnectOnce(c.supervisorCtx, request.cause)
 			if reconnectErr == nil && observer != nil {
 				restoredAt := c.options.clock.Now()
@@ -271,7 +271,7 @@ func (c *Client) reconnectOnce(ctx context.Context, cause error) error {
 	for attempt := 1; ; attempt++ {
 		if err := c.reconnectRefusedAtCeiling(); err != nil {
 			if logger := configuredClientLogger(c); logger != nil {
-				logger.Error("f1 reconnect refused: retirement ceiling reached", "error", err)
+				logger.Error("brokerkit reconnect refused: retirement ceiling reached", "error", err)
 			}
 			return err
 		}
@@ -298,7 +298,7 @@ func (c *Client) reconnectOnce(ctx context.Context, cause error) error {
 					if c.lifecycleLocked() != lifecycle.Ready {
 						c.mu.Unlock()
 						c.closeOrRetain(ctx, &retiredConnection{conn: connection})
-						return errors.New("f1: client is closing")
+						return errors.New("brokerkit: client is closing")
 					}
 					// The connection and the number of its incarnation are
 					// installed as one value here, inside this one critical
@@ -322,7 +322,7 @@ func (c *Client) reconnectOnce(ctx context.Context, cause error) error {
 			c.closeOrRetain(ctx, &retiredConnection{conn: connection})
 		}
 		if err == nil {
-			err = errors.New("f1: reconnect returned no connection")
+			err = errors.New("brokerkit: reconnect returned no connection")
 		}
 		kind, classified := driver.Classify(err)
 		if classified && kind != driver.KindTransient {
@@ -330,7 +330,7 @@ func (c *Client) reconnectOnce(ctx context.Context, cause error) error {
 			c.reconnectErr = err
 			c.mu.Unlock()
 			if logger := configuredClientLogger(c); logger != nil {
-				logger.Error("f1 fatal reconnect failure", "error", err)
+				logger.Error("brokerkit fatal reconnect failure", "error", err)
 			}
 			return err
 		}
@@ -345,7 +345,7 @@ func (c *Client) reconnectOnce(ctx context.Context, cause error) error {
 			c.reconnectErr = reconnectErr
 			c.mu.Unlock()
 			if logger := configuredClientLogger(c); logger != nil {
-				logger.Error("f1 reconnect attempts exhausted", "error", reconnectErr)
+				logger.Error("brokerkit reconnect attempts exhausted", "error", reconnectErr)
 			}
 			return reconnectErr
 		}
@@ -469,7 +469,7 @@ func (c *Client) abandonRunners(ctx context.Context) {
 	c.mu.Unlock()
 	for _, runner := range runners {
 		if err := runner.abandonForReconnect(ctx); err != nil {
-			lastResortClientLogger(c).Warn("f1 subscription release failed during reconnect", "subscription", runner.subscription.Name, "error", err)
+			lastResortClientLogger(c).Warn("brokerkit subscription release failed during reconnect", "subscription", runner.subscription.Name, "error", err)
 		}
 	}
 }
@@ -513,7 +513,7 @@ func (c *Client) ensureSubscriptionTopologiesOn(ctx context.Context, conn driver
 	}
 	admin := conn.Admin()
 	if admin == nil {
-		return errors.New("f1: consumer topology requires driver admin")
+		return errors.New("brokerkit: consumer topology requires driver admin")
 	}
 	policy := c.topologyPolicy()
 	replayCtx, cancel := context.WithCancel(ctx)
@@ -543,12 +543,12 @@ func (c *Client) ensureSubscriptionTopologiesOn(ctx context.Context, conn driver
 			spec.Policy = policy
 			if _, err := admin.EnsureTopology(replayCtx, spec); err != nil {
 				if kind, classified := driver.Classify(err); classified && kind != driver.KindTransient {
-					lastResortClientLogger(c).Warn("f1 subscription topology replay refused during reconnect", "subscription", runner.subscription.Name, "error", err)
+					lastResortClientLogger(c).Warn("brokerkit subscription topology replay refused during reconnect", "subscription", runner.subscription.Name, "error", err)
 					return
 				}
 				mu.Lock()
 				if failed == nil {
-					failed = fmt.Errorf("f1: ensure subscription %s topology: %w", runner.subscription.Name, err)
+					failed = fmt.Errorf("brokerkit: ensure subscription %s topology: %w", runner.subscription.Name, err)
 				}
 				mu.Unlock()
 				cancel()
@@ -751,7 +751,7 @@ func (c *Client) closeOrRetain(ctx context.Context, retired *retiredConnection) 
 	c.mu.Unlock()
 	c.startRetirement(context.WithoutCancel(ctx), retired)
 	if err, _ := c.joinRetirement(context.WithoutCancel(ctx), retired); err != nil {
-		lastResortClientLogger(c).Warn("f1 retired teardown failed", "epoch", retired.epoch, "error", err)
+		lastResortClientLogger(c).Warn("brokerkit retired teardown failed", "epoch", retired.epoch, "error", err)
 	}
 }
 
@@ -772,7 +772,7 @@ func (c *Client) retireConnection(ctx context.Context, producer driver.Producer,
 	// healthy replacement unavailable; its unfinished teardown remains owned.
 	err, _ := c.joinRetirement(context.WithoutCancel(ctx), retired)
 	if err != nil {
-		lastResortClientLogger(c).Warn("f1 retired teardown failed", "epoch", oldEpoch, "error", err)
+		lastResortClientLogger(c).Warn("brokerkit retired teardown failed", "epoch", oldEpoch, "error", err)
 	}
 }
 
@@ -928,7 +928,7 @@ func (c *Client) reapRetirements() {
 		select {
 		case <-attempt.done:
 			if err := c.completeRetirement(retired, attempt); err != nil {
-				lastResortClientLogger(c).Warn("f1 retired teardown failed", "epoch", retired.epoch, "error", err)
+				lastResortClientLogger(c).Warn("brokerkit retired teardown failed", "epoch", retired.epoch, "error", err)
 			}
 		default:
 		}
@@ -1046,7 +1046,7 @@ func (r *Runner) drainAfterRun(runCtx context.Context) error {
 			}
 		case lifecycle.Draining, lifecycle.Failed:
 		default:
-			return fmt.Errorf("f1: runner cannot drain from lifecycle state %s", machine.State())
+			return fmt.Errorf("brokerkit: runner cannot drain from lifecycle state %s", machine.State())
 		}
 	}
 	phaseClock := r.client.options.clock

@@ -2,13 +2,13 @@
 
 A production service should use a real broker driver, provision topology separately, expose readiness, and shut down through `Client.Close`.
 
-For a runnable composition, see [`examples/consumer/main.go`](https://github.com/bktrung/edm_sdk/blob/main/examples/consumer/main.go).
+For a runnable composition, see [`examples/consumer/main.go`](https://github.com/bktrung/brokerkit/blob/main/examples/consumer/main.go).
 
 ## Set production configuration
 
-Use `f1.env: prod`. Only that exact value turns on the production checks; `production`, `prd`, and other spellings such as `PROD` are rejected at startup. Every environment name may use only letters, digits, `-`, and `_`, so a value such as `prod/us` is rejected instead of sharing production's destinations without its checks. `F1_ENV` overrides the file value; see [Environment overrides](/drivers-and-capabilities#environment-overrides).
+Use `brokerkit.env: prod`. Only that exact value turns on the production checks; `production`, `prd`, and other spellings such as `PROD` are rejected at startup. Every environment name may use only letters, digits, `-`, and `_`, so a value such as `prod/us` is rejected instead of sharing production's destinations without its checks. `BROKERKIT_ENV` overrides the file value; see [Environment overrides](/drivers-and-capabilities#environment-overrides).
 
-When `env: prod` is validated, F1 enforces these rules:
+When `env: prod` is validated, BrokerKit enforces these rules:
 
 | Rule | Applies to |
 | --- | --- |
@@ -30,7 +30,7 @@ that no longer takes work and any subscription that stopped, and it pings the
 current broker connection.
 
 ```go
-func probeHandler(client *f1.Client) http.Handler {
+func probeHandler(client *brokerkit.Client) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", probe(client.Health))
 	mux.HandleFunc("/readyz", probe(client.Ready))
@@ -51,11 +51,11 @@ func probe(check func(context.Context) error) http.HandlerFunc {
 }
 ```
 
-The two-second deadline is an example probe time limit, not an F1 default.
+The two-second deadline is an example probe time limit, not an BrokerKit default.
 `Health` pings the broker, so a liveness probe wired to it restarts the process
 through a broker outage; point liveness at the process's own serving loop when a
 restart there would interrupt recovery and create a restart loop. Keep readiness
-on `Client.Ready`, which removes the instance from traffic while F1 reconnects.
+on `Client.Ready`, which removes the instance from traffic while BrokerKit reconnects.
 
 ## Shut down on SIGTERM
 
@@ -67,21 +67,21 @@ The runnable consumer reserves 5 seconds for readiness shutdown, 15 seconds for 
 
 ## RabbitMQ's own dead-letter queue
 
-RabbitMQ production queues must use quorum type. F1's main and retry quorum queue declarations carry `x-dead-letter-strategy=at-least-once` and `x-overflow=reject-publish` and dead-letter to [the broker's own dead-letter queue](/learn/glossary#backstop) `f1.<environment>.<topic>.dlq.<subscription>.backstop`. When topology is provisioned outside F1, those arguments must match. F1 does not consume this queue or invoke `OnDeadLetter` for entries that reach it.
+RabbitMQ production queues must use quorum type. BrokerKit's main and retry quorum queue declarations carry `x-dead-letter-strategy=at-least-once` and `x-overflow=reject-publish` and dead-letter to [the broker's own dead-letter queue](/learn/glossary#backstop) `brokerkit.<environment>.<topic>.dlq.<subscription>.backstop`. When topology is provisioned outside BrokerKit, those arguments must match. BrokerKit does not consume this queue or invoke `OnDeadLetter` for entries that reach it.
 
 The broker's delivery limit is the retry policy's `MaxAttempts` plus 5, so about `MaxAttempts + 5` consecutive crash restarts can move a message no handler saw to that queue; stop the crash loop rather than raise the limit.
 
-On a quorum queue, a graceful `Close` returns deliveries that RabbitMQ handed out but no handler had started. F1 returns each one with a requeue nack, which on RabbitMQ 4.3 advances only the broker's `x-acquired-count` and not the `x-delivery-count` the delivery limit is measured on, so it does not count against the broker's delivery limit above. It does not use an F1 retry attempt.
+On a quorum queue, a graceful `Close` returns deliveries that RabbitMQ handed out but no handler had started. BrokerKit returns each one with a requeue nack, which on RabbitMQ 4.3 advances only the broker's `x-acquired-count` and not the `x-delivery-count` the delivery limit is measured on, so it does not count against the broker's delivery limit above. It does not use an BrokerKit retry attempt.
 
 RabbitMQ [parking queues](/learn/glossary#parking-queue) have no length cap. A parked retry leaves when its delay has passed, so a step's queue holds about its retry rate times its delay. A parking queue that keeps growing means handlers fail faster than retries drain; alert on its depth rather than expecting the broker to refuse new retries.
 
 ::: warning
-Treat a non-empty broker dead-letter queue as an operational incident. Inspect and drain it with broker tooling; it is not the normal F1 dead-letter path.
+Treat a non-empty broker dead-letter queue as an operational incident. Inspect and drain it with broker tooling; it is not the normal BrokerKit dead-letter path.
 :::
 
 ## Kafka topic policy before deploy
 
-Kafka destinations carry settings F1 mostly does not check. A retry or
+Kafka destinations carry settings BrokerKit mostly does not check. A retry or
 dead-letter topic that compacts fails startup, but the replication factor,
 `min.insync.replicas`, retention, and the main topic's cleanup policy are
 verified by the operator. Confirm the values in the
@@ -100,16 +100,16 @@ The first command prints the topic's replication factor and its topic-level
 overrides. The second prints each setting's effective value with the source that
 supplied it (`TOPIC_CONFIG`, `DYNAMIC_DEFAULT_BROKER_CONFIG`, or
 `DEFAULT_CONFIG`), so an inherited default is visible rather than missing. The
-third prints the cluster default a topic inherits when neither the topic nor F1
+third prints the cluster default a topic inherits when neither the topic nor BrokerKit
 sets the key.
 
 ## Add observability
 
-Install `f1otel` with `f1.WithObserver` and use the [observability guide](/advanced-topics/observability) for metrics, tracing, provider ownership, and timestamp prerequisites. Use [Alerts](/advanced-topics/alerts) for starting PromQL and keep service-specific thresholds with the service or platform team.
+Install `brokerkitotel` with `brokerkit.WithObserver` and use the [observability guide](/advanced-topics/observability) for metrics, tracing, provider ownership, and timestamp prerequisites. Use [Alerts](/advanced-topics/alerts) for starting PromQL and keep service-specific thresholds with the service or platform team.
 
 ## Pre-launch checklist
 
-- [ ] Set `f1.env` to exactly `prod`; confirm any `F1_ENV` override in [Environment overrides](/drivers-and-capabilities#environment-overrides).
+- [ ] Set `brokerkit.env` to exactly `prod`; confirm any `BROKERKIT_ENV` override in [Environment overrides](/drivers-and-capabilities#environment-overrides).
 - [ ] Select Kafka or RabbitMQ for production; do not select the in-memory driver.
 - [ ] Review endpoint TLS, CA, client certificate, and SASL settings in [Security](/drivers-and-capabilities#security).
 - [ ] Confirm `broker.tls.insecureSkipVerify` is false and production SASL has TLS enabled.
@@ -117,10 +117,10 @@ Install `f1otel` with `f1.WithObserver` and use the [observability guide](/advan
 - [ ] Use RabbitMQ quorum queues when the RabbitMQ driver is selected.
 - [ ] Confirm the Kafka topic policy on every main, retry, and dead-letter topic when the Kafka driver is selected; the [checklist](/drivers/kafka#pre-deploy-topic-policy-checklist) lists the required values.
 - [ ] Expose `Client.Ready` as readiness and `Client.Health` as the liveness-side check, each with a short request deadline.
-- [ ] Keep liveness from restarting the process for a broker outage F1 is reconnecting through.
+- [ ] Keep liveness from restarting the process for a broker outage BrokerKit is reconnecting through.
 - [ ] Handle `SIGTERM` with a fresh shutdown context and a deadline shorter than the orchestrator grace period.
 - [ ] Set lifecycle time limits from handler and broker behavior.
-- [ ] Install `f1otel` and review its timestamp and provider shutdown requirements.
+- [ ] Install `brokerkitotel` and review its timestamp and provider shutdown requirements.
 
 ## Go further
 

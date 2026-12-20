@@ -19,8 +19,8 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 func TestConsumerPauseResume(t *testing.T) {
@@ -949,7 +949,7 @@ func TestConsumerReattachFailureIsAGenerationEndingSignal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	const queue = "f1.test.rabbitmq-driver-reattach-signal"
+	const queue = "brokerkit.test.rabbitmq-driver-reattach-signal"
 	rawChannel := rabbitRawChannel(t)
 	_, _ = rawChannel.QueueDelete(queue, false, false, false)
 	t.Cleanup(func() { _, _ = rawChannel.QueueDelete(queue, false, false, false) })
@@ -1080,49 +1080,49 @@ func TestRabbitMQCoreRebuildsTheConsumerWhenAReattachedDestinationReturns(t *tes
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	cfg := f1.Config{
+	cfg := brokerkit.Config{
 		Env:        "test",
 		Service:    "reattach",
 		InstanceID: fmt.Sprintf("%d", sequence),
-		Broker: f1.BrokerConfig{
+		Broker: brokerkit.BrokerConfig{
 			Driver:               "rabbitmq",
 			Endpoints:            []string{defaultEndpoint},
 			ConnectTimeout:       5 * time.Second,
 			MaxReconnectAttempts: 3,
 			DefaultPrefetch:      1,
 		},
-		Topology: f1.TopologyConfig{AutoCreate: true},
-		Lifecycle: f1.LifecycleConfig{
+		Topology: brokerkit.TopologyConfig{AutoCreate: true},
+		Lifecycle: brokerkit.LifecycleConfig{
 			DrainTimeout: 5 * time.Second,
 			HandlerGrace: 500 * time.Millisecond,
 			CloseTimeout: 5 * time.Second,
 		},
 	}
 	driverCapture := &captureRabbitDriver{base: Driver{}}
-	client, err := f1.New(context.Background(), cfg,
-		f1.WithDriver(driverCapture),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+	client, err := brokerkit.New(context.Background(), cfg,
+		brokerkit.WithDriver(driverCapture),
+		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		_ = client.Close(context.Background())
-		cleanupRabbitTestQueues(t, driverCapture, "f1.test."+deleted, "f1.test."+sibling)
+		cleanupRabbitTestQueues(t, driverCapture, "brokerkit.test."+deleted, "brokerkit.test."+sibling)
 	})
 
 	var handledDeleted, handledSibling atomic.Int32
-	runner, err := client.Subscribe(context.Background(), f1.Subscription{
+	runner, err := client.Subscribe(context.Background(), brokerkit.Subscription{
 		Name:           "reattach-return",
 		Topics:         []string{deleted, sibling},
 		Prefetch:       1,
 		HandlerTimeout: 2 * time.Second,
-		Handlers: map[string]f1.Handler{
-			deleted: f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			deleted: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				handledDeleted.Add(1)
 				return nil
 			}),
-			sibling: f1.HandlerFunc(func(context.Context, *f1.Event) error {
+			sibling: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				handledSibling.Add(1)
 				return nil
 			}),
@@ -1198,33 +1198,33 @@ func TestRabbitMQCoreFailsTheSubscriptionWhenTheReattachedDestinationStaysGone(t
 	defer cancel()
 	const subscriptionName = "reattach-gone"
 
-	newConfig := func() f1.Config {
-		return f1.Config{
+	newConfig := func() brokerkit.Config {
+		return brokerkit.Config{
 			Env:        "test",
 			Service:    "reattach",
 			InstanceID: fmt.Sprintf("%d", sequence),
-			Broker: f1.BrokerConfig{
+			Broker: brokerkit.BrokerConfig{
 				Driver:               "rabbitmq",
 				Endpoints:            []string{defaultEndpoint},
 				ConnectTimeout:       5 * time.Second,
 				MaxReconnectAttempts: 3,
 				DefaultPrefetch:      1,
 			},
-			Lifecycle: f1.LifecycleConfig{
+			Lifecycle: brokerkit.LifecycleConfig{
 				DrainTimeout: 5 * time.Second,
 				HandlerGrace: 500 * time.Millisecond,
 				CloseTimeout: 5 * time.Second,
 			},
 		}
 	}
-	subscription := func() f1.Subscription {
-		return f1.Subscription{
+	subscription := func() brokerkit.Subscription {
+		return brokerkit.Subscription{
 			Name:           subscriptionName,
 			Topics:         []string{topic},
 			Prefetch:       1,
 			HandlerTimeout: 2 * time.Second,
-			Handlers: map[string]f1.Handler{
-				topic: f1.HandlerFunc(func(context.Context, *f1.Event) error { return nil }),
+			Handlers: map[string]brokerkit.Handler{
+				topic: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error { return nil }),
 			},
 		}
 	}
@@ -1233,17 +1233,17 @@ func TestRabbitMQCoreFailsTheSubscriptionWhenTheReattachedDestinationStaysGone(t
 	// physical destination the core resolves for the topic.
 	declaringCapture := &captureRabbitDriver{base: Driver{}}
 	declaringConfig := newConfig()
-	declaringConfig.Topology = f1.TopologyConfig{AutoCreate: true}
-	declaringClient, err := f1.New(context.Background(), declaringConfig,
-		f1.WithDriver(declaringCapture),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+	declaringConfig.Topology = brokerkit.TopologyConfig{AutoCreate: true}
+	declaringClient, err := brokerkit.New(context.Background(), declaringConfig,
+		brokerkit.WithDriver(declaringCapture),
+		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		_ = declaringClient.Close(context.Background())
-		cleanupRabbitTestQueues(t, declaringCapture, "f1.test."+topic)
+		cleanupRabbitTestQueues(t, declaringCapture, "brokerkit.test."+topic)
 	})
 	declaringRunner, err := declaringClient.Subscribe(context.Background(), subscription())
 	if err != nil {
@@ -1261,10 +1261,10 @@ func TestRabbitMQCoreFailsTheSubscriptionWhenTheReattachedDestinationStaysGone(t
 	// The tested client declares nothing, so a destination that stays gone
 	// reaches the broker and decides the subscription's fate.
 	driverCapture := &captureRabbitDriver{base: Driver{}}
-	client, err := f1.New(context.Background(), newConfig(),
-		f1.WithDriver(driverCapture),
-		f1.WithTopology(driver.TopologyNone),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+	client, err := brokerkit.New(context.Background(), newConfig(),
+		brokerkit.WithDriver(driverCapture),
+		brokerkit.WithTopology(driver.TopologyNone),
+		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 	)
 	if err != nil {
 		t.Fatal(err)

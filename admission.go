@@ -1,9 +1,9 @@
-package f1
+package brokerkit
 
 import (
 	"errors"
 
-	"github.com/bktrung/edm_sdk/internal/lifecycle"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
 // workKind names one of the operations that asks the client whether it may
@@ -126,27 +126,27 @@ func (c *Client) staleClaimLocked(epoch uint64) bool {
 // budget sets the terminal connection error with the lifecycle still Ready.
 //
 //	kind             refuses when                              with
-//	workPublishEntry lifecycle is not Ready, or no connection   "f1: client is closed"
+//	workPublishEntry lifecycle is not Ready, or no connection   "brokerkit: client is closed"
 //	workPublishEntry the connection failed                     the retained reconnect error
 //	workPublishEntry the connection is reconnecting            the reconnecting error
 //	workPublish      lifecycle is Closed, the producer is
-//	                 torn down, or no connection               "f1: client is closed"
+//	                 torn down, or no connection               "brokerkit: client is closed"
 //	workPublish      the connection failed                     the retained reconnect error
 //	workPublish      the connection is reconnecting            the reconnecting error
 //	workPublish      the caller's connection was replaced      the reconnecting error
-//	workSubscribe    lifecycle is Closed, or no connection     "f1: client is closed"
-//	workSubscribe    any other non-Ready lifecycle             "f1: client is closing"
-//	workRun          lifecycle is not Ready, or no connection  "f1: client is closing"
+//	workSubscribe    lifecycle is Closed, or no connection     "brokerkit: client is closed"
+//	workSubscribe    any other non-Ready lifecycle             "brokerkit: client is closing"
+//	workRun          lifecycle is not Ready, or no connection  "brokerkit: client is closing"
 //	workConsumerAdmission an attempt is rebuilding the
 //	                 connection, or the caller's connection
 //	                 was replaced                              the reconnecting error
-//	workReconnect    lifecycle is not Ready                    "f1: client is closing"
+//	workReconnect    lifecycle is not Ready                    "brokerkit: client is closing"
 //	workReconnect    the connection failed                     the retained reconnect error
-//	workHealth       lifecycle is Closed                       "f1: client is closed"
+//	workHealth       lifecycle is Closed                       "brokerkit: client is closed"
 //	workHealth       the connection failed                     the retained reconnect error
-//	workHealth       no connection                             "f1: client is not connected"
-//	workHealth       the connection is reconnecting            "f1: client is reconnecting"
-//	workHealth       any other non-Ready lifecycle             "f1: client is closing"
+//	workHealth       no connection                             "brokerkit: client is not connected"
+//	workHealth       the connection is reconnecting            "brokerkit: client is reconnecting"
+//	workHealth       any other non-Ready lifecycle             "brokerkit: client is closing"
 //
 // Three consequences are worth stating, because they are the differences the
 // table is here to make visible. A publish is admitted while the client is
@@ -168,7 +168,7 @@ func (c *Client) admit(kind workKind, epoch uint64) error {
 	switch kind {
 	case workPublishEntry:
 		if life != lifecycle.Ready || conn == connNone {
-			return errors.New("f1: client is closed")
+			return errors.New("brokerkit: client is closed")
 		}
 		// The producer check would refuse these later with the same errors.
 		// Refusing here keeps them out of the in-flight count, which a
@@ -182,7 +182,7 @@ func (c *Client) admit(kind workKind, epoch uint64) error {
 		}
 	case workPublish:
 		if life == lifecycle.Closed || c.producerTeardown || conn == connNone {
-			return errors.New("f1: client is closed")
+			return errors.New("brokerkit: client is closed")
 		}
 		if conn == connFailed {
 			return c.reconnectErr
@@ -195,14 +195,14 @@ func (c *Client) admit(kind workKind, epoch uint64) error {
 		}
 	case workSubscribe:
 		if life == lifecycle.Closed || conn == connNone {
-			return errors.New("f1: client is closed")
+			return errors.New("brokerkit: client is closed")
 		}
 		if life != lifecycle.Ready {
-			return errors.New("f1: client is closing")
+			return errors.New("brokerkit: client is closing")
 		}
 	case workRun:
 		if life != lifecycle.Ready || conn == connNone {
-			return errors.New("f1: client is closing")
+			return errors.New("brokerkit: client is closing")
 		}
 	case workConsumerAdmission:
 		// The stored connection axis is read here as the attempt flag it
@@ -220,25 +220,25 @@ func (c *Client) admit(kind workKind, epoch uint64) error {
 		}
 	case workReconnect:
 		if life != lifecycle.Ready {
-			return errors.New("f1: client is closing")
+			return errors.New("brokerkit: client is closing")
 		}
 		if conn == connFailed {
 			return c.reconnectErr
 		}
 	case workHealth:
 		if life == lifecycle.Closed {
-			return errors.New("f1: client is closed")
+			return errors.New("brokerkit: client is closed")
 		}
 		switch conn {
 		case connFailed:
 			return c.reconnectErr
 		case connNone:
-			return errors.New("f1: client is not connected")
+			return errors.New("brokerkit: client is not connected")
 		case connReconnecting:
-			return errors.New("f1: client is reconnecting")
+			return errors.New("brokerkit: client is reconnecting")
 		}
 		if life != lifecycle.Ready {
-			return errors.New("f1: client is closing")
+			return errors.New("brokerkit: client is closing")
 		}
 	}
 	return nil

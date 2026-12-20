@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"fmt"
@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/internal/dispatch"
+	"github.com/bktrung/brokerkit/internal/dispatch"
 )
 
 func TestLoadConfigUnknownKeyIsStartupError(t *testing.T) {
 	t.Parallel()
 	path := writeConfig(t, `
-f1:
+brokerkit:
   env: test
   service: orders
   broker:
@@ -37,7 +37,7 @@ f1:
 func TestLoadConfigObservabilityBlockIsStartupError(t *testing.T) {
 	t.Parallel()
 	path := writeConfig(t, `
-f1:
+brokerkit:
   env: test
   service: orders
   broker:
@@ -54,7 +54,7 @@ f1:
 func TestLoadConfigFlattensBrokerOptions(t *testing.T) {
 	t.Parallel()
 	path := writeConfig(t, `
-f1:
+brokerkit:
   env: test
   service: orders
   broker:
@@ -90,7 +90,7 @@ f1:
 func TestLoadConfigLeavesConsumerDrainTimeoutDisabled(t *testing.T) {
 	t.Parallel()
 	path := writeConfig(t, `
-f1:
+brokerkit:
   env: test
   service: orders
   broker:
@@ -115,7 +115,7 @@ f1:
 func TestLoadConfigAcceptsRabbitMQManagementPort(t *testing.T) {
 	t.Parallel()
 	path := writeConfig(t, `
-f1:
+brokerkit:
   env: test
   service: orders
   broker:
@@ -135,14 +135,14 @@ f1:
 
 func TestLoadConfigEnvironmentOverridesYAML(t *testing.T) {
 	path := writeConfig(t, `
-f1:
+brokerkit:
   env: yaml
   service: orders
   broker:
     driver: inmem
   codec:
 `)
-	t.Setenv("F1_ENV", "environment")
+	t.Setenv("BROKERKIT_ENV", "environment")
 	cfg, err := LoadConfig(path)
 	if err != nil {
 		t.Fatalf("LoadConfig() error = %v", err)
@@ -153,8 +153,8 @@ f1:
 }
 
 func TestLoadConfigTrimsAndFiltersBrokerEndpointEnvironmentOverride(t *testing.T) {
-	t.Setenv("F1_BROKER_ENDPOINTS", "amqp://a, amqp://b,, ")
-	path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n")
+	t.Setenv("BROKERKIT_BROKER_ENDPOINTS", "amqp://a, amqp://b,, ")
+	path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n")
 	cfg, err := LoadConfig(path)
 	if err != nil {
 		t.Fatal(err)
@@ -166,7 +166,7 @@ func TestLoadConfigTrimsAndFiltersBrokerEndpointEnvironmentOverride(t *testing.T
 }
 
 func TestLoadConfigRejectsUnsupportedSubscriptionMode(t *testing.T) {
-	path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders.created]\n      mode: invalid\n")
+	path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders.created]\n      mode: invalid\n")
 	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "unsupported mode") {
 		t.Fatalf("LoadConfig() error = %v, want unsupported mode", err)
 	}
@@ -175,7 +175,7 @@ func TestLoadConfigRejectsUnsupportedSubscriptionMode(t *testing.T) {
 func TestLoadConfigSubscriptionConfigByName(t *testing.T) {
 	t.Parallel()
 	path := writeConfig(t, `
-f1:
+brokerkit:
   env: test
   service: orders
   broker:
@@ -209,7 +209,7 @@ f1:
 
 func TestLoadConfigAppliesNestedDefaults(t *testing.T) {
 	t.Parallel()
-	path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n")
+	path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n")
 	cfg, err := LoadConfig(path)
 	if err != nil {
 		t.Fatal(err)
@@ -221,7 +221,7 @@ func TestLoadConfigAppliesNestedDefaults(t *testing.T) {
 
 func TestLoadConfigBareKafkaUsesCompatibleDefaults(t *testing.T) {
 	t.Parallel()
-	path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [kafka://broker:9092]\n")
+	path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [kafka://broker:9092]\n")
 	cfg, err := LoadConfig(path)
 	if err != nil {
 		t.Fatal(err)
@@ -233,7 +233,7 @@ func TestLoadConfigBareKafkaUsesCompatibleDefaults(t *testing.T) {
 
 func TestLoadConfigRejectsSubscriptionWithoutTopics(t *testing.T) {
 	t.Parallel()
-	path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders: {}\n")
+	path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders: {}\n")
 	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "subscriptions.orders.topics") {
 		t.Fatalf("LoadConfig() error = %v, want empty topics error", err)
 	}
@@ -241,11 +241,11 @@ func TestLoadConfigRejectsSubscriptionWithoutTopics(t *testing.T) {
 
 func TestLoadConfigSubscriptionDefaultsAndRemovedDLQKey(t *testing.T) {
 	t.Parallel()
-	path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n")
+	path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n")
 	if _, err := LoadConfig(path); err != nil {
 		t.Fatal(err)
 	}
-	path = writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      dlq:\n        enabled: false\n")
+	path = writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      dlq:\n        enabled: false\n")
 	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "dlq") {
 		t.Fatalf("LoadConfig() error = %v, want removed dlq key error", err)
 	}
@@ -253,7 +253,7 @@ func TestLoadConfigSubscriptionDefaultsAndRemovedDLQKey(t *testing.T) {
 
 func TestLoadConfigSubscriptionUsesBrokerPrefetchFallback(t *testing.T) {
 	t.Parallel()
-	path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n    defaultPrefetch: 128\n  subscriptions:\n    orders:\n      topics: [orders]\n")
+	path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n    defaultPrefetch: 128\n  subscriptions:\n    orders:\n      topics: [orders]\n")
 	cfg, err := LoadConfig(path)
 	if err != nil {
 		t.Fatal(err)
@@ -266,7 +266,7 @@ func TestLoadConfigSubscriptionUsesBrokerPrefetchFallback(t *testing.T) {
 func TestLoadConfigRejectsPrefetchAboveCeiling(t *testing.T) {
 	t.Parallel()
 	path := writeConfig(t, `
-f1:
+brokerkit:
   env: test
   service: orders
   broker:
@@ -277,7 +277,7 @@ f1:
       prefetch: 65536
 `)
 	_, err := LoadConfig(path)
-	want := "f1: subscriptions.orders.prefetch 65536 must be at most 65535"
+	want := "brokerkit: subscriptions.orders.prefetch 65536 must be at most 65535"
 	if err == nil || err.Error() != want {
 		t.Fatalf("LoadConfig() error = %v, want %q", err, want)
 	}
@@ -288,7 +288,7 @@ func TestLoadConfigRejectsOrderedBufferAboveBound(t *testing.T) {
 	const concurrency = 1024
 	prefetch := dispatch.MaxOrderedBufferEntries/concurrency + 1
 	path := writeConfig(t, fmt.Sprintf(`
-f1:
+brokerkit:
   env: test
   service: orders
   broker:
@@ -301,7 +301,7 @@ f1:
       prefetch: %d
 `, concurrency, prefetch))
 	_, err := LoadConfig(path)
-	want := fmt.Sprintf("f1: subscriptions.orders: ordered mode needs concurrency x prefetch at most %d, got %d x %d", dispatch.MaxOrderedBufferEntries, concurrency, prefetch)
+	want := fmt.Sprintf("brokerkit: subscriptions.orders: ordered mode needs concurrency x prefetch at most %d, got %d x %d", dispatch.MaxOrderedBufferEntries, concurrency, prefetch)
 	if err == nil || err.Error() != want {
 		t.Fatalf("LoadConfig() error = %v, want %q", err, want)
 	}
@@ -312,7 +312,7 @@ func TestLoadConfigAcceptsOrderedBufferAtBound(t *testing.T) {
 	const concurrency = 1024
 	prefetch := dispatch.MaxOrderedBufferEntries / concurrency
 	path := writeConfig(t, fmt.Sprintf(`
-f1:
+brokerkit:
   env: test
   service: orders
   broker:
@@ -336,7 +336,7 @@ f1:
 func TestLoadConfigAcceptsPrefetchAtCeiling(t *testing.T) {
 	t.Parallel()
 	path := writeConfig(t, `
-f1:
+brokerkit:
   env: test
   service: orders
   broker:
@@ -357,7 +357,7 @@ f1:
 
 func TestLoadConfigSubscriptionUsesPackagePrefetchFallback(t *testing.T) {
 	t.Parallel()
-	path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n")
+	path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n")
 	cfg, err := LoadConfig(path)
 	if err != nil {
 		t.Fatal(err)
@@ -369,7 +369,7 @@ func TestLoadConfigSubscriptionUsesPackagePrefetchFallback(t *testing.T) {
 
 func TestLoadConfigRejectsUnknownFairnessPriority(t *testing.T) {
 	t.Parallel()
-	path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n      fairness:\n        weights: {bogus: 99}\n")
+	path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n      fairness:\n        weights: {bogus: 99}\n")
 	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "fairness.weights.bogus") {
 		t.Fatalf("LoadConfig() error = %v, want invalid priority error", err)
 	}
@@ -377,7 +377,7 @@ func TestLoadConfigRejectsUnknownFairnessPriority(t *testing.T) {
 
 func TestLoadConfigRejectsUnknownFairnessKey(t *testing.T) {
 	t.Parallel()
-	path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n      fairness:\n        deadlinePromotionEnbaled: false\n")
+	path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n      fairness:\n        deadlinePromotionEnbaled: false\n")
 	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "deadlinePromotionEnbaled") {
 		t.Fatalf("LoadConfig() error = %v, want unknown fairness key error", err)
 	}
@@ -385,7 +385,7 @@ func TestLoadConfigRejectsUnknownFairnessKey(t *testing.T) {
 
 func TestLoadConfigFairnessMapsReplaceDefaults(t *testing.T) {
 	t.Parallel()
-	path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n      priorities: [high]\n      fairness:\n        weights: {high: 3}\n")
+	path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n      priorities: [high]\n      fairness:\n        weights: {high: 3}\n")
 	cfg, err := LoadConfig(path)
 	if err != nil {
 		t.Fatal(err)
@@ -399,16 +399,16 @@ func TestLoadConfigFairnessMapsReplaceDefaults(t *testing.T) {
 func TestLoadConfigRequiresQuorumRabbitMQInProd(t *testing.T) {
 	t.Parallel()
 	for _, queueType := range []string{"", "garbage"} {
-		path := writeConfig(t, "f1:\n  env: prod\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      queueType: "+queueType+"\n")
+		path := writeConfig(t, "brokerkit:\n  env: prod\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      queueType: "+queueType+"\n")
 		if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "queueType") {
 			t.Fatalf("queueType %q: error = %v, want quorum error", queueType, err)
 		}
 	}
-	path := writeConfig(t, "f1:\n  env: prod\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n")
+	path := writeConfig(t, "brokerkit:\n  env: prod\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n")
 	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "queueType") {
 		t.Fatalf("omitted queueType: error = %v, want quorum error", err)
 	}
-	path = writeConfig(t, "f1:\n  env: prod\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      queueType: quorum\n")
+	path = writeConfig(t, "brokerkit:\n  env: prod\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      queueType: quorum\n")
 	if _, err := LoadConfig(path); err != nil {
 		t.Fatalf("quorum queueType error = %v", err)
 	}
@@ -417,7 +417,7 @@ func TestLoadConfigRequiresQuorumRabbitMQInProd(t *testing.T) {
 func TestLoadConfigValidatesAgainstConfiguredDriverIdentity(t *testing.T) {
 	t.Parallel()
 	path := writeConfig(t, `
-f1:
+brokerkit:
   env: test
   service: orders
   broker:
@@ -563,10 +563,10 @@ func TestSubscriptionZeroValuesAreDocumentedDefaults(t *testing.T) {
 func TestLoadConfigValidatesBrokerTimeoutRelationships(t *testing.T) {
 	t.Parallel()
 	cases := []struct{ name, yaml, want string }{
-		{"kafka too long", "f1:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [kafka://broker:9092]\n  lifecycle:\n    rebalanceDrainTimeout: 30s\n", "rebalanceDrainTimeout"},
-		{"kafka malformed", "f1:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [kafka://broker:9092]\n    kafka:\n      sessionTimeout: garbage\n", "sessionTimeout"},
-		{"rabbit malformed", "f1:\n  env: test\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      consumerTimeout: garbage\n", "consumerTimeout"},
-		{"rabbit too short", "f1:\n  env: test\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      consumerTimeout: 10s\n  subscriptions:\n    orders:\n      topics: [orders]\n", "consumerTimeout"},
+		{"kafka too long", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [kafka://broker:9092]\n  lifecycle:\n    rebalanceDrainTimeout: 30s\n", "rebalanceDrainTimeout"},
+		{"kafka malformed", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [kafka://broker:9092]\n    kafka:\n      sessionTimeout: garbage\n", "sessionTimeout"},
+		{"rabbit malformed", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      consumerTimeout: garbage\n", "consumerTimeout"},
+		{"rabbit too short", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      consumerTimeout: 10s\n  subscriptions:\n    orders:\n      topics: [orders]\n", "consumerTimeout"},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -737,7 +737,7 @@ func TestRabbitMQConsumerTimeoutValidation(t *testing.T) {
 						}
 						return
 					}
-					const want = "f1: broker.rabbitmq.consumerTimeout must be at least subscriptions.orders.handlerTimeout x 3"
+					const want = "brokerkit: broker.rabbitmq.consumerTimeout must be at least subscriptions.orders.handlerTimeout x 3"
 					if err == nil || err.Error() != want {
 						t.Fatalf("validation error = %v, want %q", err, want)
 					}
@@ -1081,7 +1081,7 @@ func invalidRetryValueCases() []struct {
 
 func TestLoadConfigRejectsUnknownBrokerOption(t *testing.T) {
 	t.Parallel()
-	path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    kafka:\n      typo: true\n")
+	path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    kafka:\n      typo: true\n")
 	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "broker.kafka.typo") {
 		t.Fatalf("LoadConfig() error = %v, want broker-key error", err)
 	}
@@ -1089,7 +1089,7 @@ func TestLoadConfigRejectsUnknownBrokerOption(t *testing.T) {
 
 func TestLoadConfigRejectsRemovedFlushTimeout(t *testing.T) {
 	t.Parallel()
-	path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  lifecycle:\n    flushTimeout: 20s\n")
+	path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  lifecycle:\n    flushTimeout: 20s\n")
 	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "flushTimeout") {
 		t.Fatalf("LoadConfig() error = %v, want flushTimeout rejection", err)
 	}
@@ -1111,7 +1111,7 @@ func TestLoadConfigRejectsRemovedKeys(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n"+test.body)
+			path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n"+test.body)
 			if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), test.key) {
 				t.Fatalf("LoadConfig() error = %v, want rejection naming %s", err, test.key)
 			}
@@ -1201,7 +1201,7 @@ func TestValidateConfigRejectsInvalidMaxHeaderBytes(t *testing.T) {
 			cfg := validValidationConfig()
 			cfg.Codec.MaxHeaderBytes = test.value
 			err := validateConfiguredConfig(cfg)
-			if err == nil || err.Error() != "f1: codec.maxHeaderBytes must be positive" {
+			if err == nil || err.Error() != "brokerkit: codec.maxHeaderBytes must be positive" {
 				t.Fatalf("validateConfig() error = %v, want positive maxHeaderBytes error", err)
 			}
 		})
@@ -1266,7 +1266,7 @@ func TestNormalizeConfigKeepsEverySetValue(t *testing.T) {
 
 func TestLoadConfigNormalizationIsNoOp(t *testing.T) {
 	t.Parallel()
-	path := writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders.created]\n")
+	path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders.created]\n")
 	cfg, err := LoadConfig(path)
 	if err != nil {
 		t.Fatal(err)

@@ -23,12 +23,12 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 const (
 	// alarmContainerEnv names the fixture container the alarm commands run in.
-	alarmContainerEnv = "F1_RABBITMQ_CONTAINER"
+	alarmContainerEnv = "BROKERKIT_RABBITMQ_CONTAINER"
 	// alarmWatermark is a memory high watermark no broker can stay under: it is
 	// small enough a fraction of total memory that the running node is above
 	// it, which raises the memory alarm, the alarm that blocks publishing. The

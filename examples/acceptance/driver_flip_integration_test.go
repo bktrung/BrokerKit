@@ -21,23 +21,23 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/driver/conformance"
-	"github.com/bktrung/edm_sdk/drivers/kafka"
-	"github.com/bktrung/edm_sdk/drivers/rabbitmq"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/driver/conformance"
+	"github.com/bktrung/brokerkit/drivers/kafka"
+	"github.com/bktrung/brokerkit/drivers/rabbitmq"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 // The run is gated rather than skipped silently: make test-driver-flip sets
-// F1_DRIVER_FLIP, F1_KAFKA_ENDPOINT, and F1_RABBITMQ_ENDPOINT, so a missing
+// BROKERKIT_DRIVER_FLIP, BROKERKIT_KAFKA_ENDPOINT, and BROKERKIT_RABBITMQ_ENDPOINT, so a missing
 // broker fails the target instead of reporting success for a suite that never ran.
 // The integration build tag alone is not enough, because this suite needs two
 // brokers.
-const flipGateEnv = "F1_DRIVER_FLIP"
+const flipGateEnv = "BROKERKIT_DRIVER_FLIP"
 
 const (
-	flipCorpusEnv = "F1_DRIVER_FLIP_CORPUS"
-	flipOutEnv    = "F1_DRIVER_FLIP_OUT"
+	flipCorpusEnv = "BROKERKIT_DRIVER_FLIP_CORPUS"
+	flipOutEnv    = "BROKERKIT_DRIVER_FLIP_OUT"
 
 	// flipStepTimeout bounds readiness and shutdown, which are seconds of work.
 	// flipCorpusTimeout bounds the corpus itself: a message is published only
@@ -106,8 +106,8 @@ func TestDriverFlipAcceptance(t *testing.T) {
 	subscription := "acceptance-flip-" + namespace
 
 	specs := []flipSpec{
-		{name: "kafka", endpoint: flipEnv("F1_KAFKA_ENDPOINT", "localhost:19092"), driver: kafka.Driver{}},
-		{name: "rabbitmq", endpoint: flipEnv("F1_RABBITMQ_ENDPOINT", "amqp://guest:guest@localhost:5672/"), driver: rabbitmq.Driver{}},
+		{name: "kafka", endpoint: flipEnv("BROKERKIT_KAFKA_ENDPOINT", "localhost:19092"), driver: kafka.Driver{}},
+		{name: "rabbitmq", endpoint: flipEnv("BROKERKIT_RABBITMQ_ENDPOINT", "amqp://guest:guest@localhost:5672/"), driver: rabbitmq.Driver{}},
 	}
 	env := "acceptance"
 	for i := range specs {
@@ -195,12 +195,12 @@ type flipRun struct {
 func runFlipDriver(t *testing.T, spec flipSpec, config flipRunConfig) flipRun {
 	t.Helper()
 	childEnv := append(os.Environ(),
-		"F1_ACCEPTANCE_DRIVER="+spec.name,
-		"F1_ACCEPTANCE_ENDPOINT="+spec.endpoint,
-		"F1_ACCEPTANCE_ENV="+config.env,
-		"F1_ACCEPTANCE_TOPIC="+config.topic,
-		"F1_ACCEPTANCE_SUBSCRIPTION="+config.subscription,
-		"F1_ACCEPTANCE_COUNT="+strconv.Itoa(config.corpus),
+		"BROKERKIT_ACCEPTANCE_DRIVER="+spec.name,
+		"BROKERKIT_ACCEPTANCE_ENDPOINT="+spec.endpoint,
+		"BROKERKIT_ACCEPTANCE_ENV="+config.env,
+		"BROKERKIT_ACCEPTANCE_TOPIC="+config.topic,
+		"BROKERKIT_ACCEPTANCE_SUBSCRIPTION="+config.subscription,
+		"BROKERKIT_ACCEPTANCE_COUNT="+strconv.Itoa(config.corpus),
 	)
 
 	// The consumer starts first, and publishing waits for the destinations its
@@ -415,7 +415,7 @@ func waitForDeployment(t *testing.T, spec flipSpec, topology flipTopology, timeo
 	defer cancel()
 	conn, err := spec.driver.Open(ctx, driver.Config{
 		Endpoints:      []string{spec.endpoint},
-		ClientID:       "f1-driver-flip-topology",
+		ClientID:       "brokerkit-driver-flip-topology",
 		ConnectTimeout: 10 * time.Second,
 	})
 	if err != nil {
@@ -794,7 +794,7 @@ func flipConnCapabilities(t *testing.T, spec flipSpec) driver.Capabilities {
 	defer cancel()
 	conn, err := spec.driver.Open(ctx, driver.Config{
 		Endpoints:      []string{spec.endpoint},
-		ClientID:       "f1-driver-flip-capabilities",
+		ClientID:       "brokerkit-driver-flip-capabilities",
 		ConnectTimeout: 10 * time.Second,
 	})
 	if err != nil {
@@ -823,26 +823,26 @@ type flipTopology struct {
 
 func flipTopologyFor(caps driver.Capabilities, env, topic, subscription string) flipTopology {
 	var topology flipTopology
-	deadLetter := fmt.Sprintf("f1.%s.%s.dlq.%s", env, topic, subscription)
+	deadLetter := fmt.Sprintf("brokerkit.%s.%s.dlq.%s", env, topic, subscription)
 	for _, priority := range flipPriorities {
-		entryPoint := fmt.Sprintf("f1.%s.%s.%s", env, topic, priority)
+		entryPoint := fmt.Sprintf("brokerkit.%s.%s.%s", env, topic, priority)
 		main := entryPoint
 		if caps.Fanout == driver.FanoutAtPublish {
-			main = fmt.Sprintf("f1.%s.%s.%s.%s", env, topic, subscription, priority)
+			main = fmt.Sprintf("brokerkit.%s.%s.%s.%s", env, topic, subscription, priority)
 		}
 		topology.entryPoints = append(topology.entryPoints, entryPoint)
 		topology.destinations = append(topology.destinations, main)
 	}
 	topology.destinations = append(topology.destinations,
 		deadLetter,
-		fmt.Sprintf("f1.%s.unknown.dlq.%s", env, subscription),
+		fmt.Sprintf("brokerkit.%s.unknown.dlq.%s", env, subscription),
 	)
 	if caps.NativeDLQ {
 		topology.destinations = append(topology.destinations, deadLetter+".backstop")
 	}
 	for _, priority := range flipPriorities {
 		for tier := 1; tier <= flipRetryTiers; tier++ {
-			topology.destinations = append(topology.destinations, fmt.Sprintf("f1.%s.%s.%s.%s.retry.%d", env, topic, subscription, priority, tier))
+			topology.destinations = append(topology.destinations, fmt.Sprintf("brokerkit.%s.%s.%s.%s.retry.%d", env, topic, subscription, priority, tier))
 		}
 	}
 	return topology
@@ -873,7 +873,7 @@ func purgeFlipDestinations(t *testing.T, spec flipSpec, destinations []string) {
 	defer cancel()
 	conn, err := spec.driver.Open(ctx, driver.Config{
 		Endpoints:      []string{spec.endpoint},
-		ClientID:       "f1-driver-flip-cleanup",
+		ClientID:       "brokerkit-driver-flip-cleanup",
 		ConnectTimeout: 10 * time.Second,
 	})
 	if err != nil {

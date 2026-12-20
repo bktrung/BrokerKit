@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/lifecycle"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
 // ownerProbeConsumer records how a running runner let it go, and can hold the
@@ -261,7 +261,7 @@ func ownerProbeMessage(t *testing.T, settler driver.Settler) driver.InboundMessa
 		t.Fatal(err)
 	}
 	return driver.InboundMessage{
-		Destination: "f1.test.orders.created.medium",
+		Destination: "brokerkit.test.orders.created.medium",
 		Headers:     headerSlice(headers),
 		Body:        []byte(`{"id":"owner-probe-1"}`),
 		Settle:      settler,

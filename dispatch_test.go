@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 // TestPendingDeliveryKeepsItsChannelEnqueueStamp proves a delivery's
@@ -159,7 +159,7 @@ func TestOversizeBodyDeadLettersBeforeHandlerRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	settler := &dispatchSettler{}
-	message := driver.InboundMessage{Destination: "f1.test.orders.created.medium", Headers: headerSlice(headers), Body: []byte("oversize"), Settle: settler}
+	message := driver.InboundMessage{Destination: "brokerkit.test.orders.created.medium", Headers: headerSlice(headers), Body: []byte("oversize"), Settle: settler}
 	abandoned := false
 	if !dispatchMessage(runner, context.Background(), message, &Envelope{}, &abandoned, &deliveryState{}) {
 		t.Fatal("oversize message was not settled")
@@ -170,7 +170,7 @@ func TestOversizeBodyDeadLettersBeforeHandlerRuns(t *testing.T) {
 	if !settler.acked {
 		t.Fatal("oversize message was not acked after DLQ publish")
 	}
-	if len(producer.messages) != 1 || headerValue(producer.messages[0].Headers, "f1deathreason") != ReasonDecode.String() {
+	if len(producer.messages) != 1 || headerValue(producer.messages[0].Headers, "brokerkitdeathreason") != ReasonDecode.String() {
 		t.Fatalf("DLQ messages = %#v, want one decode message", producer.messages)
 	}
 }
@@ -198,7 +198,7 @@ func TestDispatchSettlesMessagesWithoutDeliveryCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	message := driver.InboundMessage{
-		Destination:   "f1.test.orders.created.medium",
+		Destination:   "brokerkit.test.orders.created.medium",
 		Headers:       headerSlice(headers),
 		Body:          []byte(`{}`),
 		DeliveryCount: 1,
@@ -421,7 +421,7 @@ func TestInvokeHandlerReportsSequentialStuckThresholds(t *testing.T) {
 
 	fake.Advance(2 * timeout)
 	fake.BlockUntil(1)
-	if got := strings.Count(output.String(), "f1 stuck worker"); got != 1 {
+	if got := strings.Count(output.String(), "brokerkit stuck worker"); got != 1 {
 		t.Fatalf("stuck warning count after first phase = %d, want 1; output=%q", got, output.String())
 	}
 	select {
@@ -439,7 +439,7 @@ func TestInvokeHandlerReportsSequentialStuckThresholds(t *testing.T) {
 	case <-clock.NewReal().Timer(time.Second).C:
 		t.Fatal("invokeHandler() did not return after cumulative 4x threshold")
 	}
-	if got := strings.Count(output.String(), "f1 worker exceeded stuck threshold"); got != 1 {
+	if got := strings.Count(output.String(), "brokerkit worker exceeded stuck threshold"); got != 1 {
 		t.Fatalf("stuck error count after second phase = %d, want 1; output=%q", got, output.String())
 	}
 	releaseHandler()
@@ -512,7 +512,7 @@ func TestRunnerDispatchesHandlerAndDrains(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	consumer.messages <- driver.InboundMessage{Destination: "f1.test.orders.created.medium", Headers: headerSlice(headers), Body: []byte(`{}`), Settle: settler}
+	consumer.messages <- driver.InboundMessage{Destination: "brokerkit.test.orders.created.medium", Headers: headerSlice(headers), Body: []byte(`{}`), Settle: settler}
 	runner := &Runner{client: client, subscription: Subscription{
 		Name: "orders", Topics: []string{"orders.created"}, Concurrency: 1, Prefetch: 1,
 		Priorities: []Priority{PriorityMedium}, Retry: RetryConfig{MaxAttempts: 1}, HandlerTimeout: time.Second,
@@ -826,7 +826,7 @@ func TestHandlerDeadlineIsRetriedAndPanicIsDeadLettered(t *testing.T) {
 		if !strings.Contains(deadLettered.Destination, ".dlq.") {
 			t.Fatalf("panic successor destination = %q, want the dead-letter destination", deadLettered.Destination)
 		}
-		if reason := headerValue(deadLettered.Headers, "f1deathreason"); reason != ReasonPanic.String() {
+		if reason := headerValue(deadLettered.Headers, "brokerkitdeathreason"); reason != ReasonPanic.String() {
 			t.Fatalf("panic death reason = %q, want %q", reason, ReasonPanic.String())
 		}
 		if !panicSettler.acked {
@@ -853,7 +853,7 @@ func TestMalformedHeadersDeadLetterAsDecodeBeforeHandlerRuns(t *testing.T) {
 	}}
 	settler := &dispatchSettler{}
 	message := driver.InboundMessage{
-		Destination: "f1.test.orders.created.medium",
+		Destination: "brokerkit.test.orders.created.medium",
 		Headers: headerSlice(map[string]string{
 			"specversion": "1.0",
 			"source":      "/test/orders",
@@ -871,7 +871,7 @@ func TestMalformedHeadersDeadLetterAsDecodeBeforeHandlerRuns(t *testing.T) {
 	if !settler.acked {
 		t.Fatal("malformed message was not acked after DLQ publish")
 	}
-	if len(producer.messages) != 1 || headerValue(producer.messages[0].Headers, "f1deathreason") != ReasonDecode.String() {
+	if len(producer.messages) != 1 || headerValue(producer.messages[0].Headers, "brokerkitdeathreason") != ReasonDecode.String() {
 		t.Fatalf("DLQ messages = %#v, want one decode message", producer.messages)
 	}
 }

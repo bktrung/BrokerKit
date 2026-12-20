@@ -17,12 +17,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 const (
 	// portEndpointEnv names the fixture endpoint this file connects to.
-	portEndpointEnv = "F1_KAFKA_ENDPOINT"
+	portEndpointEnv = "BROKERKIT_KAFKA_ENDPOINT"
 	// portDefaultEndpoint is the fixture's historical host and port.
 	portDefaultEndpoint = "localhost:19092"
 

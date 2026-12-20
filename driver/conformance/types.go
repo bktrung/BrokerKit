@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 // Profile identifies one capability policy used by the suite.

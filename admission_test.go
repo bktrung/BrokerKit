@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/lifecycle"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
 // This file pins admission, which is the one place the client decides whether a
@@ -39,12 +39,12 @@ type admitTestConn struct{ driver.Conn }
 // return while an attempt is rebuilding the connection. Their reconnecting
 // error is a driver error, so it carries the driver's name and the operation,
 // which is what distinguishes it from Health's plain one.
-const admitTestPublishReconnecting = "f1/admit-table: publish: f1: client is reconnecting (transient)"
+const admitTestPublishReconnecting = "brokerkit/admit-table: publish: brokerkit: client is reconnecting (transient)"
 
 // admitTestConsumeReconnecting is the same error for the consumer a runner has
 // just opened: the site that admits it releases the consumer on a non-nil
 // result, so the operation it names is the one that call performs.
-const admitTestConsumeReconnecting = "f1/admit-table: consume: f1: client is reconnecting (transient)"
+const admitTestConsumeReconnecting = "brokerkit/admit-table: consume: brokerkit: client is reconnecting (transient)"
 
 // admitTestDriver is a driver.Driver that is never opened. The reconnecting
 // error names the driver it came from, so the table client needs one.
@@ -207,10 +207,10 @@ func TestAdmitReproducesEachCallSitePredicate(t *testing.T) {
 	t.Parallel()
 
 	const (
-		closedText    = "f1: client is closed"
-		closingText   = "f1: client is closing"
-		noConnText    = "f1: client is not connected"
-		reconnectText = "f1: client is reconnecting"
+		closedText    = "brokerkit: client is closed"
+		closingText   = "brokerkit: client is closing"
+		noConnText    = "brokerkit: client is not connected"
+		reconnectText = "brokerkit: client is reconnecting"
 	)
 	exhausted := admitTestExhaustion.Error()
 

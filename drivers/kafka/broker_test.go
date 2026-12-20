@@ -12,12 +12,12 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kgo"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 const (
 	defaultKafkaEndpoint = "localhost:19092"
-	kafkaEndpointEnv     = "F1_KAFKA_ENDPOINT"
+	kafkaEndpointEnv     = "BROKERKIT_KAFKA_ENDPOINT"
 )
 
 var kafkaEndpoint = resolveKafkaEndpoint()

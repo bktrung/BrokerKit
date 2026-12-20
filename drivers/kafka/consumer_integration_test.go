@@ -17,9 +17,9 @@ import (
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/driver/conformance"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/driver/conformance"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 func openKafkaConsumerTest(t *testing.T, options map[string]string) (context.Context, *conn, *kadm.Client) {
@@ -29,7 +29,7 @@ func openKafkaConsumerTest(t *testing.T, options map[string]string) (context.Con
 	t.Cleanup(cancel)
 	opened, err := (Driver{}).Open(ctx, driver.Config{
 		Endpoints:     []string{kafkaEndpoint},
-		ClientID:      "f1-kafka-consumer-test",
+		ClientID:      "brokerkit-kafka-consumer-test",
 		DriverOptions: options,
 	})
 	if err != nil {
@@ -334,7 +334,7 @@ func TestConsumerCommittedPrefixRestartsAtBase(t *testing.T) {
 	}
 	firstConcrete.client.Close()
 
-	secondOpened, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{kafkaEndpoint}, ClientID: "f1-kafka-prefix-restart"})
+	secondOpened, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{kafkaEndpoint}, ClientID: "brokerkit-kafka-prefix-restart"})
 	if err != nil {
 		t.Fatalf("Open after restart: %v", err)
 	}
@@ -667,7 +667,7 @@ func TestConsumerExclusiveAdmission(t *testing.T) {
 	t.Run("separate connections admit independent claims", func(t *testing.T) {
 		opened, err := (Driver{}).Open(ctx, driver.Config{
 			Endpoints: []string{kafkaEndpoint},
-			ClientID:  "f1-kafka-exclusive-separate-connection",
+			ClientID:  "brokerkit-kafka-exclusive-separate-connection",
 		})
 		if err != nil {
 			t.Fatalf("Open(second connection): %v", err)

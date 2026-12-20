@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 // publishFanoutDriver opens a connection reporting RabbitMQ-shaped
@@ -131,7 +131,7 @@ func TestSuccessorStaysInTheConsumingTopicFamily(t *testing.T) {
 				send: func(runner *Runner, message driver.InboundMessage, envelope Envelope) bool {
 					return retryAndSettle(runner, context.Background(), message, envelope, errors.New("temporary"), &deliveryState{})
 				},
-				want: "f1.test.orders.created.orders.high.retry.1",
+				want: "brokerkit.test.orders.created.orders.high.retry.1",
 				foreign: func(client *Client, runner *Runner, envelope Envelope) string {
 					return retryDestinationFor(client.source, topicFor(envelope.Type), PriorityHigh, 1, runner.subscription.Name)
 				},
@@ -141,7 +141,7 @@ func TestSuccessorStaysInTheConsumingTopicFamily(t *testing.T) {
 				send: func(runner *Runner, message driver.InboundMessage, envelope Envelope) bool {
 					return deadLetterAndSettle(runner, context.Background(), message, envelope, ReasonTerminal, errors.New("terminal"), &deliveryState{})
 				},
-				want: "f1.test.orders.created.dlq.orders",
+				want: "brokerkit.test.orders.created.dlq.orders",
 				foreign: func(client *Client, runner *Runner, envelope Envelope) string {
 					return deadLetterDestinationFor(client.source, topicFor(envelope.Type), runner.subscription.Name)
 				},
@@ -212,7 +212,7 @@ func TestSuccessorFamilyHoldsUnderPublishTimeFanout(t *testing.T) {
 	if len(producer.messages) != 1 {
 		t.Fatalf("retry copies = %d, want 1", len(producer.messages))
 	}
-	want := "f1.test.orders.created.orders.high.retry.1"
+	want := "brokerkit.test.orders.created.orders.high.retry.1"
 	foreign := retryDestinationFor(client.source, topicFor(envelope.Type), PriorityHigh, 1, runner.subscription.Name)
 	if got := producer.messages[0].Destination; got != want {
 		t.Fatalf("retry successor destination = %q, want %q; deriving from event type would have produced %q", got, want, foreign)
@@ -228,7 +228,7 @@ func TestSuccessorFamilyHoldsUnderPublishTimeFanout(t *testing.T) {
 	if len(deathProducer.messages) != 1 {
 		t.Fatalf("dead-letter copies = %d, want 1", len(deathProducer.messages))
 	}
-	want = "f1.test.orders.created.dlq.orders"
+	want = "brokerkit.test.orders.created.dlq.orders"
 	foreign = deadLetterDestinationFor(deathClient.source, topicFor(envelope.Type), deathRunner.subscription.Name)
 	if got := deathProducer.messages[0].Destination; got != want {
 		t.Fatalf("dead-letter successor destination = %q, want %q; deriving from event type would have produced %q", got, want, foreign)
@@ -272,7 +272,7 @@ func TestSuccessorOutsideEveryDeclaredFamilyDerivesFromTheEventType(t *testing.T
 	if len(producer.messages) != 1 {
 		t.Fatalf("retry copies = %d, want 1", len(producer.messages))
 	}
-	if got, want := producer.messages[0].Destination, "f1.test.payments.charged.orders.high.retry.1"; got != want {
+	if got, want := producer.messages[0].Destination, "brokerkit.test.payments.charged.orders.high.retry.1"; got != want {
 		t.Fatalf("retry successor destination = %q, want %q", got, want)
 	}
 }

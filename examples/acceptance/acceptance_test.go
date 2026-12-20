@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/codec"
-	"github.com/bktrung/edm_sdk/drivers/inmem"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/codec"
+	"github.com/bktrung/brokerkit/drivers/inmem"
 )
 
 func TestAcceptanceFlowReconcilesHandledRetryAndDeadLetteredMessages(t *testing.T) {
@@ -24,12 +24,12 @@ func TestAcceptanceFlowReconcilesHandledRetryAndDeadLetteredMessages(t *testing.
 	)
 
 	ctx := t.Context()
-	client, err := f1.New(ctx, acceptanceFlowConfig(),
-		f1.WithDriver(inmem.Driver{}),
-		f1.WithCodec(codec.JSON{}),
-		f1.WithTopology(f1.TopologyDeclare),
-		f1.WithPublishTopics(topic),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+	client, err := brokerkit.New(ctx, acceptanceFlowConfig(),
+		brokerkit.WithDriver(inmem.Driver{}),
+		brokerkit.WithCodec(codec.JSON{}),
+		brokerkit.WithTopology(brokerkit.TopologyDeclare),
+		brokerkit.WithPublishTopics(topic),
+		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 	)
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
@@ -51,26 +51,26 @@ func TestAcceptanceFlowReconcilesHandledRetryAndDeadLetteredMessages(t *testing.
 			outcomesOnce.Do(func() { close(outcomes) })
 		}
 	}
-	deadLetters := make(chan f1.DeadLettered, 1)
-	runner, err := client.Subscribe(ctx, f1.Subscription{
+	deadLetters := make(chan brokerkit.DeadLettered, 1)
+	runner, err := client.Subscribe(ctx, brokerkit.Subscription{
 		Name:            "acceptance-consumer",
 		Topics:          []string{topic},
 		Concurrency:     1,
 		Prefetch:        2,
-		Priorities:      []f1.Priority{f1.PriorityMedium},
-		Retry:           f1.RetryConfig{MaxAttempts: 2, Tiers: []time.Duration{10 * time.Millisecond}},
+		Priorities:      []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:           brokerkit.RetryConfig{MaxAttempts: 2, Tiers: []time.Duration{10 * time.Millisecond}},
 		HandlerTimeout:  time.Second,
-		UnmatchedPolicy: f1.DeadLetter,
-		OnDeadLetter: func(_ context.Context, dead f1.DeadLettered) {
+		UnmatchedPolicy: brokerkit.DeadLetter,
+		OnDeadLetter: func(_ context.Context, dead brokerkit.DeadLettered) {
 			deadLettered.Add(1)
 			deadLetters <- dead
 			observeOutcome()
 		},
-		Handlers: map[string]f1.Handler{
-			eventType: f1.HandlerFunc(func(_ context.Context, event *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			eventType: brokerkit.HandlerFunc(func(_ context.Context, event *brokerkit.Event) error {
 				var payload acceptanceMessage
 				if err := event.Decode(&payload); err != nil {
-					return f1.Terminal(err)
+					return brokerkit.Terminal(err)
 				}
 				switch payload.Outcome {
 				case "retry":
@@ -79,7 +79,7 @@ func TestAcceptanceFlowReconcilesHandledRetryAndDeadLetteredMessages(t *testing.
 					}
 					retried.Add(1)
 				case "dead":
-					return f1.Terminal(errors.New("planned permanent failure"))
+					return brokerkit.Terminal(errors.New("planned permanent failure"))
 				}
 				handled.Add(1)
 				observeOutcome()
@@ -105,7 +105,7 @@ func TestAcceptanceFlowReconcilesHandledRetryAndDeadLetteredMessages(t *testing.
 			Sequence: sequence,
 			Outcome:  outcome,
 			Text:     fmt.Sprintf("acceptance-%03d", sequence),
-		}, f1.WithTopic(topic)); err != nil {
+		}, brokerkit.WithTopic(topic)); err != nil {
 			t.Fatalf("Publish(sequence=%d) error = %v", sequence, err)
 		}
 	}
@@ -129,8 +129,8 @@ func TestAcceptanceFlowReconcilesHandledRetryAndDeadLetteredMessages(t *testing.
 		t.Fatalf("retried = %d, want 1", got)
 	}
 	dead := <-deadLetters
-	if dead.Reason != f1.ReasonTerminal {
-		t.Fatalf("dead-letter reason = %s, want %s", dead.Reason, f1.ReasonTerminal)
+	if dead.Reason != brokerkit.ReasonTerminal {
+		t.Fatalf("dead-letter reason = %s, want %s", dead.Reason, brokerkit.ReasonTerminal)
 	}
 	if got := handled.Load() + deadLettered.Load(); got != published {
 		t.Fatalf("final outcomes = %d, want %d", got, published)
@@ -159,25 +159,25 @@ type acceptanceMessage struct {
 	Text     string `json:"text"`
 }
 
-func acceptanceFlowConfig() f1.Config {
-	return f1.Config{
+func acceptanceFlowConfig() brokerkit.Config {
+	return brokerkit.Config{
 		Env:     "test",
 		Service: "acceptance-flow",
-		Broker: f1.BrokerConfig{
+		Broker: brokerkit.BrokerConfig{
 			Driver:          "inmem",
 			ConnectTimeout:  5 * time.Second,
 			DefaultPrefetch: 8,
 		},
-		Topology: f1.TopologyConfig{
+		Topology: brokerkit.TopologyConfig{
 			AutoCreate: true,
-			Priorities: []f1.Priority{f1.PriorityMedium},
+			Priorities: []brokerkit.Priority{brokerkit.PriorityMedium},
 		},
-		Codec: f1.CodecConfig{
+		Codec: brokerkit.CodecConfig{
 			Default:        "json",
-			MaxHeaderBytes: f1.CoreMaxHeaderBytes,
+			MaxHeaderBytes: brokerkit.CoreMaxHeaderBytes,
 			MaxBodyBytes:   1 << 20,
 		},
-		Lifecycle: f1.LifecycleConfig{
+		Lifecycle: brokerkit.LifecycleConfig{
 			DrainTimeout:          5 * time.Second,
 			HandlerGrace:          time.Second,
 			CloseTimeout:          time.Second,

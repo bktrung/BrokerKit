@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 // gatedSender is a commitSender whose first request blocks until the test

@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 // panicTimerClock panics on one selected timer construction while preserving
@@ -83,7 +83,7 @@ func TestProcessDeliveryRecoversDispatchPanic(t *testing.T) {
 	}
 	settler := &dispatchSettler{}
 	message := driver.InboundMessage{
-		Destination: "f1.test.orders.created.medium",
+		Destination: "brokerkit.test.orders.created.medium",
 		Headers:     headerSlice(headers),
 		Body:        []byte(`{}`),
 		Settle:      settler,
@@ -104,10 +104,10 @@ func TestProcessDeliveryRecoversDispatchPanic(t *testing.T) {
 	if len(messages) != 1 {
 		t.Fatalf("successor messages = %d, want one dead-letter message", len(messages))
 	}
-	if got, want := messages[0].Destination, "f1.test.orders.created.dlq.orders"; got != want {
+	if got, want := messages[0].Destination, "brokerkit.test.orders.created.dlq.orders"; got != want {
 		t.Fatalf("dead-letter destination = %q, want %q", got, want)
 	}
-	if got, want := headerValue(messages[0].Headers, "f1deathreason"), ReasonPanic.String(); got != want {
+	if got, want := headerValue(messages[0].Headers, "brokerkitdeathreason"), ReasonPanic.String(); got != want {
 		t.Fatalf("dead-letter reason = %q, want %q", got, want)
 	}
 	settler.mu.Lock()
@@ -184,7 +184,7 @@ func TestProcessDeliveryKeepsPhaseTwoDrainUntilStuck(t *testing.T) {
 		t.Fatal(err)
 	}
 	message := driver.InboundMessage{
-		Destination: "f1.test.orders.created.medium",
+		Destination: "brokerkit.test.orders.created.medium",
 		Headers:     headerSlice(headers),
 		Body:        []byte(`{}`),
 		Settle:      settler,

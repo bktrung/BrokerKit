@@ -19,9 +19,9 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	kafkarules "github.com/bktrung/edm_sdk/internal/kafka"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	kafkarules "github.com/bktrung/brokerkit/internal/kafka"
 )
 
 type pauseReason string
@@ -880,7 +880,7 @@ func newConsumerGroup() (string, error) {
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", fmt.Errorf("kafka: generate consumer group id: %w", err)
 	}
-	return "f1-kafka-consumer-" + hex.EncodeToString(raw[:]), nil
+	return "brokerkit-kafka-consumer-" + hex.EncodeToString(raw[:]), nil
 }
 
 func consumerStartOffset(start driver.StartPosition) kgo.ConsumerOpt {

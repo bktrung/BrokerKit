@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -12,10 +12,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/lifecycle"
-	"github.com/bktrung/edm_sdk/internal/sched"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
+	"github.com/bktrung/brokerkit/internal/sched"
 )
 
 func TestUnknownLaneDoesNotWedgeRun(t *testing.T) {
@@ -141,7 +141,7 @@ func TestUnknownLaneRoutesToTheFallbackLane(t *testing.T) {
 	if !settler.acked {
 		t.Fatal("fallback-lane delivery was not processed and acked")
 	}
-	if got := strings.Count(output.String(), "f1 unknown delivery lane; routing to fallback lane"); got != 1 {
+	if got := strings.Count(output.String(), "brokerkit unknown delivery lane; routing to fallback lane"); got != 1 {
 		t.Fatalf("unknown-lane warning count = %d, want 1; output=%q", got, output.String())
 	}
 	if !strings.Contains(output.String(), "lane=orders.created.medium.main") {
@@ -315,16 +315,16 @@ func TestConsumerNotificationLogsAtInfo(t *testing.T) {
 	go func() { done <- consumeRunnerErrors(runner, ctx) }()
 
 	consumer.errs <- &driver.Error{Driver: "inmem", Op: "consumer", K: driver.KindNotification, Err: errors.New("kafka partitions assigned")}
-	recorder.waitFor(t, "f1 consumer notification")
+	recorder.waitFor(t, "brokerkit consumer notification")
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("consumeRunnerErrors() error = %v", err)
 	}
 
 	records := recorder.snapshot()
-	notifications := recordsWithMessage(records, "f1 consumer notification")
+	notifications := recordsWithMessage(records, "brokerkit consumer notification")
 	if len(notifications) != 1 {
-		t.Fatalf("f1 consumer notification log records = %v, want exactly one", notifications)
+		t.Fatalf("brokerkit consumer notification log records = %v, want exactly one", notifications)
 	}
 	if got := notifications[0].Level; got != slog.LevelInfo {
 		t.Fatalf("consumer notification level = %v, want INFO", got)
@@ -353,14 +353,14 @@ func TestConsumerRealErrorStillLogsAtError(t *testing.T) {
 			}
 
 			records := recorder.snapshot()
-			failures := recordsWithMessage(records, "f1 consumer error")
+			failures := recordsWithMessage(records, "brokerkit consumer error")
 			if len(failures) != 1 {
-				t.Fatalf("f1 consumer error log records = %v, want exactly one", failures)
+				t.Fatalf("brokerkit consumer error log records = %v, want exactly one", failures)
 			}
 			if got := failures[0].Level; got != slog.LevelError {
 				t.Fatalf("consumer error level = %v, want ERROR", got)
 			}
-			if got := recordsWithMessage(records, "f1 consumer notification"); len(got) != 0 {
+			if got := recordsWithMessage(records, "brokerkit consumer notification"); len(got) != 0 {
 				t.Fatalf("consumer error logged as a notification: %v", got)
 			}
 		})
@@ -405,7 +405,7 @@ func TestFetchRunnerDrainsWhenCancelledDuringHandOver(t *testing.T) {
 		t.Fatal(err)
 	}
 	consumer.messages <- driver.InboundMessage{
-		Destination: "f1.test.orders.created.medium",
+		Destination: "brokerkit.test.orders.created.medium",
 		Headers:     headerSlice(headers),
 		Body:        []byte(`{}`),
 		Settle:      settler,
@@ -469,7 +469,7 @@ func oneSecondTimer(t *testing.T) clock.Timer {
 // to the dead-letter path instead of being settled, and the dead-letter copy
 // does not fit either, for a different reason than the retry copy's: it is
 // built from the original envelope, so it carries no due time, and it adds the
-// never-shed f1deathreason and f1deathtime on top of the cap the original
+// never-shed brokerkitdeathreason and brokerkitdeathtime on top of the cap the original
 // already needs. A copy the message itself makes unbuildable is dropped: the
 // original is acknowledged and never nacked, the consumer is not released, and
 // one drop report replaces the hand-off failure. The subscription is not
@@ -489,7 +489,7 @@ func TestRetryAndDeadLetterCopiesBothUnencodableDropOnce(t *testing.T) {
 		Type:        "orders.created.v1",
 		Priority:    PriorityHigh,
 		Attempt:     1,
-		// f1partitionkey is never shed, so it pins the envelope's floor.
+		// brokerkitpartitionkey is never shed, so it pins the envelope's floor.
 		PartitionKey: strings.Repeat("k", 2000),
 	}
 	message := retryBridgeMessage(t, envelope, settler)
@@ -547,7 +547,7 @@ func TestRetryAndDeadLetterCopiesBothUnencodableDropOnce(t *testing.T) {
 	recorder.mu.Lock()
 	call := recorder.calls[0]
 	recorder.mu.Unlock()
-	if !strings.HasPrefix(call.err.Error(), "f1: message dropped: event_id=") {
+	if !strings.HasPrefix(call.err.Error(), "brokerkit: message dropped: event_id=") {
 		t.Fatalf("error = %q, want the message-drop headline a dropped delivery is reported under", call.err)
 	}
 	if classified, ok := errors.AsType[*driver.Error](call.err); ok {

@@ -8,24 +8,24 @@ import (
 var (
 	// ErrUnsupported reports that a driver does not support the requested operation
 	// or feature.
-	ErrUnsupported = errors.New("f1/driver: unsupported operation")
+	ErrUnsupported = errors.New("brokerkit/driver: unsupported operation")
 
 	// ErrAlreadySettled reports that a delivery was acknowledged or rejected
 	// after it had already been settled.
-	ErrAlreadySettled = errors.New("f1/driver: message already settled")
+	ErrAlreadySettled = errors.New("brokerkit/driver: message already settled")
 
 	// ErrDrainTimeout reports that consumer draining or finalization exceeded its
 	// context deadline.
-	ErrDrainTimeout = errors.New("f1/driver: drain did not complete in time")
+	ErrDrainTimeout = errors.New("brokerkit/driver: drain did not complete in time")
 
 	// ErrResourcesOutstanding reports that a producer or consumer operation is
 	// blocked by connection resource state, including open resources during close
 	// or a closed or closing connection.
-	ErrResourcesOutstanding = errors.New("f1/driver: producers or consumers still open")
+	ErrResourcesOutstanding = errors.New("brokerkit/driver: producers or consumers still open")
 
 	// ErrDestinationMissing reports that a requested physical destination does not
 	// exist.
-	ErrDestinationMissing = errors.New("f1/driver: destination does not exist")
+	ErrDestinationMissing = errors.New("brokerkit/driver: destination does not exist")
 )
 
 // Kind classifies an error for retry and health logic.
@@ -93,9 +93,9 @@ type Error struct {
 // reads as a transient error.
 func (e *Error) Error() string {
 	if e == nil {
-		return "f1/driver: nil error (transient)"
+		return "brokerkit/driver: nil error (transient)"
 	}
-	return fmt.Sprintf("f1/%s: %s: %v (%s)", e.Driver, e.Op, e.Err, e.K)
+	return fmt.Sprintf("brokerkit/%s: %s: %v (%s)", e.Driver, e.Op, e.Err, e.K)
 }
 
 // Unwrap returns the underlying driver error.
@@ -142,9 +142,9 @@ type PublishError struct {
 // though the message names at most one cause.
 func (e *PublishError) Error() string {
 	if e == nil || len(e.Failed) == 0 {
-		return "f1/driver: publish error has no failed messages"
+		return "brokerkit/driver: publish error has no failed messages"
 	}
-	summary := fmt.Sprintf("f1/driver: %d of the published messages failed", len(e.Failed))
+	summary := fmt.Sprintf("brokerkit/driver: %d of the published messages failed", len(e.Failed))
 	index, cause := e.firstCause()
 	if cause == nil {
 		return summary

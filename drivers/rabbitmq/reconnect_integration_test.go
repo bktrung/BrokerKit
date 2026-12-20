@@ -20,9 +20,9 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/driver/conformance"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/driver/conformance"
 )
 
 var rabbitReconnectSequence atomic.Uint64
@@ -342,45 +342,45 @@ func TestRabbitMQCoreRepairsAfterSyntheticTransientFault(t *testing.T) {
 	requireBroker(t)
 	sequence := rabbitReconnectSequence.Add(1)
 	topic := fmt.Sprintf("reconnect.live.%d.%d", os.Getpid(), sequence)
-	cfg := f1.Config{
+	cfg := brokerkit.Config{
 		Env:        "test",
 		Service:    "reconnect",
 		InstanceID: fmt.Sprintf("%d", sequence),
-		Broker: f1.BrokerConfig{
+		Broker: brokerkit.BrokerConfig{
 			Driver:               "rabbitmq",
 			Endpoints:            []string{defaultEndpoint},
 			ConnectTimeout:       5 * time.Second,
 			MaxReconnectAttempts: 3,
 			DefaultPrefetch:      1,
 		},
-		Topology: f1.TopologyConfig{AutoCreate: true},
-		Lifecycle: f1.LifecycleConfig{
+		Topology: brokerkit.TopologyConfig{AutoCreate: true},
+		Lifecycle: brokerkit.LifecycleConfig{
 			DrainTimeout: 5 * time.Second,
 			HandlerGrace: 500 * time.Millisecond,
 			CloseTimeout: 5 * time.Second,
 		},
 	}
 	driverCapture := &captureRabbitDriver{base: Driver{}}
-	client, err := f1.New(context.Background(), cfg,
-		f1.WithDriver(driverCapture),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+	client, err := brokerkit.New(context.Background(), cfg,
+		brokerkit.WithDriver(driverCapture),
+		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		_ = client.Close(context.Background())
-		cleanupRabbitTestQueues(t, driverCapture, "f1.test."+topic, "f1.test.unknown.dlq.reconnect-live")
+		cleanupRabbitTestQueues(t, driverCapture, "brokerkit.test."+topic, "brokerkit.test.unknown.dlq.reconnect-live")
 	})
 
 	var handled atomic.Int32
-	runner, err := client.Subscribe(context.Background(), f1.Subscription{
+	runner, err := client.Subscribe(context.Background(), brokerkit.Subscription{
 		Name:           "reconnect-live",
 		Topics:         []string{topic},
 		Prefetch:       12,
 		HandlerTimeout: 2 * time.Second,
-		Handlers: map[string]f1.Handler{
-			topic: f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			topic: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				handled.Add(1)
 				return nil
 			}),
@@ -443,46 +443,46 @@ func TestRabbitMQCoreReconnectsAfterRealConnectionDeath(t *testing.T) {
 	requireBroker(t)
 	sequence := rabbitReconnectSequence.Add(1)
 	topic := fmt.Sprintf("connection-death.live.%d.%d", os.Getpid(), sequence)
-	cfg := f1.Config{
+	cfg := brokerkit.Config{
 		Env:        "test",
 		Service:    "connection-death",
 		InstanceID: fmt.Sprintf("%d", sequence),
-		Broker: f1.BrokerConfig{
+		Broker: brokerkit.BrokerConfig{
 			Driver:               "rabbitmq",
 			Endpoints:            []string{defaultEndpoint},
 			ConnectTimeout:       5 * time.Second,
 			MaxReconnectAttempts: 3,
 			DefaultPrefetch:      1,
 		},
-		Topology: f1.TopologyConfig{AutoCreate: true},
-		Lifecycle: f1.LifecycleConfig{
+		Topology: brokerkit.TopologyConfig{AutoCreate: true},
+		Lifecycle: brokerkit.LifecycleConfig{
 			DrainTimeout: 5 * time.Second,
 			HandlerGrace: 500 * time.Millisecond,
 			CloseTimeout: 5 * time.Second,
 		},
 	}
 	driverCapture := &captureRabbitDriver{base: Driver{}}
-	client, err := f1.New(context.Background(), cfg,
-		f1.WithDriver(driverCapture),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+	client, err := brokerkit.New(context.Background(), cfg,
+		brokerkit.WithDriver(driverCapture),
+		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cleanupPrefix := fmt.Sprintf("f1.test.%s", topic)
+	cleanupPrefix := fmt.Sprintf("brokerkit.test.%s", topic)
 	t.Cleanup(func() {
 		_ = client.Close(context.Background())
-		cleanupRabbitTestQueues(t, driverCapture, cleanupPrefix, "f1.test.unknown.dlq.connection-death")
+		cleanupRabbitTestQueues(t, driverCapture, cleanupPrefix, "brokerkit.test.unknown.dlq.connection-death")
 	})
 
 	var handled atomic.Int32
-	runner, err := client.Subscribe(context.Background(), f1.Subscription{
+	runner, err := client.Subscribe(context.Background(), brokerkit.Subscription{
 		Name:           "connection-death-live",
 		Topics:         []string{topic},
 		Prefetch:       12,
 		HandlerTimeout: 2 * time.Second,
-		Handlers: map[string]f1.Handler{
-			topic: f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			topic: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				handled.Add(1)
 				return nil
 			}),
@@ -542,11 +542,11 @@ func TestRabbitMQCoreReconnectsAfterSocketReset(t *testing.T) {
 	sequence := rabbitReconnectSequence.Add(1)
 	topic := fmt.Sprintf("socket-reset.live.%d.%d", os.Getpid(), sequence)
 	proxy := newRabbitResetProxy(t, brokerAddress(defaultEndpoint))
-	cfg := f1.Config{
+	cfg := brokerkit.Config{
 		Env:        "test",
 		Service:    "socket-reset",
 		InstanceID: fmt.Sprintf("%d", sequence),
-		Broker: f1.BrokerConfig{
+		Broker: brokerkit.BrokerConfig{
 			Driver:               "rabbitmq",
 			Endpoints:            []string{proxy.endpoint(t)},
 			ConnectTimeout:       5 * time.Second,
@@ -558,8 +558,8 @@ func TestRabbitMQCoreReconnectsAfterSocketReset(t *testing.T) {
 				"rabbitmq.managementPort": strconv.Itoa(rabbitManagementPort(t)),
 			},
 		},
-		Topology: f1.TopologyConfig{AutoCreate: true},
-		Lifecycle: f1.LifecycleConfig{
+		Topology: brokerkit.TopologyConfig{AutoCreate: true},
+		Lifecycle: brokerkit.LifecycleConfig{
 			DrainTimeout: 5 * time.Second,
 			HandlerGrace: 500 * time.Millisecond,
 			CloseTimeout: 5 * time.Second,
@@ -567,33 +567,33 @@ func TestRabbitMQCoreReconnectsAfterSocketReset(t *testing.T) {
 	}
 	driverCapture := &captureRabbitDriver{base: Driver{}}
 	consumerErrors := make(chan error, 8)
-	client, err := f1.New(context.Background(), cfg,
-		f1.WithDriver(driverCapture),
-		f1.WithErrorHandler(func(_ context.Context, _ *f1.Event, err error) {
+	client, err := brokerkit.New(context.Background(), cfg,
+		brokerkit.WithDriver(driverCapture),
+		brokerkit.WithErrorHandler(func(_ context.Context, _ *brokerkit.Event, err error) {
 			select {
 			case consumerErrors <- err:
 			default:
 			}
 		}),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cleanupPrefix := fmt.Sprintf("f1.test.%s", topic)
+	cleanupPrefix := fmt.Sprintf("brokerkit.test.%s", topic)
 	t.Cleanup(func() {
 		_ = client.Close(context.Background())
-		cleanupRabbitTestQueues(t, driverCapture, cleanupPrefix, "f1.test.unknown.dlq.socket-reset-live")
+		cleanupRabbitTestQueues(t, driverCapture, cleanupPrefix, "brokerkit.test.unknown.dlq.socket-reset-live")
 	})
 
 	var handled atomic.Int32
-	runner, err := client.Subscribe(context.Background(), f1.Subscription{
+	runner, err := client.Subscribe(context.Background(), brokerkit.Subscription{
 		Name:           "socket-reset-live",
 		Topics:         []string{topic},
 		Prefetch:       12,
 		HandlerTimeout: 2 * time.Second,
-		Handlers: map[string]f1.Handler{
-			topic: f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			topic: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				handled.Add(1)
 				return nil
 			}),
@@ -675,46 +675,46 @@ func TestRabbitMQCoreReconnectBudgetAfterRealConnectionDeath(t *testing.T) {
 	requireBroker(t)
 	sequence := rabbitReconnectSequence.Add(1)
 	topic := fmt.Sprintf("connection-budget.live.%d.%d", os.Getpid(), sequence)
-	cfg := f1.Config{
+	cfg := brokerkit.Config{
 		Env:        "test",
 		Service:    "connection-budget",
 		InstanceID: fmt.Sprintf("%d", sequence),
-		Broker: f1.BrokerConfig{
+		Broker: brokerkit.BrokerConfig{
 			Driver:               "rabbitmq",
 			Endpoints:            []string{defaultEndpoint},
 			ConnectTimeout:       5 * time.Second,
 			MaxReconnectAttempts: 2,
 			DefaultPrefetch:      1,
 		},
-		Topology: f1.TopologyConfig{AutoCreate: true},
-		Lifecycle: f1.LifecycleConfig{
+		Topology: brokerkit.TopologyConfig{AutoCreate: true},
+		Lifecycle: brokerkit.LifecycleConfig{
 			DrainTimeout: 5 * time.Second,
 			HandlerGrace: 500 * time.Millisecond,
 			CloseTimeout: 5 * time.Second,
 		},
 	}
 	driverCapture := &captureRabbitDriver{base: Driver{}}
-	client, err := f1.New(context.Background(), cfg,
-		f1.WithDriver(driverCapture),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+	client, err := brokerkit.New(context.Background(), cfg,
+		brokerkit.WithDriver(driverCapture),
+		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cleanupPrefix := fmt.Sprintf("f1.test.%s", topic)
+	cleanupPrefix := fmt.Sprintf("brokerkit.test.%s", topic)
 	t.Cleanup(func() {
 		_ = client.Close(context.Background())
-		cleanupRabbitTestQueues(t, driverCapture, cleanupPrefix, "f1.test.unknown.dlq.connection-budget")
+		cleanupRabbitTestQueues(t, driverCapture, cleanupPrefix, "brokerkit.test.unknown.dlq.connection-budget")
 	})
 
 	var handled atomic.Int32
-	runner, err := client.Subscribe(context.Background(), f1.Subscription{
+	runner, err := client.Subscribe(context.Background(), brokerkit.Subscription{
 		Name:           "connection-budget-live",
 		Topics:         []string{topic},
 		Prefetch:       12,
 		HandlerTimeout: 2 * time.Second,
-		Handlers: map[string]f1.Handler{
-			topic: f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			topic: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				handled.Add(1)
 				return nil
 			}),
@@ -772,52 +772,52 @@ func TestRabbitMQCoreRebuildsAfterLaneChannelClosure(t *testing.T) {
 	sequence := rabbitReconnectSequence.Add(1)
 	topicA := fmt.Sprintf("lane-close.live.%d.%d.a", os.Getpid(), sequence)
 	topicB := fmt.Sprintf("lane-close.live.%d.%d.b", os.Getpid(), sequence)
-	cfg := f1.Config{
+	cfg := brokerkit.Config{
 		Env:        "test",
 		Service:    "lane-close",
 		InstanceID: fmt.Sprintf("%d", sequence),
-		Broker: f1.BrokerConfig{
+		Broker: brokerkit.BrokerConfig{
 			Driver:               "rabbitmq",
 			Endpoints:            []string{defaultEndpoint},
 			ConnectTimeout:       5 * time.Second,
 			MaxReconnectAttempts: 3,
 			DefaultPrefetch:      4,
 		},
-		Topology: f1.TopologyConfig{
+		Topology: brokerkit.TopologyConfig{
 			AutoCreate: true,
-			Priorities: []f1.Priority{f1.PriorityMedium},
+			Priorities: []brokerkit.Priority{brokerkit.PriorityMedium},
 		},
-		Lifecycle: f1.LifecycleConfig{
+		Lifecycle: brokerkit.LifecycleConfig{
 			DrainTimeout: 5 * time.Second,
 			HandlerGrace: 500 * time.Millisecond,
 			CloseTimeout: 5 * time.Second,
 		},
 	}
 	driverCapture := &captureRabbitDriver{base: Driver{}}
-	client, err := f1.New(context.Background(), cfg,
-		f1.WithDriver(driverCapture),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+	client, err := brokerkit.New(context.Background(), cfg,
+		brokerkit.WithDriver(driverCapture),
+		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cleanupPrefix := fmt.Sprintf("f1.test.lane-close.live.%d.%d.", os.Getpid(), sequence)
+	cleanupPrefix := fmt.Sprintf("brokerkit.test.lane-close.live.%d.%d.", os.Getpid(), sequence)
 	t.Cleanup(func() {
 		_ = client.Close(context.Background())
-		cleanupRabbitTestQueues(t, driverCapture, cleanupPrefix, "f1.test.unknown.dlq.lane-close-live")
+		cleanupRabbitTestQueues(t, driverCapture, cleanupPrefix, "brokerkit.test.unknown.dlq.lane-close-live")
 	})
 
 	var handledB atomic.Int32
-	runner, err := client.Subscribe(context.Background(), f1.Subscription{
+	runner, err := client.Subscribe(context.Background(), brokerkit.Subscription{
 		Name:           "lane-close-live",
 		Topics:         []string{topicA, topicB},
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		Prefetch:       2,
 		HandlerTimeout: 2 * time.Second,
-		Handlers: map[string]f1.Handler{
-			topicA: f1.HandlerFunc(func(context.Context, *f1.Event) error { return nil }),
-			topicB: f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			topicA: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error { return nil }),
+			topicB: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				handledB.Add(1)
 				return nil
 			}),

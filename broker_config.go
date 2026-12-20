@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"fmt"
@@ -7,7 +7,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 // BrokerConfig configures how a Client connects to a selected broker driver.
@@ -105,7 +105,7 @@ func validateOptionKeys(options map[string]string, driver string) error {
 		if prefixed && driverReadsOption(driver, name) {
 			continue
 		}
-		return fmt.Errorf("f1: unknown broker.%s", key)
+		return fmt.Errorf("brokerkit: unknown broker.%s", key)
 	}
 	return nil
 }

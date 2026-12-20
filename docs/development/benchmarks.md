@@ -1,8 +1,8 @@
 # Benchmarks
 
-The same workload runs through F1 and through the broker's own Go client (franz-go for Kafka,
+The same workload runs through BrokerKit and through the broker's own Go client (franz-go for Kafka,
 amqp091-go for RabbitMQ), with the same delivery guarantees, on the same machine. Every cell reads
-"F1 / raw".
+"BrokerKit / raw".
 
 ## Setup
 
@@ -120,11 +120,11 @@ priority can back up while the others must keep flowing.
 make bench-slides
 ```
 
-The target starts both brokers pinned to their cores and runs every cell above for F1 and the raw
+The target starts both brokers pinned to their cores and runs every cell above for BrokerKit and the raw
 client.
 
 ## Go further
 
 - [Testing](/development/testing) - the `make bench` target and what each cell reports.
-- [How F1 picks the next message](/deep-dives/scheduler) - why lane capacity stays small.
+- [How BrokerKit picks the next message](/deep-dives/scheduler) - why lane capacity stays small.
 - [Kafka partitions and rebalances](/deep-dives/kafka-lane-balancer) - why partition count sets Kafka parallelism.

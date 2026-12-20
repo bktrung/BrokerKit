@@ -1,5 +1,5 @@
 {
-  "package": "f1",
+  "package": "brokerkit",
   "symbols": [
     "BatchResult",
     "BrokerConfig",

@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"cmp"
@@ -13,14 +13,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bktrung/edm_sdk/codec"
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/lifecycle"
-	"github.com/bktrung/edm_sdk/internal/version"
+	"github.com/bktrung/brokerkit/codec"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
+	"github.com/bktrung/brokerkit/internal/version"
 )
 
-var errClientReconnecting = errors.New("f1: client is reconnecting")
+var errClientReconnecting = errors.New("brokerkit: client is reconnecting")
 
 const reconnectDriverInitialInterval = 500 * time.Millisecond
 
@@ -196,7 +196,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Client, error) {
 	}
 	for _, option := range opts {
 		if option == nil {
-			return nil, fmt.Errorf("f1: nil option")
+			return nil, fmt.Errorf("brokerkit: nil option")
 		}
 		if err := option(&options); err != nil {
 			return nil, err
@@ -206,11 +206,11 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Client, error) {
 	if backlogPollInterval == 0 {
 		backlogPollInterval = 15 * time.Second
 	} else if backlogPollInterval > 0 && backlogPollInterval < time.Second {
-		return nil, fmt.Errorf("f1: WithBacklogPollInterval requires at least 1s, got %v", backlogPollInterval)
+		return nil, fmt.Errorf("brokerkit: WithBacklogPollInterval requires at least 1s, got %v", backlogPollInterval)
 	}
 	options.backlogPollInterval = backlogPollInterval
 	if options.driver == nil {
-		return nil, fmt.Errorf("f1: New requires WithDriver")
+		return nil, fmt.Errorf("brokerkit: New requires WithDriver")
 	}
 	driverName := options.driver.Name()
 	configuredDriverName := cfg.Broker.Driver
@@ -223,7 +223,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Client, error) {
 	}
 
 	if _, ok := options.codecsByName[cfg.Codec.Default]; !ok {
-		return nil, fmt.Errorf("f1: codec.default %q is not registered", cfg.Codec.Default)
+		return nil, fmt.Errorf("brokerkit: codec.default %q is not registered", cfg.Codec.Default)
 	}
 	// Binding comes before Open so that a refused observer leaves nothing to
 	// undo: no connection, and no driver_selected event that would overwrite
@@ -232,7 +232,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Client, error) {
 	if binder, ok := options.observer.(ObserverBinder); ok {
 		unbind, err := binder.BindClient()
 		if err != nil {
-			return nil, fmt.Errorf("f1: bind observer: %w", err)
+			return nil, fmt.Errorf("brokerkit: bind observer: %w", err)
 		}
 		observerUnbind = unbind
 	}
@@ -247,10 +247,10 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Client, error) {
 	}()
 	connection, err := options.driver.Open(ctx, driverConfig(cfg, options.logger))
 	if err != nil {
-		return nil, fmt.Errorf("f1: open %s driver: %w", driverName, err)
+		return nil, fmt.Errorf("brokerkit: open %s driver: %w", driverName, err)
 	}
 	if connection == nil {
-		return nil, fmt.Errorf("f1: open %s driver: driver returned a nil connection", driverName)
+		return nil, fmt.Errorf("brokerkit: open %s driver: driver returned a nil connection", driverName)
 	}
 	capabilities := connection.Capabilities()
 	effective := capabilities
@@ -324,7 +324,7 @@ func logDriverIdentityMismatch(logger *slog.Logger, configuredName, injectedName
 	if logger == nil {
 		return
 	}
-	logger.Warn("f1 driver identity mismatch",
+	logger.Warn("brokerkit driver identity mismatch",
 		"configured_driver", configuredName,
 		"injected_driver", injectedName,
 	)
@@ -357,17 +357,17 @@ func (c *Client) ensurePublisherTopologyOn(ctx context.Context, conn driver.Conn
 		return nil
 	}
 	if conn == nil {
-		return errors.New("f1: publisher topology requires a connected driver")
+		return errors.New("brokerkit: publisher topology requires a connected driver")
 	}
 	admin := conn.Admin()
 	if admin == nil {
-		return errors.New("f1: publisher topology requires driver admin")
+		return errors.New("brokerkit: publisher topology requires driver admin")
 	}
 	spec := publisherTopologySpec(effective, c.source, c.options.publishTopics, c.config.Topology.Priorities)
 	spec.Policy = policy
 	diff, err := admin.EnsureTopology(ctx, spec)
 	if err != nil {
-		return fmt.Errorf("f1: ensure publisher topology: %w", err)
+		return fmt.Errorf("brokerkit: ensure publisher topology: %w", err)
 	}
 	logTopologyDrift(lastResortClientLogger(c), diff)
 	return nil
@@ -375,7 +375,7 @@ func (c *Client) ensurePublisherTopologyOn(ctx context.Context, conn driver.Conn
 
 func logTopologyDrift(logger *slog.Logger, diff driver.TopologyDiff) {
 	for _, drift := range diff.Drifted {
-		logger.Warn("f1 topology argument drift",
+		logger.Warn("brokerkit topology argument drift",
 			"destination", drift.Name,
 			"argument", drift.Argument,
 			"want", drift.Want,
@@ -395,13 +395,13 @@ func (c *Client) codecForContentType(contentType string) (codec.Codec, error) {
 	if contentType == "" {
 		selected, ok := c.options.codecsByName[c.config.Codec.Default]
 		if !ok {
-			return nil, fmt.Errorf("f1: codec.default %q is not registered", c.config.Codec.Default)
+			return nil, fmt.Errorf("brokerkit: codec.default %q is not registered", c.config.Codec.Default)
 		}
 		return selected, nil
 	}
 	selected, ok := c.options.codecsByContentType[contentType]
 	if !ok {
-		return nil, fmt.Errorf("f1: no codec registered for datacontenttype %q", contentType)
+		return nil, fmt.Errorf("brokerkit: no codec registered for datacontenttype %q", contentType)
 	}
 	return selected, nil
 }
@@ -434,11 +434,11 @@ func logCapabilities(c *Client) {
 		}
 		warn := feature.Mode == FeatureUnavailable && capabilityRequired(c, feature.Feature)
 		if warn {
-			c.options.logger.Warn("f1 capability unavailable", attrs...)
+			c.options.logger.Warn("brokerkit capability unavailable", attrs...)
 		} else if feature.Mode == FeatureUnavailable {
-			c.options.logger.Info("f1 capability unavailable", attrs...)
+			c.options.logger.Info("brokerkit capability unavailable", attrs...)
 		} else {
-			c.options.logger.Info("f1 capability emulated", attrs...)
+			c.options.logger.Info("brokerkit capability emulated", attrs...)
 		}
 	}
 }
@@ -449,7 +449,7 @@ func logCapabilities(c *Client) {
 // A nil Client returns an error.
 func (c *Client) Health(ctx context.Context) error {
 	if c == nil {
-		return fmt.Errorf("f1: client is not connected")
+		return fmt.Errorf("brokerkit: client is not connected")
 	}
 	c.mu.Lock()
 	if err := c.admit(workHealth, 0); err != nil {
@@ -476,7 +476,7 @@ func failedRunnerHealthLocked(c *Client) error {
 	var errs []error
 	for _, failed := range c.failedSubscriptions {
 		if failed.err != nil {
-			errs = append(errs, fmt.Errorf("f1: subscription %s failed: %w", failed.name, failed.err))
+			errs = append(errs, fmt.Errorf("brokerkit: subscription %s failed: %w", failed.name, failed.err))
 		}
 	}
 	return errors.Join(errs...)
@@ -498,7 +498,7 @@ func failedRunnerHealthLocked(c *Client) error {
 // registered subscriptions is ready as soon as Health is.
 func (c *Client) Ready(ctx context.Context) error {
 	if c == nil {
-		return fmt.Errorf("f1: client is not connected")
+		return fmt.Errorf("brokerkit: client is not connected")
 	}
 	// Both answers are needed: a connection that pings says nothing about a
 	// consumer that has not attached, and a consuming runner says nothing
@@ -538,7 +538,7 @@ func (c *Client) notConsuming() error {
 	slices.SortFunc(pending, func(a, b subscriptionState) int { return strings.Compare(a.name, b.name) })
 	errs := make([]error, 0, len(pending))
 	for _, subscription := range pending {
-		errs = append(errs, fmt.Errorf("f1: subscription %s is not consuming (lifecycle %s)", subscription.name, subscription.state))
+		errs = append(errs, fmt.Errorf("brokerkit: subscription %s is not consuming (lifecycle %s)", subscription.name, subscription.state))
 	}
 	return errors.Join(errs...)
 }
@@ -698,7 +698,7 @@ func (c *Client) beginClose() ([]*Runner, bool, error) {
 	case lifecycle.Closed:
 		return nil, true, nil
 	case lifecycle.Draining:
-		return nil, false, fmt.Errorf("f1: client is closing")
+		return nil, false, fmt.Errorf("brokerkit: client is closing")
 	}
 	_ = c.lifecycle.Transition(lifecycle.Draining)
 	runners := make([]*Runner, 0, len(c.runners))
@@ -833,7 +833,7 @@ func (c *Client) releaseKeptConsumers(ctx context.Context) error {
 	for _, entry := range kept {
 		err := runWithClockTimeout(ctx, c.options.clock, c.config.Lifecycle.CloseTimeout, "close", entry.consumer.Release)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("f1: release consumer on connection epoch %d: %w", entry.epoch, err))
+			errs = append(errs, fmt.Errorf("brokerkit: release consumer on connection epoch %d: %w", entry.epoch, err))
 			continue
 		}
 		c.forgetUnreleasedConsumer(entry)
@@ -855,7 +855,7 @@ func (c *Client) retireKeptConsumers(ctx context.Context, epoch uint64) error {
 	c.mu.Unlock()
 	for _, entry := range kept {
 		if err := entry.consumer.Release(ctx); err != nil {
-			return fmt.Errorf("f1: release consumer on connection epoch %d: %w", entry.epoch, err)
+			return fmt.Errorf("brokerkit: release consumer on connection epoch %d: %w", entry.epoch, err)
 		}
 		c.forgetUnreleasedConsumer(entry)
 	}
@@ -906,7 +906,7 @@ func (c *Client) closeProducer(ctx context.Context, producer driver.Producer) (e
 		// a second one, and report the failure without ever touching
 		// the connection.
 		if c.options.logger != nil {
-			c.options.logger.Warn("f1 producer close did not return in time", "error", producerCloseErr)
+			c.options.logger.Warn("brokerkit producer close did not return in time", "error", producerCloseErr)
 		}
 		return producerCloseErr, false
 	}
@@ -915,7 +915,7 @@ func (c *Client) closeProducer(ctx context.Context, producer driver.Producer) (e
 	c.producerHandle = nil
 	c.mu.Unlock()
 	if producerCloseErr != nil && c.options.logger != nil {
-		c.options.logger.Warn("f1 producer close failed", "error", producerCloseErr)
+		c.options.logger.Warn("brokerkit producer close failed", "error", producerCloseErr)
 	}
 	return producerCloseErr, true
 }
@@ -1121,13 +1121,13 @@ func closeDiscardedProducer(c *Client, producer driver.Producer, epoch uint64, c
 		// the driver. Its late result has no live owner to retry it; preserve
 		// bounded cleanup and logging rather than reopening the closed client.
 		if err := runWithClockTimeout(context.WithoutCancel(ctx), c.options.clock, c.config.Lifecycle.CloseTimeout, "close", producer.Close); err != nil {
-			lastResortClientLogger(c).Warn("f1 discarded producer close failed", "error", err)
+			lastResortClientLogger(c).Warn("brokerkit discarded producer close failed", "error", err)
 		}
 		return
 	}
 	c.startRetirement(context.WithoutCancel(ctx), retired)
 	if err, _ := c.joinRetirement(context.WithoutCancel(ctx), retired); err != nil {
-		lastResortClientLogger(c).Warn("f1 discarded producer close failed", "error", err)
+		lastResortClientLogger(c).Warn("brokerkit discarded producer close failed", "error", err)
 	}
 }
 

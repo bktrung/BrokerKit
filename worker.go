@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"cmp"
@@ -13,13 +13,13 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/dispatch"
-	"github.com/bktrung/edm_sdk/internal/lifecycle"
-	"github.com/bktrung/edm_sdk/internal/retry"
-	"github.com/bktrung/edm_sdk/internal/sched"
-	"github.com/bktrung/edm_sdk/internal/wire"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/dispatch"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
+	"github.com/bktrung/brokerkit/internal/retry"
+	"github.com/bktrung/brokerkit/internal/sched"
+	"github.com/bktrung/brokerkit/internal/wire"
 )
 
 const (
@@ -168,7 +168,7 @@ const (
 // or the consumer-error reader, so its panic is the generation's failure and
 // not something a caller can tell apart from an ordinary one.
 func sourcePanicError(recovered any) error {
-	return fmt.Errorf("f1: runner source panic: %v\n%s", recovered, debug.Stack())
+	return fmt.Errorf("brokerkit: runner source panic: %v\n%s", recovered, debug.Stack())
 }
 
 // report hands one report to the runner's owner. A runner with no owner has
@@ -301,7 +301,7 @@ type leftoverBudgetError struct {
 }
 
 func (e *leftoverBudgetError) Error() string {
-	return fmt.Sprintf("f1: subscription %s leftover goroutine budget exhausted (limit=%d)", e.subscription, e.limit)
+	return fmt.Sprintf("brokerkit: subscription %s leftover goroutine budget exhausted (limit=%d)", e.subscription, e.limit)
 }
 
 func (*leftoverBudgetError) Kind() driver.Kind { return driver.KindFatal }
@@ -498,7 +498,7 @@ func (o *runnerOwner) waitSources() error {
 // or client shutdown. A Runner can be started only once.
 func (r *Runner) Run(ctx context.Context) (runErr error) {
 	if r == nil {
-		return errors.New("f1: runner is nil")
+		return errors.New("brokerkit: runner is nil")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -512,7 +512,7 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	if r.started {
 		r.mu.Unlock()
 		r.client.mu.Unlock()
-		return errors.New("f1: runner is already running")
+		return errors.New("brokerkit: runner is already running")
 	}
 	r.started = true
 	r.done = make(chan struct{})
@@ -709,11 +709,11 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 				// A stale open is repaired at once by the next iteration, so it
 				// earns a debug line and not a Health entry: a surface that
 				// reports self-healing states teaches people to ignore it.
-				lastResortRunnerLogger(r).Debug("f1 consumer discarded after the connection was replaced",
+				lastResortRunnerLogger(r).Debug("brokerkit consumer discarded after the connection was replaced",
 					"subscription", r.subscription.Name, "opened_epoch", openedEpoch, "current_epoch", currentEpoch)
 			}
 			if closeErr := releaseUnadmittedConsumer(r, context.WithoutCancel(runCtx), consumer, openedEpoch); closeErr != nil {
-				lastResortRunnerLogger(r).Warn("f1 consumer release failed during reconnect", "subscription", r.subscription.Name, "error", closeErr)
+				lastResortRunnerLogger(r).Warn("brokerkit consumer release failed during reconnect", "subscription", r.subscription.Name, "error", closeErr)
 			}
 			cancel()
 			continue
@@ -722,7 +722,7 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		generation++
 		owner.consumerReport = nil
 		if repairCause != nil {
-			lastResortRunnerLogger(r).Info("f1 consumer repaired", "subscription", r.subscription.Name, "cause", repairCause)
+			lastResortRunnerLogger(r).Info("brokerkit consumer repaired", "subscription", r.subscription.Name, "cause", repairCause)
 			repairCause = nil
 		}
 		state := r.lifecycle.State()
@@ -740,7 +740,7 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 			}
 		case lifecycle.Ready:
 		default:
-			runErr = fmt.Errorf("f1: runner cannot start from lifecycle state %s", r.lifecycle.State())
+			runErr = fmt.Errorf("brokerkit: runner cannot start from lifecycle state %s", r.lifecycle.State())
 		}
 		if runErr != nil {
 			break
@@ -800,7 +800,7 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 				defer close(pollDone)
 				defer func() {
 					if recovered := recover(); recovered != nil {
-						lastResortRunnerLogger(r).Warn("f1 backlog poll panicked",
+						lastResortRunnerLogger(r).Warn("brokerkit backlog poll panicked",
 							"subscription", r.subscription.Name,
 							"panic", fmt.Sprint(recovered))
 					}
@@ -920,7 +920,7 @@ func (r *Runner) recordRunExit(ctx context.Context, err error) {
 	c.recordRunnerExitLocked(r, err)
 }
 
-var errRunnerDraining = errors.New("f1: runner is draining")
+var errRunnerDraining = errors.New("brokerkit: runner is draining")
 
 // beginRunnerGeneration starts a generation: it records the cancel that stops
 // its sources and the group that owns them. It resets nothing else. The
@@ -1069,7 +1069,7 @@ func enqueuePendingDelivery(r *Runner, scheduler *sched.Scheduler, pending *deli
 	}
 
 	fallbackLane := fallbackDeliveryLane(r)
-	lastResortRunnerLogger(r).Warn("f1 unknown delivery lane; routing to fallback lane",
+	lastResortRunnerLogger(r).Warn("brokerkit unknown delivery lane; routing to fallback lane",
 		"subscription", r.subscription.Name,
 		"lane", laneID,
 	)
@@ -1201,7 +1201,7 @@ func runnerConsumerPrefetch(r *Runner, configured int, lanes []runnerLane) int {
 		return total
 	}
 	if configured > total {
-		lastResortRunnerLogger(r).Warn("f1 configured prefetch exceeds the destination windows",
+		lastResortRunnerLogger(r).Warn("brokerkit configured prefetch exceeds the destination windows",
 			"subscription", r.subscription.Name,
 			"configured", configured,
 			"effective", total,
@@ -1315,7 +1315,7 @@ func consumingTopicFamily(r *Runner, destination string) (string, bool) {
 // consumer and runner-source failures remain reportable across generations.
 func (r *Runner) Drain(ctx context.Context) error {
 	if r == nil {
-		return errors.New("f1: runner is nil")
+		return errors.New("brokerkit: runner is nil")
 	}
 	r.mu.Lock()
 	if !r.started || r.finished {
@@ -1348,7 +1348,7 @@ func (r *Runner) Drain(ctx context.Context) error {
 			return nil
 		default:
 			r.mu.Unlock()
-			return fmt.Errorf("f1: runner cannot drain from lifecycle state %s", r.lifecycle.State())
+			return fmt.Errorf("brokerkit: runner cannot drain from lifecycle state %s", r.lifecycle.State())
 		}
 	}
 	if !r.draining {
@@ -1530,7 +1530,7 @@ func runWithClockTimeout(parent context.Context, clk clock.Clock, timeout time.D
 		parent = context.Background()
 	}
 	if timeout < 0 {
-		return fmt.Errorf("f1: shutdown %s phase timeout must not be negative", phase)
+		return fmt.Errorf("brokerkit: shutdown %s phase timeout must not be negative", phase)
 	}
 	if timeout == 0 {
 		return fn(parent)
@@ -1548,7 +1548,7 @@ func runWithClockTimeout(parent context.Context, clk clock.Clock, timeout time.D
 	case err := <-done:
 		return err
 	case <-timer.C:
-		return phaseRaceResult(done, fmt.Errorf("f1: shutdown %s phase timed out: %w", phase, context.DeadlineExceeded))
+		return phaseRaceResult(done, fmt.Errorf("brokerkit: shutdown %s phase timed out: %w", phase, context.DeadlineExceeded))
 	case <-parent.Done():
 		return phaseRaceResult(done, parent.Err())
 	}
@@ -1594,7 +1594,7 @@ func joinPhase(parent context.Context, clk clock.Clock, timeout time.Duration, p
 		parent = context.Background()
 	}
 	if timeout < 0 {
-		return fmt.Errorf("f1: shutdown %s phase timeout must not be negative", phase), false
+		return fmt.Errorf("brokerkit: shutdown %s phase timeout must not be negative", phase), false
 	}
 	if timeout == 0 {
 		select {
@@ -1613,7 +1613,7 @@ func joinPhase(parent context.Context, clk clock.Clock, timeout time.Duration, p
 	case err = <-done:
 		return err, true
 	case <-timer.C:
-		return fmt.Errorf("f1: shutdown %s phase timed out: %w", phase, context.DeadlineExceeded), false
+		return fmt.Errorf("brokerkit: shutdown %s phase timed out: %w", phase, context.DeadlineExceeded), false
 	case <-parent.Done():
 		return parent.Err(), false
 	}
@@ -1752,7 +1752,7 @@ func openRunnerConsumerWith(r *Runner, waitCtx, genCtx context.Context, prefetch
 	}
 	policy := r.client.topologyPolicy()
 	if conn == nil {
-		return nil, 0, errors.New("f1: client is not connected")
+		return nil, 0, errors.New("brokerkit: client is not connected")
 	}
 	destinations := subscriptionDestinations(effective, source, r.subscription)
 	destinationMetadata := buildDestinationMetadataMap(effective, source, r.subscription)
@@ -1781,13 +1781,13 @@ func openRunnerConsumerWith(r *Runner, waitCtx, genCtx context.Context, prefetch
 	// the call.
 	admin := conn.Admin()
 	if admin == nil {
-		return nil, 0, errors.New("f1: consumer topology requires driver admin")
+		return nil, 0, errors.New("brokerkit: consumer topology requires driver admin")
 	}
 	topology := subscriptionTopologySpecs(effective, source, r.subscription)
 	topology.Policy = policy
 	diff, err := admin.EnsureTopology(genCtx, topology)
 	if err != nil {
-		return nil, 0, fmt.Errorf("f1: ensure subscription topology: %w", err)
+		return nil, 0, fmt.Errorf("brokerkit: ensure subscription topology: %w", err)
 	}
 	logTopologyDrift(lastResortRunnerLogger(r), diff)
 	consumer, err := conn.Consumer(genCtx, driver.ConsumerConfig{
@@ -1801,10 +1801,10 @@ func openRunnerConsumerWith(r *Runner, waitCtx, genCtx context.Context, prefetch
 		StartAt:        driver.StartEarliest,
 	})
 	if err != nil {
-		return nil, 0, fmt.Errorf("f1: create subscription %s: %w", r.subscription.Name, err)
+		return nil, 0, fmt.Errorf("brokerkit: create subscription %s: %w", r.subscription.Name, err)
 	}
 	if consumer == nil {
-		return nil, 0, errors.New("f1: driver returned a nil consumer")
+		return nil, 0, errors.New("brokerkit: driver returned a nil consumer")
 	}
 	return consumer, epoch, nil
 }
@@ -1847,13 +1847,13 @@ func consumeRunnerErrors(r *Runner, ctx context.Context) error {
 			kind, classified := driver.Classify(err)
 			if classified && kind == driver.KindNotification {
 				if r.client.options.errorHandler == nil {
-					lastResortRunnerLogger(r).Info("f1 consumer notification", "subscription", r.subscription.Name, "error", err)
+					lastResortRunnerLogger(r).Info("brokerkit consumer notification", "subscription", r.subscription.Name, "error", err)
 				}
 				runnerNotifyError(r, context.WithoutCancel(ctx), nil, err)
 				continue
 			}
 			if r.client.options.errorHandler == nil {
-				lastResortRunnerLogger(r).Error("f1 consumer error", "subscription", r.subscription.Name, "error", err)
+				lastResortRunnerLogger(r).Error("brokerkit consumer error", "subscription", r.subscription.Name, "error", err)
 			}
 			var cancel context.CancelFunc
 			switch {
@@ -1940,7 +1940,7 @@ func fetchRunner(r *Runner, ctx context.Context, dispatch chan<- delivery) error
 func fetchRunnerAfterCancel(r *Runner, parent context.Context, messages <-chan driver.InboundMessage, dispatch chan<- delivery) error {
 	drainTimeout := r.client.config.Lifecycle.DrainTimeout
 	if drainTimeout < 0 {
-		return fmt.Errorf("f1: lifecycle.drainTimeout must not be negative")
+		return fmt.Errorf("brokerkit: lifecycle.drainTimeout must not be negative")
 	}
 	drainBase := context.WithoutCancel(parent)
 	drainCtx, cancel := contextWithOptionalTimeout(drainBase, drainTimeout)
@@ -2228,10 +2228,10 @@ func classifyRetryError(err error) retryOutcome {
 }
 
 // processOutcome maps a handler result to the observer finish it asks for:
-// ok with no class when neither err nor panic is set, f1_panic for a panic,
-// f1_terminal for a terminal error, f1_dropped for a dropped error,
-// f1_max_attempts when a retryable error arrives at the last attempt, and
-// f1_retryable otherwise. Terminal is true unless the class is f1_retryable.
+// ok with no class when neither err nor panic is set, brokerkit_panic for a panic,
+// brokerkit_terminal for a terminal error, brokerkit_dropped for a dropped error,
+// brokerkit_max_attempts when a retryable error arrives at the last attempt, and
+// brokerkit_retryable otherwise. Terminal is true unless the class is brokerkit_retryable.
 func processOutcome(result handlerResult, event *Event) (ObserverOutcome, ErrorClass, bool) {
 	if result.panic != nil {
 		return ObserverOutcomeError, ErrorClassPanic, true
@@ -2450,7 +2450,7 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 	if result, ended := awaitHandlerPhase(r, done, &parentDone, &drainStarted, shutdownDone, stuck.C); ended {
 		return finish(result)
 	}
-	lastResortRunnerLogger(r).LogAttrs(handlerCtx, slog.LevelWarn, "f1 stuck worker",
+	lastResortRunnerLogger(r).LogAttrs(handlerCtx, slog.LevelWarn, "brokerkit stuck worker",
 		slog.String("subscription", r.subscription.Name),
 		slog.Duration("threshold", stuckPhaseMultiplier*timeout),
 		slog.String("event_id", eventID),
@@ -2461,7 +2461,7 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 		return finish(result)
 	}
 	r.markUserLeftover(invocation)
-	lastResortRunnerLogger(r).LogAttrs(handlerCtx, slog.LevelError, "f1 worker exceeded stuck threshold",
+	lastResortRunnerLogger(r).LogAttrs(handlerCtx, slog.LevelError, "brokerkit worker exceeded stuck threshold",
 		slog.String("subscription", r.subscription.Name),
 		slog.Duration("threshold", stuckAbortMultiplier*timeout),
 		slog.String("event_id", eventID),
@@ -2601,7 +2601,7 @@ func ackDeliveryAs(r *Runner, ctx context.Context, message driver.InboundMessage
 // is required.
 func nackDelivery(r *Runner, ctx context.Context, message driver.InboundMessage, options driver.NackOptions, state *deliveryState) error {
 	if message.Settle == nil {
-		return errors.New("f1: delivered message has no settler")
+		return errors.New("brokerkit: delivered message has no settler")
 	}
 	state.operation = settlementOperationNack
 	state.nackOptions = options
@@ -2711,7 +2711,7 @@ func isMissingDeadLetterRoute(err error) bool {
 // encode at all, as opposed to one a broker refused. It is unexported because
 // only the drop decision in this file reads it; the encoding error it wraps
 // keeps ErrEnvelopeTooLarge reachable through errors.Is.
-var errSuccessorCopyUnencodable = errors.New("f1: successor copy cannot be encoded")
+var errSuccessorCopyUnencodable = errors.New("brokerkit: successor copy cannot be encoded")
 
 // successorNeverPublishable reports whether err says the copy itself will never
 // be accepted, rather than that its destination is temporarily unable to take
@@ -2744,9 +2744,9 @@ func reportPoisonDrop(r *Runner, ctx context.Context, message driver.InboundMess
 		event.Reason = report.reason
 		r.client.observeRecord(event)
 	}
-	dropErr := fmt.Errorf("f1: %s: event_id=%q destination=%q attempt=%d: %s: %w", report.headline, report.envelope.ID, message.Destination, report.envelope.Attempt, report.description, report.cause)
+	dropErr := fmt.Errorf("brokerkit: %s: event_id=%q destination=%q attempt=%d: %s: %w", report.headline, report.envelope.ID, message.Destination, report.envelope.Attempt, report.description, report.cause)
 	if r.client.options.errorHandler == nil {
-		lastResortRunnerLogger(r).LogAttrs(ctx, slog.LevelError, "f1 "+report.headline+"; "+report.logMessage,
+		lastResortRunnerLogger(r).LogAttrs(ctx, slog.LevelError, "brokerkit "+report.headline+"; "+report.logMessage,
 			slog.String("event_id", report.envelope.ID),
 			slog.String("destination", message.Destination),
 			slog.Int("attempt", report.envelope.Attempt),
@@ -2844,7 +2844,7 @@ func deadLetter(r *Runner, ctx context.Context, message driver.InboundMessage, e
 			if len(logged) > maxLoggedDeathDetailKeys {
 				logged = logged[:maxLoggedDeathDetailKeys]
 			}
-			lastResortRunnerLogger(r).LogAttrs(ctx, slog.LevelWarn, "f1 death details discarded",
+			lastResortRunnerLogger(r).LogAttrs(ctx, slog.LevelWarn, "brokerkit death details discarded",
 				slog.String("subscription", r.subscription.Name),
 				slog.String("event_id", envelope.ID),
 				slog.Any("keys", logged),
@@ -2918,7 +2918,7 @@ func capMalformedDeathHeaders(headers map[string]string, maxHeaderBytes int) err
 	}
 	shrinkDeathError(headers, limit)
 	if headerBytes(headers) > limit {
-		return fmt.Errorf("f1: malformed envelope dead-letter headers exceed cap: %w", ErrEnvelopeTooLarge)
+		return fmt.Errorf("brokerkit: malformed envelope dead-letter headers exceed cap: %w", ErrEnvelopeTooLarge)
 	}
 	return nil
 }
@@ -3004,7 +3004,7 @@ type successorHandoffError struct {
 
 // Error returns the handoff failure in one line.
 func (e *successorHandoffError) Error() string {
-	return fmt.Sprintf("f1: %s successor handoff failed: %v", e.op, e.cause)
+	return fmt.Sprintf("brokerkit: %s successor handoff failed: %v", e.op, e.cause)
 }
 
 // Unwrap returns the cause the handoff carried. It is what keeps the cause's
@@ -3026,7 +3026,7 @@ func failSuccessorHandoff(r *Runner, ctx context.Context, op string, event *Even
 	runnerNotifyError(r, ctx, event, failed)
 	if err := releaseRunnerConsumer(r, ctx); err != nil {
 		if r.client.options.errorHandler == nil {
-			lastResortRunnerLogger(r).LogAttrs(ctx, slog.LevelError, "f1 failed to release consumer after a successor publish exhausted its republish budget",
+			lastResortRunnerLogger(r).LogAttrs(ctx, slog.LevelError, "brokerkit failed to release consumer after a successor publish exhausted its republish budget",
 				slog.String("op", op),
 				slog.Any("cause", failed),
 				slog.Any("release_error", err))
@@ -3045,7 +3045,7 @@ func failSuccessorHandoff(r *Runner, ctx context.Context, op string, event *Even
 		return
 	}
 	if r.client.options.errorHandler == nil {
-		lastResortRunnerLogger(r).LogAttrs(ctx, slog.LevelError, "f1 successor publish exhausted its republish budget; consumer released",
+		lastResortRunnerLogger(r).LogAttrs(ctx, slog.LevelError, "brokerkit successor publish exhausted its republish budget; consumer released",
 			slog.String("op", op),
 			slog.Any("cause", failed))
 	}
@@ -3183,7 +3183,7 @@ func retryAndSettle(r *Runner, ctx context.Context, message driver.InboundMessag
 			finishObservationFromError(&publishGuard, publishBase, err)
 		}
 		return deadLetterAndSettle(r, ctx, message, envelope, ReasonTerminal,
-			errors.Join(lastErr, fmt.Errorf("f1: retry copy cannot be encoded: %w", err)), state)
+			errors.Join(lastErr, fmt.Errorf("brokerkit: retry copy cannot be encoded: %w", err)), state)
 	}
 	out := driver.OutboundMessage{Destination: destination, Key: append([]byte(nil), message.Key...), Body: append([]byte(nil), message.Body...)}
 	for key, value := range encoded {
@@ -3199,7 +3199,7 @@ func retryAndSettle(r *Runner, ctx context.Context, message driver.InboundMessag
 			// again on every redelivery: hand the message to the dead-letter
 			// path instead of stopping the subscription over it.
 			return deadLetterAndSettle(r, ctx, message, envelope, ReasonTerminal,
-				errors.Join(lastErr, fmt.Errorf("f1: retry copy cannot be published: %w", err)), state)
+				errors.Join(lastErr, fmt.Errorf("brokerkit: retry copy cannot be published: %w", err)), state)
 		}
 		failSuccessorHandoff(r, runnerSettlementContext(r, ctx), "retry", eventFromDelivery(r, message, envelope), err)
 		return false
@@ -3527,8 +3527,8 @@ func destinationScope(source string, sub Subscription) []string {
 	set := make(map[string]struct{})
 	for _, topic := range sub.Topics {
 		logical := topicFor(topic)
-		set[fmt.Sprintf("f1.%s.%s.%s.", env, logical, sub.Name)] = struct{}{}
-		set[fmt.Sprintf("f1.%s.%s.dlq.%s.", env, logical, sub.Name)] = struct{}{}
+		set[fmt.Sprintf("brokerkit.%s.%s.%s.", env, logical, sub.Name)] = struct{}{}
+		set[fmt.Sprintf("brokerkit.%s.%s.dlq.%s.", env, logical, sub.Name)] = struct{}{}
 	}
 	result := make([]string, 0, len(set))
 	for scope := range set {
@@ -3621,16 +3621,16 @@ func retryDestination(r *Runner, topic string, priority Priority, tier int) stri
 }
 
 func deadLetterDestinationFor(source, topic, subscription string) string {
-	return fmt.Sprintf("f1.%s.%s.dlq.%s", sourceEnvironment(source), topic, subscription)
+	return fmt.Sprintf("brokerkit.%s.%s.dlq.%s", sourceEnvironment(source), topic, subscription)
 }
 
 func retryDestinationFor(source, topic string, priority Priority, tier int, subscription string) string {
-	return fmt.Sprintf("f1.%s.%s.%s.%s.%s.%d", sourceEnvironment(source), topic, subscription, priority, retryDestinationSegment, tier)
+	return fmt.Sprintf("brokerkit.%s.%s.%s.%s.%s.%d", sourceEnvironment(source), topic, subscription, priority, retryDestinationSegment, tier)
 }
 
 func consumeDestination(effective driver.Capabilities, source, topic string, priority Priority, subscription string) string {
 	if isFanoutEntryPoint(effective) {
-		return fmt.Sprintf("f1.%s.%s.%s.%s", sourceEnvironment(source), topic, subscription, priority)
+		return fmt.Sprintf("brokerkit.%s.%s.%s.%s", sourceEnvironment(source), topic, subscription, priority)
 	}
 	return publishEntryPoint(source, topic, priority)
 }

@@ -1,4 +1,4 @@
-package f1test
+package brokerkittest
 
 import (
 	"context"
@@ -10,14 +10,14 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	f1 "github.com/bktrung/edm_sdk"
+	"github.com/bktrung/brokerkit"
 )
 
 // orderedSaturation publishes messagesPerKey copies of each of two keys, key-0
 // first, and waits for handlers of both keys to be running at once. fairness is
 // the subscription's fairness block, whose PrefetchFactor sets the lane buffer
 // the published run has to fit inside.
-func orderedSaturation(t *testing.T, messagesPerKey int, fairness f1.FairnessConfig) {
+func orderedSaturation(t *testing.T, messagesPerKey int, fairness brokerkit.FairnessConfig) {
 	t.Helper()
 	c := NewClient(t, quietLogger())
 	ctx, cancel := context.WithCancel(context.Background())
@@ -33,18 +33,18 @@ func orderedSaturation(t *testing.T, messagesPerKey int, fairness f1.FairnessCon
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 
-	runner, err := c.Subscribe(ctx, f1.Subscription{
+	runner, err := c.Subscribe(ctx, brokerkit.Subscription{
 		Name:           "orders",
 		Topics:         []string{"orders.created"},
-		Mode:           f1.OrderedByKey,
+		Mode:           brokerkit.OrderedByKey,
 		Concurrency:    2,
 		Prefetch:       totalMessages,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
 		Fairness:       fairness,
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: time.Second,
-		Handlers: map[string]f1.Handler{
-			"orders.created.v1": f1.HandlerFunc(func(_ context.Context, event *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			"orders.created.v1": brokerkit.HandlerFunc(func(_ context.Context, event *brokerkit.Event) error {
 				var payload struct {
 					Key string
 				}
@@ -72,7 +72,7 @@ func orderedSaturation(t *testing.T, messagesPerKey int, fairness f1.FairnessCon
 	require.NoError(t, err)
 	require.NotNil(t, runner)
 	limits := c.Limits()
-	var orderedStatus f1.FeatureStatus
+	var orderedStatus brokerkit.FeatureStatus
 	foundStatus := false
 	for _, status := range limits.Features {
 		if status.Feature == "ordered_by_key" {
@@ -82,7 +82,7 @@ func orderedSaturation(t *testing.T, messagesPerKey int, fairness f1.FairnessCon
 		}
 	}
 	require.True(t, foundStatus)
-	require.Equal(t, f1.FeatureNative, orderedStatus.Mode)
+	require.Equal(t, brokerkit.FeatureNative, orderedStatus.Mode)
 
 	runDone := make(chan error, 1)
 	go func() { runDone <- runner.Run(ctx) }()
@@ -92,13 +92,13 @@ func orderedSaturation(t *testing.T, messagesPerKey int, fairness f1.FairnessCon
 		require.NoError(t, <-runDone)
 	}()
 
-	messages := make([]f1.Message, 0, totalMessages)
+	messages := make([]brokerkit.Message, 0, totalMessages)
 	for _, key := range keys {
 		for range messagesPerKey {
-			messages = append(messages, f1.Message{
+			messages = append(messages, brokerkit.Message{
 				EventType: "orders.created.v1",
 				Payload:   struct{ Key string }{Key: key},
-				Opts:      []f1.PublishOption{f1.WithKey(key)},
+				Opts:      []brokerkit.PublishOption{brokerkit.WithKey(key)},
 			})
 		}
 	}
@@ -147,7 +147,7 @@ func orderedSaturation(t *testing.T, messagesPerKey int, fairness f1.FairnessCon
 // serializes the subscription, by design: the buffers stay small, so an ordered
 // subscription looks ahead by its lane buffer and no further.
 func TestOrderedByKeyKeepsEqualKeysSerialAndDifferentKeysConcurrent(t *testing.T) {
-	orderedSaturation(t, 4, f1.FairnessConfig{PrefetchFactor: 3})
+	orderedSaturation(t, 4, brokerkit.FairnessConfig{PrefetchFactor: 3})
 }
 
 // TestOrderedByKeyRunsDifferentKeysWithinTheLaneBuffer covers the window the
@@ -155,7 +155,7 @@ func TestOrderedByKeyKeepsEqualKeysSerialAndDifferentKeysConcurrent(t *testing.T
 // exactly the default lane buffer of max(2, ceil(2*1/1)) * 2 = 4. Different keys
 // run concurrently inside that window; per-key order still holds on each key.
 func TestOrderedByKeyRunsDifferentKeysWithinTheLaneBuffer(t *testing.T) {
-	orderedSaturation(t, 2, f1.FairnessConfig{})
+	orderedSaturation(t, 2, brokerkit.FairnessConfig{})
 }
 
 func distinctOrderedKeys() [2]string {

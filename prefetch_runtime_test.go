@@ -1,4 +1,4 @@
-package f1_test
+package brokerkit_test
 
 import (
 	"context"
@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
+	"github.com/bktrung/brokerkit"
 	//nolint:depguard // these tests exercise public admission behavior with the reference driver.
-	"github.com/bktrung/edm_sdk/drivers/inmem"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/drivers/inmem"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 func TestAutomaticPrefetchUsesConfiguredWorkers(t *testing.T) {
@@ -22,7 +22,7 @@ func TestAutomaticPrefetchUsesConfiguredWorkers(t *testing.T) {
 		t.Run(strconv.Itoa(workers), func(t *testing.T) {
 			cfg := schedulingConfig()
 			cfg.Broker.DefaultPrefetch = 0
-			exercisePrefetchAdmission(t, cfg, f1.Subscription{Concurrency: workers}, workers)
+			exercisePrefetchAdmission(t, cfg, brokerkit.Subscription{Concurrency: workers}, workers)
 		})
 	}
 }
@@ -44,28 +44,28 @@ func TestPrefetchOverridePrecedenceControlsAdmission(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")
-			content := fmt.Sprintf("f1:\n  env: test\n  service: prefetch\n  broker:\n    driver: inmem\n    defaultPrefetch: %d\n  topology:\n    autoCreate: true\n  subscriptions:\n    prefetch-test:\n      topics: [prefetch.a, prefetch.b]\n      concurrency: 16\n      prefetch: %d\n      priorities: [medium]\n      handlerTimeout: 1s\n", tc.broker, tc.loaded)
+			content := fmt.Sprintf("brokerkit:\n  env: test\n  service: prefetch\n  broker:\n    driver: inmem\n    defaultPrefetch: %d\n  topology:\n    autoCreate: true\n  subscriptions:\n    prefetch-test:\n      topics: [prefetch.a, prefetch.b]\n      concurrency: 16\n      prefetch: %d\n      priorities: [medium]\n      handlerTimeout: 1s\n", tc.broker, tc.loaded)
 			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			cfg, err := f1.LoadConfig(path)
+			cfg, err := brokerkit.LoadConfig(path)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if tc.environment != "" {
-				t.Setenv("F1_SUBSCRIPTIONS_PREFETCH_TEST_PREFETCH", tc.environment)
+				t.Setenv("BROKERKIT_SUBSCRIPTIONS_PREFETCH_TEST_PREFETCH", tc.environment)
 			}
-			exercisePrefetchAdmission(t, cfg, f1.Subscription{Concurrency: 16, Prefetch: tc.explicit}, tc.want)
+			exercisePrefetchAdmission(t, cfg, brokerkit.Subscription{Concurrency: 16, Prefetch: tc.explicit}, tc.want)
 		})
 	}
 }
 
-func exercisePrefetchAdmission(t *testing.T, cfg f1.Config, sub f1.Subscription, want int) {
+func exercisePrefetchAdmission(t *testing.T, cfg brokerkit.Config, sub brokerkit.Subscription, want int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	cfg.Topology.Priorities = []f1.Priority{f1.PriorityHigh, f1.PriorityMedium, f1.PriorityLow}
-	client, err := f1.New(ctx, cfg, f1.WithDriver(inmem.New()), f1.WithPublishTopics("prefetch.a", "prefetch.b"))
+	cfg.Topology.Priorities = []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityMedium, brokerkit.PriorityLow}
+	client, err := brokerkit.New(ctx, cfg, brokerkit.WithDriver(inmem.New()), brokerkit.WithPublishTopics("prefetch.a", "prefetch.b"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,10 +79,10 @@ func exercisePrefetchAdmission(t *testing.T, cfg f1.Config, sub f1.Subscription,
 	defer release.Do(func() { close(permits) })
 	started := make(chan int, sub.Concurrency*2)
 	var active atomic.Int64
-	handler := f1.HandlerFunc(func(ctx context.Context, event *f1.Event) error {
+	handler := brokerkit.HandlerFunc(func(ctx context.Context, event *brokerkit.Event) error {
 		var payload map[string]int
 		if err := event.Decode(&payload); err != nil {
-			return f1.Terminal(err)
+			return brokerkit.Terminal(err)
 		}
 		active.Add(1)
 		defer active.Add(-1)
@@ -96,22 +96,22 @@ func exercisePrefetchAdmission(t *testing.T, cfg f1.Config, sub f1.Subscription,
 	})
 	sub.Name = "prefetch-test"
 	sub.Topics = []string{"prefetch.a", "prefetch.b"}
-	sub.Priorities = []f1.Priority{f1.PriorityMedium}
+	sub.Priorities = []brokerkit.Priority{brokerkit.PriorityMedium}
 	sub.HandlerTimeout = time.Second
-	sub.Handlers = map[string]f1.Handler{"prefetch.a": handler, "prefetch.b": handler}
+	sub.Handlers = map[string]brokerkit.Handler{"prefetch.a": handler, "prefetch.b": handler}
 	runner, err := client.Subscribe(ctx, sub)
 	if err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
 	go func() { done <- runner.Run(ctx) }()
-	messages := make([]f1.Message, sub.Concurrency*2)
+	messages := make([]brokerkit.Message, sub.Concurrency*2)
 	for i := range messages {
 		topic := "prefetch.a"
 		if i%2 != 0 {
 			topic = "prefetch.b"
 		}
-		messages[i] = f1.Message{EventType: topic, Payload: map[string]int{"sequence": i}, Opts: []f1.PublishOption{f1.WithTopic(topic), f1.WithPriority(f1.PriorityMedium)}}
+		messages[i] = brokerkit.Message{EventType: topic, Payload: map[string]int{"sequence": i}, Opts: []brokerkit.PublishOption{brokerkit.WithTopic(topic), brokerkit.WithPriority(brokerkit.PriorityMedium)}}
 	}
 	publishMessages(t, client, ctx, messages)
 	seen := make(map[int]int, len(messages))

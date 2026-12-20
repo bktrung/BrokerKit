@@ -1,6 +1,6 @@
 # Architecture
 
-F1 keeps its delivery rules in the root package and gives every broker operation
+BrokerKit keeps its delivery rules in the root package and gives every broker operation
 to the driver port and its adapters. This maintainer map explains where
 responsibilities live and which boundaries are deliberate. The source and tests
 remain authoritative for current behavior; use the links below to inspect the
@@ -15,12 +15,12 @@ or decide whether a behavior belongs in the core SDK or in a driver.
 %%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 40}}}%%
 flowchart TB
     APP[Application]
-    CORE[f1]
+    CORE[brokerkit]
     CODEC[codec/]
     INTERNAL[internal/]
     PORT[driver/]
-    OBS[f1.Observer]
-    OTEL[f1otel/]
+    OBS[brokerkit.Observer]
+    OTEL[brokerkitotel/]
     INMEM[inmem]
     RABBIT[rabbitmq]
     KAFKA[kafka]
@@ -41,11 +41,11 @@ flowchart TB
 
 | Package | Role |
 | --- | --- |
-| `f1` (root) | Public API and orchestration |
+| `brokerkit` (root) | Public API and orchestration |
 | `codec/` | Payload codecs |
 | `internal/` | Portable runtime primitives |
 | `driver/` | Broker-independent port |
-| `f1.Observer` | Observer port; `f1otel/` is its OpenTelemetry adapter |
+| `brokerkit.Observer` | Observer port; `brokerkitotel/` is its OpenTelemetry adapter |
 | `drivers/inmem/` (inmem) | Reference driver |
 | `drivers/rabbitmq/`, `drivers/kafka/` | Broker adapters |
 
@@ -121,15 +121,15 @@ The verification packages sit beside the runtime and point at what they exercise
 ```mermaid
 flowchart TB
     CONFORMANCE[driver/conformance/<br/>port contract suite]
-    F1TEST[f1test/<br/>deterministic test client]
+    BROKERKITTEST[brokerkittest/<br/>deterministic test client]
     TOOLS[tools/<br/>API and compatibility checks]
-    CORE[Root package f1]
+    CORE[Root package brokerkit]
     PORT[driver/ port]
     INMEM[drivers/inmem/]
 
     CONFORMANCE --> PORT
-    F1TEST --> CORE
-    F1TEST --> INMEM
+    BROKERKITTEST --> CORE
+    BROKERKITTEST --> INMEM
     TOOLS -. verifies .-> CORE
     TOOLS -. verifies .-> PORT
 ```
@@ -140,12 +140,12 @@ behavior into broker operations. The root package does not import concrete
 drivers or broker clients.
 
 The in-memory driver is both a deterministic reference implementation and the
-foundation of `f1test`. RabbitMQ and Kafka provide connected broker adapters;
+foundation of `brokerkittest`. RabbitMQ and Kafka provide connected broker adapters;
 their broker clients stay inside their respective packages.
 
 Observability follows the same boundary. The core emits lifecycle events through
-`f1.Observer` and the optional `TraceInjector`, but never imports OpenTelemetry.
-`f1otel` is the built-in adapter in its own package, outside the core. See the
+`brokerkit.Observer` and the optional `TraceInjector`, but never imports OpenTelemetry.
+`brokerkitotel` is the built-in adapter in its own package, outside the core. See the
 [Observer guide](/basics/observer) for the adapter contract and the
 [Observer event reference](/development/observer-events) for the generated event
 vocabulary.
@@ -158,23 +158,23 @@ own the details.
 
 | Package | Responsibility | Start here |
 | --- | --- | --- |
-| `.` (`package f1`) | Public API, configuration, client lifecycle, publishing, subscriptions, runners, event/envelope types, observer events, trace injection, routing, errors, and capability limits | [`client.go`](https://github.com/bktrung/edm_sdk/blob/main/client.go), [`publisher.go`](https://github.com/bktrung/edm_sdk/blob/main/publisher.go), [`observer.go`](https://github.com/bktrung/edm_sdk/blob/main/observer.go), [`subscription.go`](https://github.com/bktrung/edm_sdk/blob/main/subscription.go), [`worker.go`](https://github.com/bktrung/edm_sdk/blob/main/worker.go) |
-| `codec/` | Broker-independent payload codec interface and JSON implementation | [`codec/codec.go`](https://github.com/bktrung/edm_sdk/blob/main/codec/codec.go) |
-| `driver/` | Broker port: connection, producer, consumer, settlement, administration, topology, capabilities, enqueue time, backlog, messages, and driver errors | [`driver/driver.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/driver.go), [`driver/enqueue.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/enqueue.go), [`driver/capability.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/capability.go), [`driver/topology.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/topology.go) |
-| `driver/conformance/` | Broker-independent contract suite that exercises a candidate driver through the port | [`driver/conformance/run.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/conformance/run.go), [`driver/conformance/manifest.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/conformance/manifest.go) |
-| `internal/clock/` | Real and manually advanced clocks used to keep timing behavior testable | [`internal/clock/clock.go`](https://github.com/bktrung/edm_sdk/blob/main/internal/clock/clock.go) |
-| `internal/retry/` | Backoff tiers, delay resolution, and retry sanity checks | [`internal/retry/ladder.go`](https://github.com/bktrung/edm_sdk/blob/main/internal/retry/ladder.go) |
-| `internal/sched/` | Bounded weighted lanes, deadline promotion, and scheduling fairness | [`internal/sched/scheduler.go`](https://github.com/bktrung/edm_sdk/blob/main/internal/sched/scheduler.go) |
-| `internal/dispatch/` | Worker pool, ordered-key routing, and in-flight delivery accounting | [`internal/dispatch/pool.go`](https://github.com/bktrung/edm_sdk/blob/main/internal/dispatch/pool.go), [`internal/dispatch/registry.go`](https://github.com/bktrung/edm_sdk/blob/main/internal/dispatch/registry.go) |
-| `internal/lifecycle/` | Runner lifecycle state machine and transition validation | [`internal/lifecycle/state.go`](https://github.com/bktrung/edm_sdk/blob/main/internal/lifecycle/state.go) |
-| `internal/kafka/` | Standard-library-only Kafka timeout rules shared by core configuration validation and Kafka consumer admission | [`internal/kafka/drain.go`](https://github.com/bktrung/edm_sdk/blob/main/internal/kafka/drain.go) |
-| `internal/wire/` | Wire header names shared by the envelope codec and the RabbitMQ property mapping | [`internal/wire/headers.go`](https://github.com/bktrung/edm_sdk/blob/main/internal/wire/headers.go) |
-| `f1otel/` | Application-owned OpenTelemetry metrics, spans, and trace propagation adapter for `f1.Observer` | [`f1otel/doc.go`](https://github.com/bktrung/edm_sdk/blob/main/f1otel/doc.go), [`f1otel/observer.go`](https://github.com/bktrung/edm_sdk/blob/main/f1otel/observer.go) |
-| `drivers/inmem/` | Deterministic in-memory broker, including topology, delivery, settlement, and fault behavior for tests | [`drivers/inmem/inmem.go`](https://github.com/bktrung/edm_sdk/blob/main/drivers/inmem/inmem.go) |
-| `drivers/rabbitmq/` | RabbitMQ transport, topology, management, settlement, reconnect, and broker-specific tests | [`drivers/rabbitmq/rabbitmq.go`](https://github.com/bktrung/edm_sdk/blob/main/drivers/rabbitmq/rabbitmq.go) |
-| `drivers/kafka/` | Kafka transport, classic consumer groups, topology, offsets, rebalancing, and broker-specific tests | [`drivers/kafka/kafka.go`](https://github.com/bktrung/edm_sdk/blob/main/drivers/kafka/kafka.go) |
-| `f1test/` | Black-box handler-test client backed by the in-memory driver and a fake clock | [`f1test/f1test.go`](https://github.com/bktrung/edm_sdk/blob/main/f1test/f1test.go) |
-| `tools/` | API-surface and API-diff checks for public packages | [`tools/apisurface/main.go`](https://github.com/bktrung/edm_sdk/blob/main/tools/apisurface/main.go), [`tools/apidiff/normalize.go`](https://github.com/bktrung/edm_sdk/blob/main/tools/apidiff/normalize.go) |
+| `.` (`package brokerkit`) | Public API, configuration, client lifecycle, publishing, subscriptions, runners, event/envelope types, observer events, trace injection, routing, errors, and capability limits | [`client.go`](https://github.com/bktrung/brokerkit/blob/main/client.go), [`publisher.go`](https://github.com/bktrung/brokerkit/blob/main/publisher.go), [`observer.go`](https://github.com/bktrung/brokerkit/blob/main/observer.go), [`subscription.go`](https://github.com/bktrung/brokerkit/blob/main/subscription.go), [`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go) |
+| `codec/` | Broker-independent payload codec interface and JSON implementation | [`codec/codec.go`](https://github.com/bktrung/brokerkit/blob/main/codec/codec.go) |
+| `driver/` | Broker port: connection, producer, consumer, settlement, administration, topology, capabilities, enqueue time, backlog, messages, and driver errors | [`driver/driver.go`](https://github.com/bktrung/brokerkit/blob/main/driver/driver.go), [`driver/enqueue.go`](https://github.com/bktrung/brokerkit/blob/main/driver/enqueue.go), [`driver/capability.go`](https://github.com/bktrung/brokerkit/blob/main/driver/capability.go), [`driver/topology.go`](https://github.com/bktrung/brokerkit/blob/main/driver/topology.go) |
+| `driver/conformance/` | Broker-independent contract suite that exercises a candidate driver through the port | [`driver/conformance/run.go`](https://github.com/bktrung/brokerkit/blob/main/driver/conformance/run.go), [`driver/conformance/manifest.go`](https://github.com/bktrung/brokerkit/blob/main/driver/conformance/manifest.go) |
+| `internal/clock/` | Real and manually advanced clocks used to keep timing behavior testable | [`internal/clock/clock.go`](https://github.com/bktrung/brokerkit/blob/main/internal/clock/clock.go) |
+| `internal/retry/` | Backoff tiers, delay resolution, and retry sanity checks | [`internal/retry/ladder.go`](https://github.com/bktrung/brokerkit/blob/main/internal/retry/ladder.go) |
+| `internal/sched/` | Bounded weighted lanes, deadline promotion, and scheduling fairness | [`internal/sched/scheduler.go`](https://github.com/bktrung/brokerkit/blob/main/internal/sched/scheduler.go) |
+| `internal/dispatch/` | Worker pool, ordered-key routing, and in-flight delivery accounting | [`internal/dispatch/pool.go`](https://github.com/bktrung/brokerkit/blob/main/internal/dispatch/pool.go), [`internal/dispatch/registry.go`](https://github.com/bktrung/brokerkit/blob/main/internal/dispatch/registry.go) |
+| `internal/lifecycle/` | Runner lifecycle state machine and transition validation | [`internal/lifecycle/state.go`](https://github.com/bktrung/brokerkit/blob/main/internal/lifecycle/state.go) |
+| `internal/kafka/` | Standard-library-only Kafka timeout rules shared by core configuration validation and Kafka consumer admission | [`internal/kafka/drain.go`](https://github.com/bktrung/brokerkit/blob/main/internal/kafka/drain.go) |
+| `internal/wire/` | Wire header names shared by the envelope codec and the RabbitMQ property mapping | [`internal/wire/headers.go`](https://github.com/bktrung/brokerkit/blob/main/internal/wire/headers.go) |
+| `brokerkitotel/` | Application-owned OpenTelemetry metrics, spans, and trace propagation adapter for `brokerkit.Observer` | [`brokerkitotel/doc.go`](https://github.com/bktrung/brokerkit/blob/main/brokerkitotel/doc.go), [`brokerkitotel/observer.go`](https://github.com/bktrung/brokerkit/blob/main/brokerkitotel/observer.go) |
+| `drivers/inmem/` | Deterministic in-memory broker, including topology, delivery, settlement, and fault behavior for tests | [`drivers/inmem/inmem.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/inmem/inmem.go) |
+| `drivers/rabbitmq/` | RabbitMQ transport, topology, management, settlement, reconnect, and broker-specific tests | [`drivers/rabbitmq/rabbitmq.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/rabbitmq.go) |
+| `drivers/kafka/` | Kafka transport, classic consumer groups, topology, offsets, rebalancing, and broker-specific tests | [`drivers/kafka/kafka.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/kafka.go) |
+| `brokerkittest/` | Black-box handler-test client backed by the in-memory driver and a fake clock | [`brokerkittest/brokerkittest.go`](https://github.com/bktrung/brokerkit/blob/main/brokerkittest/brokerkittest.go) |
+| `tools/` | API-surface and API-diff checks for public packages | [`tools/apisurface/main.go`](https://github.com/bktrung/brokerkit/blob/main/tools/apisurface/main.go), [`tools/apidiff/normalize.go`](https://github.com/bktrung/brokerkit/blob/main/tools/apidiff/normalize.go) |
 
 ## Ownership of the runtime
 
@@ -217,13 +217,13 @@ primary owner:
   `worker.go` publishes retry or dead-letter successors and settles the source
   delivery. The [Failure handling](/advanced-topics/failure-handling)
   guide describes the application-facing policy.
-- **Topology:** the core resolves logical F1 topics, retry lanes, dead-letter
+- **Topology:** the core resolves logical BrokerKit topics, retry lanes, dead-letter
   lanes, and subscription destinations into `driver.TopologySpec`. The driver
   translates that specification into broker objects through `driver.Admin`.
   See [Topology and capabilities](/advanced-topics/topology-and-capabilities).
 - **Observability:** `observer.go` defines the public observer port; the core
   emits lifecycle events from publish, consume, settlement, drain, reconnect,
-  backlog, and scheduling paths. `f1otel` implements that port for application-owned
+  backlog, and scheduling paths. `brokerkitotel` implements that port for application-owned
   OpenTelemetry providers. See [Observer](/basics/observer) and
   [Observability](/advanced-topics/observability).
 
@@ -234,8 +234,8 @@ useful companion page for adapter-specific notes and broker operations.
 ## Dependency and import boundaries
 
 These boundaries keep the SDK broker-agnostic and are enforced by the
-`depguard` configuration in [`.golangci.yml`](https://github.com/bktrung/edm_sdk/blob/main/.golangci.yml) through
-[`make verify-agnostic`](https://github.com/bktrung/edm_sdk/blob/main/Makefile):
+`depguard` configuration in [`.golangci.yml`](https://github.com/bktrung/brokerkit/blob/main/.golangci.yml) through
+[`make verify-agnostic`](https://github.com/bktrung/brokerkit/blob/main/Makefile):
 
 - The root package and `internal/**` may depend on the port and portable
   standard-library code, plus narrow standard-library-only rule helpers shared
@@ -246,10 +246,10 @@ These boundaries keep the SDK broker-agnostic and are enforced by the
 - A concrete driver may import the standard library, the shared `driver` port,
   and its own broker client. It must not import another concrete driver.
 - `driver/conformance/**` tests the port and must not import a concrete driver.
-- `f1test/` may use the SDK, `drivers/inmem`, the shared clock, and test
+- `brokerkittest/` may use the SDK, `drivers/inmem`, the shared clock, and test
   support; it is not a second broker abstraction.
 - Examples may select a driver, but application code must reach the broker
-  through F1 rather than using a broker client directly.
+  through BrokerKit rather than using a broker client directly.
 
 If a change appears to require crossing one of these boundaries, first decide
 whether the behavior belongs in the portable port, the core, or the concrete
@@ -272,7 +272,7 @@ share a standard-library-only scalar rule with the matching adapter. It must
 not use broker client types or broker APIs to perform that validation.
 
 The import boundary is checked by `make verify-agnostic`; the port itself is
-defined in [`driver/driver.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/driver.go).
+defined in [`driver/driver.go`](https://github.com/bktrung/brokerkit/blob/main/driver/driver.go).
 
 ### Successors are published before the source is acknowledged
 
@@ -282,16 +282,16 @@ This prevents the source from being lost when the replacement was not durably
 accepted, while still allowing duplicates if acknowledgement or connection
 state is uncertain.
 
-The implementation path is in [`worker.go`](https://github.com/bktrung/edm_sdk/blob/main/worker.go), especially the
+The implementation path is in [`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go), especially the
 successor publication and settlement helpers. The ordering is protected by
-[`worker_settlement_test.go`](https://github.com/bktrung/edm_sdk/blob/main/worker_settlement_test.go) and the retry
-bridge tests in [`worker_retry_bridge_test.go`](https://github.com/bktrung/edm_sdk/blob/main/worker_retry_bridge_test.go).
+[`worker_settlement_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_settlement_test.go) and the retry
+bridge tests in [`worker_retry_bridge_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_retry_bridge_test.go).
 
 ### Delivery is at least once
 
-F1 provides at-least-once delivery: connection failures, uncertain settlements,
+BrokerKit provides at-least-once delivery: connection failures, uncertain settlements,
 releases, and process restarts may redeliver a message with its stable identity.
-F1 does not deduplicate application effects.
+BrokerKit does not deduplicate application effects.
 
 See [Failure handling](/advanced-topics/failure-handling) and
 [Consume flow](/development/consume-flow#settle-last-ordering) for the
@@ -299,7 +299,7 @@ settlement boundaries and failure cases.
 
 ### Handlers must be idempotent
 
-Handlers must tolerate the same event more than once because F1 does not own the
+Handlers must tolerate the same event more than once because BrokerKit does not own the
 application's effect store or deduplication policy.
 
 See [Failure handling](/advanced-topics/failure-handling) and
@@ -315,21 +315,21 @@ must be treated as optimizations rather than new semantics.
 
 The core must preserve required behavior when a native capability is absent and
 must expose physical limitations instead of silently claiming support. See
-[`driver/capability.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/capability.go),
-[`limits.go`](https://github.com/bktrung/edm_sdk/blob/main/limits.go), and
+[`driver/capability.go`](https://github.com/bktrung/brokerkit/blob/main/driver/capability.go),
+[`limits.go`](https://github.com/bktrung/brokerkit/blob/main/limits.go), and
 [Topology and capabilities](/advanced-topics/topology-and-capabilities).
 
-### F1 owns logical routing; drivers own physical destinations
+### BrokerKit owns logical routing; drivers own physical destinations
 
 The core decides the logical topic, subscription, retry tier, dead-letter
 family, and the resulting `driver.TopologySpec`. A driver receives physical
 destination names and translates them into exchanges, queues, partitions,
 consumer groups, offsets, or equivalent broker objects.
 
-Drivers must not reconstruct F1 routing names or infer application policy from
+Drivers must not reconstruct BrokerKit routing names or infer application policy from
 broker-specific defaults. Topology ownership is split deliberately between
 the core's logical model and the driver's physical model; the port types are
-defined in [`driver/topology.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/topology.go).
+defined in [`driver/topology.go`](https://github.com/bktrung/brokerkit/blob/main/driver/topology.go).
 
 ## How to use this map
 

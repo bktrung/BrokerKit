@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -11,8 +11,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 // errorHandlerRecorder captures every WithErrorHandler invocation for
@@ -213,7 +213,7 @@ func TestErrorHandlerReceivesSuccessorHandoffFailure(t *testing.T) {
 			if got := call.event.ID(); got != envelope.ID {
 				t.Fatalf("event ID = %q, want %q", got, envelope.ID)
 			}
-			if err := call.event.Decode(&map[string]any{}); err == nil || err.Error() != "f1: event codec is unavailable" {
+			if err := call.event.Decode(&map[string]any{}); err == nil || err.Error() != "brokerkit: event codec is unavailable" {
 				t.Fatalf("event.Decode() error = %v, want unavailable-codec error", err)
 			}
 			if !errors.Is(call.err, test.cause) {

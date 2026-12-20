@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"bytes"
@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 type logSink struct {
@@ -140,7 +140,7 @@ func TestWithLoggerReceivesCapabilityOutputWithoutProcessDefault(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	if got := configuredOutput.String(); !strings.Contains(got, "f1 capability unavailable") {
+	if got := configuredOutput.String(); !strings.Contains(got, "brokerkit capability unavailable") {
 		t.Fatalf("configured logger output = %q, want capability message", got)
 	}
 	if got := defaultOutput.String(); got != "" {
@@ -153,7 +153,7 @@ func TestNoLoggerConsumerErrorUsesProcessDefault(t *testing.T) {
 	client, runner, consumer := newLoggerConsumerRunner(t, nil, nil)
 	t.Cleanup(func() { _ = client.Close(context.Background()) })
 	triggerLoggerConsumerError(t, runner, consumer)
-	if got := defaultOutput.String(); !strings.Contains(got, "f1 consumer error") {
+	if got := defaultOutput.String(); !strings.Contains(got, "brokerkit consumer error") {
 		t.Fatalf("process default output = %q, want consumer error", got)
 	}
 }
@@ -164,7 +164,7 @@ func TestWithLoggerConsumerErrorUsesConfiguredLogger(t *testing.T) {
 	client, runner, consumer := newLoggerConsumerRunner(t, slog.New(slog.NewTextHandler(&configuredOutput, nil)), nil)
 	t.Cleanup(func() { _ = client.Close(context.Background()) })
 	triggerLoggerConsumerError(t, runner, consumer)
-	if got := configuredOutput.String(); !strings.Contains(got, "f1 consumer error") {
+	if got := configuredOutput.String(); !strings.Contains(got, "brokerkit consumer error") {
 		t.Fatalf("configured logger output = %q, want consumer error", got)
 	}
 	if got := defaultOutput.String(); got != "" {

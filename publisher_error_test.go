@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -7,9 +7,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 	//nolint:depguard // publisher error-path tests use the deterministic in-memory driver.
-	"github.com/bktrung/edm_sdk/drivers/inmem"
+	"github.com/bktrung/brokerkit/drivers/inmem"
 )
 
 func TestPublishRejectsOversizedHeadersBeforeDriverPublish(t *testing.T) {

@@ -1,6 +1,6 @@
 # Observer event reference
 
-This page is generated from F1's observer event vocabulary in [`observer.go`](https://github.com/bktrung/edm_sdk/blob/main/observer.go). Run `make check-observer-events` to verify it. Edit `observer.go`; do not edit the generated tables.
+This page is generated from BrokerKit's observer event vocabulary in [`observer.go`](https://github.com/bktrung/brokerkit/blob/main/observer.go). Run `make check-observer-events` to verify it. Edit `observer.go`; do not edit the generated tables.
 
 <!-- BEGIN GENERATED CONTENT -->
 ## ObserverKind
@@ -19,8 +19,8 @@ This page is generated from F1's observer event vocabulary in [`observer.go`](ht
 | `ObserverDeadLetterFailed` | `dead_letter_failed` | point | ObserverDeadLetterFailed is a point kind emitted when publishing a dead-letter copy fails. |
 | `ObserverPoisonRejected` | `poison_rejected` | point | ObserverPoisonRejected is a point kind emitted after a dead-letter publish fails and the delivery is dropped because its reason is poison with no dead-letter route, or because the copy cannot be published due to broker size limits or an encoding error. A confirmed copy emits ObserverDeadLetterPublished. |
 | `ObserverBacklogSampled` | `backlog_sampled` | point | ObserverBacklogSampled is a point kind emitted once for each sampled destination. |
-| `ObserverConnectionLost` | `connection_lost` | point | ObserverConnectionLost is a point kind emitted when F1 observes a lost connection. |
-| `ObserverConnectionRestored` | `connection_restored` | point | ObserverConnectionRestored is a point kind emitted when F1 installs a replacement connection. |
+| `ObserverConnectionLost` | `connection_lost` | point | ObserverConnectionLost is a point kind emitted when BrokerKit observes a lost connection. |
+| `ObserverConnectionRestored` | `connection_restored` | point | ObserverConnectionRestored is a point kind emitted when BrokerKit installs a replacement connection. |
 | `ObserverDriverSelected` | `driver_selected` | point | ObserverDriverSelected is a point kind emitted once after New opens the driver. |
 | `ObserverDeadlinePromoted` | `deadline_promoted` | point | ObserverDeadlinePromoted is a point kind emitted when the scheduler promotes a lane head after its deadline. Events are rate-limited per lane; Suppressed counts promotions omitted since the previous event for that lane. |
 
@@ -36,15 +36,15 @@ This page is generated from F1's observer event vocabulary in [`observer.go`](ht
 
 | Constant | Value | Description |
 | --- | --- | --- |
-| `ErrorClassRetryable` | `f1_retryable` | ErrorClassRetryable means a handler error that is neither terminal nor dropped. |
-| `ErrorClassTerminal` | `f1_terminal` | ErrorClassTerminal means the error was classified terminal. |
-| `ErrorClassDropped` | `f1_dropped` | ErrorClassDropped means the error was classified dropped. |
-| `ErrorClassDecode` | `f1_decode` | ErrorClassDecode means the payload could not be decoded. |
-| `ErrorClassPanic` | `f1_panic` | ErrorClassPanic means the handler panicked. |
-| `ErrorClassExpired` | `f1_expired` | ErrorClassExpired means the event expired before handling. |
-| `ErrorClassUnmatched` | `f1_unmatched` | ErrorClassUnmatched means no handler matched the event type. |
-| `ErrorClassMaxAttempts` | `f1_max_attempts` | ErrorClassMaxAttempts means the retry limit was exhausted. |
-| `ErrorClassPoison` | `f1_poison` | ErrorClassPoison means the envelope attempt count exceeded configured maxAttempts by more than 10 and is treated as retry-counter runaway. |
+| `ErrorClassRetryable` | `brokerkit_retryable` | ErrorClassRetryable means a handler error that is neither terminal nor dropped. |
+| `ErrorClassTerminal` | `brokerkit_terminal` | ErrorClassTerminal means the error was classified terminal. |
+| `ErrorClassDropped` | `brokerkit_dropped` | ErrorClassDropped means the error was classified dropped. |
+| `ErrorClassDecode` | `brokerkit_decode` | ErrorClassDecode means the payload could not be decoded. |
+| `ErrorClassPanic` | `brokerkit_panic` | ErrorClassPanic means the handler panicked. |
+| `ErrorClassExpired` | `brokerkit_expired` | ErrorClassExpired means the event expired before handling. |
+| `ErrorClassUnmatched` | `brokerkit_unmatched` | ErrorClassUnmatched means no handler matched the event type. |
+| `ErrorClassMaxAttempts` | `brokerkit_max_attempts` | ErrorClassMaxAttempts means the retry limit was exhausted. |
+| `ErrorClassPoison` | `brokerkit_poison` | ErrorClassPoison means the envelope attempt count exceeded configured maxAttempts by more than 10 and is treated as retry-counter runaway. |
 | `ErrorClassDriverTransient` | `driver_transient` | ErrorClassDriverTransient means the driver reported a transient error. |
 | `ErrorClassDriverFatal` | `driver_fatal` | ErrorClassDriverFatal means the driver reported a fatal error. |
 | `ErrorClassDriverNotFound` | `driver_not_found` | ErrorClassDriverNotFound means the driver reported a missing resource. |
@@ -80,48 +80,48 @@ This page is generated from F1's observer event vocabulary in [`observer.go`](ht
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `Kind` | `ObserverKind` | Kind identifies the stage. F1 sets it for every Start kind. |
-| `At` | `time.Time` | At is the client clock time. F1 sets it for every Start kind. |
-| `Topic` | `string` | Topic is the logical topic. F1 sets it for message-built, process, settle and successor-publish Starts. Primary-publish and drain Starts leave it zero. |
-| `Subscription` | `string` | Subscription names the subscription. F1 sets it for process and settle Starts; it is zero for publish, message-built and drain Starts. |
-| `ConsumerGroup` | `string` | ConsumerGroup names the consumer group. F1 sets it for process and settle Starts; it is zero otherwise. |
-| `EventType` | `string` | EventType is the event type. F1 sets it for message-built, process and successor-publish Starts; it is zero for primary-publish, settle and drain. |
-| `Priority` | `Priority` | Priority is the delivery lane. F1 sets it for message-built, process, settle and successor-publish Starts; primary-publish and drain Starts leave it zero. |
-| `Attempt` | `int` | Attempt is the one-based attempt. F1 sets it for message-built, process and successor-publish Starts; it is zero for primary-publish, settle and drain. |
-| `Destination` | `string` | Destination is the physical destination. F1 sets it for message-built, process, settle and successor-publish Starts; it is zero for primary-publish and drain. |
-| `MessageID` | `string` | MessageID is the envelope ID. F1 sets it for message-built, process and successor-publish Starts; it is zero for primary-publish, settle and drain. |
-| `CorrelationID` | `string` | CorrelationID is the workflow correlation ID. F1 sets it for message-built, process and successor-publish Starts; it is zero for primary-publish, settle and drain. |
-| `Route` | `PublishRoute` | Route identifies the publish path. F1 sets it for primary and successor publish Starts; it is zero otherwise. |
-| `BatchSize` | `int` | BatchSize counts messages in the call. F1 sets it for primary and successor publish Starts; it is zero otherwise. |
-| `Operation` | `SettleOperation` | Operation identifies the settlement. F1 sets it for settle Starts; it is zero otherwise. |
-| `DeliveryCount` | `int` | DeliveryCount counts broker deliveries. F1 sets it for process Starts; it is zero otherwise. |
-| `EnqueuedAt` | `time.Time` | EnqueuedAt is the broker enqueue time. F1 sets it for process Starts when known; it is zero otherwise. |
-| `EnqueuedAtSource` | `EnqueuedAtSource` | EnqueuedAtSource names the EnqueuedAt source. F1 sets it for process Starts when EnqueuedAt is set; it is unknown otherwise. |
-| `TraceParent` | `string` | TraceParent carries the inbound traceparent for extraction. F1 sets it for process Starts when the inbound headers carry it; it is empty otherwise. |
-| `TraceState` | `string` | TraceState carries the inbound tracestate for extraction. F1 sets it for process Starts when the inbound headers carry it; it is empty otherwise. |
-| `Drain` | `DrainCounts` | Drain carries drain progress. F1 sets it for drain Starts; it is zero otherwise. |
+| `Kind` | `ObserverKind` | Kind identifies the stage. BrokerKit sets it for every Start kind. |
+| `At` | `time.Time` | At is the client clock time. BrokerKit sets it for every Start kind. |
+| `Topic` | `string` | Topic is the logical topic. BrokerKit sets it for message-built, process, settle and successor-publish Starts. Primary-publish and drain Starts leave it zero. |
+| `Subscription` | `string` | Subscription names the subscription. BrokerKit sets it for process and settle Starts; it is zero for publish, message-built and drain Starts. |
+| `ConsumerGroup` | `string` | ConsumerGroup names the consumer group. BrokerKit sets it for process and settle Starts; it is zero otherwise. |
+| `EventType` | `string` | EventType is the event type. BrokerKit sets it for message-built, process and successor-publish Starts; it is zero for primary-publish, settle and drain. |
+| `Priority` | `Priority` | Priority is the delivery lane. BrokerKit sets it for message-built, process, settle and successor-publish Starts; primary-publish and drain Starts leave it zero. |
+| `Attempt` | `int` | Attempt is the one-based attempt. BrokerKit sets it for message-built, process and successor-publish Starts; it is zero for primary-publish, settle and drain. |
+| `Destination` | `string` | Destination is the physical destination. BrokerKit sets it for message-built, process, settle and successor-publish Starts; it is zero for primary-publish and drain. |
+| `MessageID` | `string` | MessageID is the envelope ID. BrokerKit sets it for message-built, process and successor-publish Starts; it is zero for primary-publish, settle and drain. |
+| `CorrelationID` | `string` | CorrelationID is the workflow correlation ID. BrokerKit sets it for message-built, process and successor-publish Starts; it is zero for primary-publish, settle and drain. |
+| `Route` | `PublishRoute` | Route identifies the publish path. BrokerKit sets it for primary and successor publish Starts; it is zero otherwise. |
+| `BatchSize` | `int` | BatchSize counts messages in the call. BrokerKit sets it for primary and successor publish Starts; it is zero otherwise. |
+| `Operation` | `SettleOperation` | Operation identifies the settlement. BrokerKit sets it for settle Starts; it is zero otherwise. |
+| `DeliveryCount` | `int` | DeliveryCount counts broker deliveries. BrokerKit sets it for process Starts; it is zero otherwise. |
+| `EnqueuedAt` | `time.Time` | EnqueuedAt is the broker enqueue time. BrokerKit sets it for process Starts when known; it is zero otherwise. |
+| `EnqueuedAtSource` | `EnqueuedAtSource` | EnqueuedAtSource names the EnqueuedAt source. BrokerKit sets it for process Starts when EnqueuedAt is set; it is unknown otherwise. |
+| `TraceParent` | `string` | TraceParent carries the inbound traceparent for extraction. BrokerKit sets it for process Starts when the inbound headers carry it; it is empty otherwise. |
+| `TraceState` | `string` | TraceState carries the inbound tracestate for extraction. BrokerKit sets it for process Starts when the inbound headers carry it; it is empty otherwise. |
+| `Drain` | `DrainCounts` | Drain carries drain progress. BrokerKit sets it for drain Starts; it is zero otherwise. |
 
 ## FinishEvent fields
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `Kind` | `ObserverKind` | Kind identifies the stage. F1 sets it for every Finish kind. |
-| `At` | `time.Time` | At is the client clock time. F1 sets it for every Finish kind. |
-| `Topic` | `string` | Topic is the logical topic. F1 sets it for message-built, process, settle and successor-publish Finishes. A primary-publish Finish gets it only when every message resolves to one topic; mixed or early-failure and drain Finishes leave it zero. |
-| `Subscription` | `string` | Subscription names the subscription. F1 sets it for process and settle Finishes; it is zero otherwise. |
-| `ConsumerGroup` | `string` | ConsumerGroup names the consumer group. F1 sets it for process and settle Finishes; it is zero otherwise. |
-| `EventType` | `string` | EventType is the event type. F1 sets it for message-built, process and successor-publish Finishes; it is zero for primary-publish, settle and drain. |
+| `Kind` | `ObserverKind` | Kind identifies the stage. BrokerKit sets it for every Finish kind. |
+| `At` | `time.Time` | At is the client clock time. BrokerKit sets it for every Finish kind. |
+| `Topic` | `string` | Topic is the logical topic. BrokerKit sets it for message-built, process, settle and successor-publish Finishes. A primary-publish Finish gets it only when every message resolves to one topic; mixed or early-failure and drain Finishes leave it zero. |
+| `Subscription` | `string` | Subscription names the subscription. BrokerKit sets it for process and settle Finishes; it is zero otherwise. |
+| `ConsumerGroup` | `string` | ConsumerGroup names the consumer group. BrokerKit sets it for process and settle Finishes; it is zero otherwise. |
+| `EventType` | `string` | EventType is the event type. BrokerKit sets it for message-built, process and successor-publish Finishes; it is zero for primary-publish, settle and drain. |
 | `Priority` | `Priority` | Priority is the delivery lane. It is meaningful only when PriorityKnown is true; otherwise it holds the zero value, PriorityMedium. |
-| `PriorityKnown` | `bool` | PriorityKnown reports whether Priority carries the stage's delivery lane. F1 sets it for message-built, process, settle and successor-publish Finishes, and for a primary-publish Finish whose messages all resolve to one priority. It is false for a mixed or unresolved primary publish, a drain Finish, and an abandoned Finish. |
-| `Attempt` | `int` | Attempt is the one-based attempt. F1 sets it for message-built, process and successor-publish Finishes; it is zero otherwise. |
-| `Destination` | `string` | Destination is the physical destination. F1 sets it for message-built, process, settle and successor-publish Finishes; it is zero otherwise. |
-| `MessageID` | `string` | MessageID is the envelope ID. F1 sets it for message-built, process and successor-publish Finishes; it is zero for primary-publish, settle and drain. |
-| `CorrelationID` | `string` | CorrelationID is the workflow correlation ID. F1 sets it for message-built, process and successor-publish Finishes; it is zero for primary-publish, settle and drain. |
-| `Outcome` | `ObserverOutcome` | Outcome identifies how the stage ended. F1 sets it for every Finish kind. |
-| `ErrorClass` | `ErrorClass` | ErrorClass classifies the failure. F1 sets it when Outcome is error; it is empty otherwise. |
-| `Terminal` | `bool` | Terminal reports whether processing ended the delivery. F1 sets it for process Finishes; it is false otherwise. |
-| `Results` | `[]ObserverMessageResult` | Results carries bounded per-index primary-publish outcomes in input order. F1 sets it for primary-publish Finishes; it is nil for successor-publish and other Finishes. Observers must not retain or mutate it. An empty ID and empty ErrorClass means no published result and no per-index error. |
-| `Drain` | `DrainCounts` | Drain carries drain progress. F1 sets it for drain Finishes; it is zero otherwise. |
+| `PriorityKnown` | `bool` | PriorityKnown reports whether Priority carries the stage's delivery lane. BrokerKit sets it for message-built, process, settle and successor-publish Finishes, and for a primary-publish Finish whose messages all resolve to one priority. It is false for a mixed or unresolved primary publish, a drain Finish, and an abandoned Finish. |
+| `Attempt` | `int` | Attempt is the one-based attempt. BrokerKit sets it for message-built, process and successor-publish Finishes; it is zero otherwise. |
+| `Destination` | `string` | Destination is the physical destination. BrokerKit sets it for message-built, process, settle and successor-publish Finishes; it is zero otherwise. |
+| `MessageID` | `string` | MessageID is the envelope ID. BrokerKit sets it for message-built, process and successor-publish Finishes; it is zero for primary-publish, settle and drain. |
+| `CorrelationID` | `string` | CorrelationID is the workflow correlation ID. BrokerKit sets it for message-built, process and successor-publish Finishes; it is zero for primary-publish, settle and drain. |
+| `Outcome` | `ObserverOutcome` | Outcome identifies how the stage ended. BrokerKit sets it for every Finish kind. |
+| `ErrorClass` | `ErrorClass` | ErrorClass classifies the failure. BrokerKit sets it when Outcome is error; it is empty otherwise. |
+| `Terminal` | `bool` | Terminal reports whether processing ended the delivery. BrokerKit sets it for process Finishes; it is false otherwise. |
+| `Results` | `[]ObserverMessageResult` | Results carries bounded per-index primary-publish outcomes in input order. BrokerKit sets it for primary-publish Finishes; it is nil for successor-publish and other Finishes. Observers must not retain or mutate it. An empty ID and empty ErrorClass means no published result and no per-index error. |
+| `Drain` | `DrainCounts` | Drain carries drain progress. BrokerKit sets it for drain Finishes; it is zero otherwise. |
 
 ## PointEvent fields
 
@@ -171,9 +171,9 @@ This page is generated from F1's observer event vocabulary in [`observer.go`](ht
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `InFlight` | `int` | InFlight counts deliveries in flight. F1 sets it on drain starts and finishes. |
-| `Drained` | `int` | Drained counts deliveries drained. F1 sets it on drain finishes. |
-| `Remaining` | `int` | Remaining counts deliveries still held after the drain. F1 sets it on drain finishes. |
-| `Timeout` | `time.Duration` | Timeout bounds the drain. F1 sets it on drain starts and finishes when a bound applies. |
+| `InFlight` | `int` | InFlight counts deliveries in flight. BrokerKit sets it on drain starts and finishes. |
+| `Drained` | `int` | Drained counts deliveries drained. BrokerKit sets it on drain finishes. |
+| `Remaining` | `int` | Remaining counts deliveries still held after the drain. BrokerKit sets it on drain finishes. |
+| `Timeout` | `time.Duration` | Timeout bounds the drain. BrokerKit sets it on drain starts and finishes when a bound applies. |
 
 <!-- END GENERATED CONTENT -->

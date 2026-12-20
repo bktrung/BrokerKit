@@ -1,8 +1,8 @@
-# Contributing to F1
+# Contributing to BrokerKit
 
 ## Start here
 
-F1 is a broker-agnostic event-driven messaging SDK. Read [README.md](README.md), then [ARCHITECTURE.md](ARCHITECTURE.md), then [the source-reading guide](docs/development/source-reading-guide.md), and finally [AGENTS.md](AGENTS.md).
+BrokerKit is a broker-agnostic event-driven messaging SDK. Read [README.md](README.md), then [ARCHITECTURE.md](ARCHITECTURE.md), then [the source-reading guide](docs/development/source-reading-guide.md), and finally [AGENTS.md](AGENTS.md).
 
 ## Before you open a pull request
 
@@ -20,7 +20,7 @@ make verify-self-contained
 make check-doc-source-links
 make check-observer-events
 make check-api-surface
-make check-api-surface-f1otel
+make check-api-surface-brokerkitotel
 make check-api-diff
 make otlp-boundary
 make test-fast

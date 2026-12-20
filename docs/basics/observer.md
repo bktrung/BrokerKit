@@ -1,6 +1,6 @@
 # Observer
 
-An observer is how an application watches what F1 is doing. F1 hands out typed
+An observer is how an application watches what BrokerKit is doing. BrokerKit hands out typed
 events at every stage of publishing and consuming a message, and the application
 decides what to do with them: record metrics, open spans, write logs, or nothing
 at all.
@@ -12,7 +12,7 @@ model underneath it.
 
 ## Three methods, three event shapes
 
-The [`Observer`](https://github.com/bktrung/edm_sdk/blob/main/observer.go)
+The [`Observer`](https://github.com/bktrung/brokerkit/blob/main/observer.go)
 interface is three methods:
 
 ```go
@@ -40,15 +40,15 @@ A working observer that counts failures by cause:
 ```go
 type failureCounter struct {
 	mu     sync.Mutex
-	counts map[f1.ErrorClass]int
+	counts map[brokerkit.ErrorClass]int
 }
 
-func (o *failureCounter) Start(ctx context.Context, event f1.StartEvent) (context.Context, f1.Token) {
-	return ctx, f1.Token{}
+func (o *failureCounter) Start(ctx context.Context, event brokerkit.StartEvent) (context.Context, brokerkit.Token) {
+	return ctx, brokerkit.Token{}
 }
 
-func (o *failureCounter) Finish(token f1.Token, event f1.FinishEvent) {
-	if event.Outcome != f1.ObserverOutcomeError {
+func (o *failureCounter) Finish(token brokerkit.Token, event brokerkit.FinishEvent) {
+	if event.Outcome != brokerkit.ObserverOutcomeError {
 		return
 	}
 	o.mu.Lock()
@@ -56,14 +56,14 @@ func (o *failureCounter) Finish(token f1.Token, event f1.FinishEvent) {
 	o.counts[event.ErrorClass]++
 }
 
-func (o *failureCounter) Record(event f1.PointEvent) {}
+func (o *failureCounter) Record(event brokerkit.PointEvent) {}
 ```
 
 Hand it to the client at construction:
 
 ```go
-client, err := f1.New(ctx, cfg, f1.WithObserver(&failureCounter{
-	counts: make(map[f1.ErrorClass]int),
+client, err := brokerkit.New(ctx, cfg, brokerkit.WithObserver(&failureCounter{
+	counts: make(map[brokerkit.ErrorClass]int),
 }))
 ```
 
@@ -75,10 +75,10 @@ observer only has to answer the calls it cares about.
 
 An observer that does keep per-stage state needs to find that state again when
 `Finish` arrives. That is what the token is for: whatever you return from
-`Start`, F1 gives back to `Finish`.
+`Start`, BrokerKit gives back to `Finish`.
 
 ```go
-func (o *spanObserver) Start(ctx context.Context, event f1.StartEvent) (context.Context, f1.Token) {
+func (o *spanObserver) Start(ctx context.Context, event brokerkit.StartEvent) (context.Context, brokerkit.Token) {
 	ctx, span := o.tracer.Start(ctx, string(event.Kind))
 
 	o.mu.Lock()
@@ -87,10 +87,10 @@ func (o *spanObserver) Start(ctx context.Context, event f1.StartEvent) (context.
 	o.spans[handle] = span
 	o.mu.Unlock()
 
-	return ctx, f1.Token{Kind: event.Kind, Start: event.At, Handle: handle}
+	return ctx, brokerkit.Token{Kind: event.Kind, Start: event.At, Handle: handle}
 }
 
-func (o *spanObserver) Finish(token f1.Token, event f1.FinishEvent) {
+func (o *spanObserver) Finish(token brokerkit.Token, event brokerkit.FinishEvent) {
 	o.mu.Lock()
 	span, ok := o.spans[token.Handle]
 	delete(o.spans, token.Handle)
@@ -103,7 +103,7 @@ func (o *spanObserver) Finish(token f1.Token, event f1.FinishEvent) {
 }
 ```
 
-`Handle`, `Kind`, and `Start` belong to the observer. F1 returns the exact
+`Handle`, `Kind`, and `Start` belong to the observer. BrokerKit returns the exact
 `Token` value from `Start` to `Finish` without inspecting or filling it. If the
 observer returns a token without `Kind` or `Start`, those fields are still
 absent at `Finish`.
@@ -112,20 +112,20 @@ The zero token means no stage was started, so check for it rather than assuming
 a `Finish` always maps to state you hold.
 
 Every started stage gets exactly one `Finish`. If the stage exits without
-reporting an outcome, F1 emits `ObserverOutcomeAbandoned` (the stage was given up on) so an adapter never
+reporting an outcome, BrokerKit emits `ObserverOutcomeAbandoned` (the stage was given up on) so an adapter never
 leaks a span or timer.
 
 The observer lifecycle is one paired flow, with point events recorded alongside it:
 
 ```mermaid
 sequenceDiagram
-    participant F1
+    participant BrokerKit
     participant observer
-    F1->>observer: Start(ctx, event)
-    observer-->>F1: return ctx and token
-    F1->>F1: run stage with that ctx
-    F1->>observer: Record(point)
-    F1->>observer: Finish(token, event)
+    BrokerKit->>observer: Start(ctx, event)
+    observer-->>BrokerKit: return ctx and token
+    BrokerKit->>BrokerKit: run stage with that ctx
+    BrokerKit->>observer: Record(point)
+    BrokerKit->>observer: Finish(token, event)
 ```
 
 ## Paired kinds and point kinds
@@ -163,8 +163,8 @@ process counts line up.
 ## Outcomes and error classes
 
 `Outcome` on a `FinishEvent` is one of `ok`, `error`, or `abandoned`. When it is
-`error`, `ErrorClass` says why in a bounded vocabulary: `f1_retryable`,
-`f1_poison`, `driver_transient`, `_OTHER`, and a dozen more.
+`error`, `ErrorClass` says why in a bounded vocabulary: `brokerkit_retryable`,
+`brokerkit_poison`, `driver_transient`, `_OTHER`, and a dozen more.
 
 Bounded is the point. An error string is unbounded, and using one as a metric
 label is how a metrics backend falls over. `ErrorClass` is safe to use as a
@@ -208,22 +208,22 @@ change.
 
 ## Rules an observer must follow
 
-**Be safe for concurrent use.** F1 calls every method concurrently for different
+**Be safe for concurrent use.** BrokerKit calls every method concurrently for different
 messages, subscriptions, and publishers. A `Start` and its own `Finish` may run
 on different goroutines. For one message, its `Start` happens before its
-`Finish`; between different messages F1 promises no ordering at all.
+`Finish`; between different messages BrokerKit promises no ordering at all.
 
 **Return quickly.** Observer methods run synchronously on the path that emitted
 the event. A slow one stalls intake, dispatch, acks, or drain. Buffer and
-flush elsewhere; do not do I/O inline. F1 applies no timeout to an observer call:
+flush elsewhere; do not do I/O inline. BrokerKit applies no timeout to an observer call:
 the path that emitted the event waits for it, and on the ack path that
 wait can use up the time the broker allows before it treats the consumer as dead.
 
-**Panicking is contained but not free.** F1 recovers a panic in an observer so it
+**Panicking is contained but not free.** BrokerKit recovers a panic in an observer so it
 cannot change how a message is acked, and logs the first one per kind, but the
 observation is lost.
 
-**A nil observer is free.** F1 checks for nil before it builds the event, so a
+**A nil observer is free.** BrokerKit checks for nil before it builds the event, so a
 client with no observer pays one call-site comparison and constructs no event
 struct.
 
@@ -240,7 +240,7 @@ client's clock. Derive durations from event timestamps instead of calling
 message identity as a metric dimension. Use the [topic name from your code](/learn/glossary#logical-topic), the subscription
 or consumer group, the kind, and the bounded `ErrorClass`.
 
-F1 never calls an observer while holding a client or runner lock, so an observer
+BrokerKit never calls an observer while holding a client or runner lock, so an observer
 cannot deadlock the SDK from inside one. The public `Observer` contract and the
 [observer events reference](/development/observer-events) define this boundary.
 
@@ -250,8 +250,8 @@ Inbound trace context arrives on `StartEvent` as `TraceParent` and `TraceState`,
 so reading it needs no extra hook.
 
 Writing it out does. An observer that also implements
-[`TraceInjector`](https://github.com/bktrung/edm_sdk/blob/main/observer.go)
-is asked to serialize the current trace context, and F1 writes the result into
+[`TraceInjector`](https://github.com/bktrung/brokerkit/blob/main/observer.go)
+is asked to serialize the current trace context, and BrokerKit writes the result into
 the outgoing envelope:
 
 ```go
@@ -262,7 +262,7 @@ func (o *spanObserver) InjectTrace(ctx context.Context) (traceParent, traceState
 }
 ```
 
-F1 checks for the interface once and calls it after starting a message build or
+BrokerKit checks for the interface once and calls it after starting a message build or
 a republish. An injector that is missing or panics does not fail the publish.
 
 One boundary worth knowing: the context from `Start` for `ObserverProcess` is the
@@ -275,7 +275,7 @@ travels on the message, not on a context.
 Most observers can be shared by any number of clients. One that keeps
 per-client state, such as the broker endpoint it labels telemetry with, cannot,
 and it says so by also implementing
-[`ObserverBinder`](https://github.com/bktrung/edm_sdk/blob/main/observer.go):
+[`ObserverBinder`](https://github.com/bktrung/brokerkit/blob/main/observer.go):
 
 ```go
 type ObserverBinder interface {
@@ -283,40 +283,40 @@ type ObserverBinder interface {
 }
 ```
 
-`f1.New` calls `BindClient` once, after it validates the configuration and
+`brokerkit.New` calls `BindClient` once, after it validates the configuration and
 before it opens the driver or emits any event. An error fails `New` with that
-error wrapped, and nothing is opened. After a successful bind, F1 calls a
+error wrapped, and nothing is opened. After a successful bind, BrokerKit calls a
 non-nil `unbind` exactly once: when `New` fails later, or when `Close` completes
 shutdown. A `Close` that fails and leaves the client retryable keeps the
 binding. `unbind` runs outside client locks and does not wait for observer calls
 already in flight.
 
 The [OpenTelemetry adapter](/advanced-topics/observability#one-observer-per-client)
-implements it, which is why each client needs its own `f1otel` observer.
+implements it, which is why each client needs its own `brokerkitotel` observer.
 
 A wrapper must forward the call to keep the wrapped observer's binding
 enforced:
 
 ```go
 func (w *loggingObserver) BindClient() (func(), error) {
-	if binder, ok := w.inner.(f1.ObserverBinder); ok {
+	if binder, ok := w.inner.(brokerkit.ObserverBinder); ok {
 		return binder.BindClient()
 	}
 	return nil, nil
 }
 ```
 
-F1 cannot see through a wrapper that does not forward it, so such a wrapper is
+BrokerKit cannot see through a wrapper that does not forward it, so such a wrapper is
 not checked.
 
 ## Test against a recorder
 
-`f1test` ships a recording observer so a test can assert on events instead of
+`brokerkittest` ships a recording observer so a test can assert on events instead of
 reimplementing one:
 
 ```go
-recorder := f1test.NewRecorder()
-client, err := f1.New(ctx, cfg, f1.WithObserver(recorder))
+recorder := brokerkittest.NewRecorder()
+client, err := brokerkit.New(ctx, cfg, brokerkit.WithObserver(recorder))
 
 // ... publish and consume ...
 

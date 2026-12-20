@@ -1,4 +1,4 @@
-package f1_test
+package brokerkit_test
 
 import (
 	"context"
@@ -7,7 +7,7 @@ import (
 	"testing"
 	"testing/synctest"
 
-	f1 "github.com/bktrung/edm_sdk"
+	"github.com/bktrung/brokerkit"
 )
 
 // settleOrderMessageKey is the partition key the message these tests publish
@@ -29,8 +29,8 @@ func TestRetryCopyIsConfirmedBeforeTheOriginalIsSettled(t *testing.T) {
 	fixture := newRecordingFixture(t)
 	var attempts atomic.Int32
 	subscription := recordingSubscription(
-		f1.RetryConfig{MaxAttempts: 2, InitialInterval: recordingRetryInterval},
-		f1.HandlerFunc(func(_ context.Context, _ *f1.Event) error {
+		brokerkit.RetryConfig{MaxAttempts: 2, InitialInterval: recordingRetryInterval},
+		brokerkit.HandlerFunc(func(_ context.Context, _ *brokerkit.Event) error {
 			if attempts.Add(1) == 1 {
 				fixture.log.record(eventHandlerFailed, "first attempt")
 				return errors.New("first attempt fails")
@@ -42,7 +42,7 @@ func TestRetryCopyIsConfirmedBeforeTheOriginalIsSettled(t *testing.T) {
 	startRecordingRunner(t, fixture, subscription)
 
 	if _, err := fixture.client.Publisher().Publish(ctx, "orders.created.v1",
-		map[string]string{"id": "retry-copy"}, f1.WithKey(settleOrderMessageKey)); err != nil {
+		map[string]string{"id": "retry-copy"}, brokerkit.WithKey(settleOrderMessageKey)); err != nil {
 		t.Fatalf("Publish() error = %v", err)
 	}
 	waitForChannel(t, fixture.log, fixture.log.observedNth(eventSettled, 2), "the retry copy was never settled")
@@ -80,8 +80,8 @@ func TestDeadLetterCopyIsConfirmedBeforeTheOriginalIsSettled(t *testing.T) {
 	ctx := t.Context()
 	fixture := newRecordingFixture(t)
 	subscription := recordingSubscription(
-		f1.RetryConfig{MaxAttempts: 1},
-		f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		brokerkit.RetryConfig{MaxAttempts: 1},
+		brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 			fixture.log.record(eventHandlerFailed, "no attempt left")
 			return errors.New("handler always fails")
 		}),
@@ -89,7 +89,7 @@ func TestDeadLetterCopyIsConfirmedBeforeTheOriginalIsSettled(t *testing.T) {
 	startRecordingRunner(t, fixture, subscription)
 
 	if _, err := fixture.client.Publisher().Publish(ctx, "orders.created.v1",
-		map[string]string{"id": "dead-letter-copy"}, f1.WithKey(settleOrderMessageKey)); err != nil {
+		map[string]string{"id": "dead-letter-copy"}, brokerkit.WithKey(settleOrderMessageKey)); err != nil {
 		t.Fatalf("Publish() error = %v", err)
 	}
 	// Two publishes are waited for, not identified by the order they arrive in:
@@ -117,18 +117,18 @@ func TestDiscardCallbackWaitsForAckReturn(t *testing.T) {
 		hold := fixture.calls.holdNext(eventSettled)
 		t.Cleanup(hold.letGo)
 		cause := errors.New("discard this event")
-		subscription := recordingSubscription(f1.RetryConfig{MaxAttempts: 1},
-			f1.HandlerFunc(func(context.Context, *f1.Event) error { return f1.Drop(cause) }))
-		var reports []f1.Discarded
+		subscription := recordingSubscription(brokerkit.RetryConfig{MaxAttempts: 1},
+			brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error { return brokerkit.Drop(cause) }))
+		var reports []brokerkit.Discarded
 		const notified recordingEventKind = "discard callback"
-		subscription.OnDiscarded = func(_ context.Context, payload f1.Discarded) {
+		subscription.OnDiscarded = func(_ context.Context, payload brokerkit.Discarded) {
 			reports = append(reports, payload)
 			fixture.log.record(notified, payload.Envelope.ID)
 		}
 		startRecordingRunner(t, fixture, subscription)
 		body := []byte(`{"id":"discard-held"}`)
 		id, err := fixture.client.Publisher().Publish(t.Context(), "orders.created.v1",
-			map[string]string{"id": "discard-held"}, f1.WithKey(settleOrderMessageKey))
+			map[string]string{"id": "discard-held"}, brokerkit.WithKey(settleOrderMessageKey))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -148,7 +148,7 @@ func TestDiscardCallbackWaitsForAckReturn(t *testing.T) {
 			t.Fatalf("OnDiscarded calls after Ack returns = %d, want 1", len(reports))
 		}
 		got := reports[0]
-		if got.Envelope.ID != id || string(got.Body) != string(body) || got.Reason != f1.DiscardDropped || !errors.Is(got.Err, cause) {
+		if got.Envelope.ID != id || string(got.Body) != string(body) || got.Reason != brokerkit.DiscardDropped || !errors.Is(got.Err, cause) {
 			t.Fatalf("discard payload = %+v, want original id/body/drop cause", got)
 		}
 		settled := requireEntry(t, fixture.log, eventSettled, 0, "the discarded delivery")

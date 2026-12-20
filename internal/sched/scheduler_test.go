@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 func TestSchedulerShareMatchesWeights(t *testing.T) {

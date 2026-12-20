@@ -1,4 +1,4 @@
-package f1_test
+package brokerkit_test
 
 import (
 	"context"
@@ -8,10 +8,11 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/brokerkitotel"
+
 	//nolint:depguard // the log context test exercises the public client through the in-memory driver.
-	"github.com/bktrung/edm_sdk/drivers/inmem"
-	"github.com/bktrung/edm_sdk/f1otel"
+	"github.com/bktrung/brokerkit/drivers/inmem"
 
 	//nolint:depguard // provider construction is part of the log context test.
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -99,16 +100,16 @@ func TestLogContext(t *testing.T) {
 		releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
 		handlerStarted := make(chan struct{})
 		handlerDone := make(chan struct{})
-		runner, err := client.Subscribe(context.Background(), f1.Subscription{
+		runner, err := client.Subscribe(context.Background(), brokerkit.Subscription{
 			Name:           "orders",
 			Topics:         []string{"orders.created"},
 			Concurrency:    1,
 			Prefetch:       1,
-			Priorities:     []f1.Priority{f1.PriorityMedium},
-			Retry:          f1.RetryConfig{MaxAttempts: 1},
+			Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+			Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 			HandlerTimeout: 20 * time.Millisecond,
-			Handlers: map[string]f1.Handler{
-				"orders.created": f1.HandlerFunc(func(context.Context, *f1.Event) error {
+			Handlers: map[string]brokerkit.Handler{
+				"orders.created": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 					close(handlerStarted)
 					<-release
 					close(handlerDone)
@@ -133,7 +134,7 @@ func TestLogContext(t *testing.T) {
 		}
 		waitForLogContextSignal(t, handlerStarted, "handler did not start")
 
-		record := capture.waitFor(t, "f1 stuck worker")
+		record := capture.waitFor(t, "brokerkit stuck worker")
 		if !record.spanValid {
 			t.Fatal("stuck worker log has no valid span context")
 		}
@@ -167,20 +168,20 @@ func TestLogContext(t *testing.T) {
 		runCtx, cancelRun := context.WithCancel(runRoot)
 		defer cancelRun()
 
-		runner, err := client.Subscribe(context.Background(), f1.Subscription{
+		runner, err := client.Subscribe(context.Background(), brokerkit.Subscription{
 			Name:           "orders",
 			Topics:         []string{"orders.created"},
 			Concurrency:    1,
 			Prefetch:       1,
-			Priorities:     []f1.Priority{f1.PriorityMedium},
-			Retry:          f1.RetryConfig{MaxAttempts: 1},
+			Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+			Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 			HandlerTimeout: time.Second,
-			Handlers: map[string]f1.Handler{
-				"orders.created": f1.HandlerFunc(func(context.Context, *f1.Event) error {
-					return f1.Terminal(errors.New("terminal test error"))
+			Handlers: map[string]brokerkit.Handler{
+				"orders.created": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
+					return brokerkit.Terminal(errors.New("terminal test error"))
 				}),
 			},
-			OnDeadLetter: func(context.Context, f1.DeadLettered) {
+			OnDeadLetter: func(context.Context, brokerkit.DeadLettered) {
 				panic("terminal notification test panic")
 			},
 		})
@@ -193,7 +194,7 @@ func TestLogContext(t *testing.T) {
 		if _, err := client.Publisher().Publish(context.Background(), "orders.created", map[string]string{"id": "panic"}); err != nil {
 			t.Fatal(err)
 		}
-		record := capture.waitFor(t, "f1 terminal notification panicked")
+		record := capture.waitFor(t, "brokerkit terminal notification panicked")
 		if !record.spanValid {
 			t.Fatal("terminal notification log has no valid span context")
 		}
@@ -206,7 +207,7 @@ func TestLogContext(t *testing.T) {
 	})
 }
 
-func newLogContextObserver(t *testing.T) f1.Observer {
+func newLogContextObserver(t *testing.T) brokerkit.Observer {
 	t.Helper()
 	tracerProvider := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()))
 	t.Cleanup(func() {
@@ -214,27 +215,27 @@ func newLogContextObserver(t *testing.T) f1.Observer {
 			t.Error(err)
 		}
 	})
-	observer, err := f1otel.New(f1otel.WithTracerProvider(tracerProvider))
+	observer, err := brokerkitotel.New(brokerkitotel.WithTracerProvider(tracerProvider))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return observer
 }
 
-func newLogContextClient(t *testing.T, capture *logCapture, observer f1.Observer) *f1.Client {
+func newLogContextClient(t *testing.T, capture *logCapture, observer brokerkit.Observer) *brokerkit.Client {
 	t.Helper()
-	client, err := f1.New(context.Background(), f1.Config{
+	client, err := brokerkit.New(context.Background(), brokerkit.Config{
 		Env:     "test",
 		Service: "orders",
-		Broker:  f1.BrokerConfig{Driver: "inmem"},
-		Topology: f1.TopologyConfig{
+		Broker:  brokerkit.BrokerConfig{Driver: "inmem"},
+		Topology: brokerkit.TopologyConfig{
 			AutoCreate: true,
 		},
 	},
-		f1.WithDriver(inmem.New()),
-		f1.WithLogger(slog.New(capture)),
-		f1.WithObserver(observer),
-		f1.WithPublishTopics("orders.created"),
+		brokerkit.WithDriver(inmem.New()),
+		brokerkit.WithLogger(slog.New(capture)),
+		brokerkit.WithObserver(observer),
+		brokerkit.WithPublishTopics("orders.created"),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -242,7 +243,7 @@ func newLogContextClient(t *testing.T, capture *logCapture, observer f1.Observer
 	return client
 }
 
-func closeLogContextClient(t *testing.T, client *f1.Client) {
+func closeLogContextClient(t *testing.T, client *brokerkit.Client) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

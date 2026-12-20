@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"bytes"
@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 
 	"github.com/stretchr/testify/require"
 )
@@ -527,7 +527,7 @@ func TestObserverPublishPanicLoggedOncePerKind(t *testing.T) {
 		}
 		quiescePublishClient(t, client)
 		output := buf.String()
-		if got := strings.Count(output, "f1 observer panicked"); got != 1 {
+		if got := strings.Count(output, "brokerkit observer panicked"); got != 1 {
 			t.Fatalf("panic log lines = %d, want 1; output=%q", got, output)
 		}
 		if !strings.Contains(output, "kind=message_built") || !strings.Contains(output, "phase=start") {
@@ -551,7 +551,7 @@ func TestObserverPublishPanicLoggedOncePerKind(t *testing.T) {
 		}
 		quiescePublishClient(t, client)
 		output := buf.String()
-		if got := strings.Count(output, "f1 observer panicked"); got != 1 {
+		if got := strings.Count(output, "brokerkit observer panicked"); got != 1 {
 			t.Fatalf("panic log lines = %d, want 1; output=%q", got, output)
 		}
 		if !strings.Contains(output, "kind=message_built") || !strings.Contains(output, "phase=inject") {

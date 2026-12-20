@@ -15,8 +15,8 @@ import (
 // shape invented here. Two core helpers name the destinations, and their
 // formats are what this file reproduces:
 //
-//	publishEntryPoint   "f1.<env>.<topic>.<priority>"                             (publisher.go)
-//	retryDestinationFor "f1.<env>.<topic>.<subscription>.<priority>.retry.<tier>" (worker.go)
+//	publishEntryPoint   "brokerkit.<env>.<topic>.<priority>"                             (publisher.go)
+//	retryDestinationFor "brokerkit.<env>.<topic>.<subscription>.<priority>.retry.<tier>" (worker.go)
 //
 // The number of tiers comes from the default ladder rather than from a choice
 // here: defaultSubscription (config.go) ships Retry.MaxAttempts 4 with an empty
@@ -68,9 +68,9 @@ func compareDefaultBalancer(t *testing.T) kgo.GroupBalancer {
 func compareLanes(partitions int32) map[string]int32 {
 	lanes := make(map[string]int32, len(comparePriorities)*(1+compareTiers))
 	for _, priority := range comparePriorities {
-		lanes[fmt.Sprintf("f1.%s.%s.%s", compareEnv, compareTopic, priority)] = partitions
+		lanes[fmt.Sprintf("brokerkit.%s.%s.%s", compareEnv, compareTopic, priority)] = partitions
 		for tier := 1; tier <= compareTiers; tier++ {
-			lanes[fmt.Sprintf("f1.%s.%s.%s.%s.retry.%d", compareEnv, compareTopic, compareSubscription, priority, tier)] = partitions
+			lanes[fmt.Sprintf("brokerkit.%s.%s.%s.%s.retry.%d", compareEnv, compareTopic, compareSubscription, priority, tier)] = partitions
 		}
 	}
 	return lanes
@@ -80,7 +80,7 @@ func compareLanes(partitions int32) map[string]int32 {
 // printed line names the priority and tier a lane is rather than the whole
 // destination.
 func compareShortName(lane string) string {
-	return strings.TrimPrefix(lane, fmt.Sprintf("f1.%s.%s.", compareEnv, compareTopic))
+	return strings.TrimPrefix(lane, fmt.Sprintf("brokerkit.%s.%s.", compareEnv, compareTopic))
 }
 
 // compareMemberSpec is one member of a rebalance: the generation it last
@@ -366,8 +366,8 @@ func TestDefaultBalancerLaneCoverage(t *testing.T) {
 // high and low lanes of one topic, and nothing else.
 func compareLiveLanes(partitions int32) map[string]int32 {
 	return map[string]int32{
-		fmt.Sprintf("f1.%s.%s.high", compareEnv, compareTopic): partitions,
-		fmt.Sprintf("f1.%s.%s.low", compareEnv, compareTopic):  partitions,
+		fmt.Sprintf("brokerkit.%s.%s.high", compareEnv, compareTopic): partitions,
+		fmt.Sprintf("brokerkit.%s.%s.low", compareEnv, compareTopic):  partitions,
 	}
 }
 

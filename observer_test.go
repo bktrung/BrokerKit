@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 type recordingObserver struct {
@@ -84,7 +84,7 @@ func TestObserverRecoverKeepsGoingAndLogsOncePerKind(t *testing.T) {
 		WithObserver(panickingObserver{}),
 		WithLogger(logger),
 	)
-	basePanics := strings.Count(logs.String(), "f1 observer panicked")
+	basePanics := strings.Count(logs.String(), "brokerkit observer panicked")
 	ctx := context.Background()
 	for _, kind := range []ObserverKind{ObserverProcess, ObserverProcess, ObserverPublish} {
 		func() {
@@ -101,7 +101,7 @@ func TestObserverRecoverKeepsGoingAndLogsOncePerKind(t *testing.T) {
 	}
 	quiescePublishClient(t, client)
 	output := logs.String()
-	if got := strings.Count(output, "f1 observer panicked") - basePanics; got != 2 {
+	if got := strings.Count(output, "brokerkit observer panicked") - basePanics; got != 2 {
 		t.Fatalf("panic log lines = %d, want 2; output=%q", got, output)
 	}
 }

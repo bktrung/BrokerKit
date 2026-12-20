@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 type consumer struct {

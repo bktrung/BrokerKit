@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 // A retry or dead-letter copy that can never be published is contained instead
@@ -426,7 +426,7 @@ func (c *successorContainment) health(t *testing.T) error {
 // substring check on those words cannot tell them apart.
 func requireDropHeadline(t *testing.T, err error) {
 	t.Helper()
-	if !strings.HasPrefix(err.Error(), "f1: message dropped: event_id=") {
+	if !strings.HasPrefix(err.Error(), "brokerkit: message dropped: event_id=") {
 		t.Fatalf("drop report = %q, want the message-drop headline", err)
 	}
 }
@@ -454,7 +454,7 @@ func TestOversizedRetryCopyIsDeadLetteredAndTheSubscriptionContinues(t *testing.
 	if want := containmentDeadLetterDestination(); published.Destination != want {
 		t.Fatalf("published destination = %q, want %q: the refused retry copy must take the dead-letter path", published.Destination, want)
 	}
-	if got, want := headerValue(published.Headers, "f1deathreason"), ReasonTerminal.String(); got != want {
+	if got, want := headerValue(published.Headers, "brokerkitdeathreason"), ReasonTerminal.String(); got != want {
 		t.Fatalf("dead-letter death reason = %q, want %q", got, want)
 	}
 	if got, want := containment.broker.refusedDestinations(), []string{containmentRetryDestination()}; !slices.Equal(got, want) {
@@ -696,7 +696,7 @@ func TestTransientSuccessorRefusalStillStopsTheSubscription(t *testing.T) {
 			if _, ok := errors.AsType[*driver.Error](callErr); !ok {
 				t.Fatalf("error handler error = %q, want the classified handoff failure", callErr)
 			}
-			if strings.HasPrefix(callErr.Error(), "f1: message dropped: event_id=") {
+			if strings.HasPrefix(callErr.Error(), "brokerkit: message dropped: event_id=") {
 				t.Fatalf("error handler error = %q, want a handoff failure rather than a drop", callErr)
 			}
 			if got := containment.recorder.count(); got != 1 {

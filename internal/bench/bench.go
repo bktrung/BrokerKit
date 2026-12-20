@@ -1,4 +1,4 @@
-// Package bench measures an f1 client against a driver through the public API.
+// Package bench measures an brokerkit client against a driver through the public API.
 //
 // Every operation it performs crosses the public surface - New, Publish,
 // Subscribe, Run - so a number it reports describes what a service author
@@ -30,16 +30,16 @@ import (
 	"sync/atomic"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 const (
 	// lane is the one delivery lane every measurement uses. Multi-lane
 	// contention is a separate question from throughput, and the port has no
 	// cross-driver lane semantics to compare yet.
-	lane = f1.PriorityMedium
+	lane = brokerkit.PriorityMedium
 
 	// connectTimeout bounds one client's own connect attempts, so an
 	// unreachable endpoint fails the measurement instead of waiting out the
@@ -135,7 +135,7 @@ type Config struct {
 	// The in-flight budget is the subscription's, not a destination's: the core
 	// allocates it across the destinations, so two priorities means half the
 	// budget each unless the measurement asks for more.
-	Priorities []f1.Priority
+	Priorities []brokerkit.Priority
 	// HandlerWork is how long the consume measurement's handler holds each
 	// delivery before returning. It applies to the consume measurement alone:
 	// the publish, latency and retry measurements keep the handler that returns
@@ -170,7 +170,7 @@ type Config struct {
 	// The zero value keeps the SDK defaults; a sweep can use a smaller
 	// prefetch factor to keep every core destination window below a tested
 	// broker-prefetch value without changing production defaults.
-	Fairness f1.FairnessConfig
+	Fairness brokerkit.FairnessConfig
 	// BrokerPrefetch is the RabbitMQ per-destination broker credit. Zero leaves
 	// the driver coupled to the core window, while a positive value raises only
 	// the broker credit and leaves the core in-flight budget unchanged.
@@ -303,7 +303,7 @@ func (r Result) SettlePercentile(p float64) time.Duration {
 // produced by priority. Sequence numbers select priorities by the same modulo
 // mapping the harness uses when publishing. A result without labelled samples
 // or priorities returns zero.
-func (r Result) SettlePercentileForPriority(priority f1.Priority, priorities []f1.Priority, p float64) time.Duration {
+func (r Result) SettlePercentileForPriority(priority brokerkit.Priority, priorities []brokerkit.Priority, p float64) time.Duration {
 	if len(priorities) == 0 {
 		return 0
 	}
@@ -402,7 +402,7 @@ func New(drv driver.Driver, cfg Config) (*Harness, error) {
 	// which every adapter refuses. The shape is a defect wherever it comes from,
 	// so it is refused here rather than left to the driver to report as a
 	// duplicate destination.
-	seenPriorities := make(map[f1.Priority]struct{}, len(cfg.Priorities))
+	seenPriorities := make(map[brokerkit.Priority]struct{}, len(cfg.Priorities))
 	for _, priority := range cfg.Priorities {
 		if _, exists := seenPriorities[priority]; exists {
 			return nil, fmt.Errorf("bench: priority %q is configured twice", priority)
@@ -483,7 +483,7 @@ func (h *Harness) Close(ctx context.Context) error {
 	defer cancel()
 	conn, err := h.drv.Open(ctx, driver.Config{
 		Endpoints:      h.endpoints(),
-		ClientID:       "f1-bench-cleanup",
+		ClientID:       "brokerkit-bench-cleanup",
 		ConnectTimeout: connectTimeout,
 	})
 	if err != nil {
@@ -600,13 +600,13 @@ func (h *Harness) noteDeclared(spec driver.TopologySpec) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, exchange := range spec.Exchanges {
-		if strings.HasPrefix(exchange.Name, "f1.bench.") {
+		if strings.HasPrefix(exchange.Name, "brokerkit.bench.") {
 			h.declared[exchange.Name] = struct{}{}
 			h.exchanges[exchange.Name] = struct{}{}
 		}
 	}
 	for _, destination := range spec.Destinations {
-		if strings.HasPrefix(destination.Name, "f1.bench.") {
+		if strings.HasPrefix(destination.Name, "brokerkit.bench.") {
 			h.declared[destination.Name] = struct{}{}
 		}
 	}
@@ -636,28 +636,28 @@ func validateNamespace(namespace string) error {
 
 // clientConfig is the configuration every measurement runs on: the shipped
 // defaults except where a measurement needs a known shape, and one lane.
-func (h *Harness) clientConfig() f1.Config {
-	broker := f1.BrokerConfig{
+func (h *Harness) clientConfig() brokerkit.Config {
+	broker := brokerkit.BrokerConfig{
 		Driver:         h.drv.Name(),
 		Endpoints:      h.endpoints(),
 		ConnectTimeout: connectTimeout,
 		DriverOptions:  h.driverOptions(),
 	}
-	return f1.Config{
+	return brokerkit.Config{
 		Env:        "bench",
 		Service:    "bench",
 		InstanceID: h.subscription,
 		Broker:     broker,
-		Topology: f1.TopologyConfig{
+		Topology: brokerkit.TopologyConfig{
 			AutoCreate: true,
 			Priorities: h.priorities(),
 		},
-		Codec: f1.CodecConfig{
+		Codec: brokerkit.CodecConfig{
 			Default:        "json",
-			MaxHeaderBytes: f1.CoreMaxHeaderBytes,
+			MaxHeaderBytes: brokerkit.CoreMaxHeaderBytes,
 			MaxBodyBytes:   1 << 20,
 		},
-		Lifecycle: f1.LifecycleConfig{
+		Lifecycle: brokerkit.LifecycleConfig{
 			DrainTimeout: drainTimeout,
 			HandlerGrace: handlerTimeout,
 			CloseTimeout: closeTimeout,
@@ -702,9 +702,9 @@ func (h *Harness) driverOptions() map[string]string {
 // publishers address. A measurement that configures none keeps the harness's
 // one lane, which is the shape every measurement had before the setting
 // existed.
-func (h *Harness) priorities() []f1.Priority {
+func (h *Harness) priorities() []brokerkit.Priority {
 	if len(h.cfg.Priorities) == 0 {
-		return []f1.Priority{lane}
+		return []brokerkit.Priority{lane}
 	}
 	return h.cfg.Priorities
 }
@@ -736,7 +736,7 @@ type run struct {
 	h      *Harness
 	m      mode
 	tr     *tracker
-	client *f1.Client
+	client *brokerkit.Client
 	// wrapped is the one counting driver this run handed the client. The
 	// connection and the consumer the client opens hang off it, which is how
 	// the sampler reaches the consumer to ask it for its backlog.
@@ -748,7 +748,7 @@ type run struct {
 
 	ready     chan struct{}
 	readyOnce sync.Once
-	runner    *f1.Runner
+	runner    *brokerkit.Runner
 	runDone   chan struct{}
 	runErr    error
 	// hold is true while a backlog measurement's pump must keep deliveries away
@@ -784,10 +784,10 @@ func (h *Harness) measure(ctx context.Context, m mode) (Result, error) {
 	// code already loaded, and what is left of the delta at the end is what
 	// this run left behind.
 	before := runtime.NumGoroutine()
-	client, err := f1.New(ctx, h.clientConfig(),
-		f1.WithDriver(r.wrapped),
-		f1.WithPublishTopics(h.topic),
-		f1.WithLogger(benchmarkLogger()),
+	client, err := brokerkit.New(ctx, h.clientConfig(),
+		brokerkit.WithDriver(r.wrapped),
+		brokerkit.WithPublishTopics(h.topic),
+		brokerkit.WithLogger(benchmarkLogger()),
 	)
 	if err != nil {
 		return Result{}, fmt.Errorf("bench: %s new client: %w", h.drv.Name(), err)
@@ -954,8 +954,8 @@ func (r *run) wrappedDriver() *countingDriver {
 // A zero Concurrency or Prefetch travels as zero rather than as the value the
 // package ships with, which is what keeps the shipped defaults measured by the
 // measurements that say they measure them.
-func (r *run) subscription() f1.Subscription {
-	sub := f1.Subscription{
+func (r *run) subscription() brokerkit.Subscription {
+	sub := brokerkit.Subscription{
 		Name:           r.h.subscription,
 		Topics:         []string{r.h.topic},
 		Priorities:     r.h.priorities(),
@@ -963,15 +963,15 @@ func (r *run) subscription() f1.Subscription {
 		Prefetch:       r.h.cfg.Prefetch,
 		Fairness:       r.h.cfg.Fairness,
 		HandlerTimeout: handlerTimeout,
-		Handlers:       map[string]f1.Handler{r.h.topic: f1.HandlerFunc(r.handle)},
+		Handlers:       map[string]brokerkit.Handler{r.h.topic: brokerkit.HandlerFunc(r.handle)},
 	}
 	if r.h.cfg.Ordered {
-		sub.Mode = f1.OrderedByKey
+		sub.Mode = brokerkit.OrderedByKey
 	}
 	if r.m == modeRetry {
 		// Two attempts, one tier: the first delivery fails and the retry copy
 		// arrives after exactly the delay the measurement reports.
-		sub.Retry = f1.RetryConfig{MaxAttempts: 2, Tiers: []time.Duration{r.h.cfg.RetryTier}}
+		sub.Retry = brokerkit.RetryConfig{MaxAttempts: 2, Tiers: []time.Duration{r.h.cfg.RetryTier}}
 	}
 	return sub
 }
@@ -1008,7 +1008,7 @@ func (r *run) subscribe(ctx context.Context) error {
 // The hold is a wait on the harness clock, and the context's error is returned
 // when that wait is cut short: a delivery whose wait was interrupted was not
 // handled, and settling it would count a message the handler never finished.
-func (r *run) handle(ctx context.Context, event *f1.Event) error {
+func (r *run) handle(ctx context.Context, event *brokerkit.Event) error {
 	r.tr.noteDelivery(string(event.Raw()))
 	if r.m == modeConsume && r.h.cfg.HandlerWork > 0 {
 		if err := r.h.clk.Sleep(ctx, r.h.cfg.HandlerWork); err != nil {
@@ -1028,13 +1028,13 @@ func (r *run) handle(ctx context.Context, event *f1.Event) error {
 // existed. A measurement over more than one priority sends each sequence to the
 // priority its index maps to, so the corpus is split evenly across the
 // destinations and neither is the one thing the rate describes.
-func (r *run) publishOptions(seq int) []f1.PublishOption {
-	var options []f1.PublishOption
+func (r *run) publishOptions(seq int) []brokerkit.PublishOption {
+	var options []brokerkit.PublishOption
 	if r.h.cfg.Ordered {
-		options = append(options, f1.WithKey(r.h.keys[seq%orderedKeys]))
+		options = append(options, brokerkit.WithKey(r.h.keys[seq%orderedKeys]))
 	}
 	if priorities := r.h.priorities(); len(priorities) > 1 {
-		options = append(options, f1.WithPriority(priorities[seq%len(priorities)]))
+		options = append(options, brokerkit.WithPriority(priorities[seq%len(priorities)]))
 	}
 	return options
 }
@@ -1086,9 +1086,9 @@ func (r *run) publishChunked(ctx context.Context) error {
 		wait.Go(func() {
 			for start := span[0]; start < span[1]; start += r.h.cfg.PublishBatch {
 				end := min(start+r.h.cfg.PublishBatch, span[1])
-				messages := make([]f1.Message, 0, end-start)
+				messages := make([]brokerkit.Message, 0, end-start)
 				for seq := start; seq < end; seq++ {
-					messages = append(messages, f1.Message{
+					messages = append(messages, brokerkit.Message{
 						EventType: r.h.topic,
 						Payload:   payload{Seq: seq},
 						Opts:      r.publishOptions(seq),

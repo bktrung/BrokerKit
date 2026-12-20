@@ -1,4 +1,4 @@
-package f1test
+package brokerkittest
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	f1 "github.com/bktrung/edm_sdk"
+	"github.com/bktrung/brokerkit"
 )
 
 // TestOrderedByKeyHandlesALaterSameKeyMessageBeforeARetry pins the retry limit
@@ -26,17 +26,17 @@ func TestOrderedByKeyHandlesALaterSameKeyMessageBeforeARetry(t *testing.T) {
 	var handled []string
 	handledSignal := make(chan struct{}, 4)
 
-	runner, err := c.Subscribe(ctx, f1.Subscription{
+	runner, err := c.Subscribe(ctx, brokerkit.Subscription{
 		Name:           "orders",
 		Topics:         []string{"orders.created"},
-		Mode:           f1.OrderedByKey,
+		Mode:           brokerkit.OrderedByKey,
 		Concurrency:    2,
 		Prefetch:       4,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: 2, Tiers: []time.Duration{time.Second}},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 2, Tiers: []time.Duration{time.Second}},
 		HandlerTimeout: time.Second,
-		Handlers: map[string]f1.Handler{
-			"orders.created.v1": f1.HandlerFunc(func(_ context.Context, event *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			"orders.created.v1": brokerkit.HandlerFunc(func(_ context.Context, event *brokerkit.Event) error {
 				var payload struct {
 					ID string
 				}
@@ -66,8 +66,8 @@ func TestOrderedByKeyHandlesALaterSameKeyMessageBeforeARetry(t *testing.T) {
 		waitFor(t, runDone, "runner did not stop")
 	}()
 
-	c.Deliver(t, "orders.created.v1", map[string]string{"id": "A"}, f1.WithKey("key-0"))
-	c.Deliver(t, "orders.created.v1", map[string]string{"id": "B"}, f1.WithKey("key-0"))
+	c.Deliver(t, "orders.created.v1", map[string]string{"id": "A"}, brokerkit.WithKey("key-0"))
+	c.Deliver(t, "orders.created.v1", map[string]string{"id": "B"}, brokerkit.WithKey("key-0"))
 
 	// The retry copy waits out its tier on the driver's deferred queue, so
 	// only A's first attempt and then B can run before the clock moves. B is

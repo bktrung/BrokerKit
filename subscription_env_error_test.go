@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	//nolint:depguard // subscription error-path tests use the deterministic in-memory driver.
-	"github.com/bktrung/edm_sdk/drivers/inmem"
+	"github.com/bktrung/brokerkit/drivers/inmem"
 )
 
 func TestSubscribeRejectsMalformedEnvironmentValues(t *testing.T) {
@@ -58,7 +58,7 @@ func TestSubscribeRejectsMalformedEnvironmentValues(t *testing.T) {
 			if err == nil {
 				t.Fatal("Subscribe() error = nil, want environment parse error")
 			}
-			wantPrefix := "f1: " + fullKey + ": "
+			wantPrefix := "brokerkit: " + fullKey + ": "
 			if !strings.HasPrefix(err.Error(), wantPrefix) {
 				t.Fatalf("Subscribe() error = %v, want prefix %q", err, wantPrefix)
 			}

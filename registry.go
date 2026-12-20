@@ -1,9 +1,9 @@
-package f1
+package brokerkit
 
 import (
 	"context"
 
-	"github.com/bktrung/edm_sdk/internal/dispatch"
+	"github.com/bktrung/brokerkit/internal/dispatch"
 )
 
 // inflightRegistry tracks the runner's accepted deliveries until they

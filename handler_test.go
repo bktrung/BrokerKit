@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/codec"
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/codec"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 func TestBuildHandlerChainRecoversPanicDirectly(t *testing.T) {
@@ -116,10 +116,10 @@ func TestTypedDecodeFailureIsTerminalOnFirstAttempt(t *testing.T) {
 	if len(producer.messages) != 1 {
 		t.Fatalf("successor messages = %d, want one dead-letter message", len(producer.messages))
 	}
-	if got, want := headerValue(producer.messages[0].Headers, "f1deathreason"), ReasonTerminal.String(); got != want {
+	if got, want := headerValue(producer.messages[0].Headers, "brokerkitdeathreason"), ReasonTerminal.String(); got != want {
 		t.Fatalf("typed decode failure death reason = %q, want %q", got, want)
 	}
-	if got, want := headerValue(producer.messages[0].Headers, "f1attempt"), "1"; got != want {
+	if got, want := headerValue(producer.messages[0].Headers, "brokerkitattempt"), "1"; got != want {
 		t.Fatalf("dead-letter attempt = %q, want %q", got, want)
 	}
 }
@@ -170,7 +170,7 @@ func TestChain_UserMiddlewareOrderIsPreserved(t *testing.T) {
 	if !settler.acked {
 		t.Fatal("middleware-classified message was not acked after DLQ publish")
 	}
-	if len(producer.messages) != 1 || headerValue(producer.messages[0].Headers, "f1deathreason") != ReasonTerminal.String() {
+	if len(producer.messages) != 1 || headerValue(producer.messages[0].Headers, "brokerkitdeathreason") != ReasonTerminal.String() {
 		t.Fatalf("DLQ messages = %#v, want one terminal message", producer.messages)
 	}
 	if !sawRaw {
@@ -224,10 +224,10 @@ func TestChain_UserMiddlewarePanicIsRecovered(t *testing.T) {
 	if !settler.acked {
 		t.Fatal("panicking middleware message was not acked after DLQ publish")
 	}
-	if len(producer.messages) != 1 || headerValue(producer.messages[0].Headers, "f1deathreason") != ReasonPanic.String() {
+	if len(producer.messages) != 1 || headerValue(producer.messages[0].Headers, "brokerkitdeathreason") != ReasonPanic.String() {
 		t.Fatalf("DLQ messages = %#v, want one panic message", producer.messages)
 	}
-	deathError := headerValue(producer.messages[0].Headers, "f1deatherror")
+	deathError := headerValue(producer.messages[0].Headers, "brokerkitdeatherror")
 	if !strings.HasPrefix(deathError, "handler panic: "+marker) || len(deathError) > 4<<10 {
 		t.Fatalf("panic error header = %q, want marker prefix and <= 4 KiB", deathError)
 	}

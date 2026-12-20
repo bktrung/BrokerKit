@@ -30,11 +30,11 @@ import (
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
 
-	kafka "github.com/bktrung/edm_sdk/drivers/kafka"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	kafka "github.com/bktrung/brokerkit/drivers/kafka"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 const (
@@ -88,7 +88,7 @@ const (
 // carries and the priority the publisher stamps on its messages.
 type measureLane struct {
 	name     string
-	priority f1.Priority
+	priority brokerkit.Priority
 }
 
 // measureShape is one lane set and member count to measure.
@@ -104,7 +104,7 @@ type measureShape struct {
 func measureSpecifiedShape() measureShape {
 	return measureShape{
 		name:              "specified",
-		lanes:             []measureLane{{name: "high", priority: f1.PriorityHigh}, {name: "low", priority: f1.PriorityLow}},
+		lanes:             []measureLane{{name: "high", priority: brokerkit.PriorityHigh}, {name: "low", priority: brokerkit.PriorityLow}},
 		partitionsPerLane: 4,
 		members:           2,
 	}
@@ -148,10 +148,10 @@ func measurePriorityRun(t *testing.T, shape measureShape, run int) {
 	bookkeeping := newMeasureBookkeeping(2*measureBacklog, measureHandlerWork)
 	clients := make([]*measureClient, 0, len(members))
 	for _, member := range members {
-		client, err := f1.New(ctx, measurePriorityConfig(member, shape),
-			f1.WithDriver(&measureDriver{Driver: kafka.Driver{}, member: member, assignments: assignments}),
-			f1.WithTopology(f1.TopologyDeclare),
-			f1.WithPublishTopics(topic),
+		client, err := brokerkit.New(ctx, measurePriorityConfig(member, shape),
+			brokerkit.WithDriver(&measureDriver{Driver: kafka.Driver{}, member: member, assignments: assignments}),
+			brokerkit.WithTopology(brokerkit.TopologyDeclare),
+			brokerkit.WithPublishTopics(topic),
 		)
 		if err != nil {
 			t.Fatalf("%s: New(%s): %v", label, member, err)
@@ -279,7 +279,7 @@ func voidOrNone(void string) string {
 // measureClient is one member's client with a once-only close, so a run's
 // failure path and its success path cannot both close it.
 type measureClient struct {
-	client *f1.Client
+	client *brokerkit.Client
 	closed bool
 }
 
@@ -298,37 +298,37 @@ func (c *measureClient) close(t *testing.T) {
 
 // measureLaneDestination is the Kafka topic a lane of one run declares: the
 // entry point the core derives for the topic and priority, which is
-// publishEntryPoint's "f1.<env>.<topic>.<priority>".
+// publishEntryPoint's "brokerkit.<env>.<topic>.<priority>".
 func measureLaneDestination(topic, lane string) string {
-	return fmt.Sprintf("f1.test.%s.%s", topic, lane)
+	return fmt.Sprintf("brokerkit.test.%s.%s", topic, lane)
 }
 
 // measurePriorityConfig is one member's client configuration: the same
 // subscription and the same broker, with an instance identity of its own, since
 // the kafka driver joins a classic group as a static member by default.
-func measurePriorityConfig(member string, shape measureShape) f1.Config {
-	priorities := make([]f1.Priority, 0, len(shape.lanes))
+func measurePriorityConfig(member string, shape measureShape) brokerkit.Config {
+	priorities := make([]brokerkit.Priority, 0, len(shape.lanes))
 	for _, lane := range shape.lanes {
 		priorities = append(priorities, lane.priority)
 	}
-	return f1.Config{
+	return brokerkit.Config{
 		Env:        "test",
 		Service:    "lane-priority",
 		InstanceID: member,
-		Broker: f1.BrokerConfig{
+		Broker: brokerkit.BrokerConfig{
 			Driver:          "kafka",
 			Endpoints:       []string{portEndpoint()},
 			ConnectTimeout:  10 * time.Second,
 			DefaultPrefetch: 64,
 			DriverOptions:   map[string]string{"kafka.balancer": measureBalancer},
 		},
-		Topology: f1.TopologyConfig{Priorities: priorities},
-		Codec: f1.CodecConfig{
+		Topology: brokerkit.TopologyConfig{Priorities: priorities},
+		Codec: brokerkit.CodecConfig{
 			Default:        "json",
-			MaxHeaderBytes: f1.CoreMaxHeaderBytes,
+			MaxHeaderBytes: brokerkit.CoreMaxHeaderBytes,
 			MaxBodyBytes:   1 << 20,
 		},
-		Lifecycle: f1.LifecycleConfig{
+		Lifecycle: brokerkit.LifecycleConfig{
 			DrainTimeout:          30 * time.Second,
 			HandlerGrace:          2 * time.Second,
 			CloseTimeout:          10 * time.Second,
@@ -340,17 +340,17 @@ func measurePriorityConfig(member string, shape measureShape) f1.Config {
 // measureSubscription is the subscription every member of a run joins: one
 // destination per lane, two workers, and a handler that records what the
 // delivery cost.
-func measureSubscription(group, topic string, bookkeeping *measureBookkeeping) f1.Subscription {
-	return f1.Subscription{
+func measureSubscription(group, topic string, bookkeeping *measureBookkeeping) brokerkit.Subscription {
+	return brokerkit.Subscription{
 		Name:           group,
 		Topics:         []string{topic},
 		Concurrency:    measureConcurrency,
 		Prefetch:       2 * measureConcurrency * 2,
-		Priorities:     []f1.Priority{f1.PriorityHigh, f1.PriorityLow},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityLow},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: 10 * time.Second,
-		Handlers: map[string]f1.Handler{
-			measureEventType: f1.HandlerFunc(func(_ context.Context, event *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			measureEventType: brokerkit.HandlerFunc(func(_ context.Context, event *brokerkit.Event) error {
 				bookkeeping.handle(event.Priority().String(), event.ID())
 				return nil
 			}),
@@ -360,18 +360,18 @@ func measureSubscription(group, topic string, bookkeeping *measureBookkeeping) f
 
 // measurePublishBacklog publishes the whole backlog on every lane before any
 // member starts, and returns the publish instant of each message by its ID.
-func measurePublishBacklog(t *testing.T, ctx context.Context, client *f1.Client, topic string, shape measureShape, bookkeeping *measureBookkeeping) map[string]time.Time {
+func measurePublishBacklog(t *testing.T, ctx context.Context, client *brokerkit.Client, topic string, shape measureShape, bookkeeping *measureBookkeeping) map[string]time.Time {
 	t.Helper()
 	published := make(map[string]time.Time, 2*measureBacklog)
 	for _, lane := range shape.lanes {
 		for base := 0; base < measureBacklog; base += measurePublishBatchSize {
 			count := min(measurePublishBatchSize, measureBacklog-base)
-			messages := make([]f1.Message, 0, count)
+			messages := make([]brokerkit.Message, 0, count)
 			for index := range count {
-				messages = append(messages, f1.Message{
+				messages = append(messages, brokerkit.Message{
 					EventType: measureEventType,
 					Payload:   measurePayload{Lane: lane.name, Sequence: base + index},
-					Opts:      []f1.PublishOption{f1.WithTopic(topic), f1.WithPriority(lane.priority)},
+					Opts:      []brokerkit.PublishOption{brokerkit.WithTopic(topic), brokerkit.WithPriority(lane.priority)},
 				})
 			}
 			at := time.Now() //nolint:forbidigo // the publish instant the wait is measured from
@@ -889,7 +889,7 @@ func measureCleanup(t *testing.T, admin *kadm.Client, group, topic string, shape
 	for _, lane := range shape.lanes {
 		names = append(names, measureLaneDestination(topic, lane.name))
 	}
-	names = append(names, fmt.Sprintf("f1.test.%s.dlq.%s", topic, group), fmt.Sprintf("f1.test.unknown.dlq.%s", group))
+	names = append(names, fmt.Sprintf("brokerkit.test.%s.dlq.%s", topic, group), fmt.Sprintf("brokerkit.test.unknown.dlq.%s", group))
 	responses, err := admin.DeleteTopics(ctx, names...)
 	if err != nil {
 		t.Errorf("DeleteTopics %v: %v", names, err)
@@ -906,7 +906,7 @@ func measureCleanup(t *testing.T, admin *kadm.Client, group, topic string, shape
 // readings and asserts no bound on them, so it is a measurement rather than a
 // gate: without the variable it skips, and make test-infra does not pay three
 // runs on the shared fixture for numbers nothing checks.
-const measureMoveGateEnv = "F1_KAFKA_MEASURE_MOVE"
+const measureMoveGateEnv = "BROKERKIT_KAFKA_MEASURE_MOVE"
 
 // TestBalancerMoveCost measures what a join costs the group: how long after the
 // joining member's assignment its first delivery arrives, and how many records
@@ -1019,7 +1019,7 @@ func measureOpenConnection(t *testing.T, ctx context.Context, instance string) d
 	t.Helper()
 	connection, err := (kafka.Driver{}).Open(ctx, driver.Config{
 		Endpoints:             []string{portEndpoint()},
-		ClientID:              "f1-kafka-lane-move",
+		ClientID:              "brokerkit-kafka-lane-move",
 		InstanceID:            instance,
 		RebalanceDrainTimeout: 2 * time.Second,
 		DriverOptions:         map[string]string{"kafka.balancer": measureBalancer},

@@ -1,6 +1,6 @@
-# Troubleshooting F1
+# Troubleshooting BrokerKit
 
-F1 names each failure with a stable error or log message, grouped here by the symptom you see. Start with the symptom, then fix the part that produced it. The messages below preserve the stable F1 error or log text; `%s`, `%d`, `%q`, and `%w` remain where the code formats runtime values.
+BrokerKit names each failure with a stable error or log message, grouped here by the symptom you see. Start with the symptom, then fix the part that produced it. The messages below preserve the stable BrokerKit error or log text; `%s`, `%d`, `%q`, and `%w` remain where the code formats runtime values.
 
 ```mermaid
 flowchart TD
@@ -22,7 +22,7 @@ flowchart TD
 ### Drain timeout is rejected
 
 ```text
-f1: lifecycle.drainTimeout must be positive
+brokerkit: lifecycle.drainTimeout must be positive
 ```
 
 **Why** `lifecycle.drainTimeout` is zero or negative, so the runner has no valid time limit for a controlled drain.
@@ -32,17 +32,17 @@ f1: lifecycle.drainTimeout must be positive
 ### Kafka drain time exceeds the session bound
 
 ```text
-f1: lifecycle.rebalanceDrainTimeout %s exceeds 0.6 x broker.kafka.sessionTimeout %s (broker.kafka.rebalanceTimeout=%s)
+brokerkit: lifecycle.rebalanceDrainTimeout %s exceeds 0.6 x broker.kafka.sessionTimeout %s (broker.kafka.rebalanceTimeout=%s)
 ```
 
-**Why** Kafka must be able to take the partitions away and drain before the coordinator removes the member; F1 rejects a drain bound above 60% of the applicable broker timeout.
+**Why** Kafka must be able to take the partitions away and drain before the coordinator removes the member; BrokerKit rejects a drain bound above 60% of the applicable broker timeout.
 
 **Fix** Lower `lifecycle.rebalanceDrainTimeout`, or raise the Kafka session and rebalance timeouts together. See [Kafka rebalancing](/drivers/kafka#kafka-rebalancing).
 
 ### RabbitMQ TLS is rejected
 
 ```text
-f1: broker.tls.enabled requires an amqps:// endpoint; got %q
+brokerkit: broker.tls.enabled requires an amqps:// endpoint; got %q
 rabbitmq: plaintext connection to non-loopback host requires an amqps:// endpoint
 ```
 
@@ -53,11 +53,11 @@ rabbitmq: plaintext connection to non-loopback host requires an amqps:// endpoin
 ### Production broker settings are rejected
 
 ```text
-f1: broker.rabbitmq.queueType must be quorum in prod
-f1: broker.sasl.mechanism requires broker.tls.enabled in prod
+brokerkit: broker.rabbitmq.queueType must be quorum in prod
+brokerkit: broker.sasl.mechanism requires broker.tls.enabled in prod
 kafka: unsupported SASL mechanism %q
 rabbitmq: unsupported SASL mechanism %q; supported mechanisms: PLAIN, AMQPLAIN, EXTERNAL, or empty
-f1: broker.rabbitmq.consumerTimeout must be at least subscriptions.%s.handlerTimeout x 3
+brokerkit: broker.rabbitmq.consumerTimeout must be at least subscriptions.%s.handlerTimeout x 3
 ```
 
 **Why** The production configuration violates a broker-specific safety rule, uses SASL without TLS, selects an unsupported mechanism, or lets RabbitMQ cancel a long-running handler.
@@ -79,8 +79,8 @@ rabbitmq: %s requires the management API at %s (enable the RabbitMQ management p
 ### Ordered mode is rejected
 
 ```text
-f1: subscriptions.%s: ordered mode needs concurrency x prefetch at most %d, got %d x %d
-f1: subscription %s requests ordered_by_key, but feature is unavailable
+brokerkit: subscriptions.%s: ordered mode needs concurrency x prefetch at most %d, got %d x %d
+brokerkit: subscription %s requests ordered_by_key, but feature is unavailable
 ```
 
 **Why** Ordered delivery either exceeds its bounded buffer or is not provided by the connected driver.
@@ -90,7 +90,7 @@ f1: subscription %s requests ordered_by_key, but feature is unavailable
 ### Prefetch does not provide the expected window
 
 ```text
-f1 configured prefetch exceeds the destination windows
+brokerkit configured prefetch exceeds the destination windows
 ```
 
 **Why** A configured total above the sum of destination windows is effectively capped. A smaller positive total is valid, even below the lane count, and deliberately limits SDK admission.
@@ -102,7 +102,7 @@ f1 configured prefetch exceeds the destination windows
 ### A delivery uses the fallback lane
 
 ```text
-f1 unknown delivery lane; routing to fallback lane
+brokerkit unknown delivery lane; routing to fallback lane
 ```
 
 **Why** The message could not be mapped to a configured scheduler [lane](/learn/glossary#lane), which indicates a mismatch between subscription inputs, retry topology, or deployed resource names.
@@ -112,10 +112,10 @@ f1 unknown delivery lane; routing to fallback lane
 ### Topology arguments drift from configuration
 
 ```text
-f1 topology argument drift
+brokerkit topology argument drift
 ```
 
-**Why** A broker resource exists, but one or more arguments differ from the requested topology. The broker may therefore apply behavior different from the F1 configuration.
+**Why** A broker resource exists, but one or more arguments differ from the requested topology. The broker may therefore apply behavior different from the BrokerKit configuration.
 
 **Fix** Inspect the structured destination, argument, expected value, and actual value; reconcile provisioning or configuration. Recreate immutable broker resources during a planned change. See [Check topology at resource boundaries](/advanced-topics/topology-and-capabilities#check-topology-at-resource-boundaries).
 
@@ -133,11 +133,11 @@ Kafka consumer holds fewer partitions than the subscription's slot budget; raisi
 ### A handler exceeds the stuck thresholds
 
 ```text
-f1 stuck worker
-f1 worker exceeded stuck threshold
+brokerkit stuck worker
+brokerkit worker exceeded stuck threshold
 ```
 
-**Why** A handler remained active through the first stuck phase and then exceeded the cumulative abort threshold, four times `HandlerTimeout`, holding lane capacity while work stops progressing. F1 then gives up on the delivery and requeues it, but Go cannot stop the handler, so it keeps running. The redelivered message can run beside it, repeating its side effects and, on an ordered subscription, overlapping work for the same key. Each such handler also holds its goroutine and the event until it returns.
+**Why** A handler remained active through the first stuck phase and then exceeded the cumulative abort threshold, four times `HandlerTimeout`, holding lane capacity while work stops progressing. BrokerKit then gives up on the delivery and requeues it, but Go cannot stop the handler, so it keeps running. The redelivered message can run beside it, repeating its side effects and, on an ordered subscription, overlapping work for the same key. Each such handler also holds its goroutine and the event until it returns.
 
 **Fix** Inspect the structured subscription and event fields, return promptly on context cancellation, and fix the blocking dependency before increasing the timeout. See [Handler latency near its timeout](/advanced-topics/alerts#handler-latency-near-its-timeout).
 
@@ -147,7 +147,7 @@ f1 worker exceeded stuck threshold
 rabbitmq: broker cancelled the consumer for destination %q
 ```
 
-**Why** RabbitMQ cancelled a consumer, commonly because the queue's consumer-timeout argument expired while a delivery was in progress. F1 then attaches a replacement consumer; when that attach fails because the destination is gone or refuses it, F1 ends the consumer generation and rebuilds the consumer instead, which is the entry below.
+**Why** RabbitMQ cancelled a consumer, commonly because the queue's consumer-timeout argument expired while a delivery was in progress. BrokerKit then attaches a replacement consumer; when that attach fails because the destination is gone or refuses it, BrokerKit ends the consumer generation and rebuilds the consumer instead, which is the entry below.
 
 **Fix** Compare handler timeout, `broker.rabbitmq.consumerTimeout`, and the queue's existing timeout argument; increase the broker setting and recreate the queue if required. See [RabbitMQ options](/drivers/rabbitmq#rabbitmq-options).
 
@@ -155,10 +155,10 @@ rabbitmq: broker cancelled the consumer for destination %q
 
 ```text
 re-establishing destination %q: ... NOT_FOUND - no queue %q in vhost '/'
-f1: subscription %q failed: ... NOT_FOUND - no queue %q in vhost '/'
+brokerkit: subscription %q failed: ... NOT_FOUND - no queue %q in vhost '/'
 ```
 
-**Why** A lane's consumer was cancelled and its replacement could not attach, because the destination no longer exists or the connected user may not consume from it. F1 ends that consumer generation and rebuilds the consumer, rather than leaving a subscription that reads healthy while one of its destinations silently delivers nothing. A destination that is back by the time the rebuilt consumer opens resumes every lane, including the subscription's other destinations, which pause while the consumer reopens; a destination that is still gone fails the subscription, which `Health` reports.
+**Why** A lane's consumer was cancelled and its replacement could not attach, because the destination no longer exists or the connected user may not consume from it. BrokerKit ends that consumer generation and rebuilds the consumer, rather than leaving a subscription that reads healthy while one of its destinations silently delivers nothing. A destination that is back by the time the rebuilt consumer opens resumes every lane, including the subscription's other destinations, which pause while the consumer reopens; a destination that is still gone fails the subscription, which `Health` reports.
 
 **Fix** Recreate the destination, or restore the declaration that owns it, and start the subscription again. A destination that returns before the rebuild finishes needs no action, and with `Topology.AutoCreate` the rebuild re-declares it. See [RabbitMQ options](/drivers/rabbitmq#rabbitmq-options).
 
@@ -167,7 +167,7 @@ f1: subscription %q failed: ... NOT_FOUND - no queue %q in vhost '/'
 ### The client is reconnecting
 
 ```text
-f1: client is reconnecting
+brokerkit: client is reconnecting
 ```
 
 **Why** A transient driver failure is repairing the connection or the runner's [current consumer](/learn/glossary#reconnect-generation). Messages already accepted by the broker may be delivered again once the new consumer starts.
@@ -177,7 +177,7 @@ f1: client is reconnecting
 ### Reconnect attempts are exhausted
 
 ```text
-f1 reconnect attempts exhausted
+brokerkit reconnect attempts exhausted
 ```
 
 **Why** The reconnect supervisor reached `broker.maxReconnectAttempts` without installing a working connection.
@@ -188,13 +188,13 @@ f1 reconnect attempts exhausted
 ### The event codec is unavailable
 
 ```text
-f1: no codec registered for datacontenttype %q
-f1: codec.default %q is not registered
+brokerkit: no codec registered for datacontenttype %q
+brokerkit: codec.default %q is not registered
 ```
 
 **Why** An inbound delivery has a content type with no registered codec, or has an empty content type and the configured default codec is not registered.
 
-**Fix** Register the codec for the published content type, or register the configured default codec for an empty content type. F1 dead-letters the delivery with a copy carrying death reason `decode`; the handler never runs. See [Metadata and the envelope](/basics/message#metadata-and-the-envelope).
+**Fix** Register the codec for the published content type, or register the configured default codec for an empty content type. BrokerKit dead-letters the delivery with a copy carrying death reason `decode`; the handler never runs. See [Metadata and the envelope](/basics/message#metadata-and-the-envelope).
 
 
 ### No handler route exists
@@ -203,19 +203,19 @@ f1: codec.default %q is not registered
 no handler matched event type
 ```
 
-**Why** The event reached the unmatched path. With `DeadLetter`, F1 attempts a retained copy; with `Ignore`, it acknowledges without one.
+**Why** The event reached the unmatched path. With `DeadLetter`, BrokerKit attempts a retained copy; with `Ignore`, it acknowledges without one.
 
 **Fix** Correct the event type or handler registration when the event is valid. Otherwise choose the unmatched policy that matches the intended retention behavior. See [Dead letters and discarded events](/advanced-topics/failure-handling#dead-letters-and-discarded-events).
 
 ### A poison message's copy cannot be kept
 
 ```text
-f1 poison message dropped; no dead-letter route
-f1: %s: event_id=%q destination=%q attempt=%d: %s: %w
-f1: successor copy cannot be encoded
+brokerkit poison message dropped; no dead-letter route
+brokerkit: %s: event_id=%q destination=%q attempt=%d: %s: %w
+brokerkit: successor copy cannot be encoded
 ```
 
-**Why** F1 classified the delivery as poison, lacked a usable dead-letter route, or could not encode the retry or dead-letter copy safely.
+**Why** BrokerKit classified the delivery as poison, lacked a usable dead-letter route, or could not encode the retry or dead-letter copy safely.
 
 **Fix** Repair the dead-letter route or [the broker's own dead-letter queue](/learn/glossary#backstop), validate the codec and content type, and reduce payload or optional header size. Inspect the structured event ID, destination, attempt, reason, and wrapped error. See [Dead letters and discarded events](/advanced-topics/failure-handling#dead-letters-and-discarded-events).
 
@@ -224,7 +224,7 @@ f1: successor copy cannot be encoded
 ### A shutdown phase times out
 
 ```text
-f1: shutdown %s phase timed out: %w
+brokerkit: shutdown %s phase timed out: %w
 ```
 
 **Why** A shutdown phase exceeded its lifecycle time limit while waiting for drain, [acks and nacks](/learn/glossary#settlement), publishing, or connection work to finish.

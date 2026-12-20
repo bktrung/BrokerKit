@@ -22,9 +22,9 @@ import (
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/drivers/kafka"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/drivers/kafka"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 var portKeyProbe struct {
@@ -131,7 +131,7 @@ func portUniqueName(t *testing.T, label string) string {
 	if _, err := rand.Read(trailing); err != nil {
 		t.Fatalf("generate a unique name: %v", err)
 	}
-	return fmt.Sprintf("f1-%s-%s-%s", label, strings.ReplaceAll(t.Name(), "/", "-"), hex.EncodeToString(trailing))
+	return fmt.Sprintf("brokerkit-%s-%s-%s", label, strings.ReplaceAll(t.Name(), "/", "-"), hex.EncodeToString(trailing))
 }
 
 // portEndpoint reports the Kafka fixture endpoint the environment selects.
@@ -1034,7 +1034,7 @@ func newPortFixtureWithLogger(t *testing.T, label string, partitions int, logger
 
 	connection, err := (kafka.Driver{}).Open(ctx, driver.Config{
 		Endpoints:             []string{portEndpoint()},
-		ClientID:              "f1-kafka-port-safety",
+		ClientID:              "brokerkit-kafka-port-safety",
 		RebalanceDrainTimeout: portDrainTimeout,
 		Logger:                logger,
 	})
@@ -1218,7 +1218,7 @@ func (f *portFixture) secondConnection(t *testing.T, logger *slog.Logger) driver
 	t.Helper()
 	connection, err := (kafka.Driver{}).Open(f.ctx, driver.Config{
 		Endpoints:             []string{portEndpoint()},
-		ClientID:              "f1-kafka-port-safety",
+		ClientID:              "brokerkit-kafka-port-safety",
 		RebalanceDrainTimeout: portDrainTimeout,
 		Logger:                logger,
 	})

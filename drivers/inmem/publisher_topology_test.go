@@ -8,8 +8,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 func TestPublisherOnlyClientReachesSeparateSubscriber(t *testing.T) {
@@ -18,25 +18,25 @@ func TestPublisherOnlyClientReachesSeparateSubscriber(t *testing.T) {
 
 	cfg := publisherTopologyTestConfig()
 	shared := NewShared()
-	publisher, err := f1.New(ctx, cfg, f1.WithDriver(shared), f1.WithPublishTopics("orders.created"))
+	publisher, err := brokerkit.New(ctx, cfg, brokerkit.WithDriver(shared), brokerkit.WithPublishTopics("orders.created"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = publisher.Close(context.Background()) })
 
-	subscriber, err := f1.New(ctx, cfg, f1.WithDriver(shared), f1.WithTopology(f1.TopologyNone))
+	subscriber, err := brokerkit.New(ctx, cfg, brokerkit.WithDriver(shared), brokerkit.WithTopology(brokerkit.TopologyNone))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = subscriber.Close(context.Background()) })
 
 	handled := make(chan struct{})
 	var handledOnce sync.Once
-	runner, err := subscriber.Subscribe(ctx, f1.Subscription{
+	runner, err := subscriber.Subscribe(ctx, brokerkit.Subscription{
 		Name:        "orders-worker",
 		Topics:      []string{"orders.created"},
 		Concurrency: 1,
 		Prefetch:    1,
-		Priorities:  []f1.Priority{f1.PriorityMedium},
-		Retry:       f1.RetryConfig{MaxAttempts: 1},
-		Handlers: map[string]f1.Handler{
-			"orders.created.v1": f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Priorities:  []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:       brokerkit.RetryConfig{MaxAttempts: 1},
+		Handlers: map[string]brokerkit.Handler{
+			"orders.created.v1": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				handledOnce.Do(func() { close(handled) })
 				return nil
 			}),
@@ -67,32 +67,32 @@ func TestPublisherOnlyClientReachesSeparateSubscriber(t *testing.T) {
 	}
 }
 
-func publisherTopologyTestConfig() f1.Config {
-	return f1.Config{
+func publisherTopologyTestConfig() brokerkit.Config {
+	return brokerkit.Config{
 		Env:        "test",
 		Service:    "orders",
 		InstanceID: "publisher-topology-test",
-		Broker: f1.BrokerConfig{
+		Broker: brokerkit.BrokerConfig{
 			Driver:          "inmem",
 			ConnectTimeout:  30 * time.Second,
 			DefaultPrefetch: 64,
 		},
-		Topology: f1.TopologyConfig{
+		Topology: brokerkit.TopologyConfig{
 			AutoCreate:    true,
 			VerifyOnStart: true,
-			Priorities:    []f1.Priority{f1.PriorityMedium},
+			Priorities:    []brokerkit.Priority{brokerkit.PriorityMedium},
 		},
-		Codec: f1.CodecConfig{
+		Codec: brokerkit.CodecConfig{
 			Default:        "json",
-			MaxHeaderBytes: f1.CoreMaxHeaderBytes,
+			MaxHeaderBytes: brokerkit.CoreMaxHeaderBytes,
 			MaxBodyBytes:   1 << 20,
 		},
-		Lifecycle: f1.LifecycleConfig{
+		Lifecycle: brokerkit.LifecycleConfig{
 			DrainTimeout:          time.Minute,
 			HandlerGrace:          5 * time.Second,
 			CloseTimeout:          10 * time.Second,
 			RebalanceDrainTimeout: 25 * time.Second,
 		},
-		Subscriptions: map[string]f1.SubscriptionConfig{},
+		Subscriptions: map[string]brokerkit.SubscriptionConfig{},
 	}
 }

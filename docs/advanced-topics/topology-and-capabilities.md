@@ -1,18 +1,18 @@
 # Topology and capabilities
 
-F1 keeps application code on topic names and subscriptions while the selected driver maps them to real broker queues and topics.
+BrokerKit keeps application code on topic names and subscriptions while the selected driver maps them to real broker queues and topics.
 
-[Topology policy](/learn/glossary#topology-policy) decides whether F1 declares, verifies, or assumes destinations. Capability policy decides which features [the broker does itself](/learn/glossary#native), which [F1 does instead](/learn/glossary#emulated), and which requests are unavailable. Application handlers use `Event`, `Publisher`, and `Subscription`; provider syntax stays behind the driver port.
+[Topology policy](/learn/glossary#topology-policy) decides whether BrokerKit declares, verifies, or assumes destinations. Capability policy decides which features [the broker does itself](/learn/glossary#native), which [BrokerKit does instead](/learn/glossary#emulated), and which requests are unavailable. Application handlers use `Event`, `Publisher`, and `Subscription`; provider syntax stays behind the driver port.
 
 ## Select a topology policy
 
-F1 exposes three policies.
+BrokerKit exposes three policies.
 
 | Policy | Meaning | Use when |
 | --- | --- | --- |
-| `f1.TopologyDeclare` | Create missing required topology and report the diff | Development or a delegated provisioning boundary |
-| `f1.TopologyVerify` | Check that required topology exists and report drift without creating it | Infrastructure is provisioned separately but startup verification is useful |
-| `f1.TopologyNone` | Assume topology exists and skip publisher administration | The platform owns provisioning and checks |
+| `brokerkit.TopologyDeclare` | Create missing required topology and report the diff | Development or a delegated provisioning boundary |
+| `brokerkit.TopologyVerify` | Check that required topology exists and report drift without creating it | Infrastructure is provisioned separately but startup verification is useful |
+| `brokerkit.TopologyNone` | Assume topology exists and skip publisher administration | The platform owns provisioning and checks |
 
 The effective policy follows one precedence chain: an explicit `WithTopology` option wins, then `topology.autoCreate: true`, then `topology.verifyOnStart: true`, then `TopologyNone`. The default configuration sets `topology.verifyOnStart: true`, so without `WithTopology` or `autoCreate` the effective policy is `TopologyVerify`.
 
@@ -31,11 +31,11 @@ At publisher startup, `TopologyNone` skips the administration call entirely. At 
 Set the policy at the composition boundary.
 
 ```go
-client, err := f1.New(
+client, err := brokerkit.New(
 	ctx,
 	cfg,
-	f1.WithDriver(selectedDriver),
-	f1.WithTopology(f1.TopologyVerify),
+	brokerkit.WithDriver(selectedDriver),
+	brokerkit.WithTopology(brokerkit.TopologyVerify),
 )
 ```
 
@@ -48,11 +48,11 @@ Do not use `TopologyNone` to hide a missing destination. The first publish or co
 `WithPublishTopics` both names the [topics](/learn/glossary#logical-topic) to prepare at `New` and restricts publishing to those topics. The event type's version suffix is stripped to get its topic before the allowlist is checked.
 
 ```go
-client, err := f1.New(
+client, err := brokerkit.New(
 	ctx,
 	cfg,
-	f1.WithDriver(selectedDriver),
-	f1.WithPublishTopics("orders.placed", "orders.cancelled"),
+	brokerkit.WithDriver(selectedDriver),
+	brokerkit.WithPublishTopics("orders.placed", "orders.cancelled"),
 )
 ```
 
@@ -60,7 +60,7 @@ Use it when startup should fail before the first publish if publisher topology i
 
 ## Understand generated resources
 
-Application configuration names topics, priorities, retry policy, and subscriptions. F1 builds the broker's queues and topics from those inputs. A typical subscription has a main destination, one retry destination per [retry step](/learn/glossary#retry-tier), a dead-letter destination, and, when supported, [the broker's own dead-letter queue](/learn/glossary#backstop). Publish entry points use either routing points with bindings or direct destinations according to the effective fan-out capability.
+Application configuration names topics, priorities, retry policy, and subscriptions. BrokerKit builds the broker's queues and topics from those inputs. A typical subscription has a main destination, one retry destination per [retry step](/learn/glossary#retry-tier), a dead-letter destination, and, when supported, [the broker's own dead-letter queue](/learn/glossary#backstop). Publish entry points use either routing points with bindings or direct destinations according to the effective fan-out capability.
 
 Do not build [broker queue or topic names](/learn/glossary#physical-destination) in application code. Use event types, `WithTopic`, `WithPublishTopics`, and `Subscription.Topics` so publish, consume, retry, and dead-letter families stay consistent.
 
@@ -76,7 +76,7 @@ Capabilities have a static and a live layer.
 | --- | --- |
 | Driver capabilities | The adapter's maximum declared feature set before connection. |
 | Connection capabilities | What the connected broker supports; it may reduce the driver's declaration but cannot increase it. |
-| Effective capabilities | The set F1 passes to producer, consumer, and topology operations. |
+| Effective capabilities | The set BrokerKit passes to producer, consumer, and topology operations. |
 | `Client.Limits()` | The application-facing report of the connected result. |
 
 Inspect `Client.Limits()` after `New` when service behavior depends on a capability.
@@ -84,33 +84,33 @@ Inspect `Client.Limits()` after `New` when service behavior depends on a capabil
 ```go
 limits := client.Limits()
 for _, feature := range limits.Features {
-	log.Printf("F1 feature=%s mode=%v detail=%s",
+	log.Printf("BrokerKit feature=%s mode=%v detail=%s",
 		feature.Feature, feature.Mode, feature.Detail)
 }
 ```
 
-`FeatureNative` means the connected broker does the feature itself. `FeatureEmulated` means F1 does it, with the same application contract on every broker. `FeatureUnavailable` means the requested behavior cannot be provided for that connection. The report is the decision surface; do not cast the connection to a provider-specific type.
+`FeatureNative` means the connected broker does the feature itself. `FeatureEmulated` means BrokerKit does it, with the same application contract on every broker. `FeatureUnavailable` means the requested behavior cannot be provided for that connection. The report is the decision surface; do not cast the connection to a provider-specific type.
 
-Capabilities never change what F1 does as seen from your code. Broker delay, delivery counts, acks, or fan-out are optimizations around the same retry, ordering, dead-letter, and handler contracts. When F1 can do a feature itself, it does. When a requested behavior cannot be provided, the operation is rejected.
+Capabilities never change what BrokerKit does as seen from your code. Broker delay, delivery counts, acks, or fan-out are optimizations around the same retry, ordering, dead-letter, and handler contracts. When BrokerKit can do a feature itself, it does. When a requested behavior cannot be provided, the operation is rejected.
 
 Fan-out mode, per-key ordering, consumer scaling, message size limits, and header size limits remain meaningful capability facts even when an optimization is disabled. An ordered subscription is still rejected when the effective connection does not advertise `ordered_by_key`.
 
 ## Use strict portability deliberately
 
-`WithStrictPortability` turns off broker features that F1 can do itself. It preserves fan-out, key ordering, consumer scaling, message-size limits, and header-size limits because those describe the broker or the required application contract, not optional shortcuts.
+`WithStrictPortability` turns off broker features that BrokerKit can do itself. It preserves fan-out, key ordering, consumer scaling, message-size limits, and header-size limits because those describe the broker or the required application contract, not optional shortcuts.
 
 ```go
-client, err := f1.New(
+client, err := brokerkit.New(
 	ctx,
 	cfg,
-	f1.WithDriver(selectedDriver),
-	f1.WithStrictPortability(),
+	brokerkit.WithDriver(selectedDriver),
+	brokerkit.WithStrictPortability(),
 )
 ```
 
-Strict portability is useful for proving that application behavior does not depend on a driver-specific optimization. It does not remove broker limits, make an unavailable behavior available, or authorize a driver to branch on a capability view different from the effective set passed by F1.
+Strict portability is useful for proving that application behavior does not depend on a driver-specific optimization. It does not remove broker limits, make an unavailable behavior available, or authorize a driver to branch on a capability view different from the effective set passed by BrokerKit.
 
-Broker and F1 modes therefore keep the same application contract. Only who does the work changes.
+Broker and BrokerKit modes therefore keep the same application contract. Only who does the work changes.
 
 ## Common mistakes
 

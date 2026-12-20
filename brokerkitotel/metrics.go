@@ -1,4 +1,4 @@
-package f1otel
+package brokerkitotel
 
 import (
 	"go.opentelemetry.io/otel"
@@ -46,28 +46,28 @@ func newMetrics(meter metric.Meter) *metrics {
 	}
 
 	var err error
-	if out.brokerWait, err = meter.Float64Histogram("f1.messaging.broker.wait.duration", metric.WithUnit("s")); err != nil {
+	if out.brokerWait, err = meter.Float64Histogram("brokerkit.messaging.broker.wait.duration", metric.WithUnit("s")); err != nil {
 		otel.Handle(err)
 	}
-	if out.backlogMessages, err = meter.Int64Gauge("f1.messaging.backlog.messages"); err != nil {
+	if out.backlogMessages, err = meter.Int64Gauge("brokerkit.messaging.backlog.messages"); err != nil {
 		otel.Handle(err)
 	}
-	if out.backlogOldestAge, err = meter.Float64Gauge("f1.messaging.backlog.oldest.age", metric.WithUnit("s")); err != nil {
+	if out.backlogOldestAge, err = meter.Float64Gauge("brokerkit.messaging.backlog.oldest.age", metric.WithUnit("s")); err != nil {
 		otel.Handle(err)
 	}
-	if out.deadlinePromotions, err = meter.Int64Counter("f1.messaging.deadline.promotions"); err != nil {
+	if out.deadlinePromotions, err = meter.Int64Counter("brokerkit.messaging.deadline.promotions"); err != nil {
 		otel.Handle(err)
 	}
-	if out.laneWait, err = meter.Float64Histogram("f1.messaging.lane.wait.duration", metric.WithUnit("s")); err != nil {
+	if out.laneWait, err = meter.Float64Histogram("brokerkit.messaging.lane.wait.duration", metric.WithUnit("s")); err != nil {
 		otel.Handle(err)
 	}
-	if out.retries, err = meter.Int64Counter("f1.messaging.retries"); err != nil {
+	if out.retries, err = meter.Int64Counter("brokerkit.messaging.retries"); err != nil {
 		otel.Handle(err)
 	}
-	if out.deadLetters, err = meter.Int64Counter("f1.messaging.dead_letters"); err != nil {
+	if out.deadLetters, err = meter.Int64Counter("brokerkit.messaging.dead_letters"); err != nil {
 		otel.Handle(err)
 	}
-	if out.poisonDropped, err = meter.Int64Counter("f1.messaging.poison_dropped"); err != nil {
+	if out.poisonDropped, err = meter.Int64Counter("brokerkit.messaging.poison_dropped"); err != nil {
 		otel.Handle(err)
 	}
 	return out

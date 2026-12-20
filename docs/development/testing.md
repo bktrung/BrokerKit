@@ -1,17 +1,17 @@
 # Testing strategy
 
-F1 uses several test layers because the repository owns two different kinds of
+BrokerKit uses several test layers because the repository owns two different kinds of
 behavior: the public SDK contract and the broker adapter contract. Choose the
 lowest layer that can prove the behavior, then add a higher-level test when
 the behavior crosses a package or broker boundary.
 
 The practical default is:
 
-- use [`f1test`](https://github.com/bktrung/edm_sdk/blob/main/f1test/f1test.go) for handler behavior;
-- use the in-memory driver for end-to-end F1 semantics;
+- use [`brokerkittest`](https://github.com/bktrung/brokerkit/blob/main/brokerkittest/brokerkittest.go) for handler behavior;
+- use the in-memory driver for end-to-end BrokerKit semantics;
 - use [driver conformance](/development/driver-conformance) for adapter portability;
 - use broker-backed suites for provider-specific behavior; and
-- use the repository gates in the [Makefile](https://github.com/bktrung/edm_sdk/blob/main/Makefile) before handing off
+- use the repository gates in the [Makefile](https://github.com/bktrung/brokerkit/blob/main/Makefile) before handing off
   a change.
 
 ## Formatting
@@ -30,14 +30,14 @@ pinned version.
 flowchart TB
     PURE[Pure package and internal tests]
     ROOT[Root-package behavior tests]
-    F1TEST[f1test handler tests]
+    BROKERKITTEST[brokerkittest handler tests]
     INMEM[In-memory integration]
     CONF[Driver conformance]
     BROKER[RabbitMQ and Kafka suites]
     GATES[API, import, and self-contained gates]
 
     PURE --> ROOT
-    ROOT --> F1TEST
+    ROOT --> BROKERKITTEST
     ROOT --> INMEM
     INMEM --> CONF
     CONF --> BROKER
@@ -58,15 +58,15 @@ network services.
 
 The main pure areas are:
 
-- [`codec/`](https://github.com/bktrung/edm_sdk/tree/main/codec) for payload and codec behavior;
-- [`internal/clock/`](https://github.com/bktrung/edm_sdk/tree/main/internal/clock) for real and fake time;
-- [`internal/retry/`](https://github.com/bktrung/edm_sdk/tree/main/internal/retry) for backoff ladders and
+- [`codec/`](https://github.com/bktrung/brokerkit/tree/main/codec) for payload and codec behavior;
+- [`internal/clock/`](https://github.com/bktrung/brokerkit/tree/main/internal/clock) for real and fake time;
+- [`internal/retry/`](https://github.com/bktrung/brokerkit/tree/main/internal/retry) for backoff ladders and
   retry sanity checks;
-- [`internal/sched/`](https://github.com/bktrung/edm_sdk/tree/main/internal/sched) for weighted lanes, deadline promotion, and
+- [`internal/sched/`](https://github.com/bktrung/brokerkit/tree/main/internal/sched) for weighted lanes, deadline promotion, and
   fairness;
-- [`internal/dispatch/`](https://github.com/bktrung/edm_sdk/tree/main/internal/dispatch) for worker routing,
+- [`internal/dispatch/`](https://github.com/bktrung/brokerkit/tree/main/internal/dispatch) for worker routing,
   ordered keys, and the in-flight registry; and
-- [`internal/lifecycle/`](https://github.com/bktrung/edm_sdk/tree/main/internal/lifecycle) for drain state and
+- [`internal/lifecycle/`](https://github.com/bktrung/brokerkit/tree/main/internal/lifecycle) for drain state and
   shutdown phases.
 
 An internal test should name the invariant it protects and use the smallest
@@ -81,39 +81,39 @@ invariants.
 
 ## Root-package behavior tests
 
-Root tests prove behavior owned by the public `f1` package: client construction,
+Root tests prove behavior owned by the public `brokerkit` package: client construction,
 publishing, subscriptions, workers, routing, settlement, retries, topology,
 reconnection, and shutdown. They should test through exported objects whenever
 the behavior is visible to an application.
 
 Useful entry points include:
 
-- [`publish_test.go`](https://github.com/bktrung/edm_sdk/blob/main/publish_test.go) and
-  [`publisher_topology_test.go`](https://github.com/bktrung/edm_sdk/blob/main/publisher_topology_test.go) for publish
+- [`publish_test.go`](https://github.com/bktrung/brokerkit/blob/main/publish_test.go) and
+  [`publisher_topology_test.go`](https://github.com/bktrung/brokerkit/blob/main/publisher_topology_test.go) for publish
   admission, routing, topology, and durable publication behavior;
-- [`subscribe_test.go`](https://github.com/bktrung/edm_sdk/blob/main/subscribe_test.go),
-  [`worker_test.go`](https://github.com/bktrung/edm_sdk/blob/main/worker_test.go), and
-  [`dispatch_test.go`](https://github.com/bktrung/edm_sdk/blob/main/dispatch_test.go) for subscription and dispatch
+- [`subscribe_test.go`](https://github.com/bktrung/brokerkit/blob/main/subscribe_test.go),
+  [`worker_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_test.go), and
+  [`dispatch_test.go`](https://github.com/bktrung/brokerkit/blob/main/dispatch_test.go) for subscription and dispatch
   behavior;
-- [`worker_retry_bridge_test.go`](https://github.com/bktrung/edm_sdk/blob/main/worker_retry_bridge_test.go) and
-  [`worker_successor_family_test.go`](https://github.com/bktrung/edm_sdk/blob/main/worker_successor_family_test.go)
+- [`worker_retry_bridge_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_retry_bridge_test.go) and
+  [`worker_successor_family_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_successor_family_test.go)
   for retry and dead-letter successor boundaries;
-- [`settlement_state_test.go`](https://github.com/bktrung/edm_sdk/blob/main/settlement_state_test.go) and
-  [`worker_settlement_test.go`](https://github.com/bktrung/edm_sdk/blob/main/worker_settlement_test.go) for
+- [`settlement_state_test.go`](https://github.com/bktrung/brokerkit/blob/main/settlement_state_test.go) and
+  [`worker_settlement_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_settlement_test.go) for
   settlement and settle-last ordering; and
-- [`topology_test.go`](https://github.com/bktrung/edm_sdk/blob/main/topology_test.go),
-  [`topology_policy_test.go`](https://github.com/bktrung/edm_sdk/blob/main/topology_policy_test.go), and
-  [`worker_ordering_test.go`](https://github.com/bktrung/edm_sdk/blob/main/worker_ordering_test.go) for topology and
+- [`topology_test.go`](https://github.com/bktrung/brokerkit/blob/main/topology_test.go),
+  [`topology_policy_test.go`](https://github.com/bktrung/brokerkit/blob/main/topology_policy_test.go), and
+  [`worker_ordering_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_ordering_test.go) for topology and
   ordered delivery behavior.
 
 Root tests may use the in-memory driver as a transport, but the assertion should
-be about F1 behavior rather than an in-memory implementation detail. If the
+be about BrokerKit behavior rather than an in-memory implementation detail. If the
 test needs to inspect a broker queue, offset, or provider-specific error, move
 it to the appropriate driver suite.
 
-## `f1test` deterministic handler tests
+## `brokerkittest` deterministic handler tests
 
-Prefer [`f1test.Client`](https://github.com/bktrung/edm_sdk/blob/main/f1test/f1test.go) for application handler tests.
+Prefer [`brokerkittest.Client`](https://github.com/bktrung/brokerkit/blob/main/brokerkittest/brokerkittest.go) for application handler tests.
 It exposes the normal client, subscription, runner, and handler APIs while
 providing deterministic helpers for publishing and observing accepted output.
 It is backed by the in-memory driver and a manually advanced clock; the client
@@ -126,16 +126,16 @@ in-memory client supplies deterministic delivery:
 
 ```go
 func TestOrderHandler(t *testing.T) {
-	client := f1test.NewClient(t)
+	client := brokerkittest.NewClient(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	handled := make(chan struct{})
-	runner, err := client.Subscribe(ctx, f1.Subscription{
+	runner, err := client.Subscribe(ctx, brokerkit.Subscription{
 		Name:   "orders-worker",
 		Topics: []string{"orders.created"},
-		Handlers: map[string]f1.Handler{
-			"orders.created.v1": f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			"orders.created.v1": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				close(handled)
 				return nil
 			}),
@@ -174,15 +174,15 @@ Use it to prove decisions such as:
 
 `Deliver`, `Published`, `DLQ`, and `Advance` are observation and timing tools,
 not alternate production APIs; they live in
-[`f1test/f1test.go`](https://github.com/bktrung/edm_sdk/blob/main/f1test/f1test.go).
+[`brokerkittest/brokerkittest.go`](https://github.com/bktrung/brokerkit/blob/main/brokerkittest/brokerkittest.go).
 
 A publish waits up to one second for its destination to be set up, because a
 runner sets up its topics when `Run` starts. When the handler under test
 publishes to a topic that no subscription in the test consumes, pass that topic
-to `f1.WithPublishTopics` in `NewClient`. Otherwise the publish fails with the
+to `brokerkit.WithPublishTopics` in `NewClient`. Otherwise the publish fails with the
 driver's not-found error after that second, and `Published` does not show it.
 
-For the intended test shape, read the package's own tests: `f1test_test.go` for
+For the intended test shape, read the package's own tests: `brokerkittest_test.go` for
 the basics, `fanout_test.go` for fanout, and `ordered_test.go` for ordered keys.
 
 When testing a retry path, wait until the retry publication is observable
@@ -192,22 +192,22 @@ channels are preferable to a real-time sleep.
 ### Recording observer events
 
 When a test needs to inspect observer traffic, use
-[`f1test.NewRecorder`](https://github.com/bktrung/edm_sdk/blob/main/f1test/observer_recorder.go)
-rather than writing a collector observer. It implements `f1.Observer` and keeps
+[`brokerkittest.NewRecorder`](https://github.com/bktrung/brokerkit/blob/main/brokerkittest/observer_recorder.go)
+rather than writing a collector observer. It implements `brokerkit.Observer` and keeps
 every call:
 
 ```go
-recorder := f1test.NewRecorder()
-client := f1test.NewClient(t, f1.WithObserver(recorder))
+recorder := brokerkittest.NewRecorder()
+client := brokerkittest.NewClient(t, brokerkit.WithObserver(recorder))
 
 // ... run the scenario ...
 
 waitCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 defer cancel()
 
-err := recorder.Wait(waitCtx, func(calls []f1test.ObserverCall) bool {
+err := recorder.Wait(waitCtx, func(calls []brokerkittest.ObserverCall) bool {
 	for _, call := range calls {
-		if call.Op == f1test.ObserverOpRecord && call.Kind == f1.ObserverRetryScheduled {
+		if call.Op == brokerkittest.ObserverOpRecord && call.Kind == brokerkit.ObserverRetryScheduled {
 			return true
 		}
 	}
@@ -234,7 +234,7 @@ Three properties matter when writing assertions:
 - **Copied on read.** `Calls` returns a copy of the slice and copies
   `Finish.Results`, so mutating what you get back cannot corrupt the recorder.
 - **Capture order, not SDK order.** Calls appear in the order the recorder
-  serialized them. F1 guarantees only that one message's `Start` precedes its
+  serialized them. BrokerKit guarantees only that one message's `Start` precedes its
   own `Finish`; calls for different messages interleave freely, so do not assert
   on the relative order of unrelated events.
 
@@ -243,18 +243,18 @@ Always build one with `NewRecorder`; the zero value cannot wait.
 Reach for a custom observer only when the test needs behavior beyond capture,
 such as forwarding events onward or triggering a side effect. A wrapper can
 delegate to both, as
-[`observer_contract_test.go`](https://github.com/bktrung/edm_sdk/blob/main/observer_contract_test.go)
+[`observer_contract_test.go`](https://github.com/bktrung/brokerkit/blob/main/observer_contract_test.go)
 shows. A hand-rolled observer that only stores calls is reimplementing the
 recorder's locking and copying.
 
 ## OTLP metric export boundary tests
 
 Use the OTLP boundary test when a change crosses from observer events, through
-`f1otel`, into the exported metric wire format. Everything below that boundary
+`brokerkitotel`, into the exported metric wire format. Everything below that boundary
 is covered by ordinary unit tests; this one exists because exporter setup can
 look correct while the bytes on the wire are wrong.
 
-[`tools/otlpboundary/otlp_boundary_test.go`](https://github.com/bktrung/edm_sdk/blob/main/tools/otlpboundary/otlp_boundary_test.go)
+[`tools/otlpboundary/otlp_boundary_test.go`](https://github.com/bktrung/brokerkit/blob/main/tools/otlpboundary/otlp_boundary_test.go)
 runs an in-process `httptest` collector, points the OTLP HTTP exporter at it
 with gzip compression, and captures the request. It then decompresses the body,
 unmarshals the protobuf `ExportMetricsServiceRequest`, and asserts on metric
@@ -264,7 +264,7 @@ compressed request rather than the exporter configuration.
 
 The scenarios drive an in-memory client on a fake clock through deadline
 promotion, backlog sampling with a known head age, retry scheduling, and
-dead-letter publication. A forwarding observer feeds both `f1otel.Observer` and
+dead-letter publication. A forwarding observer feeds both `brokerkitotel.Observer` and
 a recorder, and the recorder waits synchronize on the observer events before
 the provider is flushed.
 
@@ -277,22 +277,22 @@ make otlp-boundary
 
 ## In-memory integration tests
 
-Use the in-memory adapter when the test needs the complete F1 path but does not
+Use the in-memory adapter when the test needs the complete BrokerKit path but does not
 need a real broker. This is the right layer for interactions among client
 configuration, topology preparation, publishing, consumption, dispatch,
 settlement, retry routing, ordering, drain, and reconnect behavior.
 
 The adapter is deterministic and provides the reference implementation for the
 port. Its integration tests live under
-[`drivers/inmem/`](https://github.com/bktrung/edm_sdk/tree/main/drivers/inmem), including settlement, drain,
+[`drivers/inmem/`](https://github.com/bktrung/brokerkit/tree/main/drivers/inmem), including settlement, drain,
 successor-family, topology, and reconnect cases. The in-memory suite is also
-the transport used by `f1test`, but direct adapter tests can inspect port-level
+the transport used by `brokerkittest`, but direct adapter tests can inspect port-level
 state more closely when that is the behavior under test.
 
 Keep the distinction clear:
 
-- `f1test` asks whether a service author sees the right handler-facing result;
-- root-package tests ask whether F1 orchestration produces that result; and
+- `brokerkittest` asks whether a service author sees the right handler-facing result;
+- root-package tests ask whether BrokerKit orchestration produces that result; and
 - in-memory driver tests ask whether the reference adapter fulfills the port
   while supporting that orchestration.
 
@@ -313,8 +313,8 @@ fixtures. The shared package must not import a concrete driver. A conformance
 pass proves portability through the port; it does not prove provider-specific
 features or production broker configuration.
 
-Read [`driver/driver.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/driver.go) and
-[`driver/conformance/`](https://github.com/bktrung/edm_sdk/tree/main/driver/conformance) together when a port test
+Read [`driver/driver.go`](https://github.com/bktrung/brokerkit/blob/main/driver/driver.go) and
+[`driver/conformance/`](https://github.com/bktrung/brokerkit/tree/main/driver/conformance) together when a port test
 fails. The conformance page explains full and strict profiles, behavior vectors,
 pending groups, fixture registration, and provider run paths.
 
@@ -331,14 +331,14 @@ client library. Examples include:
 
 - RabbitMQ acknowledgement, exchange and queue declarations, management
   inspection, deferred queues, ordering, reconnect, TLS, and broker-specific
-  admission behavior under [`drivers/rabbitmq/`](https://github.com/bktrung/edm_sdk/tree/main/drivers/rabbitmq);
+  admission behavior under [`drivers/rabbitmq/`](https://github.com/bktrung/brokerkit/tree/main/drivers/rabbitmq);
 - Kafka producer confirmation, offsets, partitions, classic consumer groups,
   rebalancing, deferred records, lag, TLS, and Kafka error mapping under
-  [`drivers/kafka/`](https://github.com/bktrung/edm_sdk/tree/main/drivers/kafka); and
+  [`drivers/kafka/`](https://github.com/bktrung/brokerkit/tree/main/drivers/kafka); and
 - provider-specific fault injectors and inspectors used by the shared
   conformance suite.
 
-The [Makefile](https://github.com/bktrung/edm_sdk/blob/main/Makefile) owns the broker lifecycle and suite targets.
+The [Makefile](https://github.com/bktrung/brokerkit/blob/main/Makefile) owns the broker lifecycle and suite targets.
 Use its `test-rabbitmq`, `test-kafka`, `test-kafka-conformance`,
 `test-infra`, and `test-driver-flip` targets instead of copying fixture setup
 into documentation or test scripts. Each passes `-tags integration` and an
@@ -350,7 +350,7 @@ at one, four and sixteen concurrent publishers, consume-and-settle throughput
 on one lane at several handler concurrencies and handler hold times, and also
 on an ordered subscription, end-to-end latency, and retry-path throughput
 beside its tier delay. The comment on the `bench` entry in the
-[Makefile](https://github.com/bktrung/edm_sdk/blob/main/Makefile) names the cells and says what each shape measures,
+[Makefile](https://github.com/bktrung/brokerkit/blob/main/Makefile) names the cells and says what each shape measures,
 and it is the enumeration to read rather than a copy here that a moved cell
 leaves silently wrong.
 
@@ -367,14 +367,14 @@ the process held. The consume sweep reports `heap-max-B` and no lag, and
 `-benchmem` adds the allocations and the bytes each corpus cost, so a cell can
 show pending work as well as a rate.
 
-A Kafka run creates its destinations with `F1_KAFKA_PARTITIONS` partitions
+A Kafka run creates its destinations with `BROKERKIT_KAFKA_PARTITIONS` partitions
 through the driver's partition-count option, so the count its output reports
 is the one the run asked for rather than one the broker chose, and the
 fixture's own count stands in when the variable is unset or unusable.
 
 It starts both fixtures, creates only its own namespaced destinations, and
 asks each driver's maintenance port to delete them afterwards. The harness
-prunes its destinations and its `f1.bench.*` exchanges, retrying a few times;
+prunes its destinations and its `brokerkit.bench.*` exchanges, retrying a few times;
 RabbitMQ's maintenance port deletes an exchange once nothing is bound to it.
 An exchange that still cannot be removed is reported by `Close` without
 failing the run.
@@ -390,7 +390,7 @@ and RabbitMQ with one corpus, and diffs the behaviour vectors. It needs both
 brokers, takes a few minutes, and writes its artifacts to `.cache/driver-flip`.
 Artifacts include binary digests in the test log, service logs, behaviour vectors,
 arrival order, and reported limits; the harness does not emit source-tree manifests.
-Size the corpus with `F1_DRIVER_FLIP_CORPUS` (default 10 000). It is not a
+Size the corpus with `BROKERKIT_DRIVER_FLIP_CORPUS` (default 10 000). It is not a
 required gate; run it deliberately. Each broker run has a 60-second
 no-progress detector, so a stall fails the run with the count consumed so far
 and that consumer's output; read a stall failure alongside that output.
@@ -413,7 +413,7 @@ default gate and they stay runnable with nothing listening.
 `make test-infra` compiles the integration half, `go test -count=1 -p 1 -tags integration
 -timeout 20m ./...`, with Kafka and RabbitMQ started first. An unreachable fixture fails the run.
 It includes Kafka conformance, which runs under the integration tag and takes about 7 minutes.
-It leaves the driver flip, gated by `F1_DRIVER_FLIP`, out; run it with `make test-driver-flip`. Packages run one at a time because the broker-backed suites share both
+It leaves the driver flip, gated by `BROKERKIT_DRIVER_FLIP`, out; run it with `make test-driver-flip`. Packages run one at a time because the broker-backed suites share both
 fixtures and the machine.
 
 The per-driver targets are the same tag with a narrower package list:
@@ -430,10 +430,10 @@ pointed at an unreachable broker fails rather than skips. The benchmarks in
 `examples/bench` are the exception: they probe their endpoint first and skip
 with a reason when the broker is unreachable.
 
-`F1_KAFKA_ENDPOINT` and `F1_RABBITMQ_ENDPOINT` say *where* a fixture is. Unset
+`BROKERKIT_KAFKA_ENDPOINT` and `BROKERKIT_RABBITMQ_ENDPOINT` say *where* a fixture is. Unset
 means the documented default address. Point a run at your own fixture with
-`F1_KAFKA_ENDPOINT` (for example `localhost:19131`) and
-`F1_RABBITMQ_ENDPOINT` (for example
+`BROKERKIT_KAFKA_ENDPOINT` (for example `localhost:19131`) and
+`BROKERKIT_RABBITMQ_ENDPOINT` (for example
 `amqp://guest:guest@localhost:15131/`); the broker-backed targets honour both,
 falling back to the port their own `KAFKA_PORT` or `RABBITMQ_PORT` variable
 selects. The acceptance run remains env-gated and fails when its required
@@ -464,12 +464,12 @@ error was returned. A useful failure sequence is:
    or lost message.
 
 The shared fault contract is implemented in
-[`driver/conformance/failure.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/conformance/failure.go). Coverage
+[`driver/conformance/failure.go`](https://github.com/bktrung/brokerkit/blob/main/driver/conformance/failure.go). Coverage
 splits by layer:
 
-- **Core reconnect and lane repair:** [`reconnection_test.go`](https://github.com/bktrung/edm_sdk/blob/main/reconnection_test.go)
-  and [`lane_repair_test.go`](https://github.com/bktrung/edm_sdk/blob/main/lane_repair_test.go).
-- **Provider-specific recovery:** [`drivers/rabbitmq/reconnect_integration_test.go`](https://github.com/bktrung/edm_sdk/blob/main/drivers/rabbitmq/reconnect_integration_test.go),
+- **Core reconnect and lane repair:** [`reconnection_test.go`](https://github.com/bktrung/brokerkit/blob/main/reconnection_test.go)
+  and [`lane_repair_test.go`](https://github.com/bktrung/brokerkit/blob/main/lane_repair_test.go).
+- **Provider-specific recovery:** [`drivers/rabbitmq/reconnect_integration_test.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/reconnect_integration_test.go),
   the RabbitMQ fault injector, and the matching Kafka or in-memory tests.
 
 Delivery is at least once. Duplicate delivery, uncertain acknowledgement, and
@@ -494,11 +494,11 @@ returns. Assert the public lifecycle result:
 
 Core lifecycle coverage starts with:
 
-- [`client_close_sequencing_test.go`](https://github.com/bktrung/edm_sdk/blob/main/client_close_sequencing_test.go)
-- [`client_drain_budget_test.go`](https://github.com/bktrung/edm_sdk/blob/main/client_drain_budget_test.go)
-- [`client_producer_admission_test.go`](https://github.com/bktrung/edm_sdk/blob/main/client_producer_admission_test.go)
-- [`publish_close_barrier_test.go`](https://github.com/bktrung/edm_sdk/blob/main/publish_close_barrier_test.go)
-- [`worker_abort_teardown_test.go`](https://github.com/bktrung/edm_sdk/blob/main/worker_abort_teardown_test.go)
+- [`client_close_sequencing_test.go`](https://github.com/bktrung/brokerkit/blob/main/client_close_sequencing_test.go)
+- [`client_drain_budget_test.go`](https://github.com/bktrung/brokerkit/blob/main/client_drain_budget_test.go)
+- [`client_producer_admission_test.go`](https://github.com/bktrung/brokerkit/blob/main/client_producer_admission_test.go)
+- [`publish_close_barrier_test.go`](https://github.com/bktrung/brokerkit/blob/main/publish_close_barrier_test.go)
+- [`worker_abort_teardown_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_abort_teardown_test.go)
 
 plus the settlement tests linked in the root-package section. Driver-level
 drain, stop, release, and reconnect behavior is covered by the adapter suites
@@ -510,9 +510,9 @@ state or error.
 
 ## Fake clocks and deterministic timing
 
-Use [`internal/clock`](https://github.com/bktrung/edm_sdk/tree/main/internal/clock) and its fake implementation when
+Use [`internal/clock`](https://github.com/bktrung/brokerkit/tree/main/internal/clock) and its fake implementation when
 time is part of the behavior: retry delays, deferred delivery, acknowledgement
-deadlines, drain budgets, backoff, or deadline promotion. `f1test.Client.Advance`
+deadlines, drain budgets, backoff, or deadline promotion. `brokerkittest.Client.Advance`
 advances the same fake clock used by the core and in-memory driver, so a test
 can release due work without waiting for wall time.
 
@@ -538,7 +538,7 @@ deterministic:
 
 - test a scheduler, retry ladder, clock, or drain transition directly in
   its package;
-- use the in-memory driver or `f1test` for F1 behavior instead of mocking the
+- use the in-memory driver or `brokerkittest` for BrokerKit behavior instead of mocking the
   worker's internal queues;
 - use a driver conformance fixture to inject a port-level failure instead of
   reaching into core goroutines; and
@@ -555,17 +555,17 @@ Tests protect runtime behavior, but repository gates protect the surfaces that
 make those tests meaningful:
 
 - API-surface checks compare exported symbols in the root package, `codec`,
-  `driver`, `f1test`, and `f1otel` with their committed fixtures, including
-  [`testdata/public-api-f1otel.json`](https://github.com/bktrung/edm_sdk/blob/main/testdata/public-api-f1otel.json).
+  `driver`, `brokerkittest`, and `brokerkitotel` with their committed fixtures, including
+  [`testdata/public-api-brokerkitotel.json`](https://github.com/bktrung/brokerkit/blob/main/testdata/public-api-brokerkitotel.json).
   The checker lives in
-  [`tools/apisurface`](https://github.com/bktrung/edm_sdk/tree/main/tools/apisurface), and the owning Makefile
+  [`tools/apisurface`](https://github.com/bktrung/brokerkit/tree/main/tools/apisurface), and the owning Makefile
   targets are `check-api-surface` and its package-specific variants, including
-  `check-api-surface-f1otel`.
-- API-diff checks compare the current root, driver, codec, and `f1otel`
+  `check-api-surface-brokerkitotel`.
+- API-diff checks compare the current root, driver, codec, and `brokerkitotel`
   surfaces with their committed baselines in
-  [`testdata/api-diff/`](https://github.com/bktrung/edm_sdk/tree/main/testdata/api-diff); the
-  `f1otel` baseline is
-  [`f1otel.export`](https://github.com/bktrung/edm_sdk/blob/main/testdata/api-diff/f1otel.export).
+  [`testdata/api-diff/`](https://github.com/bktrung/brokerkit/tree/main/testdata/api-diff); the
+  `brokerkitotel` baseline is
+  [`brokerkitotel.export`](https://github.com/bktrung/brokerkit/blob/main/testdata/api-diff/brokerkitotel.export).
   An incompatible change fails the check and is a release decision, not a
   baseline-maintenance detail; record it only through the Makefile's explicitly
   approved baseline workflow. An addition fails too, until the same commit
@@ -577,12 +577,12 @@ make those tests meaningful:
 - See [API compatibility](/development/api-compatibility) for the public
   release promise and the surface these checks protect.
 - `verify-agnostic` runs the `depguard` rules in
-  [`.golangci.yml`](https://github.com/bktrung/edm_sdk/blob/main/.golangci.yml). It prevents core code from importing
+  [`.golangci.yml`](https://github.com/bktrung/brokerkit/blob/main/.golangci.yml). It prevents core code from importing
   concrete drivers or broker clients and prevents the conformance package from
   importing a driver.
 - `verify-self-contained` checks that repository documentation does not rely on
   unresolved design-record identifiers or paths. Its implementation and
-  rationale are in the [Makefile](https://github.com/bktrung/edm_sdk/blob/main/Makefile).
+  rationale are in the [Makefile](https://github.com/bktrung/brokerkit/blob/main/Makefile).
 - `vulncheck` runs the pinned `govulncheck` scanner against the root module and
   every `tools/*` module. Run it as a release and dependency-change gate with
   `make vulncheck`; it is network-dependent and is not part of `test-fast` or
@@ -612,7 +612,7 @@ Ask where the claimed behavior lives:
 
 | Change | First test layer | Add when needed |
 | --- | --- | --- |
-| Handler result, retry policy, dead letter, event payload | `f1test` | Root or in-memory integration for orchestration boundaries |
+| Handler result, retry policy, dead letter, event payload | `brokerkittest` | Root or in-memory integration for orchestration boundaries |
 | Root publish, subscribe, dispatch, settlement, topology, lifecycle | Root-package behavior tests | In-memory integration and failure/reconnect cases |
 | Clock, retry ladder, scheduler, dispatch, lifecycle state | Pure package tests | Root behavior test if the public contract is also at risk |
 | Port behavior or driver capability | Shared conformance | Provider-specific broker tests |
@@ -630,8 +630,8 @@ and [Consume flow](/development/consume-flow) for runtime paths, then
 [Driver conformance](/development/driver-conformance) for adapter portability. This page
 explains where to place and how to shape the tests that protect those paths.
 
-The [Makefile](https://github.com/bktrung/edm_sdk/blob/main/Makefile), test source, API fixtures, and CI definition in
-[`.github/workflows/ci.yml`](https://github.com/bktrung/edm_sdk/blob/main/.github/workflows/ci.yml) own the current commands and gate
+The [Makefile](https://github.com/bktrung/brokerkit/blob/main/Makefile), test source, API fixtures, and CI definition in
+[`.github/workflows/ci.yml`](https://github.com/bktrung/brokerkit/blob/main/.github/workflows/ci.yml) own the current commands and gate
 composition. This page records the strategy and decision rules, not a second
 copy of those command implementations.
 

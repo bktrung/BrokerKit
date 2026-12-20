@@ -8,7 +8,7 @@ import (
 )
 
 func TestGenerateObserverReferenceIsDeterministic(t *testing.T) {
-	source := `package f1
+	source := `package brokerkit
 
 type ObserverKind string
 type ObserverOutcome string

@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"bytes"
@@ -13,8 +13,8 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	kafkarules "github.com/bktrung/edm_sdk/internal/kafka"
-	"github.com/bktrung/edm_sdk/internal/retry"
+	kafkarules "github.com/bktrung/brokerkit/internal/kafka"
+	"github.com/bktrung/brokerkit/internal/retry"
 )
 
 // maxPrefetch is the largest value the AMQP 0-9-1 basic.qos prefetch-count
@@ -190,7 +190,7 @@ func LoadConfig(path string) (Config, error) {
 	if path != "" {
 		data, err := os.ReadFile(path) // #nosec G304 -- LoadConfig intentionally reads its caller-selected configuration file.
 		if err != nil {
-			return Config{}, fmt.Errorf("f1: read config %q: %w", path, err)
+			return Config{}, fmt.Errorf("brokerkit: read config %q: %w", path, err)
 		}
 		if err := decodeConfig(data, &cfg); err != nil {
 			return Config{}, err
@@ -269,16 +269,16 @@ func normalizeConfig(cfg Config) Config {
 }
 
 func decodeConfig(data []byte, cfg *Config) error {
-	raw := rawConfig{F1: rawFromConfig(*cfg)}
+	raw := rawConfig{BrokerKit: rawFromConfig(*cfg)}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&raw); err != nil {
-		return fmt.Errorf("f1: invalid config: %w", err)
+		return fmt.Errorf("brokerkit: invalid config: %w", err)
 	}
-	if raw.F1 == nil {
-		return fmt.Errorf("f1: missing f1 configuration")
+	if raw.BrokerKit == nil {
+		return fmt.Errorf("brokerkit: missing brokerkit configuration")
 	}
-	resolved, err := raw.F1.config()
+	resolved, err := raw.BrokerKit.config()
 	if err != nil {
 		return err
 	}
@@ -287,19 +287,19 @@ func decodeConfig(data []byte, cfg *Config) error {
 }
 
 func applyEnvironment(cfg *Config) {
-	if v, ok := os.LookupEnv("F1_ENV"); ok {
+	if v, ok := os.LookupEnv("BROKERKIT_ENV"); ok {
 		cfg.Env = v
 	}
-	if v, ok := os.LookupEnv("F1_SERVICE"); ok {
+	if v, ok := os.LookupEnv("BROKERKIT_SERVICE"); ok {
 		cfg.Service = v
 	}
-	if v, ok := os.LookupEnv("F1_INSTANCE_ID"); ok {
+	if v, ok := os.LookupEnv("BROKERKIT_INSTANCE_ID"); ok {
 		cfg.InstanceID = v
 	}
-	if v, ok := os.LookupEnv("F1_BROKER_DRIVER"); ok {
+	if v, ok := os.LookupEnv("BROKERKIT_BROKER_DRIVER"); ok {
 		cfg.Broker.Driver = v
 	}
-	if v, ok := os.LookupEnv("F1_BROKER_ENDPOINTS"); ok {
+	if v, ok := os.LookupEnv("BROKERKIT_BROKER_ENDPOINTS"); ok {
 		parts := strings.Split(v, ",")
 		cfg.Broker.Endpoints = make([]string, 0, len(parts))
 		for _, part := range parts {
@@ -339,19 +339,19 @@ var productionEnvironmentAliases = map[string]struct{}{
 
 func validateConfig(cfg Config, driverName string) error {
 	if cfg.Env == "" {
-		return fmt.Errorf("f1: env must not be empty")
+		return fmt.Errorf("brokerkit: env must not be empty")
 	}
 	if !isNameSegment(cfg.Env) {
-		return fmt.Errorf("f1: env %q must contain only letters, digits, '-' and '_'", cfg.Env)
+		return fmt.Errorf("brokerkit: env %q must contain only letters, digits, '-' and '_'", cfg.Env)
 	}
 	if cfg.Service == "" {
-		return fmt.Errorf("f1: service must not be empty")
+		return fmt.Errorf("brokerkit: service must not be empty")
 	}
 	if _, ok := productionEnvironmentAliases[strings.ToLower(cfg.Env)]; ok && cfg.Env != "prod" {
-		return fmt.Errorf("f1: env %q must be exactly %q for production", cfg.Env, "prod")
+		return fmt.Errorf("brokerkit: env %q must be exactly %q for production", cfg.Env, "prod")
 	}
 	if cfg.Broker.Driver != "kafka" && cfg.Broker.Driver != "rabbitmq" && cfg.Broker.Driver != "inmem" {
-		return fmt.Errorf("f1: broker.driver %q is unsupported", cfg.Broker.Driver)
+		return fmt.Errorf("brokerkit: broker.driver %q is unsupported", cfg.Broker.Driver)
 	}
 	// The namespace is the driver this configuration declares, which is the
 	// name a key carries in the file and the only name both callers of this
@@ -364,46 +364,46 @@ func validateConfig(cfg Config, driverName string) error {
 		return err
 	}
 	if (driverName == "kafka" || driverName == "rabbitmq") && len(cfg.Broker.Endpoints) == 0 {
-		return fmt.Errorf("f1: broker.endpoints must not be empty")
+		return fmt.Errorf("brokerkit: broker.endpoints must not be empty")
 	}
 	if driverName == "inmem" && cfg.Env == "prod" {
-		return fmt.Errorf("f1: broker.driver inmem is not allowed in prod")
+		return fmt.Errorf("brokerkit: broker.driver inmem is not allowed in prod")
 	}
 	if cfg.Broker.MaxReconnectAttempts < 0 {
-		return fmt.Errorf("f1: broker.maxReconnectAttempts must not be negative")
+		return fmt.Errorf("brokerkit: broker.maxReconnectAttempts must not be negative")
 	}
 	if cfg.Broker.DefaultPrefetch < 0 || cfg.Broker.DefaultPrefetch > maxPrefetch {
-		return fmt.Errorf("f1: broker.defaultPrefetch must be between 0 and %d", maxPrefetch)
+		return fmt.Errorf("brokerkit: broker.defaultPrefetch must be between 0 and %d", maxPrefetch)
 	}
 	if cfg.Env == "prod" && cfg.Broker.SASL.Mechanism != "" && !cfg.Broker.TLS.Enabled {
-		return fmt.Errorf("f1: broker.sasl.mechanism requires broker.tls.enabled in prod")
+		return fmt.Errorf("brokerkit: broker.sasl.mechanism requires broker.tls.enabled in prod")
 	}
 	if driverName == "rabbitmq" && cfg.Broker.TLS.Enabled {
 		for _, endpoint := range cfg.Broker.Endpoints {
 			parsed, err := url.Parse(endpoint)
 			if err != nil {
-				return errors.New("f1: broker.tls.enabled requires a valid amqps:// endpoint")
+				return errors.New("brokerkit: broker.tls.enabled requires a valid amqps:// endpoint")
 			}
 			if parsed.Scheme != "amqps" {
-				return fmt.Errorf("f1: broker.tls.enabled requires an amqps:// endpoint; got %q", parsed.Scheme)
+				return fmt.Errorf("brokerkit: broker.tls.enabled requires an amqps:// endpoint; got %q", parsed.Scheme)
 			}
 		}
 	}
 
 	if cfg.Env == "prod" && cfg.Broker.TLS.InsecureSkipVerify {
-		return fmt.Errorf("f1: broker.tls.insecureSkipVerify must be false in prod")
+		return fmt.Errorf("brokerkit: broker.tls.insecureSkipVerify must be false in prod")
 	}
 	if cfg.Env == "prod" && cfg.Topology.AutoCreate {
-		return fmt.Errorf("f1: topology.autoCreate must be false in prod")
+		return fmt.Errorf("brokerkit: topology.autoCreate must be false in prod")
 	}
 	if cfg.Env == "prod" && driverName == "rabbitmq" && cfg.Broker.DriverOptions["rabbitmq.queueType"] != "quorum" {
-		return fmt.Errorf("f1: broker.rabbitmq.queueType must be quorum in prod")
+		return fmt.Errorf("brokerkit: broker.rabbitmq.queueType must be quorum in prod")
 	}
 	if cfg.Codec.MaxBodyBytes <= 0 {
-		return fmt.Errorf("f1: codec.maxBodyBytes must be positive")
+		return fmt.Errorf("brokerkit: codec.maxBodyBytes must be positive")
 	}
 	if cfg.Codec.MaxHeaderBytes <= 0 {
-		return fmt.Errorf("f1: codec.maxHeaderBytes must be positive")
+		return fmt.Errorf("brokerkit: codec.maxHeaderBytes must be positive")
 	}
 	if err := validateLifecycleConfig(cfg.Lifecycle); err != nil {
 		return err
@@ -435,7 +435,7 @@ func validateConfig(cfg Config, driverName string) error {
 		}
 		if kafkarules.ExceedsKafkaDrainBound(cfg.Lifecycle.RebalanceDrainTimeout, sessionTimeout) {
 			return fmt.Errorf(
-				"f1: lifecycle.rebalanceDrainTimeout %s exceeds 0.6 x broker.kafka.sessionTimeout %s (broker.kafka.rebalanceTimeout=%s)",
+				"brokerkit: lifecycle.rebalanceDrainTimeout %s exceeds 0.6 x broker.kafka.sessionTimeout %s (broker.kafka.rebalanceTimeout=%s)",
 				cfg.Lifecycle.RebalanceDrainTimeout,
 				sessionTimeout,
 				rebalanceTimeout,
@@ -443,7 +443,7 @@ func validateConfig(cfg Config, driverName string) error {
 		}
 		if kafkarules.ExceedsKafkaDrainBound(cfg.Lifecycle.RebalanceDrainTimeout, rebalanceTimeout) {
 			return fmt.Errorf(
-				"f1: lifecycle.rebalanceDrainTimeout %s exceeds 0.6 x broker.kafka.rebalanceTimeout %s (broker.kafka.sessionTimeout=%s)",
+				"brokerkit: lifecycle.rebalanceDrainTimeout %s exceeds 0.6 x broker.kafka.rebalanceTimeout %s (broker.kafka.sessionTimeout=%s)",
 				cfg.Lifecycle.RebalanceDrainTimeout,
 				rebalanceTimeout,
 				sessionTimeout,
@@ -455,25 +455,25 @@ func validateConfig(cfg Config, driverName string) error {
 
 func validatePrefetch(name string, prefetch int) error {
 	if prefetch < 0 {
-		return fmt.Errorf("f1: subscriptions.%s.prefetch must be zero for automatic sizing or positive", name)
+		return fmt.Errorf("brokerkit: subscriptions.%s.prefetch must be zero for automatic sizing or positive", name)
 	}
 	if prefetch > maxPrefetch {
-		return fmt.Errorf("f1: subscriptions.%s.prefetch %d must be at most %d", name, prefetch, maxPrefetch)
+		return fmt.Errorf("brokerkit: subscriptions.%s.prefetch %d must be at most %d", name, prefetch, maxPrefetch)
 	}
 	return nil
 }
 
 func validatePriorityList(path string, priorities []Priority) error {
 	if len(priorities) == 0 {
-		return fmt.Errorf("f1: %s must not be empty", path)
+		return fmt.Errorf("brokerkit: %s must not be empty", path)
 	}
 	seen := make(map[Priority]struct{}, len(priorities))
 	for _, priority := range priorities {
 		if !priority.Valid() {
-			return fmt.Errorf("f1: %s contains invalid priority %d", path, priority)
+			return fmt.Errorf("brokerkit: %s contains invalid priority %d", path, priority)
 		}
 		if _, ok := seen[priority]; ok {
-			return fmt.Errorf("f1: %s contains duplicate priority %s", path, priority.String())
+			return fmt.Errorf("brokerkit: %s contains duplicate priority %s", path, priority.String())
 		}
 		seen[priority] = struct{}{}
 	}
@@ -482,35 +482,35 @@ func validatePriorityList(path string, priorities []Priority) error {
 
 func validateRetryConfig(path string, retry RetryConfig) error {
 	if retry.MaxAttempts < 1 || retry.MaxAttempts > 20 {
-		return fmt.Errorf("f1: %s.maxAttempts must be between 1 and 20", path)
+		return fmt.Errorf("brokerkit: %s.maxAttempts must be between 1 and 20", path)
 	}
 	if retry.InitialInterval < 0 {
-		return fmt.Errorf("f1: %s.initialInterval must not be negative", path)
+		return fmt.Errorf("brokerkit: %s.initialInterval must not be negative", path)
 	}
 	if retry.Multiplier < 0 || math.IsNaN(retry.Multiplier) || math.IsInf(retry.Multiplier, 0) {
-		return fmt.Errorf("f1: %s.multiplier must be finite and non-negative", path)
+		return fmt.Errorf("brokerkit: %s.multiplier must be finite and non-negative", path)
 	}
 	if retry.MaxInterval < 0 {
-		return fmt.Errorf("f1: %s.maxInterval must not be negative", path)
+		return fmt.Errorf("brokerkit: %s.maxInterval must not be negative", path)
 	}
 	if retry.MaxAttempts > 1 && len(retry.Tiers) == 0 {
 		for attempt := 1; attempt < retry.MaxAttempts; attempt++ {
 			if retry.DelayFor(attempt) == 0 {
-				return fmt.Errorf("f1: %s retry delay must be positive", path)
+				return fmt.Errorf("brokerkit: %s retry delay must be positive", path)
 			}
 		}
 	}
 	for i, tier := range retry.Tiers {
 		if tier <= 0 {
-			return fmt.Errorf("f1: %s.tiers[%d] must be positive", path, i)
+			return fmt.Errorf("brokerkit: %s.tiers[%d] must be positive", path, i)
 		}
 		if tier > maxRetryDelay {
-			return fmt.Errorf("f1: %s.tiers[%d] %s exceeds the longest retry delay, %s", path, i, tier, maxRetryDelay)
+			return fmt.Errorf("brokerkit: %s.tiers[%d] %s exceeds the longest retry delay, %s", path, i, tier, maxRetryDelay)
 		}
 	}
 	for attempt := 1; attempt < retry.MaxAttempts; attempt++ {
 		if delay := retry.DelayFor(attempt); delay > maxRetryDelay {
-			return fmt.Errorf("f1: %s retry delay %s after attempt %d exceeds the longest retry delay, %s", path, delay, attempt, maxRetryDelay)
+			return fmt.Errorf("brokerkit: %s retry delay %s after attempt %d exceeds the longest retry delay, %s", path, delay, attempt, maxRetryDelay)
 		}
 	}
 	return nil
@@ -528,7 +528,7 @@ func validateLifecycleConfig(lifecycle LifecycleConfig) error {
 	// so a zero value would reach the drain deadline as unbounded shutdown
 	// rather than a default. It must be positive, not merely non-negative.
 	if lifecycle.DrainTimeout <= 0 {
-		return fmt.Errorf("f1: lifecycle.drainTimeout must be positive")
+		return fmt.Errorf("brokerkit: lifecycle.drainTimeout must be positive")
 	}
 	values := []struct {
 		name  string
@@ -541,7 +541,7 @@ func validateLifecycleConfig(lifecycle LifecycleConfig) error {
 	}
 	for _, item := range values {
 		if item.value < 0 {
-			return fmt.Errorf("f1: lifecycle.%s must not be negative", item.name)
+			return fmt.Errorf("brokerkit: lifecycle.%s must not be negative", item.name)
 		}
 	}
 	return nil
@@ -554,15 +554,15 @@ func durationOption(options map[string]string, key string, fallback time.Duratio
 	}
 	duration, err := time.ParseDuration(value)
 	if err != nil {
-		return 0, fmt.Errorf("f1: %s %q must be a duration: %w", key, value, err)
+		return 0, fmt.Errorf("brokerkit: %s %q must be a duration: %w", key, value, err)
 	}
 	return duration, nil
 }
 
 type rawConfig struct {
-	F1 *rawF1 `yaml:"f1"`
+	BrokerKit *rawBrokerKit `yaml:"brokerkit"`
 }
-type rawF1 struct {
+type rawBrokerKit struct {
 	Env           string                     `yaml:"env"`
 	Service       string                     `yaml:"service"`
 	InstanceID    string                     `yaml:"instanceId"`
@@ -573,7 +573,7 @@ type rawF1 struct {
 	Subscriptions map[string]rawSubscription `yaml:"subscriptions"`
 }
 
-func rawFromConfig(cfg Config) *rawF1 {
+func rawFromConfig(cfg Config) *rawBrokerKit {
 	topologyPriorities := make([]rawPriority, len(cfg.Topology.Priorities))
 	for i, priority := range cfg.Topology.Priorities {
 		topologyPriorities[i] = rawPriority(priority)
@@ -582,7 +582,7 @@ func rawFromConfig(cfg Config) *rawF1 {
 	for name, subscription := range cfg.Subscriptions {
 		subscriptions[name] = rawSubscriptionFromConfig(subscription)
 	}
-	return &rawF1{
+	return &rawBrokerKit{
 		Env: cfg.Env, Service: cfg.Service, InstanceID: cfg.InstanceID,
 		Broker:   rawBroker(cfg.Broker),
 		Topology: rawTopology{AutoCreate: cfg.Topology.AutoCreate, VerifyOnStart: cfg.Topology.VerifyOnStart, Priorities: topologyPriorities},
@@ -590,7 +590,7 @@ func rawFromConfig(cfg Config) *rawF1 {
 	}
 }
 
-func (y rawF1) config() (Config, error) {
+func (y rawBrokerKit) config() (Config, error) {
 	cfg := Config{
 		Env: y.Env, Service: y.Service, InstanceID: y.InstanceID,
 		Broker: y.Broker.config(), Topology: y.Topology.config(), Codec: y.Codec,
@@ -602,7 +602,7 @@ func (y rawF1) config() (Config, error) {
 		for name, subscription := range y.Subscriptions {
 			subscriptionConfig, err := subscription.config()
 			if err != nil {
-				return Config{}, fmt.Errorf("f1: subscriptions.%s: %w", name, err)
+				return Config{}, fmt.Errorf("brokerkit: subscriptions.%s: %w", name, err)
 			}
 			cfg.Subscriptions[name] = subscriptionConfig
 		}
@@ -813,7 +813,7 @@ func (r rawFairness) config() (FairnessConfig, error) {
 	for name, weight := range r.Weights {
 		priority, err := ParsePriority(name)
 		if err != nil {
-			return FairnessConfig{}, fmt.Errorf("f1: fairness.weights.%s: %w", name, err)
+			return FairnessConfig{}, fmt.Errorf("brokerkit: fairness.weights.%s: %w", name, err)
 		}
 		weights[priority] = weight
 	}
@@ -821,7 +821,7 @@ func (r rawFairness) config() (FairnessConfig, error) {
 	for name, budget := range r.Budgets {
 		priority, err := ParsePriority(name)
 		if err != nil {
-			return FairnessConfig{}, fmt.Errorf("f1: fairness.budgets.%s: %w", name, err)
+			return FairnessConfig{}, fmt.Errorf("brokerkit: fairness.budgets.%s: %w", name, err)
 		}
 		budgets[priority] = budget
 	}
@@ -830,7 +830,7 @@ func (r rawFairness) config() (FairnessConfig, error) {
 
 func requireKnownKeys(node *yaml.Node, keys ...string) error {
 	if node.Kind != yaml.MappingNode {
-		return fmt.Errorf("f1: expected mapping")
+		return fmt.Errorf("brokerkit: expected mapping")
 	}
 	known := make(map[string]struct{}, len(keys))
 	for _, key := range keys {
@@ -838,7 +838,7 @@ func requireKnownKeys(node *yaml.Node, keys ...string) error {
 	}
 	for i := 0; i < len(node.Content); i += 2 {
 		if _, ok := known[node.Content[i].Value]; !ok {
-			return fmt.Errorf("f1: unknown key %q", node.Content[i].Value)
+			return fmt.Errorf("brokerkit: unknown key %q", node.Content[i].Value)
 		}
 	}
 	return nil

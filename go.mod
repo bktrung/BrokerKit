@@ -1,4 +1,4 @@
-module github.com/bktrung/edm_sdk
+module github.com/bktrung/brokerkit
 
 go 1.27.0
 

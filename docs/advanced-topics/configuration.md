@@ -1,23 +1,23 @@
 # Configuration reference
 
-Every setting F1 reads, in one place: the YAML key, its default, the values it
+Every setting BrokerKit reads, in one place: the YAML key, its default, the values it
 accepts, and the page that explains it. Settings that live only in Go (handlers,
 callbacks, client options) are listed at the end.
 
 ## Where a value comes from
 
-`f1.LoadConfig(path)` builds a `Config` in this order, and a later step wins:
+`brokerkit.LoadConfig(path)` builds a `Config` in this order, and a later step wins:
 
 ```mermaid
 flowchart LR
     D[package defaults] --> Y[YAML file]
-    Y --> E[F1_* environment variables]
+    Y --> E[BROKERKIT_* environment variables]
     E --> S[non-zero fields on the<br/>Subscription passed to Subscribe]
 ```
 
 - An empty `path` skips the file and uses defaults and environment variables.
 - Unknown keys are refused, so a typo fails at startup instead of being ignored.
-- A `Config` built in Go gets the same defaults and checks when `f1.New` runs.
+- A `Config` built in Go gets the same defaults and checks when `brokerkit.New` runs.
 - A subscription in the file is matched to `Client.Subscribe` by name. Non-zero
   fields on the Go `Subscription` override the file.
 
@@ -26,13 +26,13 @@ Durations use Go syntax: `500ms`, `30s`, `2m`, `1h`.
 ## Full example
 
 Every key below is shown with its default, except where a comment says
-otherwise. All keys sit under the root `f1:` key.
+otherwise. All keys sit under the root `brokerkit:` key.
 
 ```yaml
-f1:
+brokerkit:
   env: dev                      # required
   service: orders               # required
-  instanceId: orders-7f9c       # optional; used for the f1producer header and Kafka static membership
+  instanceId: orders-7f9c       # optional; used for the brokerkitproducer header and Kafka static membership
 
   broker:
     driver: rabbitmq            # required: kafka, rabbitmq, or inmem
@@ -103,8 +103,8 @@ f1:
 | Key | Default | Accepts | Notes |
 | --- | --- | --- | --- |
 | `env` | none, required | Letters, digits, `-`, `_` | `prod` turns on the [production checks](/advanced-topics/running-in-production#set-production-configuration). `production`, `prd` and `PROD` are refused. |
-| `service` | none, required | Any non-empty string | Part of the `f1producer` header. |
-| `instanceId` | empty | Any string | Part of the `f1producer` header. Kafka uses it for static membership. |
+| `service` | none, required | Any non-empty string | Part of the `brokerkitproducer` header. |
+| `instanceId` | empty | Any string | Part of the `brokerkitproducer` header. Kafka uses it for static membership. |
 
 ## Broker
 
@@ -209,11 +209,11 @@ total. A positive total above the lane-capacity sum is effectively lower; it
 does not enlarge lanes or let a hot lane borrow another lane's capacity.
 
 The executable owners are `resolvePrefetch` and subscription validation in
-[`config.go`](https://github.com/bktrung/edm_sdk/blob/main/config.go),
+[`config.go`](https://github.com/bktrung/brokerkit/blob/main/config.go),
 `resolveSubscription` in
-[`subscription.go`](https://github.com/bktrung/edm_sdk/blob/main/subscription.go),
+[`subscription.go`](https://github.com/bktrung/brokerkit/blob/main/subscription.go),
 and `runnerLanePlan` / `runnerConsumerPrefetch` in
-[`worker.go`](https://github.com/bktrung/edm_sdk/blob/main/worker.go).
+[`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go).
 Resolved automatic sizing remains subject to prefetch and ordered-buffer
 validation. This admission contract does not change acknowledgement timing or
 ordered-key behavior.
@@ -242,7 +242,7 @@ handling](/advanced-topics/failure-handling#configure-the-retry-delays).
 | `fairness.disableDeadlinePromotion` | `false` | Boolean | Turns queue jumping off. |
 
 See [Ordering and scheduling](/advanced-topics/ordering-and-scheduling) and
-[how F1 picks the next message](/deep-dives/scheduler).
+[how BrokerKit picks the next message](/deep-dives/scheduler).
 
 ## Environment variables
 
@@ -251,17 +251,17 @@ overrides](/drivers-and-capabilities#environment-overrides).
 
 | Variable | Overrides |
 | --- | --- |
-| `F1_ENV` | `env` |
-| `F1_SERVICE` | `service` |
-| `F1_INSTANCE_ID` | `instanceId` |
-| `F1_BROKER_DRIVER` | `broker.driver` |
-| `F1_BROKER_ENDPOINTS` | `broker.endpoints`, comma-separated |
+| `BROKERKIT_ENV` | `env` |
+| `BROKERKIT_SERVICE` | `service` |
+| `BROKERKIT_INSTANCE_ID` | `instanceId` |
+| `BROKERKIT_BROKER_DRIVER` | `broker.driver` |
+| `BROKERKIT_BROKER_ENDPOINTS` | `broker.endpoints`, comma-separated |
 
 ## Go-only settings
 
 Some settings have no YAML key.
 
-**Client options** are passed to `f1.New`:
+**Client options** are passed to `brokerkit.New`:
 
 | Option | What it sets |
 | --- | --- |
@@ -277,7 +277,7 @@ Some settings have no YAML key.
 | `WithBacklogPollInterval` | Backlog sampling interval. Default `15s`, negative turns it off, values under `1s` are refused. |
 
 **Subscription fields** `Handlers`, `OnDeadLetter` and `OnDiscarded` are set
-on the `f1.Subscription` passed to `Client.Subscribe`. See
+on the `brokerkit.Subscription` passed to `Client.Subscribe`. See
 [Publisher and subscriber](/basics/pubsub).
 
 **Publish options** such as `WithKey`, `WithPriority` and `WithMaxAttempts`

@@ -1,4 +1,4 @@
-package f1test
+package brokerkittest
 
 import (
 	"context"
@@ -6,46 +6,46 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	f1 "github.com/bktrung/edm_sdk"
+	"github.com/bktrung/brokerkit"
 )
 
 func TestConsumeFanoutPerSubscription(t *testing.T) {
 	for _, strict := range []bool{false, true} {
 		name := "native"
-		var options []f1.Option
+		var options []brokerkit.Option
 		if strict {
 			name = "strict"
-			options = append(options, f1.WithStrictPortability())
+			options = append(options, brokerkit.WithStrictPortability())
 		}
 		t.Run("consume/fanout_per_subscription/"+name, func(t *testing.T) {
 			c := NewClient(t, append(options, quietLogger())...)
 			ctx, cancel := context.WithCancel(context.Background())
 			firstHandled := make(chan struct{})
 			secondHandled := make(chan struct{})
-			first, err := c.Subscribe(ctx, f1.Subscription{
+			first, err := c.Subscribe(ctx, brokerkit.Subscription{
 				Name:        "orders-worker",
 				Topics:      []string{"orders.created"},
 				Concurrency: 1,
 				Prefetch:    1,
-				Priorities:  []f1.Priority{f1.PriorityMedium},
-				Retry:       f1.RetryConfig{MaxAttempts: 1},
-				Handlers: map[string]f1.Handler{
-					"orders.created.v1": f1.HandlerFunc(func(context.Context, *f1.Event) error {
+				Priorities:  []brokerkit.Priority{brokerkit.PriorityMedium},
+				Retry:       brokerkit.RetryConfig{MaxAttempts: 1},
+				Handlers: map[string]brokerkit.Handler{
+					"orders.created.v1": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 						close(firstHandled)
 						return nil
 					}),
 				},
 			})
 			require.NoError(t, err)
-			second, err := c.Subscribe(ctx, f1.Subscription{
+			second, err := c.Subscribe(ctx, brokerkit.Subscription{
 				Name:        "billing-worker",
 				Topics:      []string{"orders.created"},
 				Concurrency: 1,
 				Prefetch:    1,
-				Priorities:  []f1.Priority{f1.PriorityMedium},
-				Retry:       f1.RetryConfig{MaxAttempts: 1},
-				Handlers: map[string]f1.Handler{
-					"orders.created.v1": f1.HandlerFunc(func(context.Context, *f1.Event) error {
+				Priorities:  []brokerkit.Priority{brokerkit.PriorityMedium},
+				Retry:       brokerkit.RetryConfig{MaxAttempts: 1},
+				Handlers: map[string]brokerkit.Handler{
+					"orders.created.v1": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 						close(secondHandled)
 						return nil
 					}),

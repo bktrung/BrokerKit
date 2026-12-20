@@ -1,10 +1,10 @@
-package f1
+package brokerkit
 
 import (
 	"fmt"
 	"time"
 
-	"github.com/bktrung/edm_sdk/codec"
+	"github.com/bktrung/brokerkit/codec"
 )
 
 // Event is a read-only view of one message delivered to a Handler. Getters on a
@@ -117,7 +117,7 @@ func (e *Event) Raw() []byte {
 // Decode unmarshals the payload using the codec selected for this event.
 func (e *Event) Decode(value any) error {
 	if e == nil || e.codec == nil {
-		return fmt.Errorf("f1: event codec is unavailable")
+		return fmt.Errorf("brokerkit: event codec is unavailable")
 	}
 	return e.codec.Decode(e.raw, value)
 }

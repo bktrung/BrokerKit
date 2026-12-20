@@ -1,4 +1,4 @@
-package f1test
+package brokerkittest
 
 import (
 	"context"
@@ -7,29 +7,29 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
+	"github.com/bktrung/brokerkit"
 )
 
 func TestRecorderCallsAreOrderedAndCopied(t *testing.T) {
 	recorder := NewRecorder()
 	ctx := context.Background()
-	start := f1.StartEvent{Kind: f1.ObserverProcess, At: time.Unix(1, 2), EventType: "orders.created"}
+	start := brokerkit.StartEvent{Kind: brokerkit.ObserverProcess, At: time.Unix(1, 2), EventType: "orders.created"}
 	gotCtx, token := recorder.Start(ctx, start)
 	if gotCtx != ctx {
 		t.Fatalf("Start returned a different context")
 	}
-	wantToken := f1.Token{Kind: start.Kind, Start: start.At, Handle: 1}
+	wantToken := brokerkit.Token{Kind: start.Kind, Start: start.At, Handle: 1}
 	if token != wantToken {
 		t.Fatalf("token = %#v, want %#v", token, wantToken)
 	}
-	results := []f1.ObserverMessageResult{{ID: "message-1"}}
-	recorder.Finish(token, f1.FinishEvent{
-		Kind:    f1.ObserverProcess,
+	results := []brokerkit.ObserverMessageResult{{ID: "message-1"}}
+	recorder.Finish(token, brokerkit.FinishEvent{
+		Kind:    brokerkit.ObserverProcess,
 		At:      time.Unix(2, 3),
-		Outcome: f1.ObserverOutcomeOK,
+		Outcome: brokerkit.ObserverOutcomeOK,
 		Results: results,
 	})
-	recorder.Record(f1.PointEvent{Kind: f1.ObserverDeliveryReceived, At: time.Unix(3, 4)})
+	recorder.Record(brokerkit.PointEvent{Kind: brokerkit.ObserverDeliveryReceived, At: time.Unix(3, 4)})
 
 	calls := recorder.Calls()
 	if len(calls) != 3 {
@@ -38,13 +38,13 @@ func TestRecorderCallsAreOrderedAndCopied(t *testing.T) {
 	if calls[0].Op != ObserverOpStart || calls[0].Start != start || calls[0].Token != token {
 		t.Fatalf("start call = %#v", calls[0])
 	}
-	if calls[1].Op != ObserverOpFinish || calls[1].Finish.Outcome != f1.ObserverOutcomeOK || calls[1].Token != token {
+	if calls[1].Op != ObserverOpFinish || calls[1].Finish.Outcome != brokerkit.ObserverOutcomeOK || calls[1].Token != token {
 		t.Fatalf("finish call = %#v", calls[1])
 	}
 	if calls[1].Finish.Results[0].ID != "message-1" {
 		t.Fatalf("finish results = %#v", calls[1].Finish.Results)
 	}
-	if calls[2].Op != ObserverOpRecord || calls[2].Point.Kind != f1.ObserverDeliveryReceived {
+	if calls[2].Op != ObserverOpRecord || calls[2].Point.Kind != brokerkit.ObserverDeliveryReceived {
 		t.Fatalf("record call = %#v", calls[2])
 	}
 
@@ -70,11 +70,11 @@ func TestRecorderWaitReturnsOnMatchingCall(t *testing.T) {
 	waited := make(chan error, 1)
 	go func() {
 		waited <- recorder.Wait(ctx, func(calls []ObserverCall) bool {
-			return len(calls) == 1 && calls[0].Kind == f1.ObserverDeliveryReceived
+			return len(calls) == 1 && calls[0].Kind == brokerkit.ObserverDeliveryReceived
 		})
 	}()
 
-	recorder.Record(f1.PointEvent{Kind: f1.ObserverDeliveryReceived})
+	recorder.Record(brokerkit.PointEvent{Kind: brokerkit.ObserverDeliveryReceived})
 	if err := <-waited; err != nil {
 		t.Fatalf("Wait returned error: %v", err)
 	}
@@ -111,9 +111,9 @@ func TestRecorderConcurrentCalls(t *testing.T) {
 		go func() {
 			defer group.Done()
 			for range rounds {
-				_, token := recorder.Start(context.Background(), f1.StartEvent{Kind: f1.ObserverProcess})
-				recorder.Finish(token, f1.FinishEvent{Kind: f1.ObserverProcess})
-				recorder.Record(f1.PointEvent{Kind: f1.ObserverDeliveryReceived})
+				_, token := recorder.Start(context.Background(), brokerkit.StartEvent{Kind: brokerkit.ObserverProcess})
+				recorder.Finish(token, brokerkit.FinishEvent{Kind: brokerkit.ObserverProcess})
+				recorder.Record(brokerkit.PointEvent{Kind: brokerkit.ObserverDeliveryReceived})
 			}
 		}()
 	}

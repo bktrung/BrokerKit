@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-MODULE := github.com/bktrung/edm_sdk
+MODULE := github.com/bktrung/brokerkit
 
 VERSION := $(shell git describe --tags --dirty --always 2>/dev/null || echo dev)
 
@@ -36,12 +36,12 @@ RABBITMQ_COMPOSE := RABBITMQ_PORT=$(RABBITMQ_PORT) RABBITMQ_MANAGEMENT_PORT=$(RA
 # is decided by the integration build tag now, not by an environment variable.
 # The container id travels with it for the tests that have to raise a real alarm
 # inside the fixture, which is the only way to make the broker block publishing.
-RABBITMQ_TEST_ENV = F1_RABBITMQ_ENDPOINT=$${F1_RABBITMQ_ENDPOINT:-amqp://guest:guest@localhost:$(RABBITMQ_PORT)/} F1_RABBITMQ_CONTAINER=$$($(RABBITMQ_COMPOSE) ps -q rabbitmq)
+RABBITMQ_TEST_ENV = BROKERKIT_RABBITMQ_ENDPOINT=$${BROKERKIT_RABBITMQ_ENDPOINT:-amqp://guest:guest@localhost:$(RABBITMQ_PORT)/} BROKERKIT_RABBITMQ_CONTAINER=$$($(RABBITMQ_COMPOSE) ps -q rabbitmq)
 KAFKA_PORT ?= 19092
 KAFKA_PROJECT ?= docker
 KAFKA_COMPOSE := KAFKA_PORT=$(KAFKA_PORT) docker compose --project-name "$(KAFKA_PROJECT)" -f docker/docker-compose.yml
 
-.PHONY: build format format-check test-fast coverage-split test lint vulncheck probe-tests otlp-boundary verify-agnostic verify-self-contained check-fixture check-doc-source-links check-observer-events check-api-surface check-api-surface-codec check-api-surface-driver check-api-surface-f1test check-api-surface-f1otel check-api-diff record-api-diff-baseline
+.PHONY: build format format-check test-fast coverage-split test lint vulncheck probe-tests otlp-boundary verify-agnostic verify-self-contained check-fixture check-doc-source-links check-observer-events check-api-surface check-api-surface-codec check-api-surface-driver check-api-surface-brokerkittest check-api-surface-brokerkitotel check-api-diff record-api-diff-baseline
 
 ## build: compile all packages with reproducible build flags.
 build:
@@ -60,8 +60,8 @@ test-fast:
 coverage-split: kafka-up broker-up broker-smoke
 	@rm -f coverage-broker-free.out coverage-broker-backed.out
 	go test -race -coverprofile=coverage-broker-free.out ./...
-	F1_KAFKA_ENDPOINT=$${F1_KAFKA_ENDPOINT:-localhost:$(KAFKA_PORT)} \
-	F1_ACCEPTANCE_ENDPOINT=$${F1_ACCEPTANCE_ENDPOINT:-localhost:$(KAFKA_PORT)} \
+	BROKERKIT_KAFKA_ENDPOINT=$${BROKERKIT_KAFKA_ENDPOINT:-localhost:$(KAFKA_PORT)} \
+	BROKERKIT_ACCEPTANCE_ENDPOINT=$${BROKERKIT_ACCEPTANCE_ENDPOINT:-localhost:$(KAFKA_PORT)} \
 	$(RABBITMQ_TEST_ENV) \
 	go test -race -count=1 -p 1 -tags integration -coverprofile=coverage-broker-backed.out -timeout 20m ./...
 	@set -e; \
@@ -182,7 +182,7 @@ verify-self-contained:
 ## docs/development/testing.md.
 check-fixture:
 	go test -count=1 ./...
-	$(MAKE) check-api-surface check-api-surface-codec check-api-surface-driver check-api-surface-f1test check-api-surface-f1otel check-api-diff check-doc-source-links check-observer-events
+	$(MAKE) check-api-surface check-api-surface-codec check-api-surface-driver check-api-surface-brokerkittest check-api-surface-brokerkitotel check-api-diff check-doc-source-links check-observer-events
 
 ## check-doc-source-links: reject source line references in published docs and simulators.
 check-doc-source-links:
@@ -215,9 +215,9 @@ check-observer-events:
 	fi; \
 	echo "check-observer-events: 0 issues."
 
-## check-api-surface: verify exported symbols against the f1 public API fixture.
+## check-api-surface: verify exported symbols against the brokerkit public API fixture.
 check-api-surface: $(APISURFACE)
-	$(APISURFACE) -package f1 -fixture testdata/public-api.json
+	$(APISURFACE) -package brokerkit -fixture testdata/public-api.json
 
 ## check-api-surface-codec: verify exported symbols against the codec public API fixture.
 check-api-surface-codec: $(APISURFACE)
@@ -227,13 +227,13 @@ check-api-surface-codec: $(APISURFACE)
 check-api-surface-driver: $(APISURFACE)
 	$(APISURFACE) -package driver -fixture testdata/public-api-driver.json
 
-## check-api-surface-f1test: verify exported f1test symbols against its fixture.
-check-api-surface-f1test: $(APISURFACE)
-	$(APISURFACE) -package f1test -fixture testdata/public-api-f1test.json
+## check-api-surface-brokerkittest: verify exported brokerkittest symbols against its fixture.
+check-api-surface-brokerkittest: $(APISURFACE)
+	$(APISURFACE) -package brokerkittest -fixture testdata/public-api-brokerkittest.json
 
-## check-api-surface-f1otel: verify exported f1otel symbols against its fixture.
-check-api-surface-f1otel: $(APISURFACE)
-	$(APISURFACE) -package f1otel -fixture testdata/public-api-f1otel.json
+## check-api-surface-brokerkitotel: verify exported brokerkitotel symbols against its fixture.
+check-api-surface-brokerkitotel: $(APISURFACE)
+	$(APISURFACE) -package brokerkitotel -fixture testdata/public-api-brokerkitotel.json
 
 ## check-api-diff: report API changes; fail on incompatible changes unless
 ## API_DIFF_ENFORCE=0, and on unrecorded compatible changes unless
@@ -248,10 +248,10 @@ check-api-surface-f1otel: $(APISURFACE)
 check-api-diff: $(APIDIFF) $(APIDIFF_NORMALIZE)
 	@set -e; \
 	for spec in \
-		"f1:$(MODULE):f1.export" \
+		"brokerkit:$(MODULE):brokerkit.export" \
 		"driver:$(MODULE)/driver:driver.export" \
 		"codec:$(MODULE)/codec:codec.export" \
-		"f1otel:$(MODULE)/f1otel:f1otel.export"; do \
+		"brokerkitotel:$(MODULE)/brokerkitotel:brokerkitotel.export"; do \
 		package=$${spec%%:*}; rest=$${spec#*:}; import_path=$${rest%%:*}; baseline=$${rest#*:}; \
 		report=$$(mktemp); current=$$(mktemp); normalized_old=$$(mktemp); normalized_new=$$(mktemp); \
 		trap 'rm -f "$$report" "$$current" "$$normalized_old" "$$normalized_new"' EXIT; \
@@ -285,7 +285,7 @@ check-api-diff: $(APIDIFF) $(APIDIFF_NORMALIZE)
 ## The pre-refresh check runs with API_DIFF_ADDITIONS_ENFORCE=0, because recording
 ## the additions is what this target is for. Its incompatible guard is unchanged.
 record-api-diff-baseline: $(APIDIFF) $(APIDIFF_NORMALIZE)
-	@if [ -f "$(API_DIFF_BASELINE_DIR)/f1.export" ] && \
+	@if [ -f "$(API_DIFF_BASELINE_DIR)/brokerkit.export" ] && \
 		[ -f "$(API_DIFF_BASELINE_DIR)/driver.export" ] && \
 		[ -f "$(API_DIFF_BASELINE_DIR)/codec.export" ] && \
 		[ "$(API_DIFF_BREAKING_CHANGE)" != "1" ]; then \
@@ -300,10 +300,10 @@ record-api-diff-baseline: $(APIDIFF) $(APIDIFF_NORMALIZE)
 	raw=; \
 	trap 'rm -f "$$raw"' EXIT; \
 	for spec in \
-		"$(MODULE):f1.export" \
+		"$(MODULE):brokerkit.export" \
 		"$(MODULE)/driver:driver.export" \
 		"$(MODULE)/codec:codec.export" \
-		"$(MODULE)/f1otel:f1otel.export"; do \
+		"$(MODULE)/brokerkitotel:brokerkitotel.export"; do \
 		import_path=$${spec%%:*}; baseline=$${spec#*:}; \
 		raw=$$(mktemp); \
 		$(APIDIFF) -w "$$raw" "$$import_path"; \
@@ -355,15 +355,15 @@ test-rabbitmq-conformance: broker-up broker-smoke
 ## The integration tag selects the broker-backed files; an unreachable broker
 ## fails the run. Kafka conformance is part of the ordinary integration suite.
 test-kafka: kafka-up
-	F1_KAFKA_ENDPOINT=$${F1_KAFKA_ENDPOINT:-localhost:$(KAFKA_PORT)} go test -race -count=1 -tags integration -timeout 20m ./drivers/kafka/...
+	BROKERKIT_KAFKA_ENDPOINT=$${BROKERKIT_KAFKA_ENDPOINT:-localhost:$(KAFKA_PORT)} go test -race -count=1 -tags integration -timeout 20m ./drivers/kafka/...
 
 ## test-infra: run every test that needs a broker, across both drivers, with the
 ## fixtures started first. A missing fixture fails the run rather than skipping.
 ## Packages run one at a time (-p 1): the broker-backed suites share the fixtures
 ## and the CPU, and a parallel run of this target used to contend with itself.
 test-infra: kafka-up broker-up broker-smoke
-	F1_KAFKA_ENDPOINT=$${F1_KAFKA_ENDPOINT:-localhost:$(KAFKA_PORT)} \
-	F1_ACCEPTANCE_ENDPOINT=$${F1_ACCEPTANCE_ENDPOINT:-localhost:$(KAFKA_PORT)} \
+	BROKERKIT_KAFKA_ENDPOINT=$${BROKERKIT_KAFKA_ENDPOINT:-localhost:$(KAFKA_PORT)} \
+	BROKERKIT_ACCEPTANCE_ENDPOINT=$${BROKERKIT_ACCEPTANCE_ENDPOINT:-localhost:$(KAFKA_PORT)} \
 	$(RABBITMQ_TEST_ENV) \
 	go test -count=1 -p 1 -tags integration -timeout 20m ./...
 
@@ -373,24 +373,24 @@ test-infra: kafka-up broker-up broker-smoke
 ## both brokers, and an unreachable one fails the run. Artifacts land in
 ## .cache/driver-flip.
 test-driver-flip: kafka-up broker-up broker-smoke
-	F1_DRIVER_FLIP=1 \
-	F1_KAFKA_ENDPOINT=$${F1_KAFKA_ENDPOINT:-localhost:$(KAFKA_PORT)} \
-	F1_RABBITMQ_ENDPOINT=$${F1_RABBITMQ_ENDPOINT:-amqp://guest:guest@localhost:$(RABBITMQ_PORT)/} \
+	BROKERKIT_DRIVER_FLIP=1 \
+	BROKERKIT_KAFKA_ENDPOINT=$${BROKERKIT_KAFKA_ENDPOINT:-localhost:$(KAFKA_PORT)} \
+	BROKERKIT_RABBITMQ_ENDPOINT=$${BROKERKIT_RABBITMQ_ENDPOINT:-amqp://guest:guest@localhost:$(RABBITMQ_PORT)/} \
 	go test -v -count=1 -tags integration -run TestDriverFlipAcceptance -timeout 45m ./examples/acceptance/
 
 ## measure-kafka-move: measure what a member joining costs a Kafka group, the
 ## first-delivery delay and the records delivered twice, three runs against the
 ## fixture. It prints readings and asserts no bound, so it is not a gate.
 measure-kafka-move: kafka-up
-	F1_KAFKA_MEASURE_MOVE=1 \
-	F1_KAFKA_ENDPOINT=$${F1_KAFKA_ENDPOINT:-localhost:$(KAFKA_PORT)} \
+	BROKERKIT_KAFKA_MEASURE_MOVE=1 \
+	BROKERKIT_KAFKA_ENDPOINT=$${BROKERKIT_KAFKA_ENDPOINT:-localhost:$(KAFKA_PORT)} \
 	go test -v -count=1 -tags integration -run '^TestBalancerMoveCost$$' -timeout 20m ./drivers/kafka/
 
 ## test-kafka-conformance: run both Kafka conformance profiles against the fixture.
 ## This takes about 7 minutes and requires a live Kafka broker; the integration tag
 ## makes it required.
 test-kafka-conformance: kafka-up
-	F1_KAFKA_ENDPOINT=$${F1_KAFKA_ENDPOINT:-localhost:$(KAFKA_PORT)} go test -v -count=1 -tags integration -run TestConformance -timeout 20m ./drivers/kafka/...
+	BROKERKIT_KAFKA_ENDPOINT=$${BROKERKIT_KAFKA_ENDPOINT:-localhost:$(KAFKA_PORT)} go test -v -count=1 -tags integration -run TestConformance -timeout 20m ./drivers/kafka/...
 
 ## bench: measure publish, consume, latency and retry throughput through the
 ## public API against both brokers, starting the fixtures first. Consume runs
@@ -402,7 +402,7 @@ test-kafka-conformance: kafka-up
 ## pending work shows up in. A subscription over several partitions shares its
 ## handler slots between them, so the shipped-concurrency rate is not the
 ## single-handler rate times a number, and a partition count is decided against
-## that rate. The partition count is F1_KAFKA_PARTITIONS: the run creates its
+## that rate. The partition count is BROKERKIT_KAFKA_PARTITIONS: the run creates its
 ## destinations with that many partitions through the driver option that does it,
 ## reports the count it asked for, and uses the fixture's 3 when the variable is
 ## unset, so a run with no variable measures the shape the recorded baseline was
@@ -424,8 +424,8 @@ test-kafka-conformance: kafka-up
 ## deliveries for 200ms each per run, so budget about 15 minutes for the target
 ## and read the numbers of a run that had the machine to itself.
 bench: kafka-up broker-up broker-smoke
-	F1_KAFKA_ENDPOINT=$${F1_KAFKA_ENDPOINT:-localhost:$(KAFKA_PORT)} \
-	F1_RABBITMQ_ENDPOINT=$${F1_RABBITMQ_ENDPOINT:-amqp://guest:guest@localhost:$(RABBITMQ_PORT)/} \
+	BROKERKIT_KAFKA_ENDPOINT=$${BROKERKIT_KAFKA_ENDPOINT:-localhost:$(KAFKA_PORT)} \
+	BROKERKIT_RABBITMQ_ENDPOINT=$${BROKERKIT_RABBITMQ_ENDPOINT:-amqp://guest:guest@localhost:$(RABBITMQ_PORT)/} \
 	go test -tags integration -run '^$$' -bench . -benchmem -benchtime=1000x -count=3 -timeout 30m ./examples/bench/
 
 ## kafka-up: start the Kafka fixture without starting RabbitMQ. KAFKA_PORT

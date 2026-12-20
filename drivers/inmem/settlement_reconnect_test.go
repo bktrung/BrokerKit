@@ -10,9 +10,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 type reconnectDriver struct {
@@ -57,7 +57,7 @@ func TestRunnerRedeliversAbandonedMessageAfterReconnect(t *testing.T) {
 	release := make(chan struct{})
 	var calls atomic.Int32
 	driver := &reconnectDriver{}
-	client, first, conn := newReconnectSettlementRunner(t, driver, func(context.Context, *f1.Event) error {
+	client, first, conn := newReconnectSettlementRunner(t, driver, func(context.Context, *brokerkit.Event) error {
 		if calls.Add(1) == 1 {
 			close(started)
 			<-release
@@ -74,7 +74,7 @@ func TestRunnerRedeliversAbandonedMessageAfterReconnect(t *testing.T) {
 	require.Zero(t, conn.stopOutstandingFailuresForTest())
 	require.NoError(t, client.Close(context.Background()))
 
-	secondClient, second, secondConn := newReconnectSettlementRunner(t, driver, func(context.Context, *f1.Event) error {
+	secondClient, second, secondConn := newReconnectSettlementRunner(t, driver, func(context.Context, *brokerkit.Event) error {
 		calls.Add(1)
 		return nil
 	})
@@ -88,22 +88,22 @@ func TestRunnerRedeliversAbandonedMessageAfterReconnect(t *testing.T) {
 	require.NoError(t, conn.Close(context.Background()))
 }
 
-func newReconnectSettlementRunner(t *testing.T, d *reconnectDriver, handler func(context.Context, *f1.Event) error) (*f1.Client, *f1.Runner, *conn) {
+func newReconnectSettlementRunner(t *testing.T, d *reconnectDriver, handler func(context.Context, *brokerkit.Event) error) (*brokerkit.Client, *brokerkit.Runner, *conn) {
 	t.Helper()
-	t.Setenv("F1_ENV", "test")
-	t.Setenv("F1_SERVICE", "settlement")
-	t.Setenv("F1_INSTANCE_ID", "settlement-test")
-	t.Setenv("F1_BROKER_DRIVER", "inmem")
-	cfg, err := f1.LoadConfig("")
+	t.Setenv("BROKERKIT_ENV", "test")
+	t.Setenv("BROKERKIT_SERVICE", "settlement")
+	t.Setenv("BROKERKIT_INSTANCE_ID", "settlement-test")
+	t.Setenv("BROKERKIT_BROKER_DRIVER", "inmem")
+	cfg, err := brokerkit.LoadConfig("")
 	require.NoError(t, err)
 	cfg.Topology.AutoCreate = true
 	cfg.Broker.DefaultPrefetch = 1
 	cfg.Lifecycle.DrainTimeout = 500 * time.Millisecond
 	cfg.Lifecycle.HandlerGrace = 499 * time.Millisecond
 	cfg.Lifecycle.CloseTimeout = time.Second
-	client, err := f1.New(context.Background(), cfg,
-		f1.WithDriver(d),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+	client, err := brokerkit.New(context.Background(), cfg,
+		brokerkit.WithDriver(d),
+		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close(context.Background()) })

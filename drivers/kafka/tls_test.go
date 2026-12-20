@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 func TestInsecureTLSRefusedOffLoopback(t *testing.T) {

@@ -13,7 +13,7 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 func TestProducerConfirmAndReturn(t *testing.T) {
@@ -45,8 +45,8 @@ func TestProducerConfirmAndReturn(t *testing.T) {
 			{Key: "time", Value: []byte(publishTime.Format(time.RFC3339Nano))},
 			{Key: "type", Value: []byte("orders.created")},
 			{Key: "datacontenttype", Value: []byte("application/json")},
-			{Key: "f1correlationid", Value: []byte("corr-1")},
-			{Key: "f1partitionkey", Value: []byte("order-1")},
+			{Key: "brokerkitcorrelationid", Value: []byte("corr-1")},
+			{Key: "brokerkitpartitionkey", Value: []byte("order-1")},
 			{Key: "custom", Value: []byte("value")},
 		},
 		Body: []byte("payload"),
@@ -64,7 +64,7 @@ func TestProducerConfirmAndReturn(t *testing.T) {
 		if delivery.MessageId != "event-1" || delivery.Type != "orders.created" || delivery.ContentType != "application/json" || delivery.CorrelationId != "corr-1" {
 			t.Fatalf("AMQP properties = id %q type %q content type %q correlation %q", delivery.MessageId, delivery.Type, delivery.ContentType, delivery.CorrelationId)
 		}
-		if got := string(headerValue(delivery.Headers["cloudEvents:f1partitionkey"])); got != "order-1" {
+		if got := string(headerValue(delivery.Headers["cloudEvents:brokerkitpartitionkey"])); got != "order-1" {
 			t.Fatalf("partition header = %q, want order-1", got)
 		}
 		if got := string(headerValue(delivery.Headers["cloudEvents:custom"])); got != "value" {

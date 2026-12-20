@@ -7,10 +7,10 @@ For shared configuration and security, see [Drivers and capabilities](/drivers-a
 ## How the driver works
 
 The Kafka adapter uses consumer groups and franz-go. Its feature list shows that [parallelism is limited by partition count](/learn/glossary#partition-bound-scaling), and that
-[F1 does](/learn/glossary#emulated) delay, priority, delivery count, and dead-letter handling itself where Kafka has no
+[BrokerKit does](/learn/glossary#emulated) delay, priority, delivery count, and dead-letter handling itself where Kafka has no
 built-in equivalent.
 
-Start with the [Kafka adapter](https://github.com/bktrung/edm_sdk/blob/main/drivers/kafka/kafka.go)
+Start with the [Kafka adapter](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/kafka.go)
 for connection policy and the [source-reading guide](/development/source-reading-guide)
 for the producer, consumer, topology, and observation boundaries.
 
@@ -21,15 +21,15 @@ A Kafka endpoint is `host:port`. `Open` refuses an endpoint that contains `://`
 or `@`, and credentials belong in `broker.sasl.username` and
 `broker.sasl.password` rather than in the endpoint.
 
-F1's Kafka topics must be written only by F1 publishers. A record from another
-service carries no F1 envelope, so F1 fails to decode it and sends it down the
+BrokerKit's Kafka topics must be written only by BrokerKit publishers. A record from another
+service carries no BrokerKit envelope, so BrokerKit fails to decode it and sends it down the
 dead-letter path instead of to a handler.
 
-Missing offsets are not unfinished deliveries. F1 can advance past records Kafka
+Missing offsets are not unfinished deliveries. BrokerKit can advance past records Kafka
 never delivered, but it must not pass an earlier record still being handled.
 The [ack safety rationale](/deep-dives/kafka-ack-tracker) explains that distinction.
 
-F1 itself never uses Kafka transactions and offers at-least-once delivery, not
+BrokerKit itself never uses Kafka transactions and offers at-least-once delivery, not
 exactly-once.
 
 ## Kafka options
@@ -83,7 +83,7 @@ explains the diagnostic trade-off.
 ### Kafka retry timing
 
 The retry step's configured delay is added to the record timestamp by the
-consumer, not enforced as a broker topic policy. The [eligibility source](https://github.com/bktrung/edm_sdk/blob/main/drivers/kafka/deferral.go)
+consumer, not enforced as a broker topic policy. The [eligibility source](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/deferral.go)
 owns the timestamp precision adjustment and delay check.
 
 The record timestamp is the producer's `CreateTime` when the topic uses the
@@ -94,7 +94,7 @@ Clock skew can make a record appear due before the intended real-time delay
 has elapsed. Keep producers, brokers, and consumers synchronized for the
 timestamp policy in use.
 
-F1 promises no bound on lateness. Changing a step's delay also affects records
+BrokerKit promises no bound on lateness. Changing a step's delay also affects records
 already stored in that retry topic; use the [backlog trade-off](/deep-dives/kafka-retry-delays#limits-and-trade-offs)
 when planning a delay change.
 
@@ -140,30 +140,30 @@ Kafka fetch buffering is separate from the [SDK admission total and destination
 windows](/advanced-topics/configuration#prefetch-resolution); poll results are not
 evidence of admitted unsettled work. For buffer bounds, partition pauses, and
 admission accounting, read the consumer in
-[`drivers/kafka/consumer.go`](https://github.com/bktrung/edm_sdk/blob/main/drivers/kafka/consumer.go).
+[`drivers/kafka/consumer.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/consumer.go).
 
 Memory planning must include client fetch buffers and driver read-ahead as well
-as work already delivered to F1. Large records and many held partition heads
+as work already delivered to BrokerKit. Large records and many held partition heads
 are deployment sizing inputs, not a memory bound implied by prefetch.
 
 ## Topic policy and maintenance
 
-Retry and dead-letter topics must not compact. F1 preserves the application key
+Retry and dead-letter topics must not compact. BrokerKit preserves the application key
 on successor copies, so two independent failed messages with the same key can
 reach the same retry or dead-letter topic. Kafka's cleaner can silently remove
 the older message before it is handled or inspected.
 
-F1 creates destinations marked `DestRetry` or `DestDLQ` with an explicit
+BrokerKit creates destinations marked `DestRetry` or `DestDLQ` with an explicit
 `cleanup.policy=delete`. Declaration and verification refuse those roles when
 the effective policy contains `compact`, including `compact,delete`. The fatal
-error names the topic and its observed policy. F1 never changes an existing
+error names the topic and its observed policy. BrokerKit never changes an existing
 topic's settings: the operator must set `cleanup.policy=delete` before retrying
 startup. This refusal can stop a deployment that started before a patch upgrade.
 Main topics are not checked, regardless of their names.
 
 The check occurs during topology admission; for subscription retry and
 dead-letter topics it fails `Runner.Run` before a consumer is created. It is not
-a continuous policy audit. Under `TopologyNone`, F1 makes no broker requests;
+a continuous policy audit. Under `TopologyNone`, BrokerKit makes no broker requests;
 operators must provision and maintain safe retry and dead-letter policies.
 Do not enable compaction on those topics after startup.
 
@@ -171,11 +171,11 @@ Other topic policies remain operator decisions: retention, main-topic
 compaction, replication, `min.insync.replicas`, topic-level `max.message.bytes`,
 and `message.timestamp.type`. Connection-time broker checks do not replace
 them. The
-[topology owner](https://github.com/bktrung/edm_sdk/blob/main/drivers/kafka/topology.go)
+[topology owner](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/topology.go)
 defines what startup verification covers.
 
 Delete-only cleanup does not mean infinite retention. Size retention for the
-application's replay and retry needs. F1's at-least-once contract is not an
+application's replay and retry needs. BrokerKit's at-least-once contract is not an
 archive: do not expect it to recover or dead-letter records the broker has
 already removed. Producer confirmation also does not make a database effect
 atomic with a group offset commit.
@@ -183,12 +183,12 @@ atomic with a group offset commit.
 Stop publishing and consuming before `Purge` or `Prune`. A consumer can attach
 after a prune guard succeeds but before topic deletion, because the delete
 request is not conditional on that guard. The
-[maintenance owner](https://github.com/bktrung/edm_sdk/blob/main/drivers/kafka/admin.go)
+[maintenance owner](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/admin.go)
 defines the refusal checks; they do not close this race with other clients.
 
 ### Pre-deploy topic policy checklist
 
-F1 reads one topic setting at startup; the rest are provisioned and maintained
+BrokerKit reads one topic setting at startup; the rest are provisioned and maintained
 by the operator. Confirm these four settings on the main, retry, and
 dead-letter topic before a deploy, and read the effective value rather than only
 the topic's own overrides.
@@ -200,7 +200,7 @@ the topic's own overrides.
 | `cleanup.policy` | `delete` | Two failed records with the same application key can reach the same retry or dead-letter topic. A cleaner that compacts can remove the older one before a handler sees it. |
 | `retention.ms`, and `retention.bytes` when it is set | Longer than the longest retry delay plus the outage and replay window | A broker that removes a record before its due time drops the retry: no handler sees it and no dead-letter copy is made. Retention is also the replay window. |
 
-F1 creates retry and dead-letter topics with an explicit `cleanup.policy=delete`
+BrokerKit creates retry and dead-letter topics with an explicit `cleanup.policy=delete`
 and refuses to start when one of those topics compacts, as the paragraphs above
 describe. It does not check replication, `min.insync.replicas`, or retention,
 and a topic it creates takes the broker's defaults for all three. Read the
@@ -213,10 +213,10 @@ Use lag as a trend signal, not an exact count of records or this member's
 share. Offset gaps and group-wide sampling make those interpretations unsafe.
 Backlog-head observation requires additional fetches and can be unknown;
 unknown is not evidence of an empty backlog. The
-[backlog owner](https://github.com/bktrung/edm_sdk/blob/main/drivers/kafka/backlog.go)
+[backlog owner](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/backlog.go)
 defines the offset snapshot and head-probe boundary.
 
-The [local fixture](https://github.com/bktrung/edm_sdk/blob/main/docker/docker-compose.yml)
+The [local fixture](https://github.com/bktrung/brokerkit/blob/main/docker/docker-compose.yml)
 has one Kafka broker. Passing fixture tests does not establish multi-replica
 failure behavior, physical fsync, or exactly-once effects. Use the
 [testing guide](/development/testing) to select repository evidence.

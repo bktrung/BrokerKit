@@ -1,13 +1,13 @@
-package f1test
+package brokerkittest
 
 import (
 	"context"
 	"sync"
 
-	f1 "github.com/bktrung/edm_sdk"
+	"github.com/bktrung/brokerkit"
 )
 
-// Recorder is a concurrency-safe f1.Observer that keeps every call in call order.
+// Recorder is a concurrency-safe brokerkit.Observer that keeps every call in call order.
 // The zero value is not usable; construct one with NewRecorder. Recorder methods
 // may be called concurrently from any goroutine.
 type Recorder struct {
@@ -24,10 +24,10 @@ func NewRecorder() *Recorder {
 
 // Start records a start call and returns ctx unchanged with a token whose handle
 // counts starts from one. Start is safe for concurrent calls.
-func (r *Recorder) Start(ctx context.Context, event f1.StartEvent) (context.Context, f1.Token) {
+func (r *Recorder) Start(ctx context.Context, event brokerkit.StartEvent) (context.Context, brokerkit.Token) {
 	r.mu.Lock()
 	r.next++
-	token := f1.Token{Kind: event.Kind, Start: event.At, Handle: r.next}
+	token := brokerkit.Token{Kind: event.Kind, Start: event.At, Handle: r.next}
 	r.appendLocked(ObserverCall{
 		Op:    ObserverOpStart,
 		Kind:  event.Kind,
@@ -39,7 +39,7 @@ func (r *Recorder) Start(ctx context.Context, event f1.StartEvent) (context.Cont
 }
 
 // Finish records a finish call with its token. Finish is safe for concurrent calls.
-func (r *Recorder) Finish(token f1.Token, event f1.FinishEvent) {
+func (r *Recorder) Finish(token brokerkit.Token, event brokerkit.FinishEvent) {
 	r.mu.Lock()
 	r.appendLocked(ObserverCall{
 		Op:     ObserverOpFinish,
@@ -51,7 +51,7 @@ func (r *Recorder) Finish(token f1.Token, event f1.FinishEvent) {
 }
 
 // Record records a point call. Record is safe for concurrent calls.
-func (r *Recorder) Record(event f1.PointEvent) {
+func (r *Recorder) Record(event brokerkit.PointEvent) {
 	r.mu.Lock()
 	r.appendLocked(ObserverCall{
 		Op:    ObserverOpRecord,
@@ -107,11 +107,11 @@ const (
 // the matching Op; the other two are zero. Its zero value represents no call.
 type ObserverCall struct {
 	Op     ObserverOp
-	Kind   f1.ObserverKind
-	Token  f1.Token
-	Start  f1.StartEvent
-	Finish f1.FinishEvent
-	Point  f1.PointEvent
+	Kind   brokerkit.ObserverKind
+	Token  brokerkit.Token
+	Start  brokerkit.StartEvent
+	Finish brokerkit.FinishEvent
+	Point  brokerkit.PointEvent
 }
 
 func (r *Recorder) appendLocked(call ObserverCall) {
@@ -136,7 +136,7 @@ func cloneCalls(calls []ObserverCall) []ObserverCall {
 
 func cloneCall(call ObserverCall) ObserverCall {
 	if call.Finish.Results != nil {
-		call.Finish.Results = append([]f1.ObserverMessageResult(nil), call.Finish.Results...)
+		call.Finish.Results = append([]brokerkit.ObserverMessageResult(nil), call.Finish.Results...)
 	}
 	return call
 }

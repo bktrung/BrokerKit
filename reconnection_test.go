@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/lifecycle"
-	"github.com/bktrung/edm_sdk/internal/sched"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
+	"github.com/bktrung/brokerkit/internal/sched"
 )
 
 type reconnectTestDriver struct {
@@ -902,7 +902,7 @@ func TestReconnectStartLoggedOnceForSharedAttempt(t *testing.T) {
 
 func assertReconnectStartedLog(t *testing.T, output string, cause error) {
 	t.Helper()
-	if got := strings.Count(output, "f1 reconnect started"); got != 1 {
+	if got := strings.Count(output, "brokerkit reconnect started"); got != 1 {
 		t.Fatalf("reconnect start log lines = %d, want 1; output = %q", got, output)
 	}
 	if !strings.Contains(output, cause.Error()) {
@@ -1092,7 +1092,7 @@ func reconnectMessage(t *testing.T, id string, settler driver.Settler) driver.In
 		t.Fatal(err)
 	}
 	return driver.InboundMessage{
-		Destination: "f1.test.orders.created.medium",
+		Destination: "brokerkit.test.orders.created.medium",
 		Headers:     headerSlice(headers),
 		Settle:      settler,
 	}
@@ -1830,7 +1830,7 @@ func TestDrainCancelsInFlightHandlerIntoRetryLane(t *testing.T) {
 	if len(producer.messages) != 1 {
 		t.Fatalf("retry successors = %d, want 1", len(producer.messages))
 	}
-	wantDestination := "f1.test.orders.created.orders.high.retry.1"
+	wantDestination := "brokerkit.test.orders.created.orders.high.retry.1"
 	if got := producer.messages[0].Destination; got != wantDestination {
 		t.Fatalf("retry destination = %q, want %q", got, wantDestination)
 	}
@@ -2396,7 +2396,7 @@ func TestConsumerOpenedAfterTheConnectionWasReplacedIsReleased(t *testing.T) {
 	// answers for a client whose runner discarded a consumer and went on.
 	var discards []string
 	for line := range strings.SplitSeq(output.String(), "\n") {
-		if strings.Contains(line, "f1 consumer discarded after the connection was replaced") {
+		if strings.Contains(line, "brokerkit consumer discarded after the connection was replaced") {
 			discards = append(discards, line)
 		}
 	}
@@ -3036,7 +3036,7 @@ func TestRecordedSubscriptionFailureIsOneEntryPerName(t *testing.T) {
 	if !errors.Is(healthErr, firstFatal) && !errors.Is(healthErr, secondFatal) {
 		t.Fatalf("Health() = %v, want one of the two fatal consumer errors", healthErr)
 	}
-	if got := strings.Count(healthErr.Error(), "f1: subscription orders failed"); got != 1 {
+	if got := strings.Count(healthErr.Error(), "brokerkit: subscription orders failed"); got != 1 {
 		t.Fatalf("Health() reports the orders failure %d times, want 1: %v", got, healthErr)
 	}
 }
@@ -3472,7 +3472,7 @@ func TestReconnectSurvivesAFailedReplacement(t *testing.T) {
 	if got := d.OpenCount(); got != 3 {
 		t.Fatalf("driver Open count = %d, want the initial connection and two replacement attempts; sleeps = %d", got, recorded.sleepCount())
 	}
-	if got := strings.Count(output.String(), "f1 reconnect started"); got != 1 {
+	if got := strings.Count(output.String(), "brokerkit reconnect started"); got != 1 {
 		t.Fatalf("reconnect start log lines = %d, want 1; output = %q", got, output.String())
 	}
 	if !strings.Contains(output.String(), "consumer unavailable") {

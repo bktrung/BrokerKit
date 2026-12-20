@@ -1,4 +1,4 @@
-package f1otel
+package brokerkitotel
 
 import (
 	"context"

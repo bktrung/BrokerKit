@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 // TestPublishPriorityReachesDriver proves that the public publish path carries
@@ -86,7 +86,7 @@ func TestDispatchSettlesHandlerAfterParentCancellationDuringDrain(t *testing.T) 
 		t.Fatal(err)
 	}
 	message := driver.InboundMessage{
-		Destination: "f1.test.orders.created.medium",
+		Destination: "brokerkit.test.orders.created.medium",
 		Headers:     headerSlice(headers),
 		Body:        []byte(`{}`),
 		Settle:      settler,

@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"fmt"
@@ -71,7 +71,7 @@ func readEnv[T any](reads *subscriptionEnvReads, key string, parse func(string) 
 	}
 	parsed, err := parse(value)
 	if err != nil {
-		reads.err = fmt.Errorf("f1: %s: %w", envKey(reads.prefix, key), err)
+		reads.err = fmt.Errorf("brokerkit: %s: %w", envKey(reads.prefix, key), err)
 		return false
 	}
 	*dst = parsed
@@ -104,7 +104,7 @@ func parseEnvRetryTiers(value string) ([]time.Duration, error) {
 
 // subscriptionEnvBase is the namespace every per-subscription variable lives in.
 // A subscription's prefix is this, its name token and a trailing underscore.
-const subscriptionEnvBase = "F1_SUBSCRIPTIONS_"
+const subscriptionEnvBase = "BROKERKIT_SUBSCRIPTIONS_"
 
 func subscriptionEnvPrefix(name string) string {
 	return subscriptionEnvBase + envToken(name) + "_"
@@ -132,7 +132,7 @@ func checkSubscriptionEnvNamespace(reads *subscriptionEnvReads) error {
 // subscriptionEnvOwned reports whether any subscription can own the variable
 // name. A name a subscription spells is a name token, an underscore and a key
 // token, and one name can be two subscriptions at once:
-// F1_SUBSCRIPTIONS_ORDERS_RETRY_MAX_ATTEMPTS is "orders" with retry.maxAttempts,
+// BROKERKIT_SUBSCRIPTIONS_ORDERS_RETRY_MAX_ATTEMPTS is "orders" with retry.maxAttempts,
 // and "ordersRetry" with maxAttempts. So the name is owned when a token some
 // subscription reads ends it, behind a single underscore: envToken trims the
 // underscores at the ends of the tokens it builds, so no name token ends with
@@ -167,16 +167,16 @@ var subscriptionEnvRemovedKeys = []struct{ token, hint string }{
 // variable's full name, so a deployment can find the line it came from, and when
 // the name spells a key this package used to read, what to write instead. That
 // key is matched as a whole run between underscores, so a name that qualified it
-// further, F1_SUBSCRIPTIONS_ORDERS_RETRY_JITTER_MS, still carries the advice the
+// further, BROKERKIT_SUBSCRIPTIONS_ORDERS_RETRY_JITTER_MS, still carries the advice the
 // removal deserves.
 func unknownSubscriptionEnvKey(name string) error {
 	padded := "_" + strings.TrimPrefix(name, subscriptionEnvBase) + "_"
 	for _, removed := range subscriptionEnvRemovedKeys {
 		if strings.Contains(padded, "_"+removed.token+"_") {
-			return fmt.Errorf("f1: %s: unknown key; %s", name, removed.hint)
+			return fmt.Errorf("brokerkit: %s: unknown key; %s", name, removed.hint)
 		}
 	}
-	return fmt.Errorf("f1: %s: unknown key", name)
+	return fmt.Errorf("brokerkit: %s: unknown key", name)
 }
 
 // subscriptionEnvReads performs one subscription's environment lookups and

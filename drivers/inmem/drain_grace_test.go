@@ -10,9 +10,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/testhook"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/testhook"
 )
 
 // TestDrainCompletesWithoutFiringTheHandlerGraceTimer pins Drain's cost to the
@@ -35,11 +35,11 @@ import (
 // finished, and graceClock reports the exact moment the grace timer is armed, so
 // the handler is released only after that.
 func TestDrainCompletesWithoutFiringTheHandlerGraceTimer(t *testing.T) {
-	t.Setenv("F1_ENV", "test")
-	t.Setenv("F1_SERVICE", "settlement")
-	t.Setenv("F1_INSTANCE_ID", "settlement-test")
-	t.Setenv("F1_BROKER_DRIVER", "inmem")
-	cfg, err := f1.LoadConfig("")
+	t.Setenv("BROKERKIT_ENV", "test")
+	t.Setenv("BROKERKIT_SERVICE", "settlement")
+	t.Setenv("BROKERKIT_INSTANCE_ID", "settlement-test")
+	t.Setenv("BROKERKIT_BROKER_DRIVER", "inmem")
+	cfg, err := brokerkit.LoadConfig("")
 	require.NoError(t, err)
 	cfg.Env = "test"
 	cfg.Service = "settlement"
@@ -55,17 +55,17 @@ func TestDrainCompletesWithoutFiringTheHandlerGraceTimer(t *testing.T) {
 
 	graceDelay := cfg.Lifecycle.DrainTimeout - cfg.Lifecycle.HandlerGrace
 	clk := &graceClock{Fake: clock.NewFake(time.Unix(0, 0)), delay: graceDelay, armed: make(chan struct{})}
-	client, err := f1.New(context.Background(), cfg,
-		f1.WithDriver(&settlementDriver{}),
-		testhook.ClientOption(clk).(f1.Option),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+	client, err := brokerkit.New(context.Background(), cfg,
+		brokerkit.WithDriver(&settlementDriver{}),
+		testhook.ClientOption(clk).(brokerkit.Option),
+		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 	)
 	require.NoError(t, err)
 	defer func() { _ = client.Close(context.Background()) }()
 
 	started := make(chan struct{})
 	release := make(chan struct{})
-	sub := settlementSubscription(func(context.Context, *f1.Event) error {
+	sub := settlementSubscription(func(context.Context, *brokerkit.Event) error {
 		close(started)
 		<-release
 		return nil

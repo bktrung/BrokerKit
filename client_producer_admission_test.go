@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/lifecycle"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
 type producerAdmissionDriver struct {
@@ -269,7 +269,7 @@ func TestPublishRejectsProducerWhenCloseWinsDuringBuild(t *testing.T) {
 	defer func() { _ = client.Close(context.Background()) }()
 
 	err = publishMessages(client, context.Background(), driver.OutboundMessage{Destination: "orders.created"})
-	if err == nil || err.Error() != "f1: client is closed" {
+	if err == nil || err.Error() != "brokerkit: client is closed" {
 		t.Fatalf("publish after close wins = %v, want client is closed", err)
 	}
 	if publishCalls, closeCalls := built.counts(); publishCalls != 0 || closeCalls != 1 {
@@ -662,7 +662,7 @@ func TestPublishReturnsAfterDiscardedProducerCloseTimeout(t *testing.T) {
 		}
 		select {
 		case err := <-done:
-			if err == nil || err.Error() != "f1: client is closed" {
+			if err == nil || err.Error() != "brokerkit: client is closed" {
 				t.Fatalf("publish after discarded close timeout = %v, want client is closed", err)
 			}
 			if publishCalls, closeCalls := built.counts(); publishCalls != 0 || closeCalls != 1 {

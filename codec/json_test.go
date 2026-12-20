@@ -5,8 +5,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/codec"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/codec"
 )
 
 func TestJSON_RoundTripsThroughAnyAndTypedStruct(t *testing.T) {
@@ -54,5 +54,5 @@ func TestJSON_DecodeErrorIsUnclassified(t *testing.T) {
 	var decoded map[string]any
 	err := (codec.JSON{}).Decode([]byte(`{"malformed"`), &decoded)
 	require.Error(t, err)
-	require.False(t, f1.IsTerminal(err))
+	require.False(t, brokerkit.IsTerminal(err))
 }

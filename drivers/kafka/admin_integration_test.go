@@ -19,9 +19,9 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 func openKafkaAdminTest(t *testing.T) (context.Context, *conn, *kadm.Client) {
@@ -31,7 +31,7 @@ func openKafkaAdminTest(t *testing.T) (context.Context, *conn, *kadm.Client) {
 	t.Cleanup(cancel)
 	opened, err := (Driver{}).Open(ctx, driver.Config{
 		Endpoints: []string{kafkaEndpoint},
-		ClientID:  "f1-kafka-admin-test",
+		ClientID:  "brokerkit-kafka-admin-test",
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -54,7 +54,7 @@ func kafkaTestTopic(t *testing.T, label string) string {
 	if _, err := rand.Read(random); err != nil {
 		t.Fatalf("generate unique topic suffix: %v", err)
 	}
-	return fmt.Sprintf("f1-kafka-%s-%s-%s", label, suffix, hex.EncodeToString(random))
+	return fmt.Sprintf("brokerkit-kafka-%s-%s-%s", label, suffix, hex.EncodeToString(random))
 }
 
 func cleanupKafkaTopics(t *testing.T, admin *kadm.Client, names ...string) {
@@ -652,7 +652,7 @@ func TestEnsureTopologyUnderTopologyNoneRecordsDelaysWithoutContactingTheBroker(
 	counter := &kafkaBrokerWrites{}
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(kafkaEndpoint),
-		kgo.ClientID("f1-kafka-none-delay-test"),
+		kgo.ClientID("brokerkit-kafka-none-delay-test"),
 		kgo.WithHooks(counter),
 	)
 	if err != nil {
@@ -711,16 +711,16 @@ func TestPublicSubscriptionHonoursRetryDelayUnderTopologyNone(t *testing.T) {
 	adminCtx, _, admin := openKafkaAdminTest(t)
 	topic := kafkaTestTopic(t, "topology-none-retry")
 	group := kafkaTestTopic(t, "topology-none-retry-group")
-	main := fmt.Sprintf("f1.test.%s.medium", topic)
-	deadLetter := fmt.Sprintf("f1.test.%s.dlq.%s", topic, group)
-	unknownDeadLetter := fmt.Sprintf("f1.test.unknown.dlq.%s", group)
+	main := fmt.Sprintf("brokerkit.test.%s.medium", topic)
+	deadLetter := fmt.Sprintf("brokerkit.test.%s.dlq.%s", topic, group)
+	unknownDeadLetter := fmt.Sprintf("brokerkit.test.unknown.dlq.%s", group)
 	// The default ladder is three tiers (MaxAttempts 4), so a TopologyNone
 	// deployment has to create every retry destination itself. Only tier 1 is
 	// exercised below; the rest exist so the consumer subscribes to topics the
 	// broker knows.
 	topics := []string{main, deadLetter, unknownDeadLetter}
 	for tier := 1; tier <= 3; tier++ {
-		topics = append(topics, fmt.Sprintf("f1.test.%s.%s.medium.retry.%d", topic, group, tier))
+		topics = append(topics, fmt.Sprintf("brokerkit.test.%s.%s.medium.retry.%d", topic, group, tier))
 	}
 	cleanupKafkaTopics(t, admin, topics...)
 	cleanupKafkaGroups(t, admin, group)
@@ -730,10 +730,10 @@ func TestPublicSubscriptionHonoursRetryDelayUnderTopologyNone(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	t.Cleanup(cancel)
-	client, err := f1.New(ctx, kafkaPublicTestConfig(),
-		f1.WithDriver(Driver{}),
-		f1.WithTopology(f1.TopologyNone),
-		f1.WithPublishTopics(topic),
+	client, err := brokerkit.New(ctx, kafkaPublicTestConfig(),
+		brokerkit.WithDriver(Driver{}),
+		brokerkit.WithTopology(brokerkit.TopologyNone),
+		brokerkit.WithPublishTopics(topic),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -753,17 +753,17 @@ func TestPublicSubscriptionHonoursRetryDelayUnderTopologyNone(t *testing.T) {
 		doneOnce   sync.Once
 	)
 	wall := clock.NewReal()
-	runner, err := client.Subscribe(ctx, f1.Subscription{
+	runner, err := client.Subscribe(ctx, brokerkit.Subscription{
 		Name:        group,
 		Topics:      []string{topic},
 		Concurrency: 1,
 		// One topic, one priority and the default ladder's four lanes
 		// (main plus three retry tiers), so prefetch must cover all four.
 		Prefetch:       4,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
 		HandlerTimeout: 5 * time.Second,
-		Handlers: map[string]f1.Handler{
-			eventType: f1.HandlerFunc(func(_ context.Context, _ *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			eventType: brokerkit.HandlerFunc(func(_ context.Context, _ *brokerkit.Event) error {
 				attemptsMu.Lock()
 				attempts = append(attempts, wall.Now())
 				count := len(attempts)
@@ -782,7 +782,7 @@ func TestPublicSubscriptionHonoursRetryDelayUnderTopologyNone(t *testing.T) {
 	runDone := make(chan error, 1)
 	go func() { runDone <- runner.Run(ctx) }()
 
-	if _, err := client.Publisher().Publish(ctx, eventType, map[string]string{"id": "retry-delay"}, f1.WithTopic(topic)); err != nil {
+	if _, err := client.Publisher().Publish(ctx, eventType, map[string]string{"id": "retry-delay"}, brokerkit.WithTopic(topic)); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
 
@@ -830,15 +830,15 @@ func TestPublicSubscriptionRejectsCompactingRetryBeforeConsumption(t *testing.T)
 	// Public retry destinations embed both names, so keep the unique group short
 	// enough that the test's descriptive topic name cannot exceed Kafka's limit.
 	group := "compaction-" + groupName[len(groupName)-16:]
-	main := fmt.Sprintf("f1.test.%s.medium", topic)
-	compactingRetry := fmt.Sprintf("f1.test.%s.%s.medium.retry.1", topic, group)
+	main := fmt.Sprintf("brokerkit.test.%s.medium", topic)
+	compactingRetry := fmt.Sprintf("brokerkit.test.%s.%s.medium.retry.1", topic, group)
 	topics := []string{
 		main,
-		fmt.Sprintf("f1.test.%s.dlq.%s", topic, group),
-		fmt.Sprintf("f1.test.unknown.dlq.%s", group),
+		fmt.Sprintf("brokerkit.test.%s.dlq.%s", topic, group),
+		fmt.Sprintf("brokerkit.test.unknown.dlq.%s", group),
 		compactingRetry,
-		fmt.Sprintf("f1.test.%s.%s.medium.retry.2", topic, group),
-		fmt.Sprintf("f1.test.%s.%s.medium.retry.3", topic, group),
+		fmt.Sprintf("brokerkit.test.%s.%s.medium.retry.2", topic, group),
+		fmt.Sprintf("brokerkit.test.%s.%s.medium.retry.3", topic, group),
 	}
 	// Register every default-ladder resource before startup, including resources
 	// the unguarded baseline might create if it unexpectedly accepts the retry.
@@ -853,10 +853,10 @@ func TestPublicSubscriptionRejectsCompactingRetryBeforeConsumption(t *testing.T)
 	}
 
 	recording := &recordingKafkaDriver{created: make(chan *consumer, 8)}
-	client, err := f1.New(adminCtx, kafkaPublicTestConfig(),
-		f1.WithDriver(recording),
-		f1.WithTopology(f1.TopologyDeclare),
-		f1.WithPublishTopics(topic),
+	client, err := brokerkit.New(adminCtx, kafkaPublicTestConfig(),
+		brokerkit.WithDriver(recording),
+		brokerkit.WithTopology(brokerkit.TopologyDeclare),
+		brokerkit.WithPublishTopics(topic),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -865,15 +865,15 @@ func TestPublicSubscriptionRejectsCompactingRetryBeforeConsumption(t *testing.T)
 
 	const eventType = "compaction.guard.queued.v1"
 	var handled atomic.Int32
-	runner, err := client.Subscribe(adminCtx, f1.Subscription{
+	runner, err := client.Subscribe(adminCtx, brokerkit.Subscription{
 		Name:           group,
 		Topics:         []string{topic},
 		Concurrency:    1,
 		Prefetch:       4,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
 		HandlerTimeout: time.Second,
-		Handlers: map[string]f1.Handler{
-			eventType: f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			eventType: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				handled.Add(1)
 				return nil
 			}),
@@ -882,7 +882,7 @@ func TestPublicSubscriptionRejectsCompactingRetryBeforeConsumption(t *testing.T)
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	if _, err := client.Publisher().Publish(adminCtx, eventType, map[string]string{"id": "queued-before-run"}, f1.WithTopic(topic)); err != nil {
+	if _, err := client.Publisher().Publish(adminCtx, eventType, map[string]string{"id": "queued-before-run"}, brokerkit.WithTopic(topic)); err != nil {
 		t.Fatalf("Publish valid queued event: %v", err)
 	}
 	queued, err := connection.Admin().DescribeTopology(adminCtx, []string{main})

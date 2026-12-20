@@ -1,4 +1,4 @@
-package f1_test
+package brokerkit_test
 
 import (
 	"context"
@@ -9,13 +9,13 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
 
 	//nolint:depguard // these tests exercise the runner through the in-memory driver.
-	"github.com/bktrung/edm_sdk/drivers/inmem"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/testhook"
+	"github.com/bktrung/brokerkit/drivers/inmem"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/testhook"
 )
 
 const (
@@ -48,16 +48,16 @@ const (
 func TestRunnerSchedulerWeightedShare(t *testing.T) {
 	for _, test := range []struct {
 		name     string
-		weights  map[f1.Priority]int
-		favoured f1.Priority
+		weights  map[brokerkit.Priority]int
+		favoured brokerkit.Priority
 	}{
-		{name: "high 8 low 1", weights: map[f1.Priority]int{f1.PriorityHigh: 8, f1.PriorityLow: 1}, favoured: f1.PriorityHigh},
-		{name: "high 1 low 8", weights: map[f1.Priority]int{f1.PriorityHigh: 1, f1.PriorityLow: 8}, favoured: f1.PriorityLow},
+		{name: "high 8 low 1", weights: map[brokerkit.Priority]int{brokerkit.PriorityHigh: 8, brokerkit.PriorityLow: 1}, favoured: brokerkit.PriorityHigh},
+		{name: "high 1 low 8", weights: map[brokerkit.Priority]int{brokerkit.PriorityHigh: 1, brokerkit.PriorityLow: 8}, favoured: brokerkit.PriorityLow},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			first := runPriorityShare(t, test.weights)
-			high := countPriority(first, f1.PriorityHigh)
-			low := countPriority(first, f1.PriorityLow)
+			high := countPriority(first, brokerkit.PriorityHigh)
+			low := countPriority(first, brokerkit.PriorityLow)
 			favoured := countPriority(first, test.favoured)
 			const want = 89
 			if favoured < want-schedulingShareTolerance || favoured > want+schedulingShareTolerance || high+low != schedulingWindow {
@@ -72,10 +72,10 @@ func TestRunnerSchedulerPromotesOverdueLowPriorityWork(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	lowQueued := make(chan struct{})
-	client, err := f1.New(ctx, schedulingConfig(), f1.WithDriver(&promotionDriver{
+	client, err := brokerkit.New(ctx, schedulingConfig(), brokerkit.WithDriver(&promotionDriver{
 		Driver:    testhook.Driver(fake),
 		lowQueued: lowQueued,
-	}), testhook.ClientOption(fake).(f1.Option))
+	}), testhook.ClientOption(fake).(brokerkit.Option))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,24 +86,24 @@ func TestRunnerSchedulerPromotesOverdueLowPriorityWork(t *testing.T) {
 	release := make(chan struct{})
 	allHighHandled := make(chan struct{})
 	var allHighOnce sync.Once
-	dispatched := make(chan f1.Priority, schedulingPromotionBound)
+	dispatched := make(chan brokerkit.Priority, schedulingPromotionBound)
 	var highHandled atomic.Int64
 	var position atomic.Int64
 	var firstOnce sync.Once
-	sub := schedulingSubscription(map[f1.Priority]int{
-		f1.PriorityHigh: 8,
-		f1.PriorityLow:  1,
-	}, map[f1.Priority]time.Duration{
-		f1.PriorityHigh: time.Hour,
-		f1.PriorityLow:  schedulingPromotionAdvance / 2,
-	}, func(_ context.Context, event *f1.Event) error {
+	sub := schedulingSubscription(map[brokerkit.Priority]int{
+		brokerkit.PriorityHigh: 8,
+		brokerkit.PriorityLow:  1,
+	}, map[brokerkit.Priority]time.Duration{
+		brokerkit.PriorityHigh: time.Hour,
+		brokerkit.PriorityLow:  schedulingPromotionAdvance / 2,
+	}, func(_ context.Context, event *brokerkit.Event) error {
 		firstOnce.Do(func() {
 			close(started)
 			// Held until the low item is in the scheduler lane and the backlog
 			// below is published, so the clock move ages the queued low item.
 			<-release
 		})
-		if event.Priority() == f1.PriorityHigh {
+		if event.Priority() == brokerkit.PriorityHigh {
 			handled := highHandled.Add(1)
 			if handled >= highBacklog+1 {
 				allHighOnce.Do(func() { close(allHighHandled) })
@@ -129,10 +129,10 @@ func TestRunnerSchedulerPromotesOverdueLowPriorityWork(t *testing.T) {
 	runDone := make(chan error, 1)
 	go func() { runDone <- runner.Run(ctx) }()
 
-	publishPriorityBatch(t, client, ctx, []f1.Priority{f1.PriorityHigh})
+	publishPriorityBatch(t, client, ctx, []brokerkit.Priority{brokerkit.PriorityHigh})
 	waitSchedulingSignalOrRunner(t, started, runDone, "first high-priority handler did not start")
-	publishPriorityBatch(t, client, ctx, []f1.Priority{f1.PriorityLow})
-	publishPriorityBatch(t, client, ctx, repeatPriority(f1.PriorityHigh, highBacklog))
+	publishPriorityBatch(t, client, ctx, []brokerkit.Priority{brokerkit.PriorityLow})
+	publishPriorityBatch(t, client, ctx, repeatPriority(brokerkit.PriorityHigh, highBacklog))
 	waitSchedulingSignalOrRunner(t, lowQueued, runDone, "low-priority item did not reach its scheduler lane")
 	close(release)
 
@@ -141,7 +141,7 @@ func TestRunnerSchedulerPromotesOverdueLowPriorityWork(t *testing.T) {
 	for range schedulingPromotionBound {
 		select {
 		case got := <-dispatched:
-			if got != f1.PriorityLow {
+			if got != brokerkit.PriorityLow {
 				continue
 			}
 			if remaining := highBacklog - int(highHandled.Load()); remaining <= 0 {
@@ -273,7 +273,7 @@ func (c *promotionConsumer) drainInner() {
 func TestRunnerSchedulerPreservesOrderedKeys(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	client, err := f1.New(ctx, schedulingConfig(), f1.WithDriver(inmem.New()))
+	client, err := brokerkit.New(ctx, schedulingConfig(), brokerkit.WithDriver(inmem.New()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,9 +285,9 @@ func TestRunnerSchedulerPreservesOrderedKeys(t *testing.T) {
 	var handledOnce sync.Once
 	var active atomic.Int64
 	overlap := atomic.Bool{}
-	runner, err := client.Subscribe(ctx, schedulingSubscriptionWithMode(f1.OrderedByKey, map[f1.Priority]int{
-		f1.PriorityHigh: 1,
-	}, nil, func(_ context.Context, event *f1.Event) error {
+	runner, err := client.Subscribe(ctx, schedulingSubscriptionWithMode(brokerkit.OrderedByKey, map[brokerkit.Priority]int{
+		brokerkit.PriorityHigh: 1,
+	}, nil, func(_ context.Context, event *brokerkit.Event) error {
 		if active.Add(1) != 1 {
 			overlap.Store(true)
 		}
@@ -313,12 +313,12 @@ func TestRunnerSchedulerPreservesOrderedKeys(t *testing.T) {
 	runDone := make(chan error, 1)
 	go func() { runDone <- runner.Run(ctx) }()
 
-	messages := make([]f1.Message, 10)
+	messages := make([]brokerkit.Message, 10)
 	for i := range messages {
-		messages[i] = f1.Message{
+		messages[i] = brokerkit.Message{
 			EventType: "orders.created",
 			Payload:   map[string]int{"sequence": i},
-			Opts:      []f1.PublishOption{f1.WithPriority(f1.PriorityHigh), f1.WithKey("same-key")},
+			Opts:      []brokerkit.PublishOption{brokerkit.WithPriority(brokerkit.PriorityHigh), brokerkit.WithKey("same-key")},
 		}
 	}
 	publishOneByOne(t, client, ctx, messages)
@@ -341,7 +341,7 @@ func TestRunnerSchedulerRetriesThroughPipeline(t *testing.T) {
 	fake := clock.NewFake(time.Unix(0, 0))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	client, err := f1.New(ctx, schedulingConfig(), f1.WithDriver(testhook.Driver(fake)), testhook.ClientOption(fake).(f1.Option))
+	client, err := brokerkit.New(ctx, schedulingConfig(), brokerkit.WithDriver(testhook.Driver(fake)), testhook.ClientOption(fake).(brokerkit.Option))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,7 +350,7 @@ func TestRunnerSchedulerRetriesThroughPipeline(t *testing.T) {
 	first := make(chan struct{})
 	second := make(chan int, 1)
 	var firstOnce sync.Once
-	runner, err := client.Subscribe(ctx, schedulingSubscriptionWithRetry(func(_ context.Context, event *f1.Event) error {
+	runner, err := client.Subscribe(ctx, schedulingSubscriptionWithRetry(func(_ context.Context, event *brokerkit.Event) error {
 		if event.Attempt() == 1 {
 			firstOnce.Do(func() { close(first) })
 			return errors.New("retry me")
@@ -363,7 +363,7 @@ func TestRunnerSchedulerRetriesThroughPipeline(t *testing.T) {
 	}
 	runDone := make(chan error, 1)
 	go func() { runDone <- runner.Run(ctx) }()
-	publishPriorityBatch(t, client, ctx, []f1.Priority{f1.PriorityHigh})
+	publishPriorityBatch(t, client, ctx, []brokerkit.Priority{brokerkit.PriorityHigh})
 	waitSchedulingSignalOrRunner(t, first, runDone, "initial retry attempt did not run")
 	// The retry publish stamps its due time from this same clock, and it runs
 	// after the first attempt fails, so the delay has to be stepped past rather
@@ -392,20 +392,20 @@ func TestRunnerSchedulerRetriesThroughPipeline(t *testing.T) {
 	}
 }
 
-func runPriorityShare(t *testing.T, weights map[f1.Priority]int) []f1.Priority {
+func runPriorityShare(t *testing.T, weights map[brokerkit.Priority]int) []brokerkit.Priority {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	client, err := f1.New(ctx, schedulingConfig(), f1.WithDriver(inmem.New()))
+	client, err := brokerkit.New(ctx, schedulingConfig(), brokerkit.WithDriver(inmem.New()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = client.Close(context.Background()) }()
 	var mu sync.Mutex
-	first := make([]f1.Priority, 0, schedulingWindow)
+	first := make([]brokerkit.Priority, 0, schedulingWindow)
 	windowDone := make(chan struct{})
 	var windowOnce sync.Once
-	runner, err := client.Subscribe(ctx, schedulingSubscription(weights, nil, func(handlerCtx context.Context, event *f1.Event) error {
+	runner, err := client.Subscribe(ctx, schedulingSubscription(weights, nil, func(handlerCtx context.Context, event *brokerkit.Event) error {
 		mu.Lock()
 		first = append(first, event.Priority())
 		position := len(first)
@@ -420,7 +420,7 @@ func runPriorityShare(t *testing.T, weights map[f1.Priority]int) []f1.Priority {
 	}
 	runDone := make(chan error, 1)
 	go func() { runDone <- runner.Run(ctx) }()
-	priorities := append(repeatPriority(f1.PriorityLow, schedulingBacklog), repeatPriority(f1.PriorityHigh, schedulingBacklog)...)
+	priorities := append(repeatPriority(brokerkit.PriorityLow, schedulingBacklog), repeatPriority(brokerkit.PriorityHigh, schedulingBacklog)...)
 	publishPriorityBatch(t, client, ctx, priorities)
 	waitSchedulingSignalOrRunner(t, windowDone, runDone, "priority backlog did not fill the window")
 	cancel()
@@ -430,52 +430,52 @@ func runPriorityShare(t *testing.T, weights map[f1.Priority]int) []f1.Priority {
 	if len(first) > schedulingWindow {
 		first = first[:schedulingWindow]
 	}
-	return append([]f1.Priority(nil), first...)
+	return append([]brokerkit.Priority(nil), first...)
 }
 
-func schedulingSubscription(weights map[f1.Priority]int, budgets map[f1.Priority]time.Duration, handler f1.HandlerFunc) f1.Subscription {
-	return schedulingSubscriptionWithMode(f1.Unordered, weights, budgets, handler)
+func schedulingSubscription(weights map[brokerkit.Priority]int, budgets map[brokerkit.Priority]time.Duration, handler brokerkit.HandlerFunc) brokerkit.Subscription {
+	return schedulingSubscriptionWithMode(brokerkit.Unordered, weights, budgets, handler)
 }
 
-func schedulingSubscriptionWithMode(mode f1.Mode, weights map[f1.Priority]int, budgets map[f1.Priority]time.Duration, handler f1.HandlerFunc) f1.Subscription {
-	return f1.Subscription{
+func schedulingSubscriptionWithMode(mode brokerkit.Mode, weights map[brokerkit.Priority]int, budgets map[brokerkit.Priority]time.Duration, handler brokerkit.HandlerFunc) brokerkit.Subscription {
+	return brokerkit.Subscription{
 		Name:           "scheduler-test",
 		Topics:         []string{"orders.created"},
 		Mode:           mode,
 		Concurrency:    1,
 		Prefetch:       64,
-		Priorities:     []f1.Priority{f1.PriorityHigh, f1.PriorityLow},
-		Fairness:       f1.FairnessConfig{Weights: weights, Budgets: budgets, DisableDeadlinePromotion: budgets == nil, PrefetchFactor: 2},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityLow},
+		Fairness:       brokerkit.FairnessConfig{Weights: weights, Budgets: budgets, DisableDeadlinePromotion: budgets == nil, PrefetchFactor: 2},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: time.Second,
-		Handlers:       map[string]f1.Handler{"orders.created": handler},
+		Handlers:       map[string]brokerkit.Handler{"orders.created": handler},
 	}
 }
 
-func schedulingSubscriptionWithRetry(handler f1.HandlerFunc) f1.Subscription {
-	sub := schedulingSubscription(map[f1.Priority]int{f1.PriorityHigh: 1}, nil, handler)
-	sub.Priorities = []f1.Priority{f1.PriorityHigh}
-	sub.Retry = f1.RetryConfig{MaxAttempts: 2, Tiers: []time.Duration{time.Second}}
+func schedulingSubscriptionWithRetry(handler brokerkit.HandlerFunc) brokerkit.Subscription {
+	sub := schedulingSubscription(map[brokerkit.Priority]int{brokerkit.PriorityHigh: 1}, nil, handler)
+	sub.Priorities = []brokerkit.Priority{brokerkit.PriorityHigh}
+	sub.Retry = brokerkit.RetryConfig{MaxAttempts: 2, Tiers: []time.Duration{time.Second}}
 	return sub
 }
 
-func schedulingConfig() f1.Config {
-	return f1.Config{
+func schedulingConfig() brokerkit.Config {
+	return brokerkit.Config{
 		Env: "test", Service: "scheduler", InstanceID: "worker-scheduling",
-		Broker:    f1.BrokerConfig{Driver: "inmem", DefaultPrefetch: 64},
-		Topology:  f1.TopologyConfig{AutoCreate: true, VerifyOnStart: true, Priorities: []f1.Priority{f1.PriorityHigh, f1.PriorityLow}},
-		Codec:     f1.CodecConfig{Default: "json", MaxHeaderBytes: f1.CoreMaxHeaderBytes, MaxBodyBytes: 1 << 20},
-		Lifecycle: f1.LifecycleConfig{DrainTimeout: 10 * time.Second, HandlerGrace: time.Second, CloseTimeout: time.Second},
+		Broker:    brokerkit.BrokerConfig{Driver: "inmem", DefaultPrefetch: 64},
+		Topology:  brokerkit.TopologyConfig{AutoCreate: true, VerifyOnStart: true, Priorities: []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityLow}},
+		Codec:     brokerkit.CodecConfig{Default: "json", MaxHeaderBytes: brokerkit.CoreMaxHeaderBytes, MaxBodyBytes: 1 << 20},
+		Lifecycle: brokerkit.LifecycleConfig{DrainTimeout: 10 * time.Second, HandlerGrace: time.Second, CloseTimeout: time.Second},
 	}
 }
 
 // publishPriorityBatch publishes one message per priority against the topology
 // the runner declares inside Run.
-func publishPriorityBatch(t *testing.T, client *f1.Client, ctx context.Context, priorities []f1.Priority) {
+func publishPriorityBatch(t *testing.T, client *brokerkit.Client, ctx context.Context, priorities []brokerkit.Priority) {
 	t.Helper()
-	messages := make([]f1.Message, len(priorities))
+	messages := make([]brokerkit.Message, len(priorities))
 	for i, priority := range priorities {
-		messages[i] = f1.Message{EventType: "orders.created", Payload: map[string]int{"sequence": i}, Opts: []f1.PublishOption{f1.WithPriority(priority)}}
+		messages[i] = brokerkit.Message{EventType: "orders.created", Payload: map[string]int{"sequence": i}, Opts: []brokerkit.PublishOption{brokerkit.WithPriority(priority)}}
 	}
 	publishMessages(t, client, ctx, messages)
 }
@@ -485,7 +485,7 @@ func publishPriorityBatch(t *testing.T, client *f1.Client, ctx context.Context, 
 // (ErrDestinationMissing) with no batch-level error, so the helper retries only
 // the failed messages to a deadline and then fails loudly: a silent miss turns
 // into a delivery that never arrives, which reads as a scheduling failure.
-func publishMessages(t *testing.T, client *f1.Client, ctx context.Context, messages []f1.Message) {
+func publishMessages(t *testing.T, client *brokerkit.Client, ctx context.Context, messages []brokerkit.Message) {
 	t.Helper()
 	deadline := clock.NewReal().Timer(5 * time.Second)
 	ticker := clock.NewReal().Ticker(time.Millisecond)
@@ -505,7 +505,7 @@ func publishMessages(t *testing.T, client *f1.Client, ctx context.Context, messa
 		if len(failed) == 0 {
 			return
 		}
-		retry := make([]f1.Message, 0, len(failed))
+		retry := make([]brokerkit.Message, 0, len(failed))
 		for _, index := range failed {
 			retry = append(retry, pending[index])
 		}
@@ -525,22 +525,22 @@ func publishMessages(t *testing.T, client *f1.Client, ctx context.Context, messa
 // first attempt can put a later message ahead of an earlier one. The ordered
 // test asserts the handled order equals the index order, so it cannot publish
 // in a way that lets that happen.
-func publishOneByOne(t *testing.T, client *f1.Client, ctx context.Context, messages []f1.Message) {
+func publishOneByOne(t *testing.T, client *brokerkit.Client, ctx context.Context, messages []brokerkit.Message) {
 	t.Helper()
 	for i := range messages {
 		publishMessages(t, client, ctx, messages[i:i+1])
 	}
 }
 
-func repeatPriority(priority f1.Priority, count int) []f1.Priority {
-	priorities := make([]f1.Priority, count)
+func repeatPriority(priority brokerkit.Priority, count int) []brokerkit.Priority {
+	priorities := make([]brokerkit.Priority, count)
 	for i := range priorities {
 		priorities[i] = priority
 	}
 	return priorities
 }
 
-func countPriority(priorities []f1.Priority, wanted f1.Priority) int {
+func countPriority(priorities []brokerkit.Priority, wanted brokerkit.Priority) int {
 	count := 0
 	for _, priority := range priorities {
 		if priority == wanted {

@@ -1,11 +1,11 @@
-package f1
+package brokerkit
 
 import (
 	"errors"
 	"maps"
 	"slices"
 
-	"github.com/bktrung/edm_sdk/internal/wire"
+	"github.com/bktrung/brokerkit/internal/wire"
 )
 
 // classifiedError carries one handler outcome through wrapped error chains.
@@ -48,13 +48,13 @@ func (e *detailsError) DeathDetails() map[string]string {
 
 // WithDetails attaches diagnostic key/value pairs to err. When the message
 // dies with reason terminal or max_attempts, the core writes each pair to the
-// dead-letter copy as the header f1detail<key>. Details never affect routing,
+// dead-letter copy as the header brokerkitdetail<key>. Details never affect routing,
 // retry, settlement or ordering.
 //
 // Keys must be lowercase alphanumeric. An invalid key, or a set exceeding 16
 // keys or 1 KiB encoded, is discarded and reported when the message is
 // dead-lettered rather than failing the message. Returns nil for a nil err, so
-// "return f1.WithDetails(doWork(), d)" is safe on the success path. Composes
+// "return brokerkit.WithDetails(doWork(), d)" is safe on the success path. Composes
 // in either direction with Terminal and Drop.
 func WithDetails(err error, details map[string]string) error {
 	if err == nil {

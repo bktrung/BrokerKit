@@ -13,16 +13,16 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/wire"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/wire"
 )
 
 // partitionKeyHeader carries OutboundMessage.Key across the wire. A fanout
 // exchange ignores the AMQP routing key, so the ordering identity cannot ride
 // there, and it is not an envelope attribute so it does not belong under the
 // cloudEvents: prefix.
-const partitionKeyHeader = "x-f1-partition-key"
+const partitionKeyHeader = "x-brokerkit-partition-key"
 
 var consumerSequence atomic.Uint64
 
@@ -430,7 +430,7 @@ func (c *consumer) Errors() <-chan error { return c.errors }
 // NOT_ALLOWED - attempt to reuse consumer tag and closes the channel, so
 // re-establishing on the cancelled tag would turn one cancel into a dead lane.
 func nextConsumerTag() string {
-	return "f1-consumer-" + strconv.FormatUint(consumerSequence.Add(1), 10)
+	return "brokerkit-consumer-" + strconv.FormatUint(consumerSequence.Add(1), 10)
 }
 
 // deliveriesState returns the deliveries channel the reader should drain and

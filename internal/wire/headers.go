@@ -1,4 +1,4 @@
-// Package wire names the message headers F1 writes on the wire, so the
+// Package wire names the message headers BrokerKit writes on the wire, so the
 // core that writes them and the drivers that map some of them onto broker
 // properties share one spelling. A rename here moves every writer and reader
 // together; a typo in one of them is a compile error rather than a header
@@ -33,41 +33,41 @@ const (
 	TraceState = "tracestate"
 )
 
-// F1 extension headers.
+// BrokerKit extension headers.
 const (
-	// Prefix starts every F1 extension header name.
-	Prefix = "f1"
+	// Prefix starts every BrokerKit extension header name.
+	Prefix = "brokerkit"
 	// IdempotencyKey carries the publisher's idempotency key.
-	IdempotencyKey = "f1idempotencykey"
+	IdempotencyKey = "brokerkitidempotencykey"
 	// Priority carries the message priority name.
-	Priority = "f1priority"
+	Priority = "brokerkitpriority"
 	// Attempt carries the delivery attempt number.
-	Attempt = "f1attempt"
+	Attempt = "brokerkitattempt"
 	// MaxAttempts carries the attempt limit the message was sent with.
-	MaxAttempts = "f1maxattempts"
+	MaxAttempts = "brokerkitmaxattempts"
 	// DueTime carries the time a delayed message becomes due.
-	DueTime = "f1duetime"
+	DueTime = "brokerkitduetime"
 	// OriginalDest carries the destination a retry or dead-letter copy came from.
-	OriginalDest = "f1originaldest"
+	OriginalDest = "brokerkitoriginaldest"
 	// CorrelationID carries the correlation identifier shared along a causal chain.
-	CorrelationID = "f1correlationid"
+	CorrelationID = "brokerkitcorrelationid"
 	// CausationID carries the identifier of the event that caused this one.
-	CausationID = "f1causationid"
+	CausationID = "brokerkitcausationid"
 	// Producer carries the service/env/instanceID of the client that published
 	// the message.
-	Producer = "f1producer"
+	Producer = "brokerkitproducer"
 	// PartitionKey carries the message key the publisher set.
-	PartitionKey = "f1partitionkey"
+	PartitionKey = "brokerkitpartitionkey"
 	// Expiry carries the time after which the message is dead-lettered
 	// instead of handled.
-	Expiry = "f1expiry"
+	Expiry = "brokerkitexpiry"
 	// DeathError carries the error text of a dead-lettered message.
-	DeathError = "f1deatherror"
+	DeathError = "brokerkitdeatherror"
 	// DeathReason carries why a message was dead-lettered.
-	DeathReason = "f1deathreason"
+	DeathReason = "brokerkitdeathreason"
 	// DeathTime carries when a message was dead-lettered.
-	DeathTime = "f1deathtime"
+	DeathTime = "brokerkitdeathtime"
 	// DetailPrefix starts one header per death detail; the detail's key
 	// follows it.
-	DetailPrefix = "f1detail"
+	DetailPrefix = "brokerkitdetail"
 )

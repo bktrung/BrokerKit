@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 func newRetryBridgeRunner(t *testing.T, producer *dispatchProducer, topic string, options ...Option) (*Client, *Runner) {
@@ -215,10 +215,10 @@ func TestDispatchDiscardedDeathDetailsUsesConfiguredLogger(t *testing.T) {
 	}
 
 	output := configuredOutput.String()
-	if !strings.Contains(output, "f1 death details discarded") {
+	if !strings.Contains(output, "brokerkit death details discarded") {
 		t.Fatalf("configured logger output = %q, want discard warning", output)
 	}
-	if strings.Count(output, "f1 death details discarded") != 1 {
+	if strings.Count(output, "brokerkit death details discarded") != 1 {
 		t.Fatalf("configured logger output = %q, want one discard warning", output)
 	}
 	for i := range maxLoggedDeathDetailKeys {
@@ -271,7 +271,7 @@ func TestDispatchDiscardedDeathDetailsUsesProcessDefaultWithoutLogger(t *testing
 
 	output := defaultOutput.String()
 	for _, want := range []string{
-		"f1 death details discarded",
+		"brokerkit death details discarded",
 		"subscription=orders",
 		"event_id=discarded-details-default",
 		"keys=[BAD_KEY]",
@@ -313,14 +313,14 @@ func TestDispatchCustomDeathDetailsValidatesKeys(t *testing.T) {
 	if !dispatchMessage(runner, context.Background(), retryBridgeMessage(t, envelope, &dispatchSettler{}), &Envelope{}, new(bool), &deliveryState{}) {
 		t.Fatal("custom carrier message was not settled")
 	}
-	if got := headerValue(producer.messages[0].Headers, "f1detailtenant"); got != "acme" {
+	if got := headerValue(producer.messages[0].Headers, "brokerkitdetailtenant"); got != "acme" {
 		t.Fatalf("custom detail tenant = %q, want acme", got)
 	}
-	if got := headerValue(producer.messages[0].Headers, "f1detailBAD_KEY"); got != "" {
+	if got := headerValue(producer.messages[0].Headers, "brokerkitdetailBAD_KEY"); got != "" {
 		t.Fatalf("custom invalid detail = %q, want omitted", got)
 	}
 	output := configuredOutput.String()
-	for _, want := range []string{"f1 death details discarded", "keys=[BAD_KEY]", "count=1"} {
+	for _, want := range []string{"brokerkit death details discarded", "keys=[BAD_KEY]", "count=1"} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("configured logger output = %q, missing %q", output, want)
 		}
@@ -354,7 +354,7 @@ func TestDispatchValidDeathDetailsDoNotWarn(t *testing.T) {
 	if !dispatchMessage(runner, context.Background(), retryBridgeMessage(t, envelope, &dispatchSettler{}), &Envelope{}, new(bool), &deliveryState{}) {
 		t.Fatal("terminal message was not settled")
 	}
-	if output := configuredOutput.String(); strings.Contains(output, "f1 death details discarded") {
+	if output := configuredOutput.String(); strings.Contains(output, "brokerkit death details discarded") {
 		t.Fatalf("configured logger output = %q, want no discard warning", output)
 	}
 }
@@ -374,7 +374,7 @@ func TestDispatchLadderExhaustionKeepsMaxAttemptsReason(t *testing.T) {
 	if !dispatchMessage(runner, context.Background(), retryBridgeMessage(t, envelope, &dispatchSettler{}), &Envelope{}, new(bool), &deliveryState{}) {
 		t.Fatal("ladder-exhausted message was not settled")
 	}
-	if got := headerValue(producer.messages[0].Headers, "f1deathreason"); got != ReasonMaxAttempts.String() {
+	if got := headerValue(producer.messages[0].Headers, "brokerkitdeathreason"); got != ReasonMaxAttempts.String() {
 		t.Fatalf("ladder exhaustion reason = %q, want %q", got, ReasonMaxAttempts)
 	}
 }
@@ -409,10 +409,10 @@ func TestDispatchTerminalCarriesDetailsAndUntouchedCallbackError(t *testing.T) {
 	if !dispatchMessage(runner, context.Background(), retryBridgeMessage(t, envelope, &dispatchSettler{}), &Envelope{}, new(bool), &deliveryState{}) {
 		t.Fatal("terminal message was not settled")
 	}
-	if got := headerValue(producer.messages[0].Headers, "f1deathreason"); got != ReasonTerminal.String() {
+	if got := headerValue(producer.messages[0].Headers, "brokerkitdeathreason"); got != ReasonTerminal.String() {
 		t.Fatalf("terminal death reason = %q, want %q", got, ReasonTerminal)
 	}
-	if got := headerValue(producer.messages[0].Headers, "f1detailtenant"); got != "acme" {
+	if got := headerValue(producer.messages[0].Headers, "brokerkitdetailtenant"); got != "acme" {
 		t.Fatalf("terminal detail tenant = %q, want acme", got)
 	}
 
@@ -451,10 +451,10 @@ func TestDispatchMaxAttemptsCarriesHandlerDetails(t *testing.T) {
 	if !dispatchMessage(runner, context.Background(), retryBridgeMessage(t, envelope, &dispatchSettler{}), &Envelope{}, new(bool), &deliveryState{}) {
 		t.Fatal("max-attempts message was not settled")
 	}
-	if got := headerValue(producer.messages[0].Headers, "f1deathreason"); got != ReasonMaxAttempts.String() {
+	if got := headerValue(producer.messages[0].Headers, "brokerkitdeathreason"); got != ReasonMaxAttempts.String() {
 		t.Fatalf("max-attempts death reason = %q, want %q", got, ReasonMaxAttempts)
 	}
-	if got := headerValue(producer.messages[0].Headers, "f1detailtenant"); got != "acme" {
+	if got := headerValue(producer.messages[0].Headers, "brokerkitdetailtenant"); got != "acme" {
 		t.Fatalf("max-attempts detail tenant = %q, want acme", got)
 	}
 }
@@ -482,7 +482,7 @@ func TestDispatchRetryCapUsesSubscriptionCeiling(t *testing.T) {
 	if !dispatchMessage(runner, context.Background(), retryBridgeMessage(t, envelope, &dispatchSettler{}), &Envelope{}, new(bool), &deliveryState{}) {
 		t.Fatal("retry-cap ceiling message was not settled")
 	}
-	if got := headerValue(producer.messages[0].Headers, "f1deathreason"); got != ReasonMaxAttempts.String() {
+	if got := headerValue(producer.messages[0].Headers, "brokerkitdeathreason"); got != ReasonMaxAttempts.String() {
 		t.Fatalf("retry-cap ceiling death reason = %q, want %q", got, ReasonMaxAttempts)
 	}
 }
@@ -510,7 +510,7 @@ func TestDispatchRetryCopyCarriesEffectiveRetryCap(t *testing.T) {
 	if !dispatchMessage(runner, context.Background(), retryBridgeMessage(t, envelope, &dispatchSettler{}), &Envelope{}, new(bool), &deliveryState{}) {
 		t.Fatal("retry-cap propagation message was not settled")
 	}
-	if got := headerValue(producer.messages[0].Headers, "f1maxattempts"); got != "2" {
+	if got := headerValue(producer.messages[0].Headers, "brokerkitmaxattempts"); got != "2" {
 		t.Fatalf("retry-copy max attempts = %q, want 2", got)
 	}
 }
@@ -660,10 +660,10 @@ func TestRetryExhaustionCarriesHandlerDetails(t *testing.T) {
 	if !retryAndSettle(runner, context.Background(), retryBridgeMessage(t, envelope, &dispatchSettler{}), envelope, err, &deliveryState{}) {
 		t.Fatal("retry-exhaustion message was not settled")
 	}
-	if got := headerValue(producer.messages[0].Headers, "f1deathreason"); got != ReasonMaxAttempts.String() {
+	if got := headerValue(producer.messages[0].Headers, "brokerkitdeathreason"); got != ReasonMaxAttempts.String() {
 		t.Fatalf("retry-exhaustion death reason = %q, want %q", got, ReasonMaxAttempts)
 	}
-	if got := headerValue(producer.messages[0].Headers, "f1detailtenant"); got != "acme" {
+	if got := headerValue(producer.messages[0].Headers, "brokerkitdetailtenant"); got != "acme" {
 		t.Fatalf("retry-exhaustion detail tenant = %q, want acme", got)
 	}
 }
@@ -689,7 +689,7 @@ func TestDispatchPanicDoesNotCarryHandlerDetails(t *testing.T) {
 	if !dispatchMessage(runner, context.Background(), retryBridgeMessage(t, envelope, &dispatchSettler{}), &Envelope{}, new(bool), &deliveryState{}) {
 		t.Fatal("panic message was not settled")
 	}
-	if got := headerValue(producer.messages[0].Headers, "f1deathreason"); got != ReasonPanic.String() {
+	if got := headerValue(producer.messages[0].Headers, "brokerkitdeathreason"); got != ReasonPanic.String() {
 		t.Fatalf("panic death reason = %q, want %q", got, ReasonPanic)
 	}
 	assertNoDeathDetailHeaders(t, producer.messages[0].Headers)
@@ -796,7 +796,7 @@ func TestDispatchPlainErrorPreservesDeathError(t *testing.T) {
 	if !dispatchMessage(runner, context.Background(), retryBridgeMessage(t, envelope, &dispatchSettler{}), &Envelope{}, new(bool), &deliveryState{}) {
 		t.Fatal("plain-error message was not settled")
 	}
-	if got := headerValue(producer.messages[0].Headers, "f1deatherror"); got != "plain temporary failure" {
+	if got := headerValue(producer.messages[0].Headers, "brokerkitdeatherror"); got != "plain temporary failure" {
 		t.Fatalf("plain death error = %q, want unchanged error", got)
 	}
 }
@@ -804,7 +804,7 @@ func TestDispatchPlainErrorPreservesDeathError(t *testing.T) {
 func assertNoDeathDetailHeaders(t *testing.T, headers []driver.Header) {
 	t.Helper()
 	for _, header := range headers {
-		if strings.HasPrefix(header.Key, "f1detail") {
+		if strings.HasPrefix(header.Key, "brokerkitdetail") {
 			t.Fatalf("unexpected death detail header %q", header.Key)
 		}
 	}
@@ -834,7 +834,7 @@ func TestDispatchDeadLettersRunawayCounter(t *testing.T) {
 	if len(producer.messages) != 1 {
 		t.Fatalf("poison copies = %d, want 1", len(producer.messages))
 	}
-	if got := headerValue(producer.messages[0].Headers, "f1deathreason"); got != ReasonPoison.String() {
+	if got := headerValue(producer.messages[0].Headers, "brokerkitdeathreason"); got != ReasonPoison.String() {
 		t.Fatalf("death reason = %q, want %q", got, ReasonPoison)
 	}
 }
@@ -858,7 +858,7 @@ func TestRetryCopyLaneFollowsDestinationTier(t *testing.T) {
 		t.Fatal("retry successor was not published and settled")
 	}
 	retryDestination := producer.messages[0].Destination
-	if want := "f1.test.orders.retry.created.orders.high.retry.2"; retryDestination != want {
+	if want := "brokerkit.test.orders.retry.created.orders.high.retry.2"; retryDestination != want {
 		t.Fatalf("retry destination = %q, want the tier-2 destination %q", retryDestination, want)
 	}
 	runner.destinationMetadata = map[string]destinationMetadata{retryDestination: {topic: "orders.retry.created", priority: PriorityHigh, tier: 2}}
@@ -926,7 +926,7 @@ func TestRetryCopyDropsDeathDetails(t *testing.T) {
 		t.Fatalf("retry copies = %d, want 1", len(producer.messages))
 	}
 	headers := inboundHeaders(producer.messages[0].Headers)
-	if _, ok := headers["f1detailtenant"]; ok {
+	if _, ok := headers["brokerkitdetailtenant"]; ok {
 		t.Fatal("retry copy retained death details")
 	}
 	got, err := DecodeHeaders(headers)
@@ -985,7 +985,7 @@ func TestOpenRunnerConsumerBuildsRetryDestinationTiers(t *testing.T) {
 	if _, err := openRunnerConsumerForTest(runner, context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	wantDestination := "f1.test.orders.created.orders.high.retry.2"
+	wantDestination := "brokerkit.test.orders.created.orders.high.retry.2"
 	if got := runner.destinationMetadata[wantDestination].tier; got != 2 {
 		t.Fatalf("retry tier for %q = %d, want 2", wantDestination, got)
 	}
@@ -1002,14 +1002,14 @@ func TestDestinationMetadataMapCarriesEveryRetryDestinationTier(t *testing.T) {
 		},
 	}
 	wantRetry := map[string]struct{}{
-		"f1.test.orders.created.orders.high.retry.1":     {},
-		"f1.test.orders.created.orders.high.retry.2":     {},
-		"f1.test.orders.created.orders.medium.retry.1":   {},
-		"f1.test.orders.created.orders.medium.retry.2":   {},
-		"f1.test.payments.created.orders.high.retry.1":   {},
-		"f1.test.payments.created.orders.high.retry.2":   {},
-		"f1.test.payments.created.orders.medium.retry.1": {},
-		"f1.test.payments.created.orders.medium.retry.2": {},
+		"brokerkit.test.orders.created.orders.high.retry.1":     {},
+		"brokerkit.test.orders.created.orders.high.retry.2":     {},
+		"brokerkit.test.orders.created.orders.medium.retry.1":   {},
+		"brokerkit.test.orders.created.orders.medium.retry.2":   {},
+		"brokerkit.test.payments.created.orders.high.retry.1":   {},
+		"brokerkit.test.payments.created.orders.high.retry.2":   {},
+		"brokerkit.test.payments.created.orders.medium.retry.1": {},
+		"brokerkit.test.payments.created.orders.medium.retry.2": {},
 	}
 
 	gotRetry := make(map[string]int)
@@ -1323,10 +1323,10 @@ func TestDeliveryLaneMalformedHeadersUsesDefaultLane(t *testing.T) {
 	message := driver.InboundMessage{
 		Destination: consumeDestination(runner.client.effective, runner.client.source, "orders.created", PriorityLow, runner.subscription.Name),
 		Headers: headerSlice(map[string]string{
-			"specversion": "1.0",
-			"source":      "/test/orders",
-			"type":        "orders.created.v1",
-			"f1priority":  "low",
+			"specversion":       "1.0",
+			"source":            "/test/orders",
+			"type":              "orders.created.v1",
+			"brokerkitpriority": "low",
 		}),
 	}
 	want := schedulerLaneID("orders.created", runner.subscription.Priorities[0], 0)

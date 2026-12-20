@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 func init() {

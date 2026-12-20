@@ -1,10 +1,10 @@
-# How F1 picks the next message
+# How BrokerKit picks the next message
 
 *By trungbk.*
 
-When a worker slot opens, F1 chooses one message from all [lanes](/learn/glossary#lane), the bounded queues inside F1, that currently have work. I use weights for normal picks, and let the lane whose oldest message is most overdue [jump the queue](/learn/glossary#deadline-promotion).
+When a worker slot opens, BrokerKit chooses one message from all [lanes](/learn/glossary#lane), the bounded queues inside BrokerKit, that currently have work. I use weights for normal picks, and let the lane whose oldest message is most overdue [jump the queue](/learn/glossary#deadline-promotion).
 
-A scheduler pick is late by design. If F1 chose a lane when a message arrived, the choice would be fixed before the other lanes filled or drained. Choosing when a worker can accept work lets the current backlog shape the next decision.
+A scheduler pick is late by design. If BrokerKit chose a lane when a message arrived, the choice would be fixed before the other lanes filled or drained. Choosing when a worker can accept work lets the current backlog shape the next decision.
 
 ## What competes
 
@@ -62,10 +62,10 @@ fetch buffers may retain work that has not been SDK-admitted. Raising
 Read the [RabbitMQ options](/drivers/rabbitmq#rabbitmq-options) and
 [Kafka delayed records](/drivers/kafka#kafka-delayed-records) for transport
 constraints; the admission owners are the consumers in
-[`drivers/rabbitmq`](https://github.com/bktrung/edm_sdk/tree/main/drivers/rabbitmq)
-and [`drivers/kafka`](https://github.com/bktrung/edm_sdk/tree/main/drivers/kafka).
+[`drivers/rabbitmq`](https://github.com/bktrung/brokerkit/tree/main/drivers/rabbitmq)
+and [`drivers/kafka`](https://github.com/bktrung/brokerkit/tree/main/drivers/kafka).
 
-The [fallback lane](/learn/glossary#lane) takes a delivery whose destination F1 cannot map to a lane; it is the main lane of the subscription's first topic and priority. F1 then holds the one delivery that did not fit, outside any lane, and stops reading new deliveries for the whole subscription until a worker frees a slot in that lane. It never holds more than one.
+The [fallback lane](/learn/glossary#lane) takes a delivery whose destination BrokerKit cannot map to a lane; it is the main lane of the subscription's first topic and priority. BrokerKit then holds the one delivery that did not fit, outside any lane, and stops reading new deliveries for the whole subscription until a worker frees a slot in that lane. It never holds more than one.
 
 The delivery is kept, not requeued, but one full lane slows intake for the whole subscription.
 
@@ -83,7 +83,7 @@ in the scheduler's stable group order; the columns here are in weight order.
 The thirteen picks return the scores to zero and give eight picks to high,
 four to medium, and one to low.
 
-<F1SchedulerStepper scenario="weighted" />
+<BrokerKitSchedulerStepper scenario="weighted" />
 
 The steps are recorded from the Go scheduler by a test, so the figure changes only when the scheduler does.
 
@@ -112,18 +112,18 @@ This is a share guarantee for weighted picks while a group stays non-empty, not 
 
 ## Jumping the queue when overdue
 
-Weights control opportunity. They do not stop one message from becoming overdue, so F1 checks the oldest item in each lane before a weighted pick.
+Weights control opportunity. They do not stop one message from becoming overdue, so BrokerKit checks the oldest item in each lane before a weighted pick.
 
-The wait clock starts when F1 takes a message for its lane. A delivery held back because its lane is full is already waiting, so that time counts. Once the oldest message has waited its lane's [wait limit](/learn/glossary#lane-budget), the lane may jump the queue. F1 picks the lane furthest past its limit, measured in time, not the earliest deadline. A jump does not charge the winning group's score; only groups that are empty reset to zero, as in any pick.
+The wait clock starts when BrokerKit takes a message for its lane. A delivery held back because its lane is full is already waiting, so that time counts. Once the oldest message has waited its lane's [wait limit](/learn/glossary#lane-budget), the lane may jump the queue. BrokerKit picks the lane furthest past its limit, measured in time, not the earliest deadline. A jump does not charge the winning group's score; only groups that are empty reset to zero, as in any pick.
 
 | Moment | Lane state | Next decision |
 | --- | --- | --- |
-| Message taken | F1 records when it took the message for the lane. | The message waits for a normal pick. |
+| Message taken | BrokerKit records when it took the message for the lane. | The message waits for a normal pick. |
 | Before the limit | The lane's wait is below its limit. | Weighted selection continues. |
 | At the limit | The wait equals the limit. | The lane may jump the queue. |
 | Next pick | The lane is at or past its limit. | The lane furthest past its limit wins, and the winner's score is not charged. |
 
-<F1SchedulerStepper scenario="promotion" />
+<BrokerKitSchedulerStepper scenario="promotion" />
 
 Watch the jump leave the non-empty groups' scores unchanged even as the low lane wins.
 

@@ -44,7 +44,7 @@
 
 /* Reader-path cards on the home page. Each card is one link so the whole
    surface is the target, and the grid stacks to one column on phones. */
-.f1-paths {
+.brokerkit-paths {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 16px;
@@ -52,12 +52,12 @@
 }
 
 @media (max-width: 768px) {
-  .f1-paths {
+  .brokerkit-paths {
     grid-template-columns: 1fr;
   }
 }
 
-.vp-doc a.f1-path {
+.vp-doc a.brokerkit-path {
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -70,12 +70,12 @@
   transition: border-color 0.2s, background-color 0.2s;
 }
 
-.vp-doc a.f1-path:hover {
+.vp-doc a.brokerkit-path:hover {
   border-color: var(--vp-c-brand-1);
   background: var(--vp-c-brand-soft);
 }
 
-.f1-path__eyebrow {
+.brokerkit-path__eyebrow {
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.06em;
@@ -83,18 +83,18 @@
   color: var(--vp-c-brand-1);
 }
 
-.f1-path__title {
+.brokerkit-path__title {
   font-size: 17px;
   line-height: 1.4;
 }
 
-.f1-path__body {
+.brokerkit-path__body {
   font-size: 14px;
   line-height: 1.6;
   color: var(--vp-c-text-2);
 }
 
-.f1-path__cta {
+.brokerkit-path__cta {
   margin-top: auto;
   padding-top: 4px;
   font-size: 14px;
@@ -106,7 +106,7 @@
   overflow-x: auto;
 }
 
-.f1-mermaid {
+.brokerkit-mermaid {
   display: flex;
   justify-content: center;
   margin: 1.5rem 0;
@@ -114,7 +114,7 @@
   overflow-x: auto;
 }
 
-.f1-mermaid svg {
+.brokerkit-mermaid svg {
   max-width: 100%;
   height: auto;
 }
@@ -123,18 +123,18 @@
    .vp-doc paragraph rule reaches into the label and sets a 28px line-height
    plus margins, so a three-line label outgrows its 72px box and the last line
    is cut off. Give labels back the metrics Mermaid measured with. */
-.vp-doc .f1-mermaid foreignObject p {
+.vp-doc .brokerkit-mermaid foreignObject p {
   margin: 0;
   line-height: 1.5;
 }
 
 @media (max-width: 640px) {
-  .f1-mermaid {
+  .brokerkit-mermaid {
     justify-content: flex-start;
   }
 }
 
-.f1-mermaid--error {
+.brokerkit-mermaid--error {
   color: var(--vp-c-danger-1);
   font-family: var(--vp-font-family-mono);
   font-size: 0.875rem;
@@ -158,8 +158,8 @@
 
 /* Static timeline figures drawn as inline SVG in a page. Bars use the brand
    colour while a message waits for its due time and amber once it is late. */
-.f1-timeline {
-  --f1-late: #d97706;
+.brokerkit-timeline {
+  --brokerkit-late: #d97706;
   margin: 1.5rem 0;
   padding: 12px 14px 8px;
   border: 1px solid var(--vp-c-divider);
@@ -168,56 +168,56 @@
   overflow-x: auto;
 }
 
-.dark .f1-timeline {
-  --f1-late: #fbbf24;
+.dark .brokerkit-timeline {
+  --brokerkit-late: #fbbf24;
 }
 
-.f1-timeline svg {
+.brokerkit-timeline svg {
   display: block;
   width: 100%;
   min-width: 520px;
   height: auto;
 }
 
-.f1-timeline__section {
+.brokerkit-timeline__section {
   fill: var(--vp-c-text-1);
   font-size: 13px;
   font-weight: 700;
 }
 
-.f1-timeline__row {
+.brokerkit-timeline__row {
   fill: var(--vp-c-text-2);
   font-size: 12px;
 }
 
-.f1-timeline__due {
+.brokerkit-timeline__due {
   fill: color-mix(in srgb, var(--vp-c-brand-1) 30%, transparent);
   stroke: var(--vp-c-brand-1);
 }
 
-.f1-timeline__late {
-  fill: color-mix(in srgb, var(--f1-late) 30%, transparent);
-  stroke: var(--f1-late);
+.brokerkit-timeline__late {
+  fill: color-mix(in srgb, var(--brokerkit-late) 30%, transparent);
+  stroke: var(--brokerkit-late);
   stroke-dasharray: 4 3;
 }
 
-.f1-timeline__in,
-.f1-timeline__out {
+.brokerkit-timeline__in,
+.brokerkit-timeline__out {
   fill: var(--vp-c-text-1);
   font-size: 12px;
 }
 
-.f1-timeline__axis {
+.brokerkit-timeline__axis {
   stroke: var(--vp-c-text-3);
 }
 
-.f1-timeline__tick {
+.brokerkit-timeline__tick {
   fill: var(--vp-c-text-3);
   font-family: var(--vp-font-family-mono);
   font-size: 11px;
 }
 
-.vp-doc .f1-timeline__legend {
+.vp-doc .brokerkit-timeline__legend {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -227,7 +227,7 @@
   line-height: 1.4;
 }
 
-.f1-timeline__key {
+.brokerkit-timeline__key {
   display: inline-block;
   width: 14px;
   height: 10px;
@@ -235,16 +235,16 @@
   border-radius: 2px;
 }
 
-.f1-timeline__key--due {
+.brokerkit-timeline__key--due {
   border-color: var(--vp-c-brand-1);
   background: color-mix(in srgb, var(--vp-c-brand-1) 30%, transparent);
 }
 
-.f1-timeline__key--late {
+.brokerkit-timeline__key--late {
   margin-left: 10px;
-  border-color: var(--f1-late);
+  border-color: var(--brokerkit-late);
   border-style: dashed;
-  background: color-mix(in srgb, var(--f1-late) 30%, transparent);
+  background: color-mix(in srgb, var(--brokerkit-late) 30%, transparent);
 }
 
 /* Long identifiers (metric names, destination names, config keys) would

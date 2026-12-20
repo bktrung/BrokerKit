@@ -25,9 +25,9 @@ import (
 	"github.com/twmb/franz-go/pkg/sasl/plain"
 	"github.com/twmb/franz-go/pkg/sasl/scram"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/version"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/version"
 )
 
 // A Conn owns one client for Ping, metadata, and broker configuration. The
@@ -503,7 +503,7 @@ func kafkaSoftwareVersion(version string) string {
 func apiVersions(ctx context.Context, client *kgo.Client) (*kmsg.ApiVersionsResponse, error) {
 	request := kmsg.NewPtrApiVersionsRequest()
 	request.Version = 4
-	request.ClientSoftwareName = "f1-kafka-driver"
+	request.ClientSoftwareName = "brokerkit-kafka-driver"
 	request.ClientSoftwareVersion = kafkaSoftwareVersion(version.SDK())
 	response, err := client.Request(ctx, request)
 	if err != nil {

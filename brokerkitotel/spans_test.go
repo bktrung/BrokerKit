@@ -1,4 +1,4 @@
-package f1otel
+package brokerkitotel
 
 import (
 	"context"
@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
+	"github.com/bktrung/brokerkit"
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/codes"
@@ -28,53 +28,53 @@ func TestSpansUseEventTimesLinksAttributesAndStatus(t *testing.T) {
 	require.NoError(t, err)
 
 	base := time.Unix(100, 0)
-	publishCtx, publishToken := observer.Start(context.Background(), f1.StartEvent{
-		Kind:        f1.ObserverPublish,
+	publishCtx, publishToken := observer.Start(context.Background(), brokerkit.StartEvent{
+		Kind:        brokerkit.ObserverPublish,
 		At:          base,
 		Topic:       "orders.created",
-		Priority:    f1.PriorityHigh,
-		Route:       f1.PublishRoutePrimary,
-		Destination: "f1.test.orders.created.high",
+		Priority:    brokerkit.PriorityHigh,
+		Route:       brokerkit.PublishRoutePrimary,
+		Destination: "brokerkit.test.orders.created.high",
 		BatchSize:   2,
 	})
-	_, firstCreateToken := observer.Start(publishCtx, f1.StartEvent{
-		Kind:        f1.ObserverMessageBuilt,
+	_, firstCreateToken := observer.Start(publishCtx, brokerkit.StartEvent{
+		Kind:        brokerkit.ObserverMessageBuilt,
 		At:          base.Add(time.Second),
 		Topic:       "orders.created",
-		Priority:    f1.PriorityHigh,
-		Destination: "f1.test.orders.created.high",
+		Priority:    brokerkit.PriorityHigh,
+		Destination: "brokerkit.test.orders.created.high",
 	})
-	_, secondCreateToken := observer.Start(publishCtx, f1.StartEvent{
-		Kind:        f1.ObserverMessageBuilt,
+	_, secondCreateToken := observer.Start(publishCtx, brokerkit.StartEvent{
+		Kind:        brokerkit.ObserverMessageBuilt,
 		At:          base.Add(2 * time.Second),
 		Topic:       "orders.created",
-		Priority:    f1.PriorityHigh,
-		Destination: "f1.test.orders.created.high",
+		Priority:    brokerkit.PriorityHigh,
+		Destination: "brokerkit.test.orders.created.high",
 	})
-	observer.Finish(firstCreateToken, f1.FinishEvent{
-		Kind:          f1.ObserverMessageBuilt,
+	observer.Finish(firstCreateToken, brokerkit.FinishEvent{
+		Kind:          brokerkit.ObserverMessageBuilt,
 		At:            base.Add(1500 * time.Millisecond),
 		Topic:         "orders.created",
-		Priority:      f1.PriorityHigh,
+		Priority:      brokerkit.PriorityHigh,
 		PriorityKnown: true,
-		Destination:   "f1.test.orders.created.high",
-		Outcome:       f1.ObserverOutcomeOK,
+		Destination:   "brokerkit.test.orders.created.high",
+		Outcome:       brokerkit.ObserverOutcomeOK,
 	})
-	observer.Finish(secondCreateToken, f1.FinishEvent{
-		Kind:          f1.ObserverMessageBuilt,
+	observer.Finish(secondCreateToken, brokerkit.FinishEvent{
+		Kind:          brokerkit.ObserverMessageBuilt,
 		At:            base.Add(2500 * time.Millisecond),
 		Topic:         "orders.created",
-		Priority:      f1.PriorityHigh,
+		Priority:      brokerkit.PriorityHigh,
 		PriorityKnown: true,
-		Destination:   "f1.test.orders.created.high",
-		Outcome:       f1.ObserverOutcomeOK,
+		Destination:   "brokerkit.test.orders.created.high",
+		Outcome:       brokerkit.ObserverOutcomeOK,
 	})
-	observer.Finish(publishToken, f1.FinishEvent{
-		Kind:          f1.ObserverPublish,
+	observer.Finish(publishToken, brokerkit.FinishEvent{
+		Kind:          brokerkit.ObserverPublish,
 		At:            base.Add(3 * time.Second),
-		Priority:      f1.PriorityHigh,
+		Priority:      brokerkit.PriorityHigh,
 		PriorityKnown: true,
-		Outcome:       f1.ObserverOutcomeOK,
+		Outcome:       brokerkit.ObserverOutcomeOK,
 	})
 
 	inboundTraceID, err := trace.TraceIDFromHex("11111111111111111111111111111111")
@@ -87,14 +87,14 @@ func TestSpansUseEventTimesLinksAttributesAndStatus(t *testing.T) {
 		TraceFlags: trace.FlagsSampled,
 	}))
 
-	processCtx, processToken := observer.Start(inboundCtx, f1.StartEvent{
-		Kind:         f1.ObserverProcess,
+	processCtx, processToken := observer.Start(inboundCtx, brokerkit.StartEvent{
+		Kind:         brokerkit.ObserverProcess,
 		At:           base.Add(4 * time.Second),
 		Topic:        "orders.created",
 		Subscription: "orders",
-		Priority:     f1.PriorityHigh,
+		Priority:     brokerkit.PriorityHigh,
 		Attempt:      2,
-		Destination:  "f1.test.orders.orders",
+		Destination:  "brokerkit.test.orders.orders",
 		TraceParent:  "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
 		TraceState:   "rojo=1",
 	})
@@ -102,45 +102,45 @@ func TestSpansUseEventTimesLinksAttributesAndStatus(t *testing.T) {
 	require.True(t, processSpan.SpanContext().IsValid())
 	_, handlerSpan := provider.Tracer("test").Start(processCtx, "handler")
 	handlerSpan.End(trace.WithTimestamp(base.Add(4500 * time.Millisecond)))
-	observer.Finish(processToken, f1.FinishEvent{
-		Kind:          f1.ObserverProcess,
+	observer.Finish(processToken, brokerkit.FinishEvent{
+		Kind:          brokerkit.ObserverProcess,
 		At:            base.Add(5 * time.Second),
 		Topic:         "orders.created",
 		Subscription:  "orders",
-		Priority:      f1.PriorityHigh,
+		Priority:      brokerkit.PriorityHigh,
 		PriorityKnown: true,
 		Attempt:       2,
-		Destination:   "f1.test.orders.orders",
-		Outcome:       f1.ObserverOutcomeError,
-		ErrorClass:    f1.ErrorClassRetryable,
+		Destination:   "brokerkit.test.orders.orders",
+		Outcome:       brokerkit.ObserverOutcomeError,
+		ErrorClass:    brokerkit.ErrorClassRetryable,
 	})
 
-	_, republishToken := observer.Start(processCtx, f1.StartEvent{
-		Kind:        f1.ObserverPublish,
+	_, republishToken := observer.Start(processCtx, brokerkit.StartEvent{
+		Kind:        brokerkit.ObserverPublish,
 		At:          base.Add(6 * time.Second),
 		Topic:       "orders.created",
-		Priority:    f1.PriorityHigh,
+		Priority:    brokerkit.PriorityHigh,
 		Attempt:     2,
-		Route:       f1.PublishRouteRetry,
-		Destination: "f1.test.orders.retry.1",
+		Route:       brokerkit.PublishRouteRetry,
+		Destination: "brokerkit.test.orders.retry.1",
 		BatchSize:   1,
 	})
-	observer.Finish(republishToken, f1.FinishEvent{
-		Kind:    f1.ObserverPublish,
+	observer.Finish(republishToken, brokerkit.FinishEvent{
+		Kind:    brokerkit.ObserverPublish,
 		At:      base.Add(7 * time.Second),
-		Outcome: f1.ObserverOutcomeOK,
+		Outcome: brokerkit.ObserverOutcomeOK,
 	})
 
-	_, settleToken := observer.Start(context.Background(), f1.StartEvent{
-		Kind:        f1.ObserverSettle,
+	_, settleToken := observer.Start(context.Background(), brokerkit.StartEvent{
+		Kind:        brokerkit.ObserverSettle,
 		At:          base.Add(8 * time.Second),
-		Destination: "f1.test.orders.orders",
-		Operation:   f1.SettleAck,
+		Destination: "brokerkit.test.orders.orders",
+		Operation:   brokerkit.SettleAck,
 	})
-	observer.Finish(settleToken, f1.FinishEvent{
-		Kind:    f1.ObserverSettle,
+	observer.Finish(settleToken, brokerkit.FinishEvent{
+		Kind:    brokerkit.ObserverSettle,
 		At:      base.Add(9 * time.Second),
-		Outcome: f1.ObserverOutcomeOK,
+		Outcome: brokerkit.ObserverOutcomeOK,
 	})
 
 	spans := exporter.GetSpans()
@@ -150,9 +150,9 @@ func TestSpansUseEventTimesLinksAttributesAndStatus(t *testing.T) {
 	require.Equal(t, trace.SpanKindProducer, publish.SpanKind)
 	require.Equal(t, base, publish.StartTime)
 	require.Equal(t, base.Add(3*time.Second), publish.EndTime)
-	require.Equal(t, "primary", spanAttributes(publish)["f1.route"])
-	require.Equal(t, "high", spanAttributes(publish)["f1.priority"])
-	require.Equal(t, "f1.test.orders.created.high", spanAttributes(publish)["f1.destination"])
+	require.Equal(t, "primary", spanAttributes(publish)["brokerkit.route"])
+	require.Equal(t, "high", spanAttributes(publish)["brokerkit.priority"])
+	require.Equal(t, "brokerkit.test.orders.created.high", spanAttributes(publish)["brokerkit.destination"])
 	require.Len(t, publish.Links, 2)
 
 	create := spanNamed(t, spans, "create orders.created", 0)
@@ -160,8 +160,8 @@ func TestSpansUseEventTimesLinksAttributesAndStatus(t *testing.T) {
 	require.Equal(t, base.Add(time.Second), create.StartTime)
 	require.Equal(t, base.Add(1500*time.Millisecond), create.EndTime)
 	require.Equal(t, publish.SpanContext, create.Parent)
-	require.Equal(t, "high", spanAttributes(create)["f1.priority"])
-	require.Equal(t, "f1.test.orders.created.high", spanAttributes(create)["f1.destination"])
+	require.Equal(t, "high", spanAttributes(create)["brokerkit.priority"])
+	require.Equal(t, "brokerkit.test.orders.created.high", spanAttributes(create)["brokerkit.destination"])
 
 	process := spanNamed(t, spans, "process orders.created", 0)
 	require.Equal(t, trace.SpanKindConsumer, process.SpanKind)
@@ -172,16 +172,16 @@ func TestSpansUseEventTimesLinksAttributesAndStatus(t *testing.T) {
 	require.Equal(t, base.Add(4*time.Second), process.StartTime)
 	require.Equal(t, base.Add(5*time.Second), process.EndTime)
 	require.Equal(t, codes.Error, process.Status.Code)
-	require.Equal(t, "f1_retryable", spanAttributes(process)["error.type"])
-	require.Equal(t, "2", spanAttributes(process)["f1.attempt"])
+	require.Equal(t, "brokerkit_retryable", spanAttributes(process)["error.type"])
+	require.Equal(t, "2", spanAttributes(process)["brokerkit.attempt"])
 
 	republish := spanNamed(t, spans, "send orders.created", 1)
 	require.Equal(t, trace.SpanKindProducer, republish.SpanKind)
 	require.False(t, republish.Parent.IsValid())
 	require.Len(t, republish.Links, 1)
 	require.Equal(t, process.SpanContext, republish.Links[0].SpanContext)
-	require.Equal(t, "retry", spanAttributes(republish)["f1.route"])
-	require.Equal(t, "f1.test.orders.retry.1", spanAttributes(republish)["f1.destination"])
+	require.Equal(t, "retry", spanAttributes(republish)["brokerkit.route"])
+	require.Equal(t, "brokerkit.test.orders.retry.1", spanAttributes(republish)["brokerkit.destination"])
 
 	settle := spanNamed(t, spans, "settle", 0)
 	require.Equal(t, trace.SpanKindClient, settle.SpanKind)
@@ -199,32 +199,32 @@ func TestPrimaryPublishSpanNameUsesUniformFinishTopic(t *testing.T) {
 	require.NoError(t, err)
 
 	base := time.Unix(100, 0)
-	publishCtx, publishToken := observer.Start(context.Background(), f1.StartEvent{
-		Kind:      f1.ObserverPublish,
+	publishCtx, publishToken := observer.Start(context.Background(), brokerkit.StartEvent{
+		Kind:      brokerkit.ObserverPublish,
 		At:        base,
-		Route:     f1.PublishRoutePrimary,
+		Route:     brokerkit.PublishRoutePrimary,
 		BatchSize: 2,
 	})
-	_, firstCreateToken := observer.Start(publishCtx, f1.StartEvent{
-		Kind:  f1.ObserverMessageBuilt,
+	_, firstCreateToken := observer.Start(publishCtx, brokerkit.StartEvent{
+		Kind:  brokerkit.ObserverMessageBuilt,
 		At:    base.Add(time.Second),
 		Topic: "orders.created",
 	})
-	_, secondCreateToken := observer.Start(publishCtx, f1.StartEvent{
-		Kind:  f1.ObserverMessageBuilt,
+	_, secondCreateToken := observer.Start(publishCtx, brokerkit.StartEvent{
+		Kind:  brokerkit.ObserverMessageBuilt,
 		At:    base.Add(2 * time.Second),
 		Topic: "orders.created",
 	})
-	observer.Finish(firstCreateToken, f1.FinishEvent{
-		Kind: f1.ObserverMessageBuilt,
+	observer.Finish(firstCreateToken, brokerkit.FinishEvent{
+		Kind: brokerkit.ObserverMessageBuilt,
 		At:   base.Add(1500 * time.Millisecond),
 	})
-	observer.Finish(secondCreateToken, f1.FinishEvent{
-		Kind: f1.ObserverMessageBuilt,
+	observer.Finish(secondCreateToken, brokerkit.FinishEvent{
+		Kind: brokerkit.ObserverMessageBuilt,
 		At:   base.Add(2500 * time.Millisecond),
 	})
-	observer.Finish(publishToken, f1.FinishEvent{
-		Kind:  f1.ObserverPublish,
+	observer.Finish(publishToken, brokerkit.FinishEvent{
+		Kind:  brokerkit.ObserverPublish,
 		At:    base.Add(3 * time.Second),
 		Topic: "orders.created",
 	})
@@ -243,32 +243,32 @@ func TestPrimaryPublishSpanNameStaysBareForMixedTopics(t *testing.T) {
 	require.NoError(t, err)
 
 	base := time.Unix(100, 0)
-	publishCtx, publishToken := observer.Start(context.Background(), f1.StartEvent{
-		Kind:      f1.ObserverPublish,
+	publishCtx, publishToken := observer.Start(context.Background(), brokerkit.StartEvent{
+		Kind:      brokerkit.ObserverPublish,
 		At:        base,
-		Route:     f1.PublishRoutePrimary,
+		Route:     brokerkit.PublishRoutePrimary,
 		BatchSize: 2,
 	})
-	_, firstCreateToken := observer.Start(publishCtx, f1.StartEvent{
-		Kind:  f1.ObserverMessageBuilt,
+	_, firstCreateToken := observer.Start(publishCtx, brokerkit.StartEvent{
+		Kind:  brokerkit.ObserverMessageBuilt,
 		At:    base.Add(time.Second),
 		Topic: "orders.created",
 	})
-	_, secondCreateToken := observer.Start(publishCtx, f1.StartEvent{
-		Kind:  f1.ObserverMessageBuilt,
+	_, secondCreateToken := observer.Start(publishCtx, brokerkit.StartEvent{
+		Kind:  brokerkit.ObserverMessageBuilt,
 		At:    base.Add(2 * time.Second),
 		Topic: "invoices.created",
 	})
-	observer.Finish(firstCreateToken, f1.FinishEvent{
-		Kind: f1.ObserverMessageBuilt,
+	observer.Finish(firstCreateToken, brokerkit.FinishEvent{
+		Kind: brokerkit.ObserverMessageBuilt,
 		At:   base.Add(1500 * time.Millisecond),
 	})
-	observer.Finish(secondCreateToken, f1.FinishEvent{
-		Kind: f1.ObserverMessageBuilt,
+	observer.Finish(secondCreateToken, brokerkit.FinishEvent{
+		Kind: brokerkit.ObserverMessageBuilt,
 		At:   base.Add(2500 * time.Millisecond),
 	})
-	observer.Finish(publishToken, f1.FinishEvent{
-		Kind: f1.ObserverPublish,
+	observer.Finish(publishToken, brokerkit.FinishEvent{
+		Kind: brokerkit.ObserverPublish,
 		At:   base.Add(3 * time.Second),
 	})
 
@@ -285,8 +285,8 @@ func TestSpanAttributesUseOneConsumerGroup(t *testing.T) {
 	observer, err := New(WithTracerProvider(provider))
 	require.NoError(t, err)
 
-	start := f1.StartEvent{
-		Kind:          f1.ObserverProcess,
+	start := brokerkit.StartEvent{
+		Kind:          brokerkit.ObserverProcess,
 		At:            time.Unix(100, 0),
 		Topic:         "orders.created",
 		Subscription:  "orders",
@@ -294,13 +294,13 @@ func TestSpanAttributesUseOneConsumerGroup(t *testing.T) {
 	}
 
 	_, token := observer.Start(context.Background(), start)
-	observer.Finish(token, f1.FinishEvent{
-		Kind:          f1.ObserverProcess,
+	observer.Finish(token, brokerkit.FinishEvent{
+		Kind:          brokerkit.ObserverProcess,
 		At:            time.Unix(101, 0),
 		Topic:         "orders.created",
 		Subscription:  "orders",
 		ConsumerGroup: "orders-workers",
-		Outcome:       f1.ObserverOutcomeOK,
+		Outcome:       brokerkit.ObserverOutcomeOK,
 	})
 
 	spans := exporter.GetSpans()
@@ -324,18 +324,18 @@ func TestCreateSpansCanBeDisabledAndOrphanFinishDoesNotLeak(t *testing.T) {
 	observer, err := New(WithTracerProvider(provider), WithCreateSpans(false))
 	require.NoError(t, err)
 	ctx := context.Background()
-	gotCtx, token := observer.Start(ctx, f1.StartEvent{
-		Kind:  f1.ObserverMessageBuilt,
+	gotCtx, token := observer.Start(ctx, brokerkit.StartEvent{
+		Kind:  brokerkit.ObserverMessageBuilt,
 		At:    time.Unix(100, 0),
 		Topic: "orders.created",
 	})
 	require.Equal(t, ctx, gotCtx)
 	require.Zero(t, token.Handle)
-	observer.Finish(token, f1.FinishEvent{Kind: f1.ObserverMessageBuilt, At: time.Unix(101, 0)})
-	observer.Finish(f1.Token{Kind: f1.ObserverPublish, Handle: 999}, f1.FinishEvent{
-		Kind:    f1.ObserverPublish,
+	observer.Finish(token, brokerkit.FinishEvent{Kind: brokerkit.ObserverMessageBuilt, At: time.Unix(101, 0)})
+	observer.Finish(brokerkit.Token{Kind: brokerkit.ObserverPublish, Handle: 999}, brokerkit.FinishEvent{
+		Kind:    brokerkit.ObserverPublish,
 		At:      time.Unix(101, 0),
-		Outcome: f1.ObserverOutcomeOK,
+		Outcome: brokerkit.ObserverOutcomeOK,
 	})
 	require.Empty(t, exporter.GetSpans())
 }
@@ -347,16 +347,16 @@ func TestUnknownSpanErrorClassUsesOther(t *testing.T) {
 
 	observer, err := New(WithTracerProvider(provider))
 	require.NoError(t, err)
-	_, token := observer.Start(context.Background(), f1.StartEvent{
-		Kind:  f1.ObserverProcess,
+	_, token := observer.Start(context.Background(), brokerkit.StartEvent{
+		Kind:  brokerkit.ObserverProcess,
 		At:    time.Unix(100, 0),
 		Topic: "orders.created",
 	})
-	observer.Finish(token, f1.FinishEvent{
-		Kind:       f1.ObserverProcess,
+	observer.Finish(token, brokerkit.FinishEvent{
+		Kind:       brokerkit.ObserverProcess,
 		At:         time.Unix(101, 0),
-		Outcome:    f1.ObserverOutcomeError,
-		ErrorClass: f1.ErrorClass("future_error"),
+		Outcome:    brokerkit.ObserverOutcomeError,
+		ErrorClass: brokerkit.ErrorClass("future_error"),
 	})
 	spans := exporter.GetSpans()
 	require.Len(t, spans, 1)
@@ -395,9 +395,9 @@ func TestTraceOnlyObserverPutsTheEndpointOnSpans(t *testing.T) {
 	require.NoError(t, err)
 
 	base := time.Unix(100, 0)
-	observer.Record(f1.PointEvent{Kind: f1.ObserverDriverSelected, At: base, DriverName: "kafka", ServerAddress: "127.0.0.1", ServerPort: 9092})
-	_, token := observer.Start(context.Background(), f1.StartEvent{Kind: f1.ObserverPublish, At: base, Topic: "orders.created", Priority: f1.PriorityHigh})
-	observer.Finish(token, f1.FinishEvent{Kind: f1.ObserverPublish, At: base.Add(time.Second), Topic: "orders.created", Priority: f1.PriorityHigh, Outcome: f1.ObserverOutcomeOK})
+	observer.Record(brokerkit.PointEvent{Kind: brokerkit.ObserverDriverSelected, At: base, DriverName: "kafka", ServerAddress: "127.0.0.1", ServerPort: 9092})
+	_, token := observer.Start(context.Background(), brokerkit.StartEvent{Kind: brokerkit.ObserverPublish, At: base, Topic: "orders.created", Priority: brokerkit.PriorityHigh})
+	observer.Finish(token, brokerkit.FinishEvent{Kind: brokerkit.ObserverPublish, At: base.Add(time.Second), Topic: "orders.created", Priority: brokerkit.PriorityHigh, Outcome: brokerkit.ObserverOutcomeOK})
 
 	spans := exporter.GetSpans()
 	require.Len(t, spans, 1)

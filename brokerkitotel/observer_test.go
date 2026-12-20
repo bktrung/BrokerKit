@@ -1,4 +1,4 @@
-package f1otel
+package brokerkitotel
 
 import (
 	"context"
@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/internal/version"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/internal/version"
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric"
@@ -23,40 +23,40 @@ import (
 func TestObserverNoOpValuesAcceptEveryEvent(t *testing.T) {
 	t.Parallel()
 
-	kinds := []f1.ObserverKind{
-		f1.ObserverPublish,
-		f1.ObserverMessageBuilt,
-		f1.ObserverProcess,
-		f1.ObserverSettle,
-		f1.ObserverDrain,
-		f1.ObserverDeliveryReceived,
-		f1.ObserverRetryScheduled,
-		f1.ObserverDeadLetterDecided,
-		f1.ObserverDeadLetterPublished,
-		f1.ObserverDeadLetterFailed,
-		f1.ObserverPoisonRejected,
-		f1.ObserverBacklogSampled,
-		f1.ObserverConnectionLost,
-		f1.ObserverConnectionRestored,
-		f1.ObserverDriverSelected,
-		f1.ObserverDeadlinePromoted,
+	kinds := []brokerkit.ObserverKind{
+		brokerkit.ObserverPublish,
+		brokerkit.ObserverMessageBuilt,
+		brokerkit.ObserverProcess,
+		brokerkit.ObserverSettle,
+		brokerkit.ObserverDrain,
+		brokerkit.ObserverDeliveryReceived,
+		brokerkit.ObserverRetryScheduled,
+		brokerkit.ObserverDeadLetterDecided,
+		brokerkit.ObserverDeadLetterPublished,
+		brokerkit.ObserverDeadLetterFailed,
+		brokerkit.ObserverPoisonRejected,
+		brokerkit.ObserverBacklogSampled,
+		brokerkit.ObserverConnectionLost,
+		brokerkit.ObserverConnectionRestored,
+		brokerkit.ObserverDriverSelected,
+		brokerkit.ObserverDeadlinePromoted,
 	}
 	observers := []*Observer{nil, {}, providerlessObserver(t)}
 	for _, observer := range observers {
 		for _, kind := range kinds {
-			ctx, token := observer.Start(context.Background(), f1.StartEvent{
+			ctx, token := observer.Start(context.Background(), brokerkit.StartEvent{
 				Kind: kind,
 				At:   time.Unix(1, 0),
 			})
 			if ctx == nil {
 				t.Fatalf("Start(%q) returned nil context", kind)
 			}
-			observer.Finish(token, f1.FinishEvent{
+			observer.Finish(token, brokerkit.FinishEvent{
 				Kind:    kind,
 				At:      time.Unix(2, 0),
-				Outcome: f1.ObserverOutcomeOK,
+				Outcome: brokerkit.ObserverOutcomeOK,
 			})
-			observer.Record(f1.PointEvent{Kind: kind, At: time.Unix(3, 0)})
+			observer.Record(brokerkit.PointEvent{Kind: kind, At: time.Unix(3, 0)})
 		}
 	}
 }
@@ -70,19 +70,19 @@ func TestFinishDeletesSpanStateForMismatchedKind(t *testing.T) {
 	require.NoError(t, err)
 
 	base := time.Unix(100, 0)
-	_, token := observer.Start(context.Background(), f1.StartEvent{
-		Kind: f1.ObserverProcess,
+	_, token := observer.Start(context.Background(), brokerkit.StartEvent{
+		Kind: brokerkit.ObserverProcess,
 		At:   base,
 	})
 	require.Len(t, observer.starts, 1)
 
-	observer.Finish(token, f1.FinishEvent{
-		Kind: f1.ObserverPublish,
+	observer.Finish(token, brokerkit.FinishEvent{
+		Kind: brokerkit.ObserverPublish,
 		At:   base.Add(time.Second),
 	})
 	require.Empty(t, observer.starts)
-	observer.Finish(token, f1.FinishEvent{
-		Kind: f1.ObserverProcess,
+	observer.Finish(token, brokerkit.FinishEvent{
+		Kind: brokerkit.ObserverProcess,
 		At:   base.Add(2 * time.Second),
 	})
 	require.Empty(t, observer.starts)
@@ -107,14 +107,14 @@ func TestMetricsOnlyFinishHasNoExemplar(t *testing.T) {
 	require.NoError(t, err)
 
 	base := time.Unix(100, 0)
-	_, token := observer.Start(context.Background(), f1.StartEvent{
-		Kind: f1.ObserverProcess,
+	_, token := observer.Start(context.Background(), brokerkit.StartEvent{
+		Kind: brokerkit.ObserverProcess,
 		At:   base,
 	})
-	observer.Finish(token, f1.FinishEvent{
-		Kind:    f1.ObserverProcess,
+	observer.Finish(token, brokerkit.FinishEvent{
+		Kind:    brokerkit.ObserverProcess,
 		At:      base.Add(time.Second),
-		Outcome: f1.ObserverOutcomeOK,
+		Outcome: brokerkit.ObserverOutcomeOK,
 	})
 
 	var collected metricdata.ResourceMetrics
@@ -133,12 +133,12 @@ func TestMetricsOnlyFinishHasNoExemplar(t *testing.T) {
 	require.Empty(t, histogram.DataPoints[0].Exemplars)
 
 	for _, tc := range []struct {
-		kind        f1.ObserverKind
+		kind        brokerkit.ObserverKind
 		deadLetters int64
 		poisonDrops int64
 	}{
-		{f1.ObserverPoisonRejected, 0, 1},
-		{f1.ObserverDeadLetterPublished, 1, 0},
+		{brokerkit.ObserverPoisonRejected, 0, 1},
+		{brokerkit.ObserverDeadLetterPublished, 1, 0},
 	} {
 		t.Run(string(tc.kind), func(t *testing.T) {
 			reader := sdkmetric.NewManualReader()
@@ -146,13 +146,13 @@ func TestMetricsOnlyFinishHasNoExemplar(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
 			observer, err := New(WithMeterProvider(provider))
 			require.NoError(t, err)
-			observer.Record(f1.PointEvent{
-				Kind: f1.ObserverDriverSelected, DriverName: "inmem",
+			observer.Record(brokerkit.PointEvent{
+				Kind: brokerkit.ObserverDriverSelected, DriverName: "inmem",
 				ServerAddress: "127.0.0.1", ServerPort: 19092,
 			})
-			observer.Record(f1.PointEvent{
+			observer.Record(brokerkit.PointEvent{
 				Kind: tc.kind, Topic: "orders.created", ConsumerGroup: "orders",
-				Priority: f1.PriorityHigh, ErrorClass: f1.ErrorClassPoison, Reason: f1.ReasonPoison,
+				Priority: brokerkit.PriorityHigh, ErrorClass: brokerkit.ErrorClassPoison, Reason: brokerkit.ReasonPoison,
 			})
 			var collected metricdata.ResourceMetrics
 			require.NoError(t, reader.Collect(context.Background(), &collected))
@@ -163,15 +163,15 @@ func TestMetricsOnlyFinishHasNoExemplar(t *testing.T) {
 					require.Len(t, sum.DataPoints, 1)
 					counts[instrument.Name] = sum.DataPoints[0].Value
 					require.Equal(t, map[string]string{
-						"messaging.system": "f1.inmem", "messaging.destination.name": "orders.created",
-						"messaging.consumer.group.name": "orders", "f1.priority": "high",
-						"error.type": "f1_poison", "reason": "poison",
+						"messaging.system": "brokerkit.inmem", "messaging.destination.name": "orders.created",
+						"messaging.consumer.group.name": "orders", "brokerkit.priority": "high",
+						"error.type": "brokerkit_poison", "reason": "poison",
 						"server.address": "127.0.0.1", "server.port": "19092",
 					}, stringAttributes(sum.DataPoints[0].Attributes))
 				}
 			}
-			require.Equal(t, tc.deadLetters, counts["f1.messaging.dead_letters"])
-			require.Equal(t, tc.poisonDrops, counts["f1.messaging.poison_dropped"])
+			require.Equal(t, tc.deadLetters, counts["brokerkit.messaging.dead_letters"])
+			require.Equal(t, tc.poisonDrops, counts["brokerkit.messaging.poison_dropped"])
 		})
 	}
 }

@@ -13,9 +13,9 @@ import (
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/driver/conformance"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/driver/conformance"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 func TestConformance(t *testing.T) {
@@ -24,7 +24,7 @@ func TestConformance(t *testing.T) {
 		Driver: Driver{},
 		Config: driver.Config{
 			Endpoints: []string{kafkaEndpoint},
-			ClientID:  "f1-kafka-conformance",
+			ClientID:  "brokerkit-kafka-conformance",
 			// A leave requested just after an assignment can cancel the group
 			// session while the session's own offset fetch is in flight. The
 			// client then closes that broker connection and retries the leave on

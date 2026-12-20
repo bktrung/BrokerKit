@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 // TestInsecureTLSEndpointGate exercises makeAMQPConfig, the seam dial uses to

@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/codec"
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/codec"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 type registryTestCodec struct {
@@ -75,7 +75,7 @@ func codecSelectionMessage(t *testing.T, envelope Envelope, body []byte, settler
 		t.Fatal(err)
 	}
 	return driver.InboundMessage{
-		Destination: "f1.test.orders.created.medium",
+		Destination: "brokerkit.test.orders.created.medium",
 		Headers:     headerSlice(headers),
 		Body:        body,
 		Settle:      settler,
@@ -178,7 +178,7 @@ func TestUnknownContentTypeDeadLettersBeforeHandler(t *testing.T) {
 	if len(producer.messages) != 1 {
 		t.Fatalf("DLQ messages = %d, want 1", len(producer.messages))
 	}
-	if got := headerValue(producer.messages[0].Headers, "f1deathreason"); got != ReasonDecode.String() {
+	if got := headerValue(producer.messages[0].Headers, "brokerkitdeathreason"); got != ReasonDecode.String() {
 		t.Fatalf("death reason = %q, want %q", got, ReasonDecode)
 	}
 }
@@ -205,7 +205,7 @@ func TestWithCodecRequiresAtLeastOneCodec(t *testing.T) {
 		_ = client.Close(context.Background())
 		t.Fatal("WithCodec() was accepted without a codec")
 	}
-	if got, want := err.Error(), "f1: WithCodec requires at least one codec"; got != want {
+	if got, want := err.Error(), "brokerkit: WithCodec requires at least one codec"; got != want {
 		t.Fatalf("WithCodec() error = %q, want %q", got, want)
 	}
 }

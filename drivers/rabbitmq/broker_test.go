@@ -12,7 +12,7 @@ import (
 const (
 	// Local fixture credentials are intentional and never used for production endpoints.
 	defaultRabbitMQEndpoint = "amqp://guest:guest@localhost:5672/" //nolint:gosec // test fixture endpoint
-	rabbitMQEndpointEnv     = "F1_RABBITMQ_ENDPOINT"
+	rabbitMQEndpointEnv     = "BROKERKIT_RABBITMQ_ENDPOINT"
 )
 
 var defaultEndpoint = resolveRabbitMQEndpoint()

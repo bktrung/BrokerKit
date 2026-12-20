@@ -1,5 +1,5 @@
 <template>
-  <div ref="diagramRef" class="f1-mermaid" role="img" aria-label="Mermaid diagram" />
+  <div ref="diagramRef" class="brokerkit-mermaid" role="img" aria-label="Mermaid diagram" />
 </template>
 
 <script setup lang="ts">
@@ -107,7 +107,7 @@ async function renderDiagram() {
   } catch (error) {
     if (version === renderVersion && diagramRef.value) {
       diagramRef.value.textContent = 'Unable to render this Mermaid diagram.'
-      diagramRef.value.classList.add('f1-mermaid--error')
+      diagramRef.value.classList.add('brokerkit-mermaid--error')
     }
     console.error('Failed to render Mermaid diagram', error)
   }

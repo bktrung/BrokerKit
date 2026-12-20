@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import "testing"
 
@@ -11,18 +11,18 @@ func TestPublishEntryPoint(t *testing.T) {
 		priority Priority
 		want     string
 	}{
-		{name: "slash nested medium", source: "/prod/svc", priority: PriorityMedium, want: "f1.prod.orders.created.medium"},
-		{name: "slash nested high", source: "/prod/svc", priority: PriorityHigh, want: "f1.prod.orders.created.high"},
-		{name: "slash nested low", source: "/prod/svc", priority: PriorityLow, want: "f1.prod.orders.created.low"},
-		{name: "slash nested invalid", source: "/prod/svc", priority: Priority(99), want: "f1.prod.orders.created.invalid"},
-		{name: "nested medium", source: "prod/svc", priority: PriorityMedium, want: "f1.prod.orders.created.medium"},
-		{name: "nested high", source: "prod/svc", priority: PriorityHigh, want: "f1.prod.orders.created.high"},
-		{name: "nested low", source: "prod/svc", priority: PriorityLow, want: "f1.prod.orders.created.low"},
-		{name: "nested invalid", source: "prod/svc", priority: Priority(99), want: "f1.prod.orders.created.invalid"},
-		{name: "slash environment medium", source: "/prod", priority: PriorityMedium, want: "f1.prod.orders.created.medium"},
-		{name: "slash environment high", source: "/prod", priority: PriorityHigh, want: "f1.prod.orders.created.high"},
-		{name: "slash environment low", source: "/prod", priority: PriorityLow, want: "f1.prod.orders.created.low"},
-		{name: "slash environment invalid", source: "/prod", priority: Priority(99), want: "f1.prod.orders.created.invalid"},
+		{name: "slash nested medium", source: "/prod/svc", priority: PriorityMedium, want: "brokerkit.prod.orders.created.medium"},
+		{name: "slash nested high", source: "/prod/svc", priority: PriorityHigh, want: "brokerkit.prod.orders.created.high"},
+		{name: "slash nested low", source: "/prod/svc", priority: PriorityLow, want: "brokerkit.prod.orders.created.low"},
+		{name: "slash nested invalid", source: "/prod/svc", priority: Priority(99), want: "brokerkit.prod.orders.created.invalid"},
+		{name: "nested medium", source: "prod/svc", priority: PriorityMedium, want: "brokerkit.prod.orders.created.medium"},
+		{name: "nested high", source: "prod/svc", priority: PriorityHigh, want: "brokerkit.prod.orders.created.high"},
+		{name: "nested low", source: "prod/svc", priority: PriorityLow, want: "brokerkit.prod.orders.created.low"},
+		{name: "nested invalid", source: "prod/svc", priority: Priority(99), want: "brokerkit.prod.orders.created.invalid"},
+		{name: "slash environment medium", source: "/prod", priority: PriorityMedium, want: "brokerkit.prod.orders.created.medium"},
+		{name: "slash environment high", source: "/prod", priority: PriorityHigh, want: "brokerkit.prod.orders.created.high"},
+		{name: "slash environment low", source: "/prod", priority: PriorityLow, want: "brokerkit.prod.orders.created.low"},
+		{name: "slash environment invalid", source: "/prod", priority: Priority(99), want: "brokerkit.prod.orders.created.invalid"},
 	}
 
 	for _, test := range tests {

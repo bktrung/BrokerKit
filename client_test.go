@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/lifecycle"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
 func TestNewValidatesOptionsEagerly(t *testing.T) {
@@ -39,7 +39,7 @@ func TestNewRejectsNilConnection(t *testing.T) {
 	if client != nil {
 		t.Fatal("New() returned a client for a nil connection")
 	}
-	if err == nil || err.Error() != "f1: open nil-connection driver: driver returned a nil connection" {
+	if err == nil || err.Error() != "brokerkit: open nil-connection driver: driver returned a nil connection" {
 		t.Fatalf("New() error = %v, want nil-connection startup error", err)
 	}
 }
@@ -47,7 +47,7 @@ func TestNewRejectsNilConnection(t *testing.T) {
 func TestNewRejectsProductionInmemDriverInjection(t *testing.T) {
 	t.Parallel()
 	cfg, err := LoadConfig(writeConfig(t, `
-f1:
+brokerkit:
   env: prod
   service: orders
   broker:
@@ -64,11 +64,11 @@ f1:
 		WithDriver(&testDriver{name: "inmem", conn: &testConn{}}),
 		WithLogger(slog.New(slog.NewTextHandler(&logs, nil))),
 	)
-	if err == nil || err.Error() != "f1: broker.driver inmem is not allowed in prod" {
+	if err == nil || err.Error() != "brokerkit: broker.driver inmem is not allowed in prod" {
 		t.Fatalf("New() error = %v, want inmem production safeguard", err)
 	}
 	output := logs.String()
-	if got := strings.Count(output, "f1 driver identity mismatch"); got != 1 {
+	if got := strings.Count(output, "brokerkit driver identity mismatch"); got != 1 {
 		t.Fatalf("identity mismatch log count = %d, want 1; output = %q", got, output)
 	}
 	if !strings.Contains(output, "configured_driver=rabbitmq") || !strings.Contains(output, "injected_driver=inmem") {
@@ -79,7 +79,7 @@ f1:
 func TestNewRejectsProductionRabbitMQRailForInjectedDriver(t *testing.T) {
 	t.Parallel()
 	cfg, err := LoadConfig(writeConfig(t, `
-f1:
+brokerkit:
   env: prod
   service: orders
   broker:
@@ -90,7 +90,7 @@ f1:
 		t.Fatal(err)
 	}
 	_, err = New(context.Background(), cfg, WithDriver(&testDriver{name: "rabbitmq", conn: &testConn{}}))
-	if err == nil || err.Error() != "f1: broker.rabbitmq.queueType must be quorum in prod" {
+	if err == nil || err.Error() != "brokerkit: broker.rabbitmq.queueType must be quorum in prod" {
 		t.Fatalf("New() error = %v, want RabbitMQ production safeguard", err)
 	}
 }
@@ -98,7 +98,7 @@ f1:
 func TestNewRejectsTLSForInjectedRabbitMQDriver(t *testing.T) {
 	t.Parallel()
 	cfg, err := LoadConfig(writeConfig(t, `
-f1:
+brokerkit:
   env: test
   service: orders
   broker:
@@ -119,7 +119,7 @@ f1:
 func TestNewAllowsThirdPartyDriverIdentity(t *testing.T) {
 	t.Parallel()
 	cfg, err := LoadConfig(writeConfig(t, `
-f1:
+brokerkit:
   env: prod
   service: orders
   broker:
@@ -141,7 +141,7 @@ f1:
 func TestLogCapabilitiesWarnsForConfiguredUnavailableFeature(t *testing.T) {
 	var logs logSink
 	cfg, err := LoadConfig(writeConfig(t, `
-f1:
+brokerkit:
   env: test
   service: orders
   broker:
@@ -494,7 +494,7 @@ func featureStatus(limits Limits, name string) FeatureStatus {
 
 func testClientConfig(t *testing.T) Config {
 	t.Helper()
-	cfg, err := LoadConfig(writeConfig(t, "f1:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n"))
+	cfg, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n"))
 	if err != nil {
 		t.Fatal(err)
 	}

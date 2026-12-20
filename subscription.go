@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -10,10 +10,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/dispatch"
-	"github.com/bktrung/edm_sdk/internal/lifecycle"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/dispatch"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
 // Subscription declares one consumer group, its topics and delivery policy,
@@ -360,7 +360,7 @@ func runnerNotifyError(r *Runner, parent context.Context, event *Event, cause er
 	select {
 	case slots <- struct{}{}:
 	default:
-		logger.LogAttrs(parent, slog.LevelError, "f1 error handler notification dropped",
+		logger.LogAttrs(parent, slog.LevelError, "brokerkit error handler notification dropped",
 			slog.String("subscription", r.subscription.Name),
 			slog.Any("cause", cause))
 		return
@@ -371,7 +371,7 @@ func runnerNotifyError(r *Runner, parent context.Context, event *Event, cause er
 		defer func() { <-slots }()
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				logger.LogAttrs(parent, slog.LevelWarn, "f1 error handler panicked",
+				logger.LogAttrs(parent, slog.LevelWarn, "brokerkit error handler panicked",
 					slog.Any("panic", recovered))
 			}
 		}()
@@ -419,7 +419,7 @@ func notifyOwned(r *Runner, parent context.Context, callback func(context.Contex
 		defer r.completeUserInvocation(inv)
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				logger.LogAttrs(parent, slog.LevelWarn, "f1 terminal notification panicked",
+				logger.LogAttrs(parent, slog.LevelWarn, "brokerkit terminal notification panicked",
 					slog.String("kind", kind),
 					slog.Any("panic", recovered))
 			}
@@ -455,7 +455,7 @@ func notifyOwned(r *Runner, parent context.Context, callback func(context.Contex
 			}
 		}
 		r.markUserLeftover(inv)
-		logger.LogAttrs(parent, slog.LevelWarn, "f1 terminal notification timed out",
+		logger.LogAttrs(parent, slog.LevelWarn, "brokerkit terminal notification timed out",
 			slog.String("kind", kind),
 			slog.Duration("timeout", terminalNotificationTimeout))
 	})
@@ -466,7 +466,7 @@ func notifyOwned(r *Runner, parent context.Context, callback func(context.Contex
 // before non-zero fields in sub override them.
 func (c *Client) Subscribe(ctx context.Context, sub Subscription) (*Runner, error) {
 	if c == nil {
-		return nil, errors.New("f1: client is not connected")
+		return nil, errors.New("brokerkit: client is not connected")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -489,7 +489,7 @@ func (c *Client) Subscribe(ctx context.Context, sub Subscription) (*Runner, erro
 	effectiveCapabilities := c.effective
 	c.mu.Unlock()
 	if resolved.Mode == OrderedByKey && !effectiveCapabilities.OrderedByKey {
-		return nil, fmt.Errorf("f1: subscription %s requests ordered_by_key, but feature is unavailable", sub.Name)
+		return nil, fmt.Errorf("brokerkit: subscription %s requests ordered_by_key, but feature is unavailable", sub.Name)
 	}
 	effective := sub
 	effective.Topics = append([]string(nil), resolved.Topics...)
@@ -615,28 +615,28 @@ func overlayExplicitSubscription(dst *SubscriptionConfig, src Subscription) {
 // Subscribe both call it, so a subscription that loads is one that subscribes.
 func validateSubscription(cfg Config, driverName, name string, sub SubscriptionConfig) error {
 	if name == "" {
-		return errors.New("f1: subscription name must not be empty")
+		return errors.New("brokerkit: subscription name must not be empty")
 	}
 	if !isNameSegment(name) {
-		return fmt.Errorf("f1: subscription name %q must contain only letters, digits, '-' and '_'", name)
+		return fmt.Errorf("brokerkit: subscription name %q must contain only letters, digits, '-' and '_'", name)
 	}
 	if len(sub.Topics) == 0 {
-		return fmt.Errorf("f1: subscriptions.%s.topics must not be empty", name)
+		return fmt.Errorf("brokerkit: subscriptions.%s.topics must not be empty", name)
 	}
 	topics := make(map[string]string, len(sub.Topics))
 	for _, topic := range sub.Topics {
 		if strings.TrimSpace(topic) == "" {
-			return fmt.Errorf("f1: subscriptions.%s.topics must not contain an empty topic", name)
+			return fmt.Errorf("brokerkit: subscriptions.%s.topics must not contain an empty topic", name)
 		}
 		// Two entries naming one topic would share its lanes while the
 		// prefetch floor below counted them twice.
 		if first, ok := topics[topicFor(topic)]; ok {
-			return fmt.Errorf("f1: subscriptions.%s.topics %q and %q name the same topic", name, first, topic)
+			return fmt.Errorf("brokerkit: subscriptions.%s.topics %q and %q name the same topic", name, first, topic)
 		}
 		topics[topicFor(topic)] = topic
 	}
 	if sub.Concurrency < 1 || sub.Concurrency > 1024 {
-		return fmt.Errorf("f1: subscriptions.%s.concurrency must be between 1 and 1024", name)
+		return fmt.Errorf("brokerkit: subscriptions.%s.concurrency must be between 1 and 1024", name)
 	}
 	if err := validateSubscriptionModeAndPolicy(name, sub.Mode, sub.UnmatchedPolicy); err != nil {
 		return err
@@ -651,28 +651,28 @@ func validateSubscription(cfg Config, driverName, name string, sub SubscriptionC
 		return err
 	}
 	if sub.HandlerTimeout <= 0 {
-		return fmt.Errorf("f1: subscriptions.%s.handlerTimeout must be positive", name)
+		return fmt.Errorf("brokerkit: subscriptions.%s.handlerTimeout must be positive", name)
 	}
 	if cfg.Lifecycle.DrainTimeout <= sub.HandlerTimeout {
-		return fmt.Errorf("f1: lifecycle.drainTimeout must exceed subscriptions.%s.handlerTimeout", name)
+		return fmt.Errorf("brokerkit: lifecycle.drainTimeout must exceed subscriptions.%s.handlerTimeout", name)
 	}
 	for priority, weight := range sub.Fairness.Weights {
 		if !priority.Valid() || weight < 1 || weight > maxFairnessWeight {
-			return fmt.Errorf("f1: subscriptions.%s.fairness.weights.%s must be between 1 and %d", name, priority, maxFairnessWeight)
+			return fmt.Errorf("brokerkit: subscriptions.%s.fairness.weights.%s must be between 1 and %d", name, priority, maxFairnessWeight)
 		}
 	}
 	for priority, budget := range sub.Fairness.Budgets {
 		if !priority.Valid() || budget < 0 {
-			return fmt.Errorf("f1: subscriptions.%s.fairness.budgets.%s must not be negative", name, priority)
+			return fmt.Errorf("brokerkit: subscriptions.%s.fairness.budgets.%s must not be negative", name, priority)
 		}
 	}
 	// Zero leaves the default in place; a negative value is a typo the lane
 	// plan would otherwise replace with the default without a word.
 	if sub.Fairness.RetryWeightDivisor < 0 {
-		return fmt.Errorf("f1: subscriptions.%s.fairness.retryWeightDivisor must not be negative", name)
+		return fmt.Errorf("brokerkit: subscriptions.%s.fairness.retryWeightDivisor must not be negative", name)
 	}
 	if sub.Fairness.PrefetchFactor < 0 {
-		return fmt.Errorf("f1: subscriptions.%s.fairness.prefetchFactor must not be negative", name)
+		return fmt.Errorf("brokerkit: subscriptions.%s.fairness.prefetchFactor must not be negative", name)
 	}
 	prefetch := sub.Prefetch
 	if prefetch == 0 {
@@ -682,7 +682,7 @@ func validateSubscription(cfg Config, driverName, name string, sub SubscriptionC
 		}
 	}
 	if sub.Mode == OrderedByKey && sub.Concurrency > dispatch.MaxOrderedBufferEntries/prefetch {
-		return fmt.Errorf("f1: subscriptions.%s: ordered mode needs concurrency x prefetch at most %d, got %d x %d", name, dispatch.MaxOrderedBufferEntries, sub.Concurrency, prefetch)
+		return fmt.Errorf("brokerkit: subscriptions.%s: ordered mode needs concurrency x prefetch at most %d, got %d x %d", name, dispatch.MaxOrderedBufferEntries, sub.Concurrency, prefetch)
 	}
 	if driverName == "rabbitmq" {
 		consumerTimeout, err := durationOption(cfg.Broker.DriverOptions, "rabbitmq.consumerTimeout", 90*time.Second)
@@ -690,7 +690,7 @@ func validateSubscription(cfg Config, driverName, name string, sub SubscriptionC
 			return err
 		}
 		if sub.HandlerTimeout > consumerTimeout/3 {
-			return fmt.Errorf("f1: broker.rabbitmq.consumerTimeout must be at least subscriptions.%s.handlerTimeout x 3", name)
+			return fmt.Errorf("brokerkit: broker.rabbitmq.consumerTimeout must be at least subscriptions.%s.handlerTimeout x 3", name)
 		}
 	}
 	return nil
@@ -698,10 +698,10 @@ func validateSubscription(cfg Config, driverName, name string, sub SubscriptionC
 
 func validateSubscriptionModeAndPolicy(name string, mode Mode, policy UnmatchedPolicy) error {
 	if mode != Unordered && mode != OrderedByKey {
-		return fmt.Errorf("f1: subscriptions.%s.mode is unsupported", name)
+		return fmt.Errorf("brokerkit: subscriptions.%s.mode is unsupported", name)
 	}
 	if policy != Ignore && policy != DeadLetter {
-		return fmt.Errorf("f1: subscriptions.%s.unmatchedPolicy is unsupported", name)
+		return fmt.Errorf("brokerkit: subscriptions.%s.unmatchedPolicy is unsupported", name)
 	}
 	return nil
 }

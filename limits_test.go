@@ -1,11 +1,11 @@
-package f1
+package brokerkit
 
 import (
 	"context"
 	"strings"
 	"testing"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 // reportedLimits connects a client to a fake driver declaring caps and returns

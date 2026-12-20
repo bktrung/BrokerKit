@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 // scopeGroup builds the minimum groupContext profileDestination reads: the

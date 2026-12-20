@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/lifecycle"
-	"github.com/bktrung/edm_sdk/internal/version"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
+	"github.com/bktrung/brokerkit/internal/version"
 )
 
 type lifecycleObserver struct {
@@ -563,7 +563,7 @@ func TestObserverBinderRefusalOpensNothing(t *testing.T) {
 		t.Cleanup(func() { _ = client.Close(context.Background()) })
 		t.Fatal("New() returned a Client for a refused observer binding")
 	}
-	if !errors.Is(err, errRefused) || !strings.Contains(err.Error(), "f1: bind observer: ") {
+	if !errors.Is(err, errRefused) || !strings.Contains(err.Error(), "brokerkit: bind observer: ") {
 		t.Fatalf("New() error = %v, want the wrapped refusal", err)
 	}
 	if fakeDriver.opened {

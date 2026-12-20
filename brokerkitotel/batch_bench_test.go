@@ -1,12 +1,12 @@
-package f1otel
+package brokerkitotel
 
 import (
 	"context"
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/drivers/inmem"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/drivers/inmem"
 
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -14,18 +14,18 @@ import (
 
 func BenchmarkObserverConcurrentStartFinish(b *testing.B) {
 	ctx := context.Background()
-	start := f1.StartEvent{
-		Kind:         f1.ObserverProcess,
+	start := brokerkit.StartEvent{
+		Kind:         brokerkit.ObserverProcess,
 		At:           time.Unix(100, 0),
 		Topic:        "orders.created",
 		Subscription: "orders",
 	}
-	finish := f1.FinishEvent{
-		Kind: f1.ObserverProcess,
+	finish := brokerkit.FinishEvent{
+		Kind: brokerkit.ObserverProcess,
 		At:   start.At.Add(time.Second),
 	}
-	received := f1.PointEvent{
-		Kind:         f1.ObserverDeliveryReceived,
+	received := brokerkit.PointEvent{
+		Kind:         brokerkit.ObserverDeliveryReceived,
 		At:           finish.At,
 		Topic:        start.Topic,
 		Subscription: start.Subscription,
@@ -42,14 +42,14 @@ func BenchmarkObserverConcurrentStartFinish(b *testing.B) {
 				b.Error(err)
 			}
 		})
-		observer.Record(f1.PointEvent{Kind: f1.ObserverDriverSelected, DriverName: "inmem"}) //nolint:contextcheck // Record has no context parameter in f1.Observer.
+		observer.Record(brokerkit.PointEvent{Kind: brokerkit.ObserverDriverSelected, DriverName: "inmem"}) //nolint:contextcheck // Record has no context parameter in brokerkit.Observer.
 		b.ReportAllocs()
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
 				_, token := observer.Start(ctx, start)
-				observer.Record(received)      //nolint:contextcheck // Record has no context parameter in f1.Observer.
-				observer.Finish(token, finish) //nolint:contextcheck // Finish has no context parameter in f1.Observer.
+				observer.Record(received)      //nolint:contextcheck // Record has no context parameter in brokerkit.Observer.
+				observer.Finish(token, finish) //nolint:contextcheck // Finish has no context parameter in brokerkit.Observer.
 			}
 		})
 	})
@@ -72,14 +72,14 @@ func BenchmarkObserverConcurrentStartFinish(b *testing.B) {
 				b.Error(err)
 			}
 		})
-		observer.Record(f1.PointEvent{Kind: f1.ObserverDriverSelected, DriverName: "inmem"}) //nolint:contextcheck // Record has no context parameter in f1.Observer.
+		observer.Record(brokerkit.PointEvent{Kind: brokerkit.ObserverDriverSelected, DriverName: "inmem"}) //nolint:contextcheck // Record has no context parameter in brokerkit.Observer.
 		b.ReportAllocs()
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
 				_, token := observer.Start(ctx, start)
-				observer.Finish(token, finish) //nolint:contextcheck // Finish has no context parameter in f1.Observer.
-				observer.Record(received)      //nolint:contextcheck // Record has no context parameter in f1.Observer.
+				observer.Finish(token, finish) //nolint:contextcheck // Finish has no context parameter in brokerkit.Observer.
+				observer.Record(received)      //nolint:contextcheck // Record has no context parameter in brokerkit.Observer.
 			}
 		})
 	})
@@ -93,7 +93,7 @@ func BenchmarkBatchPublishCreateSpans(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			client, err := f1.New(context.Background(), benchmarkConfig(), f1.WithObserver(observer), f1.WithDriver(inmem.New()))
+			client, err := brokerkit.New(context.Background(), benchmarkConfig(), brokerkit.WithObserver(observer), brokerkit.WithDriver(inmem.New()))
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -106,9 +106,9 @@ func BenchmarkBatchPublishCreateSpans(b *testing.B) {
 				}
 			})
 
-			messages := make([]f1.Message, 100)
+			messages := make([]brokerkit.Message, 100)
 			for index := range messages {
-				messages[index] = f1.Message{
+				messages[index] = brokerkit.Message{
 					EventType: "orders.created.v1",
 					Payload:   map[string]int{"index": index},
 				}
@@ -131,31 +131,31 @@ func createSpanBenchmarkName(enabled bool) string {
 	return "create_off"
 }
 
-func benchmarkConfig() f1.Config {
-	return f1.Config{
+func benchmarkConfig() brokerkit.Config {
+	return brokerkit.Config{
 		Env:        "bench",
-		Service:    "f1otel",
+		Service:    "brokerkitotel",
 		InstanceID: "bench",
-		Broker: f1.BrokerConfig{
+		Broker: brokerkit.BrokerConfig{
 			Driver:          "inmem",
 			ConnectTimeout:  30 * time.Second,
 			DefaultPrefetch: 64,
 		},
-		Topology: f1.TopologyConfig{
+		Topology: brokerkit.TopologyConfig{
 			AutoCreate: true,
-			Priorities: []f1.Priority{f1.PriorityHigh, f1.PriorityMedium, f1.PriorityLow},
+			Priorities: []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityMedium, brokerkit.PriorityLow},
 		},
-		Codec: f1.CodecConfig{
+		Codec: brokerkit.CodecConfig{
 			Default:        "json",
-			MaxHeaderBytes: f1.CoreMaxHeaderBytes,
+			MaxHeaderBytes: brokerkit.CoreMaxHeaderBytes,
 			MaxBodyBytes:   1 << 20,
 		},
-		Lifecycle: f1.LifecycleConfig{
+		Lifecycle: brokerkit.LifecycleConfig{
 			DrainTimeout:          time.Minute,
 			HandlerGrace:          5 * time.Second,
 			CloseTimeout:          10 * time.Second,
 			RebalanceDrainTimeout: 25 * time.Second,
 		},
-		Subscriptions: map[string]f1.SubscriptionConfig{},
+		Subscriptions: map[string]brokerkit.SubscriptionConfig{},
 	}
 }

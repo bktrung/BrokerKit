@@ -1,11 +1,11 @@
-package f1
+package brokerkit
 
 import (
 	"errors"
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 // TestOptionSubsetCopiesOnlyTheRequestedDriverOptions pins the option boundary

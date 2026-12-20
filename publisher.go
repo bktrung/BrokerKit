@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 // Publisher publishes encoded events through a Client's connected driver. A
@@ -123,7 +123,7 @@ func WithExpiry(expiry time.Time) PublishOption {
 func WithMaxAttempts(attempts int) PublishOption {
 	return publishOption(func(options *publishOptions) error {
 		if attempts < 1 {
-			return fmt.Errorf("f1: WithMaxAttempts requires attempts >= 1")
+			return fmt.Errorf("brokerkit: WithMaxAttempts requires attempts >= 1")
 		}
 		options.maxAttempts = attempts
 		return nil
@@ -147,7 +147,7 @@ func (p *Publisher) Publish(ctx context.Context, eventType string, payload any, 
 	}
 	if len(result.Results) == 0 || result.Results[0].Err != nil {
 		if len(result.Results) == 0 {
-			return "", errors.New("f1: publish produced no result")
+			return "", errors.New("brokerkit: publish produced no result")
 		}
 		return "", result.Results[0].Err
 	}
@@ -160,7 +160,7 @@ func (p *Publisher) Publish(ctx context.Context, eventType string, payload any, 
 func (p *Publisher) PublishBatch(ctx context.Context, messages []Message) (BatchResult, error) {
 	result := BatchResult{Results: make([]MessageResult, len(messages))}
 	if p == nil || p.client == nil {
-		return result, errors.New("f1: publisher is not connected")
+		return result, errors.New("brokerkit: publisher is not connected")
 	}
 	if len(messages) == 0 {
 		return result, nil
@@ -222,7 +222,7 @@ func (p *Publisher) PublishBatch(ctx context.Context, messages []Message) (Batch
 	for i, message := range messages {
 		outboundMessage, id, err := buildOutbound(ctx, observeCtx, p.client, options, effective, headerMaxBytes, source, producerIdentity, message, &publishFields)
 		if err != nil {
-			methodErr := fmt.Errorf("f1: message %d: %w", i, err)
+			methodErr := fmt.Errorf("brokerkit: message %d: %w", i, err)
 			if observed {
 				finishPrimaryPublish(&publishGuard, FinishEvent{Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(methodErr)}, result.Results)
 			}
@@ -239,7 +239,7 @@ func (p *Publisher) PublishBatch(ctx context.Context, messages []Message) (Batch
 		// silent message-loss path, which is exactly the class of bug the
 		// SDK's own retry and DLQ handling exists to prevent.
 		if maxBodyBytes > 0 && len(outboundMessage.Body) > maxBodyBytes {
-			methodErr := fmt.Errorf("f1: message %d: body exceeds codec.maxBodyBytes (%d)", i, maxBodyBytes)
+			methodErr := fmt.Errorf("brokerkit: message %d: body exceeds codec.maxBodyBytes (%d)", i, maxBodyBytes)
 			if observed {
 				finishPrimaryPublish(&publishGuard, FinishEvent{Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(methodErr)}, result.Results)
 			}
@@ -277,7 +277,7 @@ func (p *Publisher) PublishBatch(ctx context.Context, messages []Message) (Batch
 	if built.buildErr != nil {
 		warnUnclassifiedWithContext(p.client.options.logger, observeCtx, built.buildErr)
 		requestReconnectOnTransient(ctx, p.client, built.buildErr, epoch)
-		methodErr := fmt.Errorf("f1: create publisher: %w", built.buildErr)
+		methodErr := fmt.Errorf("brokerkit: create publisher: %w", built.buildErr)
 		if observed {
 			finishPrimaryPublish(&publishGuard, FinishEvent{Topic: publishTopic, Priority: publishPriority, PriorityKnown: priorityKnown, Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(methodErr)}, result.Results)
 		}
@@ -300,7 +300,7 @@ func (p *Publisher) PublishBatch(ctx context.Context, messages []Message) (Batch
 	if ok && len(partial.Failed) > 0 && !failedIndexesInRange(partial.Failed, len(ids)) {
 		// A failure the report cannot place on a message leaves no way to tell
 		// which messages were published, so the whole batch reads as failed.
-		publishErr = fmt.Errorf("f1: the driver reported a failed message outside the batch: %w", publishErr)
+		publishErr = fmt.Errorf("brokerkit: the driver reported a failed message outside the batch: %w", publishErr)
 		partial = nil
 	}
 	if partial != nil && len(partial.Failed) > 0 {
@@ -365,7 +365,7 @@ func failedIndexesInRange(failed map[int]error, size int) bool {
 
 // errPublishFailedWithoutCause stands in for the nil cause of a message a
 // driver reported as failed.
-var errPublishFailedWithoutCause = errors.New("f1: the driver reported the message as not published without a cause")
+var errPublishFailedWithoutCause = errors.New("brokerkit: the driver reported the message as not published without a cause")
 
 func warnPublishError(logger *slog.Logger, ctx context.Context, err error) {
 	if logger == nil {
@@ -390,7 +390,7 @@ func warnUnclassifiedWithContext(logger *slog.Logger, ctx context.Context, err e
 		return
 	}
 	if _, classified := driver.Classify(err); !classified {
-		logger.LogAttrs(ctx, slog.LevelWarn, "f1 unclassified publish error", slog.Any("error", err))
+		logger.LogAttrs(ctx, slog.LevelWarn, "brokerkit unclassified publish error", slog.Any("error", err))
 	}
 }
 
@@ -613,7 +613,7 @@ func sourceEnvironment(source string) string {
 }
 
 func publishEntryPoint(source, topic string, priority Priority) string {
-	return "f1." + sourceEnvironment(source) + "." + topic + "." + priority.String()
+	return "brokerkit." + sourceEnvironment(source) + "." + topic + "." + priority.String()
 }
 
 // isFanoutEntryPoint reports whether a publish entry point is declared as a

@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 // successorFamilyDriver exposes the raw conn so the test can observe the
@@ -37,24 +37,24 @@ func (d *successorFamilyDriver) Open(ctx context.Context, cfg driver.Config) (dr
 func TestDeadLetterSuccessorReachesTheDeclaredConsumerFamily(t *testing.T) {
 	ctx := t.Context()
 	broker := &successorFamilyDriver{}
-	client, err := f1.New(ctx, successorFamilyConfig(), f1.WithDriver(broker),
-		f1.WithPublishTopics("orders.created"))
+	client, err := brokerkit.New(ctx, successorFamilyConfig(), brokerkit.WithDriver(broker),
+		brokerkit.WithPublishTopics("orders.created"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.Close(context.Background()) })
 
-	deadLettered := make(chan f1.DeadLettered, 4)
-	runner, err := client.Subscribe(ctx, f1.Subscription{
+	deadLettered := make(chan brokerkit.DeadLettered, 4)
+	runner, err := client.Subscribe(ctx, brokerkit.Subscription{
 		Name:       "orders",
 		Topics:     []string{"orders.created"},
-		Priorities: []f1.Priority{f1.PriorityMedium},
-		Retry:      f1.RetryConfig{MaxAttempts: 1},
-		OnDeadLetter: func(_ context.Context, deadLetter f1.DeadLettered) {
+		Priorities: []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:      brokerkit.RetryConfig{MaxAttempts: 1},
+		OnDeadLetter: func(_ context.Context, deadLetter brokerkit.DeadLettered) {
 			deadLettered <- deadLetter
 		},
-		Handlers: map[string]f1.Handler{
-			"payments.charged.v2": f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			"payments.charged.v2": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				return errors.New("terminal handler failure")
 			}),
 		},
@@ -75,7 +75,7 @@ func TestDeadLetterSuccessorReachesTheDeclaredConsumerFamily(t *testing.T) {
 	for {
 		broker.conn.mu.Lock()
 		var attached bool
-		if dest := broker.conn.destinations["f1.test.orders.created.medium"]; dest != nil {
+		if dest := broker.conn.destinations["brokerkit.test.orders.created.medium"]; dest != nil {
 			attached = len(dest.consumers) > 0
 		}
 		broker.conn.mu.Unlock()
@@ -87,7 +87,7 @@ func TestDeadLetterSuccessorReachesTheDeclaredConsumerFamily(t *testing.T) {
 		}
 	}
 
-	if _, err := client.Publisher().Publish(ctx, "payments.charged.v2", map[string]string{"id": "1"}, f1.WithTopic("orders.created")); err != nil {
+	if _, err := client.Publisher().Publish(ctx, "payments.charged.v2", map[string]string{"id": "1"}, brokerkit.WithTopic("orders.created")); err != nil {
 		t.Fatalf("Publish() error = %v", err)
 	}
 
@@ -97,7 +97,7 @@ func TestDeadLetterSuccessorReachesTheDeclaredConsumerFamily(t *testing.T) {
 	case deadLetter := <-deadLettered:
 		// The consuming family's DLQ for env=test, logical topic
 		// orders.created, subscription orders.
-		const want = "f1.test.orders.created.dlq.orders"
+		const want = "brokerkit.test.orders.created.dlq.orders"
 		if deadLetter.Destination != want {
 			t.Fatalf("dead-letter destination = %q, want %q", deadLetter.Destination, want)
 		}
@@ -108,25 +108,25 @@ func TestDeadLetterSuccessorReachesTheDeclaredConsumerFamily(t *testing.T) {
 	}
 }
 
-func successorFamilyConfig() f1.Config {
-	return f1.Config{
+func successorFamilyConfig() brokerkit.Config {
+	return brokerkit.Config{
 		Env:     "test",
 		Service: "orders",
-		Broker: f1.BrokerConfig{
+		Broker: brokerkit.BrokerConfig{
 			Driver:          "inmem",
 			ConnectTimeout:  5 * time.Second,
 			DefaultPrefetch: 8,
 		},
-		Topology: f1.TopologyConfig{
+		Topology: brokerkit.TopologyConfig{
 			AutoCreate: true,
-			Priorities: []f1.Priority{f1.PriorityMedium},
+			Priorities: []brokerkit.Priority{brokerkit.PriorityMedium},
 		},
-		Codec: f1.CodecConfig{
+		Codec: brokerkit.CodecConfig{
 			Default:        "json",
-			MaxHeaderBytes: f1.CoreMaxHeaderBytes,
+			MaxHeaderBytes: brokerkit.CoreMaxHeaderBytes,
 			MaxBodyBytes:   1 << 20,
 		},
-		Lifecycle: f1.LifecycleConfig{
+		Lifecycle: brokerkit.LifecycleConfig{
 			DrainTimeout:          5 * time.Second,
 			HandlerGrace:          time.Second,
 			CloseTimeout:          time.Second,

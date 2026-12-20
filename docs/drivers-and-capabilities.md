@@ -1,6 +1,6 @@
 # Drivers and capabilities
 
-Every F1 driver shares the same configuration, environment overrides,
+Every BrokerKit driver shares the same configuration, environment overrides,
 security rules, and validation, and reports [the list of features the connected broker supports](/learn/glossary#capability-report). Each driver page lists its own
 options and behavior. For every configuration key in one place, see the
 [Configuration reference](/advanced-topics/configuration).
@@ -23,7 +23,7 @@ flowchart TB
 A driver accepts only the broker-specific keys listed on its driver page. The
 configuration validator checks this list during configuration validation, both
 for a file loaded with `LoadConfig` and for a `Config` built in Go and passed to
-`f1.New`. A key under another driver's prefix or a key with no driver prefix is
+`brokerkit.New`. A key under another driver's prefix or a key with no driver prefix is
 refused. RabbitMQ options are listed in [RabbitMQ options](/drivers/rabbitmq#rabbitmq-options),
 Kafka options in [Kafka options](/drivers/kafka#kafka-options), and the in-memory
 driver takes no driver keys. `broker.kafka.compression` is a Kafka option and is
@@ -33,7 +33,7 @@ Options live under the driver's name, and every value in the configuration file
 is a string, whatever type the driver parses it as:
 
 ```yaml
-f1:
+brokerkit:
   broker:
     driver: kafka
     endpoints:
@@ -58,25 +58,25 @@ rather than at connection time.
 
 ### Environment overrides
 
-F1 applies these environment variables after loading the configuration file, so
+BrokerKit applies these environment variables after loading the configuration file, so
 an environment value wins over the corresponding file value:
 
 | Variable | Field set | Details |
 | --- | --- | --- |
-| `F1_ENV` | `f1.env` | Replaces the environment name. |
-| `F1_SERVICE` | `f1.service` | Replaces the service name. |
-| `F1_INSTANCE_ID` | `f1.instanceId` | Replaces the instance identity. |
-| `F1_BROKER_DRIVER` | `f1.broker.driver` | Replaces the selected broker driver. |
-| `F1_BROKER_ENDPOINTS` | `f1.broker.endpoints` | Comma-separated endpoints. F1 trims surrounding blanks and drops empty items. |
+| `BROKERKIT_ENV` | `brokerkit.env` | Replaces the environment name. |
+| `BROKERKIT_SERVICE` | `brokerkit.service` | Replaces the service name. |
+| `BROKERKIT_INSTANCE_ID` | `brokerkit.instanceId` | Replaces the instance identity. |
+| `BROKERKIT_BROKER_DRIVER` | `brokerkit.broker.driver` | Replaces the selected broker driver. |
+| `BROKERKIT_BROKER_ENDPOINTS` | `brokerkit.broker.endpoints` | Comma-separated endpoints. BrokerKit trims surrounding blanks and drops empty items. |
 
 Each subscription also reads its own variables when `Subscribe` resolves it.
-The name is `F1_SUBSCRIPTIONS_`, then the subscription name, then the setting,
+The name is `BROKERKIT_SUBSCRIPTIONS_`, then the subscription name, then the setting,
 each upper-cased with a camelCase boundary or punctuation turned into `_`:
 
 ```sh
-F1_SUBSCRIPTIONS_ORDERS_CONCURRENCY=8
-F1_SUBSCRIPTIONS_ORDERS_HANDLER_TIMEOUT=45s
-F1_SUBSCRIPTIONS_ORDERS_RETRY_MAX_ATTEMPTS=5
+BROKERKIT_SUBSCRIPTIONS_ORDERS_CONCURRENCY=8
+BROKERKIT_SUBSCRIPTIONS_ORDERS_HANDLER_TIMEOUT=45s
+BROKERKIT_SUBSCRIPTIONS_ORDERS_RETRY_MAX_ATTEMPTS=5
 ```
 
 The settings covered are `topics`, `mode`, `concurrency`, `prefetch`,
@@ -95,8 +95,8 @@ For a subscription named `ORDERS`, the fairness overrides are:
 
 | Setting | Environment variable |
 | --- | --- |
-| High, medium, low weights | `F1_SUBSCRIPTIONS_ORDERS_FAIRNESS_WEIGHTS_HIGH`, `F1_SUBSCRIPTIONS_ORDERS_FAIRNESS_WEIGHTS_MEDIUM`, `F1_SUBSCRIPTIONS_ORDERS_FAIRNESS_WEIGHTS_LOW` |
-| High, medium, low wait limits (budgets) | `F1_SUBSCRIPTIONS_ORDERS_FAIRNESS_BUDGETS_HIGH`, `F1_SUBSCRIPTIONS_ORDERS_FAIRNESS_BUDGETS_MEDIUM`, `F1_SUBSCRIPTIONS_ORDERS_FAIRNESS_BUDGETS_LOW` |
+| High, medium, low weights | `BROKERKIT_SUBSCRIPTIONS_ORDERS_FAIRNESS_WEIGHTS_HIGH`, `BROKERKIT_SUBSCRIPTIONS_ORDERS_FAIRNESS_WEIGHTS_MEDIUM`, `BROKERKIT_SUBSCRIPTIONS_ORDERS_FAIRNESS_WEIGHTS_LOW` |
+| High, medium, low wait limits (budgets) | `BROKERKIT_SUBSCRIPTIONS_ORDERS_FAIRNESS_BUDGETS_HIGH`, `BROKERKIT_SUBSCRIPTIONS_ORDERS_FAIRNESS_BUDGETS_MEDIUM`, `BROKERKIT_SUBSCRIPTIONS_ORDERS_FAIRNESS_BUDGETS_LOW` |
 
 Keep credentials and other driver-specific settings in the configuration file
 or the application's configuration layer.
@@ -116,12 +116,12 @@ SASL mechanisms.
 Kafka accepts `plain`, `scram-sha-256`, and `scram-sha-512`; RabbitMQ accepts
 `plain`, `amqplain`, and `external`.
 
-In `prod`, F1 refuses SASL unless `broker.tls.enabled` is true.
+In `prod`, BrokerKit refuses SASL unless `broker.tls.enabled` is true.
 
 ::: code-group
 
 ```yaml [Kafka]
-f1:
+brokerkit:
   broker:
     driver: kafka
     tls:
@@ -135,7 +135,7 @@ f1:
 ```
 
 ```yaml [RabbitMQ]
-f1:
+brokerkit:
   broker:
     driver: rabbitmq
     tls:
@@ -150,7 +150,7 @@ f1:
 
 :::
 
-The configuration file is read as written, with no variable expansion. Load secrets in Go and set `cfg.Broker.SASL.Username` and `cfg.Broker.SASL.Password` before `f1.New`.
+The configuration file is read as written, with no variable expansion. Load secrets in Go and set `cfg.Broker.SASL.Username` and `cfg.Broker.SASL.Password` before `brokerkit.New`.
 
 ## Validation before the driver
 
@@ -175,7 +175,7 @@ refusal names the key.
 For the two duration keys, a value that does not parse as a duration is refused
 by these checks too, before the driver would refuse it at `Open`. The accepted
 key list and its error are implemented in
-[`broker_config.go`](https://github.com/bktrung/edm_sdk/blob/main/broker_config.go).
+[`broker_config.go`](https://github.com/bktrung/brokerkit/blob/main/broker_config.go).
 
 ## Provider boundary
 
@@ -199,18 +199,18 @@ defines how these sources affect broker wait and oldest-age metrics:
 
 ## Capability report
 
-Inspect [`Client.Limits()`](https://github.com/bktrung/edm_sdk/blob/main/limits.go)
+Inspect [`Client.Limits()`](https://github.com/bktrung/brokerkit/blob/main/limits.go)
 after connecting when service behavior depends on a broker feature. Each
 entry is a `FeatureStatus`
 with a mode and, where declared, a detail string. The mode `native` means
 [the broker does it](/learn/glossary#native), `emulated` means
-[F1 does it](/learn/glossary#emulated), and `unavailable` means neither does. A service that depends on a
+[BrokerKit does it](/learn/glossary#emulated), and `unavailable` means neither does. A service that depends on a
 feature can refuse to start without it:
 
 ```go
 limits := client.Limits()
 for _, feature := range limits.Features {
-	if feature.Feature == "lag_metrics" && feature.Mode == f1.FeatureUnavailable {
+	if feature.Feature == "lag_metrics" && feature.Mode == brokerkit.FeatureUnavailable {
 		return fmt.Errorf("driver %s reports no backlog; backlog alerts would stay silent", limits.Driver)
 	}
 }
@@ -230,7 +230,7 @@ The report lists these rows, in this order:
 | `consumer_scaling` | `native` | `driver.Capabilities.ConsumerScaling` is rendered through `driver.Scaling.String`: `partition-bound` means [parallelism is limited by partition count](/learn/glossary#partition-bound-scaling), while `free` means [it is not limited by partitions](/learn/glossary#free-scaling). |
 
 The scheduler row is always `emulated` and the scaling row is always `native`
-because these are fixed properties of F1's feature list. Other modes can
+because these are fixed properties of BrokerKit's feature list. Other modes can
 vary with the connected driver's live capabilities and broker configuration.
 Static declarations can be narrowed by a connected driver, so read the
 connected report instead of maintaining a hard-coded provider matrix.

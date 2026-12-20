@@ -1,11 +1,39 @@
 # Changelog
 
-F1's notable changes are recorded here.
+BrokerKit's notable changes are recorded here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+### Changed
+
+- The project is renamed from F1 to BrokerKit. The module path is now
+  `github.com/bktrung/brokerkit`, replacing `github.com/bktrung/edm_sdk`, and the root package is
+  `brokerkit`, so imports no longer need an alias. The `f1otel` and `f1test` subpackages are now
+  `brokerkitotel` and `brokerkittest`.
+- Message headers use the `brokerkit` prefix instead of `f1`: `f1attempt` is now
+  `brokerkitattempt`, `f1deathreason` is now `brokerkitdeathreason`, and so on for every header,
+  including the `f1detail<key>` detail headers.
+- The configuration file's root key is `brokerkit` instead of `f1`, and environment overrides use
+  the `BROKERKIT_` prefix instead of `F1_` (for example `BROKERKIT_ENV`, `BROKERKIT_SERVICE` and
+  `BROKERKIT_SUBSCRIPTIONS_<NAME>_CONCURRENCY`).
+- OpenTelemetry metric, span and attribute names use the `brokerkit.` prefix instead of `f1.`, for
+  example `brokerkit.messaging.dead_letters` and `brokerkit.attempt`. Error and log messages begin
+  with `brokerkit` instead of `f1`.
+
+### Upgrade notes
+
+- Replace every import of `github.com/bktrung/edm_sdk` with `github.com/bktrung/brokerkit`, rename
+  the `f1`, `f1otel` and `f1test` identifiers to `brokerkit`, `brokerkitotel` and `brokerkittest`,
+  then run `go get github.com/bktrung/brokerkit@latest` and `go mod tidy`.
+- Rename the `f1:` root key in configuration files to `brokerkit:`, and every `F1_` environment
+  variable to `BROKERKIT_`.
+- Drain every queue and topic before upgrading. A message written by 0.3.0 carries `f1` headers,
+  which this version does not read, so its attempt count, retry state and identity are lost.
+- Update dashboards and alerts that query `f1.messaging.*` metrics, or `f1_messaging_*` in
+  Prometheus, to the `brokerkit` names.
 
 ## [0.3.0] - 2026-11-03
 
@@ -382,6 +410,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A dead-letter or discarded callback that ignores its context keeps its goroutine and the event until it returns; the number of such goroutines is not capped.
 - RabbitMQ `Purge` and `DescribeTopology` cover only the current parking queues; copies parked under an earlier retry step or delay shape return to the destination when their delay ends.
 
-[Unreleased]: https://github.com/bktrung/edm_sdk/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/bktrung/brokerkit/compare/v0.3.0...HEAD
 [0.3.0]: https://github.com/bktrung/edm_sdk/compare/v0.1.0...v0.3.0
 [0.1.0]: https://github.com/bktrung/edm_sdk/tree/v0.1.0

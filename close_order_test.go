@@ -1,4 +1,4 @@
-package f1_test
+package brokerkit_test
 
 import (
 	"context"
@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
+	"github.com/bktrung/brokerkit"
 )
 
 // closeOrderPublishTopic is a topic this subscription does not consume, so a
@@ -70,7 +70,7 @@ const (
 // owns a publish.
 func TestCloseDrainsBeforeItClosesTheProducerAndConnection(t *testing.T) {
 	ctx := t.Context()
-	fixture := newRecordingFixture(t, f1.WithPublishTopics("orders.created", closeOrderPublishTopic))
+	fixture := newRecordingFixture(t, brokerkit.WithPublishTopics("orders.created", closeOrderPublishTopic))
 	successorPublish := fixture.gate.hold(2)
 	applicationPublish := fixture.gate.hold(3)
 	// A fatal assertion while a hold is in flight would otherwise leave that
@@ -84,8 +84,8 @@ func TestCloseDrainsBeforeItClosesTheProducerAndConnection(t *testing.T) {
 	})
 	var attempts atomic.Int32
 	subscription := recordingSubscription(
-		f1.RetryConfig{MaxAttempts: 2, InitialInterval: closeOrderRetryInterval},
-		f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		brokerkit.RetryConfig{MaxAttempts: 2, InitialInterval: closeOrderRetryInterval},
+		brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 			if attempts.Add(1) == 1 {
 				fixture.log.record(eventHandlerFailed, "first attempt")
 				return errors.New("first attempt fails")
@@ -100,7 +100,7 @@ func TestCloseDrainsBeforeItClosesTheProducerAndConnection(t *testing.T) {
 	// through. Its delivery fails, so the core publishes the retry copy, and that
 	// second publish is the one held here.
 	if _, err := fixture.client.Publisher().Publish(ctx, "orders.created.v1",
-		map[string]string{"id": "close-order"}, f1.WithKey(closeOrderMessageKey)); err != nil {
+		map[string]string{"id": "close-order"}, brokerkit.WithKey(closeOrderMessageKey)); err != nil {
 		t.Fatalf("Publish() error = %v", err)
 	}
 	waitForChannel(t, fixture.log, successorPublish.started, "the retry copy was never published")
@@ -111,7 +111,7 @@ func TestCloseDrainsBeforeItClosesTheProducerAndConnection(t *testing.T) {
 	applicationDone := make(chan error, 1)
 	go func() {
 		_, err := fixture.client.Publisher().Publish(ctx, closeOrderPublishTopic+".v1",
-			map[string]string{"id": "close-order-second"}, f1.WithKey(closeOrderApplicationKey))
+			map[string]string{"id": "close-order-second"}, brokerkit.WithKey(closeOrderApplicationKey))
 		applicationDone <- err
 	}()
 	waitForChannel(t, fixture.log, applicationPublish.started, "the application publish never reached the driver")
@@ -204,7 +204,7 @@ const (
 // evidence.
 func TestCloseFinishesARunnerWhileItsHandlerStillRuns(t *testing.T) {
 	ctx := t.Context()
-	fixture := newRecordingFixture(t, f1.WithPublishTopics("orders.created"))
+	fixture := newRecordingFixture(t, brokerkit.WithPublishTopics("orders.created"))
 	abandonedSettle := fixture.calls.holdNext(eventNacked)
 	// A failing assertion while the settle is held would otherwise leave the
 	// runner's only worker blocked in it, and the fixture's cleanup Close would
@@ -219,8 +219,8 @@ func TestCloseFinishesARunnerWhileItsHandlerStillRuns(t *testing.T) {
 	var started sync.Once
 	var attempts atomic.Int32
 	subscription := recordingSubscription(
-		f1.RetryConfig{MaxAttempts: 2, InitialInterval: time.Hour},
-		f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		brokerkit.RetryConfig{MaxAttempts: 2, InitialInterval: time.Hour},
+		brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 			attempts.Add(1)
 			started.Do(func() { close(handlerStarted) })
 			<-handlerRelease
@@ -232,7 +232,7 @@ func TestCloseFinishesARunnerWhileItsHandlerStillRuns(t *testing.T) {
 	startRecordingRunner(t, fixture, subscription)
 
 	if _, err := fixture.client.Publisher().Publish(ctx, "orders.created.v1",
-		map[string]string{"id": "close-abandoned"}, f1.WithKey(closeAbandonedKey)); err != nil {
+		map[string]string{"id": "close-abandoned"}, brokerkit.WithKey(closeAbandonedKey)); err != nil {
 		t.Fatalf("Publish() error = %v", err)
 	}
 	waitForChannel(t, fixture.log, handlerStarted, "the handler never started")
@@ -310,10 +310,10 @@ func TestCloseFinishesARunnerWhileItsHandlerStillRuns(t *testing.T) {
 // repairing a client that is already down.
 func TestCloseDrainsARunnerThatReleasedItsConsumer(t *testing.T) {
 	ctx := t.Context()
-	fixture := newRecordingFixture(t, f1.WithPublishTopics("orders.created", closeOrderPublishTopic))
+	fixture := newRecordingFixture(t, brokerkit.WithPublishTopics("orders.created", closeOrderPublishTopic))
 	subscription := recordingSubscription(
-		f1.RetryConfig{MaxAttempts: 2, InitialInterval: time.Hour},
-		f1.HandlerFunc(func(context.Context, *f1.Event) error { return nil }),
+		brokerkit.RetryConfig{MaxAttempts: 2, InitialInterval: time.Hour},
+		brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error { return nil }),
 	)
 	startRecordingRunner(t, fixture, subscription)
 
@@ -322,7 +322,7 @@ func TestCloseDrainsARunnerThatReleasedItsConsumer(t *testing.T) {
 	// to the declared topic this subscription does not consume, so it adds no
 	// delivery to the runner.
 	if _, err := fixture.client.Publisher().Publish(ctx, closeOrderPublishTopic+".v1",
-		map[string]string{"id": "close-released"}, f1.WithKey(closeReleasedKey)); err != nil {
+		map[string]string{"id": "close-released"}, brokerkit.WithKey(closeReleasedKey)); err != nil {
 		t.Fatalf("Publish() error = %v", err)
 	}
 

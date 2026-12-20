@@ -1,4 +1,4 @@
-package f1_test
+package brokerkit_test
 
 import (
 	"context"
@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
 
-	//nolint:depguard // this wrapper delegates to the in-memory driver, the only adapter that needs no broker, and importing it here is what keeps these tests outside package f1.
-	"github.com/bktrung/edm_sdk/drivers/inmem"
+	//nolint:depguard // this wrapper delegates to the in-memory driver, the only adapter that needs no broker, and importing it here is what keeps these tests outside package brokerkit.
+	"github.com/bktrung/brokerkit/drivers/inmem"
 )
 
 // recordingWaitTimeout bounds every wait these tests do on the wrapper. The
@@ -609,7 +609,7 @@ func resultDetail(detail string, err error) string {
 // recordingFixture is one client driven through the wrapper, with the log and
 // the publish gate its test asserts on.
 type recordingFixture struct {
-	client          *f1.Client
+	client          *brokerkit.Client
 	log             *recordingLog
 	gate            *publishGate
 	calls           *callGate
@@ -617,7 +617,7 @@ type recordingFixture struct {
 	consumerCreated <-chan struct{}
 }
 
-func newRecordingFixture(t *testing.T, opts ...f1.Option) *recordingFixture {
+func newRecordingFixture(t *testing.T, opts ...brokerkit.Option) *recordingFixture {
 	t.Helper()
 	log := newRecordingLog()
 	gate := newPublishGate()
@@ -625,11 +625,11 @@ func newRecordingFixture(t *testing.T, opts ...f1.Option) *recordingFixture {
 	injected := make(chan error, 4)
 	consumerCreated := make(chan struct{})
 	wrapper := &recordingDriver{inner: inmem.New(), log: log, gate: gate, calls: calls, injected: injected, consumerCreated: consumerCreated}
-	options := append([]f1.Option{
-		f1.WithDriver(wrapper),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+	options := append([]brokerkit.Option{
+		brokerkit.WithDriver(wrapper),
+		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 	}, opts...)
-	client, err := f1.New(context.Background(), recordingClientConfig(), options...)
+	client, err := brokerkit.New(context.Background(), recordingClientConfig(), options...)
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
@@ -654,31 +654,31 @@ func (f *recordingFixture) injectError(err error) {
 // recordingClientConfig is the smallest resolvable configuration that carries a
 // subscription through the in-memory driver. DrainTimeout is explicit because
 // the drain budget also bounds the settlement window a held publish runs in.
-func recordingClientConfig() f1.Config {
-	return f1.Config{
+func recordingClientConfig() brokerkit.Config {
+	return brokerkit.Config{
 		Env:        "test",
 		Service:    "orders",
 		InstanceID: "recording-order-tests",
-		Broker:     f1.BrokerConfig{Driver: "inmem", ConnectTimeout: 5 * time.Second, DefaultPrefetch: 8},
-		Topology:   f1.TopologyConfig{AutoCreate: true, Priorities: []f1.Priority{f1.PriorityMedium}},
-		Codec:      f1.CodecConfig{Default: "json", MaxHeaderBytes: f1.CoreMaxHeaderBytes, MaxBodyBytes: 1 << 20},
-		Lifecycle:  f1.LifecycleConfig{DrainTimeout: 10 * time.Second, HandlerGrace: time.Second, CloseTimeout: 5 * time.Second},
+		Broker:     brokerkit.BrokerConfig{Driver: "inmem", ConnectTimeout: 5 * time.Second, DefaultPrefetch: 8},
+		Topology:   brokerkit.TopologyConfig{AutoCreate: true, Priorities: []brokerkit.Priority{brokerkit.PriorityMedium}},
+		Codec:      brokerkit.CodecConfig{Default: "json", MaxHeaderBytes: brokerkit.CoreMaxHeaderBytes, MaxBodyBytes: 1 << 20},
+		Lifecycle:  brokerkit.LifecycleConfig{DrainTimeout: 10 * time.Second, HandlerGrace: time.Second, CloseTimeout: 5 * time.Second},
 	}
 }
 
 // recordingSubscription declares the one subscription both order tests consume
 // from: the medium lane of orders.created, with the retry ladder the caller
 // asks for. HandlerTimeout exceeds nothing here; the drain budget is longer.
-func recordingSubscription(retry f1.RetryConfig, handler f1.Handler) f1.Subscription {
-	return f1.Subscription{
+func recordingSubscription(retry brokerkit.RetryConfig, handler brokerkit.Handler) brokerkit.Subscription {
+	return brokerkit.Subscription{
 		Name:           "orders",
 		Topics:         []string{"orders.created"},
 		Concurrency:    1,
 		Prefetch:       4,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
 		Retry:          retry,
 		HandlerTimeout: 2 * time.Second,
-		Handlers:       map[string]f1.Handler{"orders.created.v1": handler},
+		Handlers:       map[string]brokerkit.Handler{"orders.created.v1": handler},
 	}
 }
 
@@ -687,7 +687,7 @@ func recordingSubscription(retry f1.RetryConfig, handler f1.Handler) f1.Subscrip
 // consumer is what makes the publishes in these tests deterministic: the runner
 // declares the subscription topology just before it opens one, so a publish
 // issued afterwards cannot miss a destination.
-func startRecordingRunner(t *testing.T, fixture *recordingFixture, subscription f1.Subscription) <-chan error {
+func startRecordingRunner(t *testing.T, fixture *recordingFixture, subscription brokerkit.Subscription) <-chan error {
 	t.Helper()
 	runner, err := fixture.client.Subscribe(context.Background(), subscription)
 	if err != nil {

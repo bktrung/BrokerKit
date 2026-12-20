@@ -64,7 +64,7 @@ that fail before finishing a message also escalate to connection replacement.
 The distinction is about the failed transport, not the handler's retry policy.
 
 The executable decisions are in
-[`worker.go`](https://github.com/bktrung/edm_sdk/blob/main/worker.go);
+[`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go);
 [Consume flow](/development/consume-flow) maps the error reader and owner loop.
 
 Handling an event records a fact and, at most, starts work: canceling the context the runner's goroutines run on, or a helper goroutine that reports back with another event. The owner never waits inside an event.
@@ -106,7 +106,7 @@ Go does not prefer one tool everywhere. The Go wiki's [mutex or channel](https:/
 
 - Events are handled one at a time. Slow broker work belongs in helpers because doing it inside an event would delay every other decision.
 - The channel is unbuffered, so a sender waits until the owner reads. Each handled ack reports through it; that is a serialization cost, not evidence of throughput. Measurements belong in [Benchmarks](/development/benchmarks).
-- Messages themselves do not pass through the owner. They flow from the fetch goroutine through the [lanes](/learn/glossary#lane), F1's per-priority queues, to the pool directly; only facts about the runner's life go through the loop.
+- Messages themselves do not pass through the owner. They flow from the fetch goroutine through the [lanes](/learn/glossary#lane), BrokerKit's per-priority queues, to the pool directly; only facts about the runner's life go through the loop.
 - Finishing a message normally uses its live caller context unless a runner window is active. `Lifecycle.DrainTimeout` bounds the drain or a rescue window when the caller's context has already ended; it is not a fresh timeout for every healthy ack.
 - The owner removes races on the runner's own decisions, not on the broker's. Whether a message was acked is still decided by the broker call and its result.
 

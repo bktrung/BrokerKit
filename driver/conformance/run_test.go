@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 // reclaimGroupRunners is the one group these tests run: a single check that

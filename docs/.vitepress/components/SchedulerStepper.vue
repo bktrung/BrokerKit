@@ -1,81 +1,81 @@
 <template>
   <figure
-    class="f1-scheduler-stepper"
+    class="brokerkit-scheduler-stepper"
     tabindex="0"
     aria-label="Scheduler trace stepper"
     @keydown.left.prevent="previousStep"
     @keydown.right.prevent="nextStep"
   >
-    <div class="f1-scheduler-stepper__header">
+    <div class="brokerkit-scheduler-stepper__header">
       <strong>{{ scenarioData.title }}</strong>
-      <span class="f1-scheduler-stepper__meta">
+      <span class="brokerkit-scheduler-stepper__meta">
         <span v-if="currentStep.clockOffsetMillis > 0">t = {{ currentStep.clockOffsetMillis }} ms &middot; </span>
         trace step {{ currentStep.number }} / {{ steps.length }}
       </span>
     </div>
 
-    <div class="f1-scheduler-stepper__table" role="table" aria-label="Group scores and queued items">
-      <div class="f1-scheduler-stepper__row f1-scheduler-stepper__row--head" role="row">
+    <div class="brokerkit-scheduler-stepper__table" role="table" aria-label="Group scores and queued items">
+      <div class="brokerkit-scheduler-stepper__row brokerkit-scheduler-stepper__row--head" role="row">
         <span role="columnheader">group</span>
-        <span role="columnheader" class="f1-scheduler-stepper__scale">
+        <span role="columnheader" class="brokerkit-scheduler-stepper__scale">
           <span>-{{ scoreExtent }}</span><span>0</span><span>+{{ scoreExtent }}</span>
         </span>
-        <span role="columnheader" class="f1-scheduler-stepper__num">score</span>
+        <span role="columnheader" class="brokerkit-scheduler-stepper__num">score</span>
         <span role="columnheader">queued</span>
       </div>
       <div
         v-for="group in scenarioData.groups"
         :key="group"
         role="row"
-        class="f1-scheduler-stepper__row"
+        class="brokerkit-scheduler-stepper__row"
         :class="[
-          `f1-scheduler-stepper__row--${tone(group)}`,
-          { 'f1-scheduler-stepper__row--winner': winnerGroup === group, 'f1-scheduler-stepper__row--promoted': winnerGroup === group && currentStep.promoted },
+          `brokerkit-scheduler-stepper__row--${tone(group)}`,
+          { 'brokerkit-scheduler-stepper__row--winner': winnerGroup === group, 'brokerkit-scheduler-stepper__row--promoted': winnerGroup === group && currentStep.promoted },
         ]"
       >
-        <span role="cell" class="f1-scheduler-stepper__name">
+        <span role="cell" class="brokerkit-scheduler-stepper__name">
           {{ group }}
-          <span v-if="winnerGroup === group" class="f1-scheduler-stepper__badge">{{ currentStep.promoted ? 'jumped the queue' : 'picked' }}</span>
+          <span v-if="winnerGroup === group" class="brokerkit-scheduler-stepper__badge">{{ currentStep.promoted ? 'jumped the queue' : 'picked' }}</span>
         </span>
-        <span role="cell" class="f1-scheduler-stepper__bar" :aria-label="`${group} score ${scoreFor(group)}`">
-          <span class="f1-scheduler-stepper__axis" />
-          <span class="f1-scheduler-stepper__fill" :style="fillStyle(scoreFor(group))" />
+        <span role="cell" class="brokerkit-scheduler-stepper__bar" :aria-label="`${group} score ${scoreFor(group)}`">
+          <span class="brokerkit-scheduler-stepper__axis" />
+          <span class="brokerkit-scheduler-stepper__fill" :style="fillStyle(scoreFor(group))" />
           <span
             v-if="stepIndex > 0 && previousScoreFor(group) !== scoreFor(group)"
-            class="f1-scheduler-stepper__ghost"
+            class="brokerkit-scheduler-stepper__ghost"
             :style="{ left: `${position(previousScoreFor(group))}%` }"
             :title="`before this step: ${signed(previousScoreFor(group))}`"
           />
         </span>
-        <span role="cell" class="f1-scheduler-stepper__num">{{ signed(scoreFor(group)) }}</span>
-        <span role="cell" class="f1-scheduler-stepper__queue" :aria-label="`${depthFor(group)} queued`" :title="`${depthFor(group)} queued`">
-          <span v-for="n in Math.min(depthFor(group), queueDrawLimit)" :key="n" class="f1-scheduler-stepper__item" />
-          <span v-if="depthFor(group) > queueDrawLimit" class="f1-scheduler-stepper__more">+{{ depthFor(group) - queueDrawLimit }}</span>
-          <span v-if="depthFor(group) === 0" class="f1-scheduler-stepper__more">empty</span>
+        <span role="cell" class="brokerkit-scheduler-stepper__num">{{ signed(scoreFor(group)) }}</span>
+        <span role="cell" class="brokerkit-scheduler-stepper__queue" :aria-label="`${depthFor(group)} queued`" :title="`${depthFor(group)} queued`">
+          <span v-for="n in Math.min(depthFor(group), queueDrawLimit)" :key="n" class="brokerkit-scheduler-stepper__item" />
+          <span v-if="depthFor(group) > queueDrawLimit" class="brokerkit-scheduler-stepper__more">+{{ depthFor(group) - queueDrawLimit }}</span>
+          <span v-if="depthFor(group) === 0" class="brokerkit-scheduler-stepper__more">empty</span>
         </span>
       </div>
     </div>
 
-    <div class="f1-scheduler-stepper__history" aria-label="Picks so far">
-      <span class="f1-scheduler-stepper__history-label">picks</span>
+    <div class="brokerkit-scheduler-stepper__history" aria-label="Picks so far">
+      <span class="brokerkit-scheduler-stepper__history-label">picks</span>
       <span
         v-for="pick in history"
         :key="pick.index"
-        class="f1-scheduler-stepper__chip"
-        :class="[`f1-scheduler-stepper__chip--${tone(pick.group)}`, { 'f1-scheduler-stepper__chip--promoted': pick.promoted, 'f1-scheduler-stepper__chip--current': pick.index === stepIndex }]"
+        class="brokerkit-scheduler-stepper__chip"
+        :class="[`brokerkit-scheduler-stepper__chip--${tone(pick.group)}`, { 'brokerkit-scheduler-stepper__chip--promoted': pick.promoted, 'brokerkit-scheduler-stepper__chip--current': pick.index === stepIndex }]"
         :title="`${pick.group}${pick.promoted ? ' (overdue, jumped the queue)' : ''}`"
       >{{ pick.group.charAt(0).toUpperCase() }}</span>
-      <span v-if="history.length === 0" class="f1-scheduler-stepper__history-empty">none yet</span>
+      <span v-if="history.length === 0" class="brokerkit-scheduler-stepper__history-empty">none yet</span>
     </div>
 
-    <p class="f1-scheduler-stepper__caption" aria-live="polite">{{ currentStep.caption }}</p>
+    <p class="brokerkit-scheduler-stepper__caption" aria-live="polite">{{ currentStep.caption }}</p>
 
-    <div class="f1-scheduler-stepper__controls">
+    <div class="brokerkit-scheduler-stepper__controls">
       <button type="button" :disabled="stepIndex === 0" @click="previousStep">Prev</button>
       <button type="button" :disabled="stepIndex === steps.length - 1" @click="nextStep">Next</button>
       <button v-if="!reducedMotion" type="button" :aria-label="playing ? 'Pause the trace' : 'Play the trace'" @click="togglePlay">{{ playing ? 'Pause' : 'Play' }}</button>
       <button type="button" @click="reset">Reset</button>
-      <span class="f1-scheduler-stepper__hint">or focus the figure and use the arrow keys</span>
+      <span class="brokerkit-scheduler-stepper__hint">or focus the figure and use the arrow keys</span>
     </div>
   </figure>
 </template>
@@ -250,12 +250,12 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.f1-scheduler-stepper {
-  --f1-high: #2563eb;
-  --f1-medium: #7c3aed;
-  --f1-low: #0d9488;
-  --f1-other: var(--vp-c-text-2);
-  --f1-promo: #d97706;
+.brokerkit-scheduler-stepper {
+  --brokerkit-high: #2563eb;
+  --brokerkit-medium: #7c3aed;
+  --brokerkit-low: #0d9488;
+  --brokerkit-other: var(--vp-c-text-2);
+  --brokerkit-promo: #d97706;
   margin: 24px 0;
   padding: 16px 18px;
   border: 1px solid var(--vp-c-divider);
@@ -265,19 +265,19 @@ onBeforeUnmount(() => {
   font-size: 14px;
 }
 
-:global(.dark) .f1-scheduler-stepper {
-  --f1-high: #60a5fa;
-  --f1-medium: #a78bfa;
-  --f1-low: #2dd4bf;
-  --f1-promo: #fbbf24;
+:global(.dark) .brokerkit-scheduler-stepper {
+  --brokerkit-high: #60a5fa;
+  --brokerkit-medium: #a78bfa;
+  --brokerkit-low: #2dd4bf;
+  --brokerkit-promo: #fbbf24;
 }
 
-.f1-scheduler-stepper:focus-visible {
+.brokerkit-scheduler-stepper:focus-visible {
   outline: 2px solid var(--vp-c-brand-1);
   outline-offset: 2px;
 }
 
-.f1-scheduler-stepper__header {
+.brokerkit-scheduler-stepper__header {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
@@ -286,18 +286,18 @@ onBeforeUnmount(() => {
   margin-bottom: 12px;
 }
 
-.f1-scheduler-stepper__meta {
+.brokerkit-scheduler-stepper__meta {
   color: var(--vp-c-text-2);
   font-family: var(--vp-font-family-mono);
   font-size: 12px;
 }
 
-.f1-scheduler-stepper__table {
+.brokerkit-scheduler-stepper__table {
   display: grid;
   gap: 4px;
 }
 
-.f1-scheduler-stepper__row {
+.brokerkit-scheduler-stepper__row {
   display: grid;
   grid-template-columns: minmax(96px, 1.1fr) 3fr 44px minmax(96px, 1.6fr);
   align-items: center;
@@ -309,36 +309,36 @@ onBeforeUnmount(() => {
   transition: background-color 0.2s ease;
 }
 
-.f1-scheduler-stepper__row--head {
+.brokerkit-scheduler-stepper__row--head {
   min-height: 20px;
   color: var(--vp-c-text-3);
   font-family: var(--vp-font-family-mono);
   font-size: 11px;
 }
 
-.f1-scheduler-stepper__row--high { --tone: var(--f1-high); }
-.f1-scheduler-stepper__row--medium { --tone: var(--f1-medium); }
-.f1-scheduler-stepper__row--low { --tone: var(--f1-low); }
-.f1-scheduler-stepper__row--other { --tone: var(--f1-other); }
+.brokerkit-scheduler-stepper__row--high { --tone: var(--brokerkit-high); }
+.brokerkit-scheduler-stepper__row--medium { --tone: var(--brokerkit-medium); }
+.brokerkit-scheduler-stepper__row--low { --tone: var(--brokerkit-low); }
+.brokerkit-scheduler-stepper__row--other { --tone: var(--brokerkit-other); }
 
-.f1-scheduler-stepper__row--winner {
+.brokerkit-scheduler-stepper__row--winner {
   border-left-color: var(--tone);
   background: color-mix(in srgb, var(--tone) 12%, transparent);
 }
 
-.f1-scheduler-stepper__row--promoted {
-  border-left-color: var(--f1-promo);
-  background: color-mix(in srgb, var(--f1-promo) 14%, transparent);
+.brokerkit-scheduler-stepper__row--promoted {
+  border-left-color: var(--brokerkit-promo);
+  background: color-mix(in srgb, var(--brokerkit-promo) 14%, transparent);
 }
 
-.f1-scheduler-stepper__name {
+.brokerkit-scheduler-stepper__name {
   display: flex;
   align-items: center;
   gap: 6px;
   font-weight: 600;
 }
 
-.f1-scheduler-stepper__name::before {
+.brokerkit-scheduler-stepper__name::before {
   content: '';
   width: 8px;
   height: 8px;
@@ -347,7 +347,7 @@ onBeforeUnmount(() => {
   flex: none;
 }
 
-.f1-scheduler-stepper__badge {
+.brokerkit-scheduler-stepper__badge {
   padding: 1px 6px;
   border-radius: 999px;
   background: var(--tone);
@@ -357,23 +357,23 @@ onBeforeUnmount(() => {
   letter-spacing: 0.02em;
 }
 
-.f1-scheduler-stepper__row--promoted .f1-scheduler-stepper__badge {
-  background: var(--f1-promo);
+.brokerkit-scheduler-stepper__row--promoted .brokerkit-scheduler-stepper__badge {
+  background: var(--brokerkit-promo);
 }
 
-.f1-scheduler-stepper__scale {
+.brokerkit-scheduler-stepper__scale {
   display: flex;
   justify-content: space-between;
 }
 
-.f1-scheduler-stepper__bar {
+.brokerkit-scheduler-stepper__bar {
   position: relative;
   height: 12px;
   border-radius: 6px;
   background: var(--vp-c-default-soft);
 }
 
-.f1-scheduler-stepper__axis {
+.brokerkit-scheduler-stepper__axis {
   position: absolute;
   top: -4px;
   bottom: -4px;
@@ -382,7 +382,7 @@ onBeforeUnmount(() => {
   background: var(--vp-c-text-3);
 }
 
-.f1-scheduler-stepper__fill {
+.brokerkit-scheduler-stepper__fill {
   position: absolute;
   top: 0;
   bottom: 0;
@@ -391,7 +391,7 @@ onBeforeUnmount(() => {
   transition: left 0.3s ease, width 0.3s ease;
 }
 
-.f1-scheduler-stepper__ghost {
+.brokerkit-scheduler-stepper__ghost {
   position: absolute;
   top: -3px;
   bottom: -3px;
@@ -402,34 +402,34 @@ onBeforeUnmount(() => {
   opacity: 0.55;
 }
 
-.f1-scheduler-stepper__num {
+.brokerkit-scheduler-stepper__num {
   font-family: var(--vp-font-family-mono);
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
-.f1-scheduler-stepper__queue {
+.brokerkit-scheduler-stepper__queue {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 2px;
 }
 
-.f1-scheduler-stepper__item {
+.brokerkit-scheduler-stepper__item {
   width: 6px;
   height: 10px;
   border-radius: 1px;
   background: color-mix(in srgb, var(--tone) 70%, transparent);
 }
 
-.f1-scheduler-stepper__more {
+.brokerkit-scheduler-stepper__more {
   margin-left: 3px;
   color: var(--vp-c-text-3);
   font-family: var(--vp-font-family-mono);
   font-size: 11px;
 }
 
-.f1-scheduler-stepper__history {
+.brokerkit-scheduler-stepper__history {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -439,15 +439,15 @@ onBeforeUnmount(() => {
   border-top: 1px dashed var(--vp-c-divider);
 }
 
-.f1-scheduler-stepper__history-label,
-.f1-scheduler-stepper__history-empty {
+.brokerkit-scheduler-stepper__history-label,
+.brokerkit-scheduler-stepper__history-empty {
   margin-right: 4px;
   color: var(--vp-c-text-3);
   font-family: var(--vp-font-family-mono);
   font-size: 11px;
 }
 
-.f1-scheduler-stepper__chip {
+.brokerkit-scheduler-stepper__chip {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -462,20 +462,20 @@ onBeforeUnmount(() => {
   font-weight: 700;
 }
 
-.f1-scheduler-stepper__chip--high { --tone: var(--f1-high); }
-.f1-scheduler-stepper__chip--medium { --tone: var(--f1-medium); }
-.f1-scheduler-stepper__chip--low { --tone: var(--f1-low); }
-.f1-scheduler-stepper__chip--other { --tone: var(--f1-other); }
+.brokerkit-scheduler-stepper__chip--high { --tone: var(--brokerkit-high); }
+.brokerkit-scheduler-stepper__chip--medium { --tone: var(--brokerkit-medium); }
+.brokerkit-scheduler-stepper__chip--low { --tone: var(--brokerkit-low); }
+.brokerkit-scheduler-stepper__chip--other { --tone: var(--brokerkit-other); }
 
-.f1-scheduler-stepper__chip--promoted {
-  border-color: var(--f1-promo);
+.brokerkit-scheduler-stepper__chip--promoted {
+  border-color: var(--brokerkit-promo);
 }
 
-.f1-scheduler-stepper__chip--current {
+.brokerkit-scheduler-stepper__chip--current {
   box-shadow: 0 0 0 2px var(--vp-c-bg-soft), 0 0 0 4px var(--vp-c-text-1);
 }
 
-.f1-scheduler-stepper__caption {
+.brokerkit-scheduler-stepper__caption {
   margin: 12px 0 0;
   padding: 10px 12px;
   border-left: 3px solid var(--vp-c-brand-1);
@@ -484,7 +484,7 @@ onBeforeUnmount(() => {
   line-height: 1.55;
 }
 
-.f1-scheduler-stepper__controls {
+.brokerkit-scheduler-stepper__controls {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -492,7 +492,7 @@ onBeforeUnmount(() => {
   margin-top: 12px;
 }
 
-.f1-scheduler-stepper__controls button {
+.brokerkit-scheduler-stepper__controls button {
   padding: 4px 12px;
   border: 1px solid var(--vp-c-divider);
   border-radius: 6px;
@@ -503,45 +503,45 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
-.f1-scheduler-stepper__controls button:hover:not(:disabled) {
+.brokerkit-scheduler-stepper__controls button:hover:not(:disabled) {
   border-color: var(--vp-c-brand-1);
 }
 
-.f1-scheduler-stepper__controls button:disabled {
+.brokerkit-scheduler-stepper__controls button:disabled {
   opacity: 0.4;
   cursor: default;
 }
 
-.f1-scheduler-stepper__hint {
+.brokerkit-scheduler-stepper__hint {
   margin-left: auto;
   color: var(--vp-c-text-3);
   font-size: 12px;
 }
 
 @media (max-width: 560px) {
-  .f1-scheduler-stepper__row {
+  .brokerkit-scheduler-stepper__row {
     grid-template-columns: 84px 1fr 36px;
     gap: 8px;
   }
 
-  .f1-scheduler-stepper__queue,
-  .f1-scheduler-stepper__row--head > :last-child {
+  .brokerkit-scheduler-stepper__queue,
+  .brokerkit-scheduler-stepper__row--head > :last-child {
     grid-column: 2 / 4;
   }
 
-  .f1-scheduler-stepper__row--head > :last-child {
+  .brokerkit-scheduler-stepper__row--head > :last-child {
     display: none;
   }
 
-  .f1-scheduler-stepper__hint,
-  .f1-scheduler-stepper__badge {
+  .brokerkit-scheduler-stepper__hint,
+  .brokerkit-scheduler-stepper__badge {
     display: none;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .f1-scheduler-stepper__fill,
-  .f1-scheduler-stepper__row {
+  .brokerkit-scheduler-stepper__fill,
+  .brokerkit-scheduler-stepper__row {
     transition: none;
   }
 }

@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 func TestSubscribeRejectsOrderedByKeyWhenUnavailable(t *testing.T) {
@@ -86,7 +86,7 @@ func TestSubscribeRejectsPrefetchAboveCeiling(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if test.env != "" {
-				t.Setenv("F1_SUBSCRIPTIONS_ORDERS_PREFETCH", test.env)
+				t.Setenv("BROKERKIT_SUBSCRIPTIONS_ORDERS_PREFETCH", test.env)
 			}
 			client := newPublishClient(t, &recordingProducer{})
 			_, err := client.Subscribe(context.Background(), Subscription{
@@ -94,7 +94,7 @@ func TestSubscribeRejectsPrefetchAboveCeiling(t *testing.T) {
 				Topics:   []string{"orders.created"},
 				Prefetch: test.prefetch,
 			})
-			want := "f1: subscriptions.orders.prefetch 65536 must be at most 65535"
+			want := "brokerkit: subscriptions.orders.prefetch 65536 must be at most 65535"
 			if err == nil || err.Error() != want {
 				t.Fatalf("Subscribe() error = %v, want %q", err, want)
 			}
@@ -103,21 +103,21 @@ func TestSubscribeRejectsPrefetchAboveCeiling(t *testing.T) {
 }
 
 func TestSubscribeRejectsUnknownSubscriptionKeyFromEnvironment(t *testing.T) {
-	t.Setenv("F1_SUBSCRIPTIONS_ORDERS_HANDLER_TIMEOUT_MS", "5s")
+	t.Setenv("BROKERKIT_SUBSCRIPTIONS_ORDERS_HANDLER_TIMEOUT_MS", "5s")
 	client := newPublishClient(t, &recordingProducer{})
 	_, err := client.Subscribe(context.Background(), Subscription{
 		Name:   "orders",
 		Topics: []string{"orders.created"},
 	})
-	if err == nil || !strings.Contains(err.Error(), "F1_SUBSCRIPTIONS_ORDERS_HANDLER_TIMEOUT_MS") {
+	if err == nil || !strings.Contains(err.Error(), "BROKERKIT_SUBSCRIPTIONS_ORDERS_HANDLER_TIMEOUT_MS") {
 		t.Fatalf("Subscribe() error = %v, want the unknown variable named", err)
 	}
 }
 
 func TestSubscribeMergesExplicitGoOverEnvironmentAndYAML(t *testing.T) {
-	t.Setenv("F1_SUBSCRIPTIONS_ORDERS_CONCURRENCY", "6")
+	t.Setenv("BROKERKIT_SUBSCRIPTIONS_ORDERS_CONCURRENCY", "6")
 	cfg, err := LoadConfig(writeConfig(t, `
-f1:
+brokerkit:
   env: test
   service: orders
   broker:
@@ -277,7 +277,7 @@ func TestApplySubscriptionEnvironmentAcceptsDeadlinePromotion(t *testing.T) {
 func TestApplySubscriptionEnvironmentAcceptsVariableTwoSubscriptionNamesShare(t *testing.T) {
 	clearSubscriptionEnvironment(t, "orders")
 	clearSubscriptionEnvironment(t, "ordersRetry")
-	t.Setenv("F1_SUBSCRIPTIONS_ORDERS_RETRY_MAX_ATTEMPTS", "3")
+	t.Setenv("BROKERKIT_SUBSCRIPTIONS_ORDERS_RETRY_MAX_ATTEMPTS", "3")
 
 	orders := SubscriptionConfig{}
 	if err := applySubscriptionEnvironment("orders", &orders); err != nil {
@@ -381,7 +381,7 @@ func clearSubscriptionEnvironment(t *testing.T, name string) {
 func TestSubscribeGoZeroCannotOverrideYAMLPolicy(t *testing.T) {
 	t.Parallel()
 	cfg, err := LoadConfig(writeConfig(t, `
-f1:
+brokerkit:
   env: test
   service: orders
   broker:
@@ -411,7 +411,7 @@ f1:
 func TestSubscribePreservesExplicitYAMLDisableDeadlinePromotion(t *testing.T) {
 	t.Parallel()
 	cfg, err := LoadConfig(writeConfig(t, `
-f1:
+brokerkit:
   env: test
   service: orders
   broker:

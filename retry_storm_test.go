@@ -1,11 +1,11 @@
-package f1
+package brokerkit
 
 import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/sched"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/sched"
 )
 
 const (

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 var updateDocTrace = flag.Bool("update-doc-trace", false, "update the scheduler documentation trace")

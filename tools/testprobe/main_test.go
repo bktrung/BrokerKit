@@ -76,7 +76,7 @@ func TestFixtureProbeClassifiesRedGreenAndNoSubject(t *testing.T) {
 
 func TestSelectSubjectsUsesLeadingWordsAndMethodReceivers(t *testing.T) {
 	root := t.TempDir()
-	source := []byte("package f1\n")
+	source := []byte("package brokerkit\n")
 	if err := os.WriteFile(filepath.Join(root, "fixture.go"), source, 0o644); err != nil {
 		t.Fatal(err)
 	}

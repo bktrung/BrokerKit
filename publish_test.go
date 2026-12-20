@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/lifecycle"
-	"github.com/bktrung/edm_sdk/internal/wire"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
+	"github.com/bktrung/brokerkit/internal/wire"
 )
 
 func waitForFakeTimer(t *testing.T, fake *clock.Fake) {
@@ -217,7 +217,7 @@ func TestCloseFailureDoesNotShadowSuccessfulPublish(t *testing.T) {
 	if err := client.Close(context.Background()); !errors.Is(err, closeErr) {
 		t.Fatalf("Close() error = %v, want %v", err, closeErr)
 	}
-	if !strings.Contains(logs.String(), "f1 producer close failed") {
+	if !strings.Contains(logs.String(), "brokerkit producer close failed") {
 		t.Fatalf("close log = %q, want producer close warning", logs.String())
 	}
 	if got := conn.closeCalls; got != 1 {
@@ -242,28 +242,28 @@ func TestPublishTopicDerivationAndEnvelope(t *testing.T) {
 	if id == "" {
 		t.Fatal("Publish returned an empty event ID")
 	}
-	if got, want := producer.messages[0].Destination, "f1.test.com.za.order.v2.created.medium"; got != want {
+	if got, want := producer.messages[0].Destination, "brokerkit.test.com.za.order.v2.created.medium"; got != want {
 		t.Fatalf("destination = %q, want %q", got, want)
 	}
 	if got, want := string(producer.messages[0].Key), "ORD-42"; got != want {
 		t.Fatalf("partition key = %q, want %q", got, want)
 	}
 	header := messageHeaders(producer.messages[0])
-	if got := header["f1partitionkey"]; got != "ORD-42" {
-		t.Fatalf("f1partitionkey = %q, want ORD-42", got)
+	if got := header["brokerkitpartitionkey"]; got != "ORD-42" {
+		t.Fatalf("brokerkitpartitionkey = %q, want ORD-42", got)
 	}
-	if got := header["f1causationid"]; got != "cause-1" {
-		t.Fatalf("f1causationid = %q, want cause-1", got)
+	if got := header["brokerkitcausationid"]; got != "cause-1" {
+		t.Fatalf("brokerkitcausationid = %q, want cause-1", got)
 	}
-	if got := header["f1correlationid"]; got != "cause-1" {
-		t.Fatalf("f1correlationid = %q, want cause-1", got)
+	if got := header["brokerkitcorrelationid"]; got != "cause-1" {
+		t.Fatalf("brokerkitcorrelationid = %q, want cause-1", got)
 	}
 
 	producer.messages = nil
 	if _, err := client.Publisher().Publish(context.Background(), "orders.created.v2", nil); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := producer.messages[0].Destination, "f1.test.orders.created.medium"; got != want {
+	if got, want := producer.messages[0].Destination, "brokerkit.test.orders.created.medium"; got != want {
 		t.Fatalf("trailing version destination = %q, want %q", got, want)
 	}
 
@@ -271,7 +271,7 @@ func TestPublishTopicDerivationAndEnvelope(t *testing.T) {
 	if _, err := client.Publisher().Publish(context.Background(), "orders.created.v2", nil, WithTopic("explicit.topic")); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := producer.messages[0].Destination, "f1.test.explicit.topic.medium"; got != want {
+	if got, want := producer.messages[0].Destination, "brokerkit.test.explicit.topic.medium"; got != want {
 		t.Fatalf("overridden destination = %q, want %q", got, want)
 	}
 }
@@ -299,7 +299,7 @@ func TestPublishMaxAttemptsOptionValidationAndEncoding(t *testing.T) {
 	if _, err := client.Publisher().Publish(context.Background(), "orders.created", "payload", WithMaxAttempts(4)); err != nil {
 		t.Fatal(err)
 	}
-	if got := messageHeaders(producer.messages[0])["f1maxattempts"]; got != "4" {
+	if got := messageHeaders(producer.messages[0])["brokerkitmaxattempts"]; got != "4" {
 		t.Fatalf("published max attempts = %q, want 4", got)
 	}
 }
@@ -315,8 +315,8 @@ func TestPublishDefaultKeyIsNotStampedAsPartitionKey(t *testing.T) {
 	if got, want := string(producer.messages[0].Key), "order-42"; got != want {
 		t.Fatalf("outbound key = %q, want %q", got, want)
 	}
-	if _, ok := messageHeaders(producer.messages[0])["f1partitionkey"]; ok {
-		t.Fatal("defaulted key was stamped as f1partitionkey")
+	if _, ok := messageHeaders(producer.messages[0])["brokerkitpartitionkey"]; ok {
+		t.Fatal("defaulted key was stamped as brokerkitpartitionkey")
 	}
 
 	producer.messages = nil
@@ -327,8 +327,8 @@ func TestPublishDefaultKeyIsNotStampedAsPartitionKey(t *testing.T) {
 	if got, want := string(producer.messages[0].Key), id; got != want {
 		t.Fatalf("ID fallback key = %q, want %q", got, want)
 	}
-	if _, ok := messageHeaders(producer.messages[0])["f1partitionkey"]; ok {
-		t.Fatal("ID fallback was stamped as f1partitionkey")
+	if _, ok := messageHeaders(producer.messages[0])["brokerkitpartitionkey"]; ok {
+		t.Fatal("ID fallback was stamped as brokerkitpartitionkey")
 	}
 }
 
@@ -351,7 +351,7 @@ func TestPublishBatchReportsPartialFailuresAndWarnsPerMessage(t *testing.T) {
 		t.Fatalf("failed indexes = %v, want %v", got, want)
 	}
 	quiescePublishClient(t, client)
-	if got := strings.Count(logs.String(), "f1 unclassified publish error"); got != 2 {
+	if got := strings.Count(logs.String(), "brokerkit unclassified publish error"); got != 2 {
 		t.Fatalf("unclassified warning count = %d, want 2; logs=%s", got, logs.String())
 	}
 }
@@ -500,7 +500,7 @@ func TestNewLogsNonNativeCapabilities(t *testing.T) {
 		t.Fatal("new client is nil")
 	}
 	output := logs.String()
-	if !strings.Contains(output, "f1 capability emulated") || !strings.Contains(output, "f1 capability unavailable") {
+	if !strings.Contains(output, "brokerkit capability emulated") || !strings.Contains(output, "brokerkit capability unavailable") {
 		t.Fatalf("capability report = %q, want emulated and unavailable entries", output)
 	}
 }
@@ -619,7 +619,7 @@ func reconnectRequested(client *Client, logs string) bool {
 		return true
 	default:
 	}
-	return strings.Contains(logs, "f1 reconnect started")
+	return strings.Contains(logs, "brokerkit reconnect started")
 }
 
 func messageHeaders(message driver.OutboundMessage) map[string]string {

@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 	//nolint:depguard // promotion dispatch tests exercise the runner through the in-memory driver.
-	"github.com/bktrung/edm_sdk/drivers/inmem"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/sched"
+	"github.com/bktrung/brokerkit/drivers/inmem"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/sched"
 )
 
 func promotionTestRunner(fake *clock.Fake, observer Observer, sub Subscription) *Runner {

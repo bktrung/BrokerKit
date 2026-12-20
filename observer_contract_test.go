@@ -1,4 +1,4 @@
-package f1_test
+package brokerkit_test
 
 import (
 	"context"
@@ -8,26 +8,26 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/f1test"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/brokerkittest"
 )
 
 type observerScenario struct {
 	name  string
-	run   func(*testing.T, *f1test.Client, *f1test.Recorder)
-	count map[f1.ObserverKind]int
+	run   func(*testing.T, *brokerkittest.Client, *brokerkittest.Recorder)
+	count map[brokerkit.ObserverKind]int
 	order [][]string
 }
 
 type publishTraceKey struct{}
 
 type canceledPublishObserver struct {
-	*f1test.Recorder
+	*brokerkittest.Recorder
 }
 
-func (o *canceledPublishObserver) Start(ctx context.Context, event f1.StartEvent) (context.Context, f1.Token) {
+func (o *canceledPublishObserver) Start(ctx context.Context, event brokerkit.StartEvent) (context.Context, brokerkit.Token) {
 	_, token := o.Recorder.Start(ctx, event)
-	if event.Kind == f1.ObserverPublish && event.Route == f1.PublishRoutePrimary {
+	if event.Kind == brokerkit.ObserverPublish && event.Route == brokerkit.PublishRoutePrimary {
 		ctx = context.WithValue(ctx, publishTraceKey{}, "publish-span")
 		canceled, cancel := context.WithCancel(ctx)
 		cancel()
@@ -44,7 +44,7 @@ func (o *canceledPublishObserver) InjectTrace(ctx context.Context) (string, stri
 }
 
 func TestObserverPublishValuesSurviveCanceledObservation(t *testing.T) {
-	observer := &canceledPublishObserver{Recorder: f1test.NewRecorder()}
+	observer := &canceledPublishObserver{Recorder: brokerkittest.NewRecorder()}
 	capture := publishWithCanceledObservation(t, observer)
 	if got := capture.Headers["traceparent"]; got != "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01" {
 		t.Fatalf("traceparent = %q, want observer trace value", got)
@@ -54,18 +54,18 @@ func TestObserverPublishValuesSurviveCanceledObservation(t *testing.T) {
 	}
 }
 
-func publishWithCanceledObservation(t *testing.T, observer *canceledPublishObserver) f1test.Captured {
+func publishWithCanceledObservation(t *testing.T, observer *canceledPublishObserver) brokerkittest.Captured {
 	t.Helper()
 	client := inmemObserverFactory(t, observer)
 	handled := make(chan string, 1)
-	startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 1, func(_ context.Context, event *f1.Event) error {
+	startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 1, func(_ context.Context, event *brokerkit.Event) error {
 		var payload string
 		if err := event.Decode(&payload); err != nil {
 			return err
 		}
 		handled <- payload
 		return nil
-	}, f1.Ignore))
+	}, brokerkit.Ignore))
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	id, err := client.Publisher().Publish(ctx, "orders.created.v1", "observed-payload")
@@ -163,7 +163,7 @@ func TestObserverContract(t *testing.T) {
 		},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			recorder := f1test.NewRecorder()
+			recorder := brokerkittest.NewRecorder()
 			client := factory(t, recorder)
 			scenario.run(t, client, recorder)
 			calls := waitForCounts(t, recorder, scenario.count)
@@ -174,12 +174,12 @@ func TestObserverContract(t *testing.T) {
 }
 
 func TestObserverContractLockProbe(t *testing.T) {
-	probe := &lockProbeObserver{recorder: f1test.NewRecorder()}
+	probe := &lockProbeObserver{recorder: brokerkittest.NewRecorder()}
 	client := inmemObserverFactory(t, probe)
 	probe.client = client.Client
-	run := startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 1, func(context.Context, *f1.Event) error {
+	run := startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 1, func(context.Context, *brokerkit.Event) error {
 		return nil
-	}, f1.Ignore))
+	}, brokerkit.Ignore))
 	client.Deliver(t, "orders.created.v1", map[string]string{"id": "lock-probe"})
 	calls := waitForCounts(t, probe.recorder, successCounts())
 	assertObserverContract(t, calls, successCounts())
@@ -197,10 +197,10 @@ func TestObserverContractLockProbe(t *testing.T) {
 func TestObserverPanicsDoNotChangeSettlement(t *testing.T) {
 	for _, mode := range []string{"success", "retry", "dead letter"} {
 		t.Run(mode, func(t *testing.T) {
-			baselineRecorder := f1test.NewRecorder()
+			baselineRecorder := brokerkittest.NewRecorder()
 			baselinePublished, baselineDLQ := runSettlementScenario(t, baselineRecorder, mode)
 
-			panicRecorder := f1test.NewRecorder()
+			panicRecorder := brokerkittest.NewRecorder()
 			panicPublished, panicDLQ := runSettlementScenario(t, &panickingObserver{recorder: panicRecorder}, mode)
 
 			if got, want := normalizeCaptures(panicPublished), normalizeCaptures(baselinePublished); !reflect.DeepEqual(got, want) {
@@ -213,15 +213,15 @@ func TestObserverPanicsDoNotChangeSettlement(t *testing.T) {
 	}
 }
 
-func normalizeCaptures(captures []f1test.Captured) []f1test.Captured {
-	out := make([]f1test.Captured, len(captures))
+func normalizeCaptures(captures []brokerkittest.Captured) []brokerkittest.Captured {
+	out := make([]brokerkittest.Captured, len(captures))
 	for i, capture := range captures {
 		out[i] = capture
 		out[i].Payload = append([]byte(nil), capture.Payload...)
 		out[i].Headers = make(map[string]string, len(capture.Headers))
 		for key, value := range capture.Headers {
 			switch key {
-			case "id", "f1idempotencykey", "f1correlationid":
+			case "id", "brokerkitidempotencykey", "brokerkitcorrelationid":
 				continue
 			default:
 				out[i].Headers[key] = value
@@ -231,22 +231,22 @@ func normalizeCaptures(captures []f1test.Captured) []f1test.Captured {
 	return out
 }
 
-func inmemObserverFactory(t *testing.T, observer f1.Observer) *f1test.Client {
+func inmemObserverFactory(t *testing.T, observer brokerkit.Observer) *brokerkittest.Client {
 	t.Helper()
-	return f1test.NewClient(t, f1.WithObserver(observer), f1.WithBacklogPollInterval(-1))
+	return brokerkittest.NewClient(t, brokerkit.WithObserver(observer), brokerkit.WithBacklogPollInterval(-1))
 }
 
-func observerSubscription(name, eventType string, maxAttempts int, handler func(context.Context, *f1.Event) error, unmatched f1.UnmatchedPolicy) f1.Subscription {
-	return f1.Subscription{
+func observerSubscription(name, eventType string, maxAttempts int, handler func(context.Context, *brokerkit.Event) error, unmatched brokerkit.UnmatchedPolicy) brokerkit.Subscription {
+	return brokerkit.Subscription{
 		Name:            name,
 		Topics:          []string{"orders.created"},
 		Concurrency:     1,
 		Prefetch:        4,
-		Priorities:      []f1.Priority{f1.PriorityMedium},
-		Retry:           f1.RetryConfig{MaxAttempts: maxAttempts, Tiers: []time.Duration{time.Second}},
+		Priorities:      []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:           brokerkit.RetryConfig{MaxAttempts: maxAttempts, Tiers: []time.Duration{time.Second}},
 		HandlerTimeout:  time.Second,
 		UnmatchedPolicy: unmatched,
-		Handlers:        map[string]f1.Handler{eventType: f1.HandlerFunc(handler)},
+		Handlers:        map[string]brokerkit.Handler{eventType: brokerkit.HandlerFunc(handler)},
 	}
 }
 
@@ -254,10 +254,10 @@ type observerRunner struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
-	runner *f1.Runner
+	runner *brokerkit.Runner
 }
 
-func startObserverRunner(t *testing.T, client *f1test.Client, subscription f1.Subscription) observerRunner {
+func startObserverRunner(t *testing.T, client *brokerkittest.Client, subscription brokerkit.Subscription) observerRunner {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	runner, err := client.Subscribe(ctx, subscription)
@@ -277,102 +277,102 @@ func startObserverRunner(t *testing.T, client *f1test.Client, subscription f1.Su
 	return observerRunner{ctx: ctx, cancel: cancel, done: done, runner: runner}
 }
 
-func runSuccess(t *testing.T, client *f1test.Client, recorder *f1test.Recorder) {
-	startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 1, func(context.Context, *f1.Event) error {
+func runSuccess(t *testing.T, client *brokerkittest.Client, recorder *brokerkittest.Recorder) {
+	startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 1, func(context.Context, *brokerkit.Event) error {
 		return nil
-	}, f1.Ignore))
+	}, brokerkit.Ignore))
 	client.Deliver(t, "orders.created.v1", map[string]string{"id": "success"})
 	waitForCounts(t, recorder, successCounts())
 }
 
-func runRetry(t *testing.T, client *f1test.Client, recorder *f1test.Recorder) {
+func runRetry(t *testing.T, client *brokerkittest.Client, recorder *brokerkittest.Recorder) {
 	attempts := 0
-	startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 2, func(context.Context, *f1.Event) error {
+	startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 2, func(context.Context, *brokerkit.Event) error {
 		attempts++
 		if attempts == 1 {
 			return errors.New("retry")
 		}
 		return nil
-	}, f1.Ignore))
+	}, brokerkit.Ignore))
 	client.Deliver(t, "orders.created.v1", map[string]string{"id": "retry"})
-	waitForCounts(t, recorder, map[f1.ObserverKind]int{
-		f1.ObserverDriverSelected:   1,
-		f1.ObserverPublish:          4,
-		f1.ObserverMessageBuilt:     2,
-		f1.ObserverDeliveryReceived: 1,
-		f1.ObserverProcess:          2,
-		f1.ObserverRetryScheduled:   1,
-		f1.ObserverSettle:           2,
+	waitForCounts(t, recorder, map[brokerkit.ObserverKind]int{
+		brokerkit.ObserverDriverSelected:   1,
+		brokerkit.ObserverPublish:          4,
+		brokerkit.ObserverMessageBuilt:     2,
+		brokerkit.ObserverDeliveryReceived: 1,
+		brokerkit.ObserverProcess:          2,
+		brokerkit.ObserverRetryScheduled:   1,
+		brokerkit.ObserverSettle:           2,
 	})
 	client.Advance(time.Second)
 	waitForCounts(t, recorder, retryCounts())
 }
 
-func runMaxAttempts(t *testing.T, client *f1test.Client, recorder *f1test.Recorder) {
-	startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 2, func(context.Context, *f1.Event) error {
+func runMaxAttempts(t *testing.T, client *brokerkittest.Client, recorder *brokerkittest.Recorder) {
+	startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 2, func(context.Context, *brokerkit.Event) error {
 		return errors.New("always retry")
-	}, f1.Ignore))
+	}, brokerkit.Ignore))
 	client.Deliver(t, "orders.created.v1", map[string]string{"id": "max-attempts"})
-	waitForCounts(t, recorder, map[f1.ObserverKind]int{
-		f1.ObserverDriverSelected:   1,
-		f1.ObserverPublish:          4,
-		f1.ObserverMessageBuilt:     2,
-		f1.ObserverDeliveryReceived: 1,
-		f1.ObserverProcess:          2,
-		f1.ObserverRetryScheduled:   1,
-		f1.ObserverSettle:           2,
+	waitForCounts(t, recorder, map[brokerkit.ObserverKind]int{
+		brokerkit.ObserverDriverSelected:   1,
+		brokerkit.ObserverPublish:          4,
+		brokerkit.ObserverMessageBuilt:     2,
+		brokerkit.ObserverDeliveryReceived: 1,
+		brokerkit.ObserverProcess:          2,
+		brokerkit.ObserverRetryScheduled:   1,
+		brokerkit.ObserverSettle:           2,
 	})
 	client.Advance(time.Second)
 	waitForCounts(t, recorder, maxAttemptsCounts())
 }
 
-func runHandlerPanic(t *testing.T, client *f1test.Client, recorder *f1test.Recorder) {
-	startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 1, func(context.Context, *f1.Event) error {
+func runHandlerPanic(t *testing.T, client *brokerkittest.Client, recorder *brokerkittest.Recorder) {
+	startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 1, func(context.Context, *brokerkit.Event) error {
 		panic("handler panic")
-	}, f1.Ignore))
+	}, brokerkit.Ignore))
 	client.Deliver(t, "orders.created.v1", map[string]string{"id": "panic"})
 	waitForCounts(t, recorder, panicCounts())
 }
 
-func runUnmatched(t *testing.T, client *f1test.Client, recorder *f1test.Recorder) {
-	startObserverRunner(t, client, observerSubscription("orders", "other.event", 1, func(context.Context, *f1.Event) error {
+func runUnmatched(t *testing.T, client *brokerkittest.Client, recorder *brokerkittest.Recorder) {
+	startObserverRunner(t, client, observerSubscription("orders", "other.event", 1, func(context.Context, *brokerkit.Event) error {
 		return nil
-	}, f1.DeadLetter))
+	}, brokerkit.DeadLetter))
 	client.Deliver(t, "orders.created.v1", map[string]string{"id": "unmatched"})
 	waitForCounts(t, recorder, unmatchedCounts())
 }
 
-func runExpired(t *testing.T, client *f1test.Client, recorder *f1test.Recorder) {
-	startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 1, func(context.Context, *f1.Event) error {
+func runExpired(t *testing.T, client *brokerkittest.Client, recorder *brokerkittest.Recorder) {
+	startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 1, func(context.Context, *brokerkit.Event) error {
 		return nil
-	}, f1.Ignore))
-	client.Deliver(t, "orders.created.v1", map[string]string{"id": "expired"}, f1.WithExpiry(time.Unix(-1, 0)))
+	}, brokerkit.Ignore))
+	client.Deliver(t, "orders.created.v1", map[string]string{"id": "expired"}, brokerkit.WithExpiry(time.Unix(-1, 0)))
 	waitForCounts(t, recorder, expiredCounts())
 }
 
-func runDrain(t *testing.T, client *f1test.Client, recorder *f1test.Recorder) {
+func runDrain(t *testing.T, client *brokerkittest.Client, recorder *brokerkittest.Recorder) {
 	release := make(chan struct{})
-	run := startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 1, func(context.Context, *f1.Event) error {
+	run := startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 1, func(context.Context, *brokerkit.Event) error {
 		<-release
 		return nil
-	}, f1.Ignore))
+	}, brokerkit.Ignore))
 	client.Deliver(t, "orders.created.v1", map[string]string{"id": "drain"})
-	waitForCounts(t, recorder, map[f1.ObserverKind]int{
-		f1.ObserverDriverSelected:   1,
-		f1.ObserverPublish:          2,
-		f1.ObserverMessageBuilt:     2,
-		f1.ObserverDeliveryReceived: 1,
-		f1.ObserverProcess:          1,
+	waitForCounts(t, recorder, map[brokerkit.ObserverKind]int{
+		brokerkit.ObserverDriverSelected:   1,
+		brokerkit.ObserverPublish:          2,
+		brokerkit.ObserverMessageBuilt:     2,
+		brokerkit.ObserverDeliveryReceived: 1,
+		brokerkit.ObserverProcess:          1,
 	})
 	drainDone := make(chan error, 1)
 	go func() { drainDone <- run.runner.Drain(context.Background()) }()
-	waitForCounts(t, recorder, map[f1.ObserverKind]int{
-		f1.ObserverDriverSelected:   1,
-		f1.ObserverPublish:          2,
-		f1.ObserverMessageBuilt:     2,
-		f1.ObserverDeliveryReceived: 1,
-		f1.ObserverProcess:          1,
-		f1.ObserverDrain:            1,
+	waitForCounts(t, recorder, map[brokerkit.ObserverKind]int{
+		brokerkit.ObserverDriverSelected:   1,
+		brokerkit.ObserverPublish:          2,
+		brokerkit.ObserverMessageBuilt:     2,
+		brokerkit.ObserverDeliveryReceived: 1,
+		brokerkit.ObserverProcess:          1,
+		brokerkit.ObserverDrain:            1,
 	})
 	close(release)
 	if err := <-drainDone; err != nil {
@@ -382,43 +382,43 @@ func runDrain(t *testing.T, client *f1test.Client, recorder *f1test.Recorder) {
 	waitForCounts(t, recorder, drainCounts())
 }
 
-func runSettlementScenario(t *testing.T, observer f1.Observer, mode string) ([]f1test.Captured, []f1test.Captured) {
+func runSettlementScenario(t *testing.T, observer brokerkit.Observer, mode string) ([]brokerkittest.Captured, []brokerkittest.Captured) {
 	t.Helper()
 	client := inmemObserverFactory(t, observer)
-	var counts map[f1.ObserverKind]int
+	var counts map[brokerkit.ObserverKind]int
 	switch mode {
 	case "success":
-		startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 1, func(context.Context, *f1.Event) error {
+		startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 1, func(context.Context, *brokerkit.Event) error {
 			return nil
-		}, f1.Ignore))
+		}, brokerkit.Ignore))
 		client.Deliver(t, "orders.created.v1", map[string]string{"id": mode})
 		counts = successCounts()
 	case "retry":
 		attempts := 0
-		startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 2, func(context.Context, *f1.Event) error {
+		startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 2, func(context.Context, *brokerkit.Event) error {
 			attempts++
 			if attempts == 1 {
 				return errors.New("retry")
 			}
 			return nil
-		}, f1.Ignore))
+		}, brokerkit.Ignore))
 		client.Deliver(t, "orders.created.v1", map[string]string{"id": mode})
-		partial := map[f1.ObserverKind]int{
-			f1.ObserverDriverSelected:   1,
-			f1.ObserverPublish:          4,
-			f1.ObserverMessageBuilt:     2,
-			f1.ObserverDeliveryReceived: 1,
-			f1.ObserverProcess:          2,
-			f1.ObserverRetryScheduled:   1,
-			f1.ObserverSettle:           2,
+		partial := map[brokerkit.ObserverKind]int{
+			brokerkit.ObserverDriverSelected:   1,
+			brokerkit.ObserverPublish:          4,
+			brokerkit.ObserverMessageBuilt:     2,
+			brokerkit.ObserverDeliveryReceived: 1,
+			brokerkit.ObserverProcess:          2,
+			brokerkit.ObserverRetryScheduled:   1,
+			brokerkit.ObserverSettle:           2,
 		}
 		waitForCounts(t, observerRecorder(observer), partial)
 		client.Advance(time.Second)
 		counts = retryCounts()
 	case "dead letter":
-		startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 1, func(context.Context, *f1.Event) error {
+		startObserverRunner(t, client, observerSubscription("orders", "orders.created.v1", 1, func(context.Context, *brokerkit.Event) error {
 			return errors.New("dead letter")
-		}, f1.Ignore))
+		}, brokerkit.Ignore))
 		client.Deliver(t, "orders.created.v1", map[string]string{"id": mode})
 		counts = deadLetterCounts()
 	default:
@@ -428,9 +428,9 @@ func runSettlementScenario(t *testing.T, observer f1.Observer, mode string) ([]f
 	return client.Published(), client.DLQ()
 }
 
-func observerRecorder(observer f1.Observer) *f1test.Recorder {
+func observerRecorder(observer brokerkit.Observer) *brokerkittest.Recorder {
 	switch observer := observer.(type) {
-	case *f1test.Recorder:
+	case *brokerkittest.Recorder:
 		return observer
 	case *panickingObserver:
 		return observer.recorder
@@ -440,42 +440,42 @@ func observerRecorder(observer f1.Observer) *f1test.Recorder {
 }
 
 type panickingObserver struct {
-	recorder *f1test.Recorder
+	recorder *brokerkittest.Recorder
 }
 
-func (o *panickingObserver) Start(ctx context.Context, event f1.StartEvent) (context.Context, f1.Token) {
+func (o *panickingObserver) Start(ctx context.Context, event brokerkit.StartEvent) (context.Context, brokerkit.Token) {
 	o.recorder.Start(ctx, event)
 	panic("observer start")
 }
 
-func (o *panickingObserver) Finish(token f1.Token, event f1.FinishEvent) {
+func (o *panickingObserver) Finish(token brokerkit.Token, event brokerkit.FinishEvent) {
 	o.recorder.Finish(token, event)
 	panic("observer finish")
 }
 
-func (o *panickingObserver) Record(event f1.PointEvent) {
+func (o *panickingObserver) Record(event brokerkit.PointEvent) {
 	o.recorder.Record(event)
 	panic("observer record")
 }
 
 type lockProbeObserver struct {
-	recorder *f1test.Recorder
-	client   *f1.Client
+	recorder *brokerkittest.Recorder
+	client   *brokerkit.Client
 	mu       sync.Mutex
 	failures []error
 }
 
-func (o *lockProbeObserver) Start(ctx context.Context, event f1.StartEvent) (context.Context, f1.Token) {
+func (o *lockProbeObserver) Start(ctx context.Context, event brokerkit.StartEvent) (context.Context, brokerkit.Token) {
 	gotCtx, token := o.recorder.Start(ctx, event)
 	o.probeHealth()
 	return gotCtx, token
 }
 
-func (o *lockProbeObserver) Finish(token f1.Token, event f1.FinishEvent) {
+func (o *lockProbeObserver) Finish(token brokerkit.Token, event brokerkit.FinishEvent) {
 	o.recorder.Finish(token, event)
 }
 
-func (o *lockProbeObserver) Record(event f1.PointEvent) {
+func (o *lockProbeObserver) Record(event brokerkit.PointEvent) {
 	o.recorder.Record(event)
 	o.probeHealth()
 }
@@ -506,12 +506,12 @@ func (o *lockProbeObserver) failuresSnapshot() []error {
 	return append([]error(nil), o.failures...)
 }
 
-func waitForCounts(t *testing.T, recorder *f1test.Recorder, want map[f1.ObserverKind]int) []f1test.ObserverCall {
+func waitForCounts(t *testing.T, recorder *brokerkittest.Recorder, want map[brokerkit.ObserverKind]int) []brokerkittest.ObserverCall {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	var got []f1test.ObserverCall
-	if err := recorder.Wait(ctx, func(calls []f1test.ObserverCall) bool {
+	var got []brokerkittest.ObserverCall
+	if err := recorder.Wait(ctx, func(calls []brokerkittest.ObserverCall) bool {
 		if !hasAtLeastCounts(calls, want) {
 			return false
 		}
@@ -523,7 +523,7 @@ func waitForCounts(t *testing.T, recorder *f1test.Recorder, want map[f1.Observer
 	return got
 }
 
-func hasAtLeastCounts(calls []f1test.ObserverCall, want map[f1.ObserverKind]int) bool {
+func hasAtLeastCounts(calls []brokerkittest.ObserverCall, want map[brokerkit.ObserverKind]int) bool {
 	got := countKinds(calls)
 	for kind, count := range want {
 		if got[kind] < count {
@@ -533,14 +533,14 @@ func hasAtLeastCounts(calls []f1test.ObserverCall, want map[f1.ObserverKind]int)
 	return true
 }
 
-func assertObserverContract(t *testing.T, calls []f1test.ObserverCall, want map[f1.ObserverKind]int) {
+func assertObserverContract(t *testing.T, calls []brokerkittest.ObserverCall, want map[brokerkit.ObserverKind]int) {
 	t.Helper()
 	got := countKinds(calls)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("observer kind counts = %#v, want %#v; calls = %#v", got, want, calls)
 	}
-	started := make(map[f1.Token]bool)
-	finished := make(map[f1.Token]bool)
+	started := make(map[brokerkit.Token]bool)
+	finished := make(map[brokerkit.Token]bool)
 	deliveryReceived := 0
 	processStarted := 0
 	processFinished := 0
@@ -548,24 +548,24 @@ func assertObserverContract(t *testing.T, calls []f1test.ObserverCall, want map[
 	settleFinished := 0
 	for _, call := range calls {
 		switch call.Op {
-		case f1test.ObserverOpStart:
+		case brokerkittest.ObserverOpStart:
 			if started[call.Token] {
 				t.Fatalf("token %#v started more than once", call.Token)
 			}
 			started[call.Token] = true
 			switch call.Kind {
-			case f1.ObserverProcess:
+			case brokerkit.ObserverProcess:
 				if processStarted >= deliveryReceived {
 					t.Fatalf("process start occurred before delivery_received: %#v", calls)
 				}
 				processStarted++
-			case f1.ObserverSettle:
+			case brokerkit.ObserverSettle:
 				if processStarted > 0 && settleStarted >= processFinished {
 					t.Fatalf("settle start occurred before process finish: %#v", calls)
 				}
 				settleStarted++
 			}
-		case f1test.ObserverOpFinish:
+		case brokerkittest.ObserverOpFinish:
 			if !started[call.Token] {
 				t.Fatalf("finish for token %#v occurred before its start", call.Token)
 			}
@@ -574,19 +574,19 @@ func assertObserverContract(t *testing.T, calls []f1test.ObserverCall, want map[
 			}
 			finished[call.Token] = true
 			switch call.Kind {
-			case f1.ObserverProcess:
+			case brokerkit.ObserverProcess:
 				processFinished++
 				if processFinished > processStarted {
 					t.Fatalf("process finish occurred before process start: %#v", calls)
 				}
-			case f1.ObserverSettle:
+			case brokerkit.ObserverSettle:
 				settleFinished++
 				if settleFinished > settleStarted {
 					t.Fatalf("settle finish occurred before settle start: %#v", calls)
 				}
 			}
-		case f1test.ObserverOpRecord:
-			if call.Kind == f1.ObserverDeliveryReceived {
+		case brokerkittest.ObserverOpRecord:
+			if call.Kind == brokerkit.ObserverDeliveryReceived {
 				deliveryReceived++
 			}
 		}
@@ -603,16 +603,16 @@ func assertObserverContract(t *testing.T, calls []f1test.ObserverCall, want map[
 	}
 }
 
-func assertObserverOrder(t *testing.T, calls []f1test.ObserverCall, sequences [][]string) {
+func assertObserverOrder(t *testing.T, calls []brokerkittest.ObserverCall, sequences [][]string) {
 	t.Helper()
 	labels := make([]string, len(calls))
 	for i, call := range calls {
 		switch call.Op {
-		case f1test.ObserverOpStart:
+		case brokerkittest.ObserverOpStart:
 			labels[i] = "start " + string(call.Kind)
-		case f1test.ObserverOpFinish:
+		case brokerkittest.ObserverOpFinish:
 			labels[i] = "finish " + string(call.Kind)
-		case f1test.ObserverOpRecord:
+		case brokerkittest.ObserverOpRecord:
 			labels[i] = "record " + string(call.Kind)
 		}
 	}
@@ -629,90 +629,90 @@ func assertObserverOrder(t *testing.T, calls []f1test.ObserverCall, sequences []
 	}
 }
 
-func countKinds(calls []f1test.ObserverCall) map[f1.ObserverKind]int {
-	got := make(map[f1.ObserverKind]int)
+func countKinds(calls []brokerkittest.ObserverCall) map[brokerkit.ObserverKind]int {
+	got := make(map[brokerkit.ObserverKind]int)
 	for _, call := range calls {
 		got[call.Kind]++
 	}
 	return got
 }
 
-func successCounts() map[f1.ObserverKind]int {
-	return map[f1.ObserverKind]int{
-		f1.ObserverDriverSelected:   1,
-		f1.ObserverPublish:          2,
-		f1.ObserverMessageBuilt:     2,
-		f1.ObserverDeliveryReceived: 1,
-		f1.ObserverProcess:          2,
-		f1.ObserverSettle:           2,
+func successCounts() map[brokerkit.ObserverKind]int {
+	return map[brokerkit.ObserverKind]int{
+		brokerkit.ObserverDriverSelected:   1,
+		brokerkit.ObserverPublish:          2,
+		brokerkit.ObserverMessageBuilt:     2,
+		brokerkit.ObserverDeliveryReceived: 1,
+		brokerkit.ObserverProcess:          2,
+		brokerkit.ObserverSettle:           2,
 	}
 }
 
-func retryCounts() map[f1.ObserverKind]int {
-	return map[f1.ObserverKind]int{
-		f1.ObserverDriverSelected:   1,
-		f1.ObserverPublish:          4,
-		f1.ObserverMessageBuilt:     2,
-		f1.ObserverDeliveryReceived: 2,
-		f1.ObserverProcess:          4,
-		f1.ObserverRetryScheduled:   1,
-		f1.ObserverSettle:           4,
+func retryCounts() map[brokerkit.ObserverKind]int {
+	return map[brokerkit.ObserverKind]int{
+		brokerkit.ObserverDriverSelected:   1,
+		brokerkit.ObserverPublish:          4,
+		brokerkit.ObserverMessageBuilt:     2,
+		brokerkit.ObserverDeliveryReceived: 2,
+		brokerkit.ObserverProcess:          4,
+		brokerkit.ObserverRetryScheduled:   1,
+		brokerkit.ObserverSettle:           4,
 	}
 }
 
-func maxAttemptsCounts() map[f1.ObserverKind]int {
-	return map[f1.ObserverKind]int{
-		f1.ObserverDriverSelected:      1,
-		f1.ObserverPublish:             6,
-		f1.ObserverMessageBuilt:        2,
-		f1.ObserverDeliveryReceived:    2,
-		f1.ObserverProcess:             4,
-		f1.ObserverRetryScheduled:      1,
-		f1.ObserverDeadLetterDecided:   1,
-		f1.ObserverDeadLetterPublished: 1,
-		f1.ObserverSettle:              4,
+func maxAttemptsCounts() map[brokerkit.ObserverKind]int {
+	return map[brokerkit.ObserverKind]int{
+		brokerkit.ObserverDriverSelected:      1,
+		brokerkit.ObserverPublish:             6,
+		brokerkit.ObserverMessageBuilt:        2,
+		brokerkit.ObserverDeliveryReceived:    2,
+		brokerkit.ObserverProcess:             4,
+		brokerkit.ObserverRetryScheduled:      1,
+		brokerkit.ObserverDeadLetterDecided:   1,
+		brokerkit.ObserverDeadLetterPublished: 1,
+		brokerkit.ObserverSettle:              4,
 	}
 }
 
-func panicCounts() map[f1.ObserverKind]int {
+func panicCounts() map[brokerkit.ObserverKind]int {
 	return deadLetterCounts()
 }
 
-func deadLetterCounts() map[f1.ObserverKind]int {
-	return map[f1.ObserverKind]int{
-		f1.ObserverDriverSelected:      1,
-		f1.ObserverPublish:             4,
-		f1.ObserverMessageBuilt:        2,
-		f1.ObserverDeliveryReceived:    1,
-		f1.ObserverProcess:             2,
-		f1.ObserverDeadLetterDecided:   1,
-		f1.ObserverDeadLetterPublished: 1,
-		f1.ObserverSettle:              2,
+func deadLetterCounts() map[brokerkit.ObserverKind]int {
+	return map[brokerkit.ObserverKind]int{
+		brokerkit.ObserverDriverSelected:      1,
+		brokerkit.ObserverPublish:             4,
+		brokerkit.ObserverMessageBuilt:        2,
+		brokerkit.ObserverDeliveryReceived:    1,
+		brokerkit.ObserverProcess:             2,
+		brokerkit.ObserverDeadLetterDecided:   1,
+		brokerkit.ObserverDeadLetterPublished: 1,
+		brokerkit.ObserverSettle:              2,
 	}
 }
 
-func unmatchedCounts() map[f1.ObserverKind]int {
+func unmatchedCounts() map[brokerkit.ObserverKind]int {
 	return deadLetterCountsNoProcess()
 }
 
-func expiredCounts() map[f1.ObserverKind]int {
+func expiredCounts() map[brokerkit.ObserverKind]int {
 	return deadLetterCountsNoProcess()
 }
 
-func deadLetterCountsNoProcess() map[f1.ObserverKind]int {
-	return map[f1.ObserverKind]int{
-		f1.ObserverDriverSelected:      1,
-		f1.ObserverPublish:             4,
-		f1.ObserverMessageBuilt:        2,
-		f1.ObserverDeliveryReceived:    1,
-		f1.ObserverDeadLetterDecided:   1,
-		f1.ObserverDeadLetterPublished: 1,
-		f1.ObserverSettle:              2,
+func deadLetterCountsNoProcess() map[brokerkit.ObserverKind]int {
+	return map[brokerkit.ObserverKind]int{
+		brokerkit.ObserverDriverSelected:      1,
+		brokerkit.ObserverPublish:             4,
+		brokerkit.ObserverMessageBuilt:        2,
+		brokerkit.ObserverDeliveryReceived:    1,
+		brokerkit.ObserverDeadLetterDecided:   1,
+		brokerkit.ObserverDeadLetterPublished: 1,
+		brokerkit.ObserverSettle:              2,
 	}
 }
 
-func drainCounts() map[f1.ObserverKind]int {
+func drainCounts() map[brokerkit.ObserverKind]int {
 	counts := successCounts()
-	counts[f1.ObserverDrain] = 2
+	counts[brokerkit.ObserverDrain] = 2
 	return counts
 }

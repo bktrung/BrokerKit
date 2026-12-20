@@ -1,4 +1,4 @@
-package f1test
+package brokerkittest
 
 import (
 	"context"
@@ -12,8 +12,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 func TestCaptureStoreWaitPublishedSurvivesInterveningDrain(t *testing.T) {
@@ -43,16 +43,16 @@ func TestClientDeliverAndCapture(t *testing.T) {
 	c := NewClient(t, quietLogger())
 	ctx, cancel := context.WithCancel(context.Background())
 	handled := make(chan struct{})
-	runner, err := c.Subscribe(ctx, f1.Subscription{
+	runner, err := c.Subscribe(ctx, brokerkit.Subscription{
 		Name:           "orders",
 		Topics:         []string{"orders.created"},
 		Concurrency:    1,
 		Prefetch:       1,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: time.Second,
-		Handlers: map[string]f1.Handler{
-			"orders.created.v1": f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			"orders.created.v1": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				close(handled)
 				return nil
 			}),
@@ -85,16 +85,16 @@ func TestClientDeliverWaitsForRunningSubscription(t *testing.T) {
 	c := NewClient(t, quietLogger())
 	ctx, cancel := context.WithCancel(context.Background())
 	handled := make(chan struct{})
-	runner, err := c.Subscribe(ctx, f1.Subscription{
+	runner, err := c.Subscribe(ctx, brokerkit.Subscription{
 		Name:           "orders",
 		Topics:         []string{"orders.created"},
 		Concurrency:    1,
 		Prefetch:       1,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: time.Second,
-		Handlers: map[string]f1.Handler{
-			"orders.created.v1": f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			"orders.created.v1": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				close(handled)
 				return nil
 			}),
@@ -126,32 +126,32 @@ func TestClientDeliverWaitsForEachSubscriptionDestination(t *testing.T) {
 	c := NewClient(t, quietLogger())
 	ctx, cancel := context.WithCancel(context.Background())
 	firstHandled, secondHandled := make(chan struct{}), make(chan struct{})
-	first, err := c.Subscribe(ctx, f1.Subscription{
+	first, err := c.Subscribe(ctx, brokerkit.Subscription{
 		Name:           "orders",
 		Topics:         []string{"orders.created"},
 		Concurrency:    1,
 		Prefetch:       1,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: time.Second,
-		Handlers: map[string]f1.Handler{
-			"orders.created.v1": f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			"orders.created.v1": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				close(firstHandled)
 				return nil
 			}),
 		},
 	})
 	require.NoError(t, err)
-	second, err := c.Subscribe(ctx, f1.Subscription{
+	second, err := c.Subscribe(ctx, brokerkit.Subscription{
 		Name:           "payments",
 		Topics:         []string{"payments.created"},
 		Concurrency:    1,
 		Prefetch:       1,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: time.Second,
-		Handlers: map[string]f1.Handler{
-			"payments.created.v1": f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			"payments.created.v1": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				close(secondHandled)
 				return nil
 			}),
@@ -182,7 +182,7 @@ func TestClientDeliverWaitsForEachSubscriptionDestination(t *testing.T) {
 	go func() {
 		secondDelivered <- deliver(c, deliverCtx, "payments.created.v1", map[string]string{"id": "payment-before-run"})
 	}()
-	waitForDestination(t, c.state.waiting, "f1.test.payments.created.medium", "second destination was not awaited")
+	waitForDestination(t, c.state.waiting, "brokerkit.test.payments.created.medium", "second destination was not awaited")
 
 	secondStarted = true
 	go func() {
@@ -197,18 +197,18 @@ func TestClientCapturesDeadLetterCopies(t *testing.T) {
 	c := NewClient(t, quietLogger())
 	ctx, cancel := context.WithCancel(context.Background())
 	deadLettered := make(chan struct{})
-	runner, err := c.Subscribe(ctx, f1.Subscription{
+	runner, err := c.Subscribe(ctx, brokerkit.Subscription{
 		Name:           "orders",
 		Topics:         []string{"orders.created"},
 		Concurrency:    1,
 		Prefetch:       1,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: time.Second,
-		OnDeadLetter:   func(context.Context, f1.DeadLettered) { close(deadLettered) },
-		Handlers: map[string]f1.Handler{
-			"orders.created.v1": f1.HandlerFunc(func(context.Context, *f1.Event) error {
-				return f1.Terminal(errors.New("invalid order"))
+		OnDeadLetter:   func(context.Context, brokerkit.DeadLettered) { close(deadLettered) },
+		Handlers: map[string]brokerkit.Handler{
+			"orders.created.v1": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
+				return brokerkit.Terminal(errors.New("invalid order"))
 			}),
 		},
 	})
@@ -229,7 +229,7 @@ func TestClientCapturesDeadLetterCopies(t *testing.T) {
 	dlq := c.DLQ()
 	require.Len(t, dlq, 1)
 	require.Equal(t, "orders.created.v1", dlq[0].EventType)
-	require.Equal(t, f1.ReasonTerminal.String(), dlq[0].Headers["f1deathreason"])
+	require.Equal(t, brokerkit.ReasonTerminal.String(), dlq[0].Headers["brokerkitdeathreason"])
 }
 
 // TestClientOnlyReportsDeclaredDeadLetterDestinations proves a capture is
@@ -241,16 +241,16 @@ func TestClientOnlyReportsDeclaredDeadLetterDestinations(t *testing.T) {
 	c := NewClient(t, quietLogger())
 	ctx, cancel := context.WithCancel(context.Background())
 	handled := make(chan struct{})
-	runner, err := c.Subscribe(ctx, f1.Subscription{
+	runner, err := c.Subscribe(ctx, brokerkit.Subscription{
 		Name:           "orders",
 		Topics:         []string{"orders.dlq.created"},
 		Concurrency:    1,
 		Prefetch:       1,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: time.Second,
-		Handlers: map[string]f1.Handler{
-			"orders.dlq.created.v1": f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			"orders.dlq.created.v1": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				close(handled)
 				return nil
 			}),
@@ -280,16 +280,16 @@ func TestClientAdvanceFiresDriverRetry(t *testing.T) {
 	first, second := make(chan struct{}), make(chan struct{})
 	retryHeld := make(chan struct{})
 	var calls int
-	runner, err := c.Subscribe(ctx, f1.Subscription{
+	runner, err := c.Subscribe(ctx, brokerkit.Subscription{
 		Name:           "orders",
 		Topics:         []string{"orders.created"},
 		Concurrency:    1,
 		Prefetch:       2,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: 2, Tiers: []time.Duration{time.Second}},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 2, Tiers: []time.Duration{time.Second}},
 		HandlerTimeout: time.Second,
-		Handlers: map[string]f1.Handler{
-			"orders.created.v1": f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			"orders.created.v1": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				calls++
 				if calls == 1 {
 					close(first)
@@ -337,7 +337,7 @@ func TestClientAdvanceFiresDriverRetry(t *testing.T) {
 
 func containsAttempt(messages []Captured, want string) bool {
 	for _, message := range messages {
-		if message.Headers["f1attempt"] == want {
+		if message.Headers["brokerkitattempt"] == want {
 			return true
 		}
 	}
@@ -385,8 +385,8 @@ func waitFor(t *testing.T, signal <-chan struct{}, message string) {
 	}
 }
 
-func quietLogger() f1.Option {
-	return f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
+func quietLogger() brokerkit.Option {
+	return brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
 }
 
 // TestPublishToAnUndeclaredTopicReturnsTheDriverError pins that the wait for a

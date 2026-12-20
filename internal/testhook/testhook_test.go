@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 // TestHooksPanicWhenNoPackageRegistered pins the diagnostic a caller gets when
@@ -22,7 +22,7 @@ func TestHooksPanicWhenNoPackageRegistered(t *testing.T) {
 		want string
 		call func()
 	}{
-		{name: "client option", want: "package f1 registered no client clock option", call: func() { ClientOption(fake) }},
+		{name: "client option", want: "package brokerkit registered no client clock option", call: func() { ClientOption(fake) }},
 		{name: "driver", want: "package inmem registered no driver constructor", call: func() { Driver(fake) }},
 	} {
 		t.Run(test.name, func(t *testing.T) {

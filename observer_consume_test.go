@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 	//nolint:depguard // consume observer tests exercise the runner through the in-memory driver.
-	"github.com/bktrung/edm_sdk/drivers/inmem"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/drivers/inmem"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 type consumeRecordingObserver struct {
@@ -435,7 +435,7 @@ func TestObserverConsumeProcessOutcomes(t *testing.T) {
 		})
 		finish := rec.processFinishes()[0]
 		if finish.Outcome != ObserverOutcomeError || finish.ErrorClass != ErrorClassRetryable || finish.Terminal {
-			t.Fatalf("finish = %q/%q terminal=%v, want error/f1_retryable false", finish.Outcome, finish.ErrorClass, finish.Terminal)
+			t.Fatalf("finish = %q/%q terminal=%v, want error/brokerkit_retryable false", finish.Outcome, finish.ErrorClass, finish.Terminal)
 		}
 	})
 	t.Run("terminal", func(t *testing.T) {
@@ -452,7 +452,7 @@ func TestObserverConsumeProcessOutcomes(t *testing.T) {
 		})
 		finish := rec.processFinishes()[0]
 		if finish.Outcome != ObserverOutcomeError || finish.ErrorClass != ErrorClassTerminal || !finish.Terminal {
-			t.Fatalf("finish = %q/%q terminal=%v, want error/f1_terminal true", finish.Outcome, finish.ErrorClass, finish.Terminal)
+			t.Fatalf("finish = %q/%q terminal=%v, want error/brokerkit_terminal true", finish.Outcome, finish.ErrorClass, finish.Terminal)
 		}
 	})
 	t.Run("dropped", func(t *testing.T) {
@@ -468,7 +468,7 @@ func TestObserverConsumeProcessOutcomes(t *testing.T) {
 		})
 		finish := rec.processFinishes()[0]
 		if finish.Outcome != ObserverOutcomeError || finish.ErrorClass != ErrorClassDropped || !finish.Terminal {
-			t.Fatalf("finish = %q/%q terminal=%v, want error/f1_dropped true", finish.Outcome, finish.ErrorClass, finish.Terminal)
+			t.Fatalf("finish = %q/%q terminal=%v, want error/brokerkit_dropped true", finish.Outcome, finish.ErrorClass, finish.Terminal)
 		}
 	})
 	t.Run("panic", func(t *testing.T) {
@@ -484,7 +484,7 @@ func TestObserverConsumeProcessOutcomes(t *testing.T) {
 		})
 		finish := rec.processFinishes()[0]
 		if finish.Outcome != ObserverOutcomeError || finish.ErrorClass != ErrorClassPanic || !finish.Terminal {
-			t.Fatalf("finish = %q/%q terminal=%v, want error/f1_panic true", finish.Outcome, finish.ErrorClass, finish.Terminal)
+			t.Fatalf("finish = %q/%q terminal=%v, want error/brokerkit_panic true", finish.Outcome, finish.ErrorClass, finish.Terminal)
 		}
 	})
 	t.Run("max attempts", func(t *testing.T) {
@@ -501,7 +501,7 @@ func TestObserverConsumeProcessOutcomes(t *testing.T) {
 		})
 		finish := rec.processFinishes()[0]
 		if finish.Outcome != ObserverOutcomeError || finish.ErrorClass != ErrorClassMaxAttempts || !finish.Terminal {
-			t.Fatalf("finish = %q/%q terminal=%v, want error/f1_max_attempts true", finish.Outcome, finish.ErrorClass, finish.Terminal)
+			t.Fatalf("finish = %q/%q terminal=%v, want error/brokerkit_max_attempts true", finish.Outcome, finish.ErrorClass, finish.Terminal)
 		}
 	})
 }

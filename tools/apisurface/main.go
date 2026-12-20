@@ -18,7 +18,7 @@ import (
 
 func main() {
 	fixturePath := "testdata/public-api.json"
-	packageName := "f1"
+	packageName := "brokerkit"
 	for i, arg := range os.Args {
 		if arg == "-fixture" && i+1 < len(os.Args) {
 			fixturePath = os.Args[i+1]

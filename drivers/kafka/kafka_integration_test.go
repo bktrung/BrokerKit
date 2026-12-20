@@ -17,7 +17,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 func TestOpenPingClose(t *testing.T) {
@@ -27,7 +27,7 @@ func TestOpenPingClose(t *testing.T) {
 
 	opened, err := (Driver{}).Open(ctx, driver.Config{
 		Endpoints: []string{kafkaEndpoint},
-		ClientID:  "f1-kafka-open-test",
+		ClientID:  "brokerkit-kafka-open-test",
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -339,7 +339,7 @@ func TestKafkaOptionRefusedAtOpenPerKey(t *testing.T) {
 			defer cancel()
 			_, err := (Driver{}).Open(ctx, driver.Config{
 				Endpoints:     []string{"localhost:1"},
-				ClientID:      "f1-kafka-options-test",
+				ClientID:      "brokerkit-kafka-options-test",
 				DriverOptions: map[string]string{tc.key: tc.value},
 			})
 			if err == nil {

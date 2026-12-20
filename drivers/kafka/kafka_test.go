@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
+	"github.com/bktrung/brokerkit"
 )
 
 func TestConfigKafkaTimeoutFallbacksMatchDriverDefaults(t *testing.T) {
@@ -34,7 +34,7 @@ func TestConfigKafkaTimeoutFallbacksMatchDriverDefaults(t *testing.T) {
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					path := filepath.Join(t.TempDir(), "config.yaml")
-					content := fmt.Sprintf(`f1:
+					content := fmt.Sprintf(`brokerkit:
   env: test
   service: orders
   broker:
@@ -48,7 +48,7 @@ func TestConfigKafkaTimeoutFallbacksMatchDriverDefaults(t *testing.T) {
 						t.Fatal(err)
 					}
 
-					_, err := f1.LoadConfig(path)
+					_, err := brokerkit.LoadConfig(path)
 					if tc.wantErr {
 						if err == nil || !strings.Contains(err.Error(), timeout.key) {
 							t.Fatalf("LoadConfig() error = %v, want %s validation", err, timeout.key)

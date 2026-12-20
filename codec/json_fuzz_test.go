@@ -3,7 +3,7 @@ package codec_test
 import (
 	"testing"
 
-	"github.com/bktrung/edm_sdk/codec"
+	"github.com/bktrung/brokerkit/codec"
 )
 
 func FuzzJSONDecode(f *testing.F) {

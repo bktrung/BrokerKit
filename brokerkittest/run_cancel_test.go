@@ -1,4 +1,4 @@
-package f1test
+package brokerkittest
 
 import (
 	"context"
@@ -8,7 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	f1 "github.com/bktrung/edm_sdk"
+	"github.com/bktrung/brokerkit"
 )
 
 // TestCancellingRunCancelsHandlersWithoutGrace pins the hard stop: cancelling
@@ -27,16 +27,16 @@ func TestCancellingRunCancelsHandlersWithoutGrace(t *testing.T) {
 	handlerCanceled := make(chan struct{})
 	var startedOnce, canceledOnce sync.Once
 
-	runner, err := c.Subscribe(ctx, f1.Subscription{
+	runner, err := c.Subscribe(ctx, brokerkit.Subscription{
 		Name:           "orders",
 		Topics:         []string{"orders.created"},
 		Concurrency:    1,
 		Prefetch:       1,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: time.Second,
-		Handlers: map[string]f1.Handler{
-			"orders.created.v1": f1.HandlerFunc(func(handlerCtx context.Context, _ *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			"orders.created.v1": brokerkit.HandlerFunc(func(handlerCtx context.Context, _ *brokerkit.Event) error {
 				startedOnce.Do(func() { close(handlerStarted) })
 				<-handlerCtx.Done()
 				canceledOnce.Do(func() { close(handlerCanceled) })

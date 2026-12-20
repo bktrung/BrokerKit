@@ -9,9 +9,9 @@ import './custom.css'
 export default {
   extends: DefaultTheme,
   enhanceApp({ app }) {
-    app.component('F1Mermaid', MermaidDiagram)
-    app.component('F1DeliveryPath', DeliveryPath)
-    app.component('F1SchedulerStepper', SchedulerStepper)
-    app.component('F1KafkaCursorStepper', KafkaCursorStepper)
+    app.component('BrokerKitMermaid', MermaidDiagram)
+    app.component('BrokerKitDeliveryPath', DeliveryPath)
+    app.component('BrokerKitSchedulerStepper', SchedulerStepper)
+    app.component('BrokerKitKafkaCursorStepper', KafkaCursorStepper)
   },
 } satisfies Theme

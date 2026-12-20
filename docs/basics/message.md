@@ -1,13 +1,13 @@
 # Message
 
-F1 carries an event from a publisher to a handler through a broker-neutral
+BrokerKit carries an event from a publisher to a handler through a broker-neutral
 message model. The model separates the application contract, the wire
 metadata, and the driver transport so application code does not need to know
 which messaging system is underneath it.
 
 New to a term? See the [glossary](/learn/glossary).
 
-If you are new to F1, read [Getting started](/learn/getting-started) first. This
+If you are new to BrokerKit, read [Getting started](/learn/getting-started) first. This
 page explains what the message-related types mean and how to use them safely.
 
 A message travels this path:
@@ -19,22 +19,22 @@ flowchart TB
 
 ## Start with the right type
 
-F1 has several types with "message" in their role. They are not interchangeable:
+BrokerKit has several types with "message" in their role. They are not interchangeable:
 
 | You need to... | Use | Owned by |
 | --- | --- | --- |
-| Handle one delivered event | [`f1.Event`](https://github.com/bktrung/edm_sdk/blob/main/event.go) | Application handler |
-| Describe one item in a publish batch | [`f1.Message`](https://github.com/bktrung/edm_sdk/blob/main/publisher.go) | Publisher API |
-| Carry canonical metadata | [`f1.Envelope`](https://github.com/bktrung/edm_sdk/blob/main/envelope.go) | F1 wire contract |
-| Adapt to a transport | [`driver.InboundMessage`](https://github.com/bktrung/edm_sdk/blob/main/driver/message.go) and `driver.OutboundMessage` | Driver implementation |
+| Handle one delivered event | [`brokerkit.Event`](https://github.com/bktrung/brokerkit/blob/main/event.go) | Application handler |
+| Describe one item in a publish batch | [`brokerkit.Message`](https://github.com/bktrung/brokerkit/blob/main/publisher.go) | Publisher API |
+| Carry canonical metadata | [`brokerkit.Envelope`](https://github.com/bktrung/brokerkit/blob/main/envelope.go) | BrokerKit wire contract |
+| Adapt to a transport | [`driver.InboundMessage`](https://github.com/bktrung/brokerkit/blob/main/driver/message.go) and `driver.OutboundMessage` | Driver implementation |
 
 The usual application path is:
 
 1. `Publisher.Publish` or `Publisher.PublishBatch` accepts a typed payload.
-2. F1 encodes the payload and builds an envelope.
+2. BrokerKit encodes the payload and builds an envelope.
 3. The selected driver transports the encoded body and headers.
-4. F1 reconstructs an `Event` for the matching handler.
-5. The handler returns an outcome, and F1 acks or nacks the delivery from that
+4. BrokerKit reconstructs an `Event` for the matching handler.
+5. The handler returns an outcome, and BrokerKit acks or nacks the delivery from that
    outcome.
 
 Application handlers should work with `Event`. Driver implementations work
@@ -56,10 +56,10 @@ id, err := client.Publisher().Publish(
 	ctx,
 	"orders.placed.v1",
 	OrderPlaced{OrderID: "order-123"},
-	f1.WithKey("order-123"),
-	f1.WithSubject("order:order-123"),
-	f1.WithIdempotencyKey("order-placed:order-123"),
-	f1.WithHeader("x-request-id", "request-123"),
+	brokerkit.WithKey("order-123"),
+	brokerkit.WithSubject("order:order-123"),
+	brokerkit.WithIdempotencyKey("order-placed:order-123"),
+	brokerkit.WithHeader("x-request-id", "request-123"),
 )
 if err != nil {
 	return fmt.Errorf("publish order: %w", err)
@@ -89,12 +89,12 @@ The most common metadata options are:
 - `WithExpiry` and `WithMaxAttempts` - constrain delivery lifetime and retry
   attempts.
 
-See [`PublishOption`](https://github.com/bktrung/edm_sdk/blob/main/publisher.go) for the complete option contract.
+See [`PublishOption`](https://github.com/bktrung/brokerkit/blob/main/publisher.go) for the complete option contract.
 
 Headers have a size cap: `codec.maxHeaderBytes`, 8 KiB by default, or less when
-the broker allows less. When the encoded envelope is over the cap, F1 drops
+the broker allows less. When the encoded envelope is over the cap, BrokerKit drops
 your `WithHeader` headers first, then optional descriptive fields such as the
-subject and trace state. The fields F1 needs to deliver, retry, and deduplicate
+subject and trace state. The fields BrokerKit needs to deliver, retry, and deduplicate
 are never dropped; if the envelope is still too large, the publish fails. Keep
 extension headers small and do not rely on them arriving when the envelope is
 near the cap.
@@ -103,18 +103,18 @@ is in [Header size cap](/deep-dives/header-budget).
 
 ## Publish a batch
 
-`f1.Message` is the input descriptor for `PublishBatch`; it is not the object
+`brokerkit.Message` is the input descriptor for `PublishBatch`; it is not the object
 passed to a handler. Each item contains an event type, a payload, and options
 for that item:
 
 ```go
-result, err := client.Publisher().PublishBatch(ctx, []f1.Message{
+result, err := client.Publisher().PublishBatch(ctx, []brokerkit.Message{
 	{
 		EventType: "orders.placed.v1",
 		Payload:   OrderPlaced{OrderID: "order-123"},
-		Opts: []f1.PublishOption{
-			f1.WithKey("order-123"),
-			f1.WithIdempotencyKey("order-placed:order-123"),
+		Opts: []brokerkit.PublishOption{
+			brokerkit.WithKey("order-123"),
+			brokerkit.WithIdempotencyKey("order-placed:order-123"),
 		},
 	},
 	{
@@ -140,14 +140,14 @@ individual item failure is reported in its `MessageResult`.
 
 ## Consume a message
 
-Handlers receive `*f1.Event`, which gives access to the decoded message view
+Handlers receive `*brokerkit.Event`, which gives access to the decoded message view
 without exposing the driver's [ack and nack](/learn/glossary#settlement) mechanism:
 
 ```go
-func handleOrder(ctx context.Context, event *f1.Event) error {
+func handleOrder(ctx context.Context, event *brokerkit.Event) error {
 	var placed OrderPlaced
 	if err := event.Decode(&placed); err != nil {
-		return f1.Terminal(fmt.Errorf("decode %s: %w", event.Type(), err))
+		return brokerkit.Terminal(fmt.Errorf("decode %s: %w", event.Type(), err))
 	}
 
 	// Make the application side effect idempotent with this key.
@@ -165,8 +165,8 @@ needs the undecoded body, and returns an independent copy.
 
 JSON is the default [codec](/learn/glossary#codec). To use another format,
 implement `codec.Codec` (a name, a content type, `Encode`, and `Decode`) and pass
-it to `f1.WithCodec` when creating the client. The first codec given is used for
-publishing; on consume, F1 picks the codec whose content type matches the
+it to `brokerkit.WithCodec` when creating the client. The first codec given is used for
+publishing; on consume, BrokerKit picks the codec whose content type matches the
 event's `datacontenttype`, and uses the `codec.default` codec when the event has
 none. A delivery whose content type has no registered codec is dead-lettered
 with the reason `decode`.
@@ -175,23 +175,23 @@ The event type is the handler-routing key. Register the same versioned type
 that the publisher emits:
 
 ```go
-runner, err := client.Subscribe(ctx, f1.Subscription{
+runner, err := client.Subscribe(ctx, brokerkit.Subscription{
 	Name:   "order-projector",
 	Topics: []string{"orders.placed"},
-	Handlers: map[string]f1.Handler{
-		"orders.placed.v1": f1.HandlerFunc(handleOrder),
+	Handlers: map[string]brokerkit.Handler{
+		"orders.placed.v1": brokerkit.HandlerFunc(handleOrder),
 	},
 })
 ```
 
-F1 derives the [topic](/learn/glossary#logical-topic) `orders.placed` from the versioned event type
+BrokerKit derives the [topic](/learn/glossary#logical-topic) `orders.placed` from the versioned event type
 `orders.placed.v1` by removing the trailing `.v1` segment. Use
-`f1.WithTopic` when publishing only if the application intentionally uses a
+`brokerkit.WithTopic` when publishing only if the application intentionally uses a
 different topic.
 
 ## Metadata and the envelope
 
-An `Envelope` is the canonical metadata F1 serializes as
+An `Envelope` is the canonical metadata BrokerKit serializes as
 message headers. It is separate from the payload body. The envelope carries
 several kinds of information:
 
@@ -208,7 +208,7 @@ several kinds of information:
 Use the `Event` accessors in application code. Use `Envelope.EncodeHeaders` and
 `DecodeHeaders` only when implementing or testing a wire boundary. The driver
 is responsible for moving the encoded headers and body; it must not reinterpret
-F1's destination or envelope fields.
+BrokerKit's destination or envelope fields.
 
 ### Read a header
 
@@ -228,7 +228,7 @@ contract.
 
 ## Context belongs to the operation
 
-F1 does not store a `context.Context` inside `Event`. Instead:
+BrokerKit does not store a `context.Context` inside `Event`. Instead:
 
 - publishing accepts a context that controls encoding, transport, and
   acknowledgement;
@@ -239,17 +239,17 @@ F1 does not store a `context.Context` inside `Event`. Instead:
 Pass the handler context to downstream calls:
 
 ```go
-func handleOrder(ctx context.Context, event *f1.Event) error {
+func handleOrder(ctx context.Context, event *brokerkit.Event) error {
 	var placed OrderPlaced
 	if err := event.Decode(&placed); err != nil {
-		return f1.Terminal(err)
+		return brokerkit.Terminal(err)
 	}
 	return applyOrder(ctx, event.IdempotencyKey(), placed)
 }
 ```
 
-Return when the context is done. At the handler timeout F1 cancels it; the
-handler's return value still chooses ack or retry. F1 can stop waiting for a
+Return when the context is done. At the handler timeout BrokerKit cancels it; the
+handler's return value still chooses ack or retry. BrokerKit can stop waiting for a
 handler, but it cannot stop one: a handler that ignores its context can keep
 running while a redelivered copy executes, so the same work can overlap
 ([what happens to a stuck handler](/development/consume-flow#running-the-handler)).
@@ -260,16 +260,16 @@ completion means for that work.
 
 ## The handler result decides the ack
 
-F1 intentionally does not expose explicit `Ack()` and `Nack()` methods
+BrokerKit intentionally does not expose explicit `Ack()` and `Nack()` methods
 on `Event`. The handler's return value is the application-level ack or nack
 decision:
 
-| Handler result | F1 behavior |
+| Handler result | BrokerKit behavior |
 | --- | --- |
 | `nil` | Acknowledge the delivery as handled. |
 | Ordinary error | Apply the subscription retry policy. |
-| `f1.Terminal(err)` | Stop retrying and dead-letter the event. |
-| `f1.Drop(err)` | Acknowledge the event without applying its effect or retaining a copy. |
+| `brokerkit.Terminal(err)` | Stop retrying and dead-letter the event. |
+| `brokerkit.Drop(err)` | Acknowledge the event without applying its effect or retaining a copy. |
 
 Malformed payloads and permanent validation failures should normally be
 terminal. Transient downstream failures should return their ordinary error so
@@ -278,7 +278,7 @@ must return `nil` only after their idempotent side effect has completed.
 
 ## Delivery identity and redelivery
 
-F1 provides at-least-once delivery. The same event can be delivered again after
+BrokerKit provides at-least-once delivery. The same event can be delivered again after
 a retry, reconnect, or process restart. Design handlers around stable identity:
 
 - use `Event.ID()` to identify the event instance in logs and traces;
@@ -288,7 +288,7 @@ a retry, reconnect, or process restart. Design handlers around stable identity:
 - treat `Event.Type()` as the schema/handler contract version.
 
 If the application needs to retain a dead-lettered message, use the
-subscription's `OnDeadLetter` callback. Its `f1.DeadLettered` value contains a
+subscription's `OnDeadLetter` callback. Its `brokerkit.DeadLettered` value contains a
 copy of the envelope and body plus the failure reason and last error. A message
 that is dropped or unmatched is not dead-lettered; `OnDiscarded` receives its
 copy instead.

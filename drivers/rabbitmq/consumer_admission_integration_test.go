@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 )
@@ -31,7 +31,7 @@ func installConsumerConstructionHook(t *testing.T, hook func(*consumer, consumer
 
 func consumerAdmissionQueue(t *testing.T) string {
 	t.Helper()
-	return "f1.test.consumer-admission." + strings.ReplaceAll(t.Name(), "/", ".")
+	return "brokerkit.test.consumer-admission." + strings.ReplaceAll(t.Name(), "/", ".")
 }
 
 func openConsumerAdmissionConn(t *testing.T, queue string) *conn {

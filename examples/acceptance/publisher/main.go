@@ -11,10 +11,10 @@ import (
 	"syscall"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/codec"
-	"github.com/bktrung/edm_sdk/drivers/kafka"
-	"github.com/bktrung/edm_sdk/drivers/rabbitmq"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/codec"
+	"github.com/bktrung/brokerkit/drivers/kafka"
+	"github.com/bktrung/brokerkit/drivers/rabbitmq"
 )
 
 const eventType = "acceptance.message.v1"
@@ -29,9 +29,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	service := envString("F1_ACCEPTANCE_PUBLISHER_SERVICE", "acceptance-publisher")
-	topic := envString("F1_ACCEPTANCE_TOPIC", "acceptance.message")
-	count := envInt("F1_ACCEPTANCE_COUNT", 10)
+	service := envString("BROKERKIT_ACCEPTANCE_PUBLISHER_SERVICE", "acceptance-publisher")
+	topic := envString("BROKERKIT_ACCEPTANCE_TOPIC", "acceptance.message")
+	count := envInt("BROKERKIT_ACCEPTANCE_COUNT", 10)
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	cfg := serviceConfig(service)
 	driverOption, err := configuredDriverOption(cfg)
@@ -40,12 +40,12 @@ func main() {
 		return
 	}
 
-	client, err := f1.New(ctx, cfg,
+	client, err := brokerkit.New(ctx, cfg,
 		driverOption,
-		f1.WithCodec(codec.JSON{}),
-		f1.WithTopology(f1.TopologyDeclare),
-		f1.WithPublishTopics(topic),
-		f1.WithLogger(logger),
+		brokerkit.WithCodec(codec.JSON{}),
+		brokerkit.WithTopology(brokerkit.TopologyDeclare),
+		brokerkit.WithPublishTopics(topic),
+		brokerkit.WithLogger(logger),
 	)
 	if err != nil {
 		fmt.Printf("PUBLISHER_START_ERROR error=%v\n", err)
@@ -67,10 +67,10 @@ func main() {
 		}
 		payload := message{Sequence: sequence, Outcome: outcome, Text: fmt.Sprintf("acceptance-%03d", sequence)}
 		id, publishErr := client.Publisher().Publish(ctx, eventType, payload,
-			f1.WithTopic(topic),
-			f1.WithSubject(payload.Text),
-			f1.WithKey(payload.Text),
-			f1.WithIdempotencyKey(payload.Text),
+			brokerkit.WithTopic(topic),
+			brokerkit.WithSubject(payload.Text),
+			brokerkit.WithKey(payload.Text),
+			brokerkit.WithIdempotencyKey(payload.Text),
 		)
 		if publishErr != nil {
 			fmt.Printf("PUBLISH_ERROR sequence=%d error=%v\n", sequence, publishErr)
@@ -89,27 +89,27 @@ func main() {
 	fmt.Printf("PUBLISHER_CLOSE error=%v\n", closeErr)
 }
 
-func serviceConfig(service string) f1.Config {
-	driverName := envString("F1_ACCEPTANCE_DRIVER", "rabbitmq")
-	return f1.Config{
-		Env:     envString("F1_ACCEPTANCE_ENV", "acceptance"),
+func serviceConfig(service string) brokerkit.Config {
+	driverName := envString("BROKERKIT_ACCEPTANCE_DRIVER", "rabbitmq")
+	return brokerkit.Config{
+		Env:     envString("BROKERKIT_ACCEPTANCE_ENV", "acceptance"),
 		Service: service,
-		Broker: f1.BrokerConfig{
+		Broker: brokerkit.BrokerConfig{
 			Driver:          driverName,
-			Endpoints:       []string{envString("F1_ACCEPTANCE_ENDPOINT", defaultEndpoint(driverName))},
+			Endpoints:       []string{envString("BROKERKIT_ACCEPTANCE_ENDPOINT", defaultEndpoint(driverName))},
 			ConnectTimeout:  5 * time.Second,
 			DefaultPrefetch: 16,
 		},
-		Topology: f1.TopologyConfig{
+		Topology: brokerkit.TopologyConfig{
 			AutoCreate: true,
-			Priorities: []f1.Priority{f1.PriorityHigh, f1.PriorityMedium, f1.PriorityLow},
+			Priorities: []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityMedium, brokerkit.PriorityLow},
 		},
-		Codec: f1.CodecConfig{
+		Codec: brokerkit.CodecConfig{
 			Default:        "json",
 			MaxHeaderBytes: 8192,
 			MaxBodyBytes:   1 << 20,
 		},
-		Lifecycle: f1.LifecycleConfig{
+		Lifecycle: brokerkit.LifecycleConfig{
 			DrainTimeout: 10 * time.Second,
 			HandlerGrace: 1 * time.Second,
 			CloseTimeout: 5 * time.Second,
@@ -117,12 +117,12 @@ func serviceConfig(service string) f1.Config {
 	}
 }
 
-func configuredDriverOption(cfg f1.Config) (f1.Option, error) {
+func configuredDriverOption(cfg brokerkit.Config) (brokerkit.Option, error) {
 	switch cfg.Broker.Driver {
 	case "kafka":
-		return f1.WithDriver(kafka.Driver{}), nil
+		return brokerkit.WithDriver(kafka.Driver{}), nil
 	case "rabbitmq":
-		return f1.WithDriver(rabbitmq.Driver{}), nil
+		return brokerkit.WithDriver(rabbitmq.Driver{}), nil
 	default:
 		return nil, fmt.Errorf("unsupported acceptance driver %q", cfg.Broker.Driver)
 	}

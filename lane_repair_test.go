@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/lifecycle"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
 type laneRepairDriver struct {
@@ -289,7 +289,7 @@ func laneRepairMessage(t *testing.T, id, eventType string) driver.InboundMessage
 		t.Fatal(err)
 	}
 	return driver.InboundMessage{
-		Destination: "f1.test." + eventType + ".medium",
+		Destination: "brokerkit.test." + eventType + ".medium",
 		Headers:     headerSlice(headers),
 		Settle:      &reconnectTestSettler{},
 	}
@@ -620,7 +620,7 @@ func TestRunnerRepairsConsumerWithoutReplacingConnection(t *testing.T) {
 	publishedConn := d.publishedConn
 	connections := append([]*laneRepairConn(nil), d.connections...)
 	d.mu.Unlock()
-	if !strings.Contains(defaultOutput.String(), "f1 consumer repaired") {
+	if !strings.Contains(defaultOutput.String(), "brokerkit consumer repaired") {
 		t.Fatal("successful repair was not logged")
 	}
 	if publishedConn != connections[0] {

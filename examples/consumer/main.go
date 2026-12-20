@@ -12,9 +12,9 @@ import (
 	"syscall"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/drivers/rabbitmq"
-	"github.com/bktrung/edm_sdk/f1otel"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/brokerkitotel"
+	"github.com/bktrung/brokerkit/drivers/rabbitmq"
 
 	//nolint:depguard // application-owned providers are configured in this composition root.
 	"go.opentelemetry.io/otel/propagation"
@@ -38,12 +38,12 @@ func main() {
 }
 
 func run() (runErr error) {
-	configPath := flag.String("config", "examples/config.yaml", "path to the F1 YAML configuration")
+	configPath := flag.String("config", "examples/config.yaml", "path to the BrokerKit YAML configuration")
 	readyAddr := flag.String("ready-addr", ":8081", "address for the /readyz and /healthz probes")
 	flag.Parse()
 
 	ctx := context.Background()
-	cfg, err := f1.LoadConfig(*configPath)
+	cfg, err := brokerkit.LoadConfig(*configPath)
 	if err != nil {
 		return err
 	}
@@ -57,18 +57,18 @@ func run() (runErr error) {
 		cancel()
 	}()
 
-	observer, err := f1otel.New(
-		f1otel.WithMeterProvider(meterProvider),
-		f1otel.WithTracerProvider(tracerProvider),
-		f1otel.WithPropagator(propagation.TraceContext{}),
+	observer, err := brokerkitotel.New(
+		brokerkitotel.WithMeterProvider(meterProvider),
+		brokerkitotel.WithTracerProvider(tracerProvider),
+		brokerkitotel.WithPropagator(propagation.TraceContext{}),
 	)
 	if err != nil {
 		return err
 	}
-	client, err := f1.New(ctx, cfg,
+	client, err := brokerkit.New(ctx, cfg,
 		// The driver is selected in main so the service code only uses the SDK API.
-		f1.WithDriver(rabbitmq.Driver{}),
-		f1.WithObserver(observer),
+		brokerkit.WithDriver(rabbitmq.Driver{}),
+		brokerkit.WithObserver(observer),
 	)
 	if err != nil {
 		return err
@@ -94,13 +94,13 @@ func run() (runErr error) {
 		cancel()
 	}()
 
-	runner, err := client.Subscribe(ctx, f1.Subscription{
+	runner, err := client.Subscribe(ctx, brokerkit.Subscription{
 		Name: subscriptionName,
-		Handlers: map[string]f1.Handler{
-			"quickstart.message.v1": f1.HandlerFunc(handleMessage),
-			"quickstart.audit.v1":   f1.HandlerFunc(handleAudit),
+		Handlers: map[string]brokerkit.Handler{
+			"quickstart.message.v1": brokerkit.HandlerFunc(handleMessage),
+			"quickstart.audit.v1":   brokerkit.HandlerFunc(handleAudit),
 		},
-		OnDeadLetter: func(_ context.Context, message f1.DeadLettered) {
+		OnDeadLetter: func(_ context.Context, message brokerkit.DeadLettered) {
 			fmt.Printf("dead-lettered event type=%s reason=%s error=%v\n", message.Envelope.Type, message.Reason, message.LastErr)
 		},
 	})
@@ -150,7 +150,7 @@ func run() (runErr error) {
 // Client.Ready reports ready only once every registered subscription's runner
 // has admitted a consumer, so a process that has not attached yet, or one
 // reconnecting, stays out of the traffic pool.
-func probeHandler(client *f1.Client) http.Handler {
+func probeHandler(client *brokerkit.Client) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", probe(client.Health))
 	mux.HandleFunc("/readyz", probe(client.Ready))
@@ -172,25 +172,25 @@ func probe(check func(context.Context) error) http.HandlerFunc {
 	}
 }
 
-func handleMessage(_ context.Context, event *f1.Event) error {
+func handleMessage(_ context.Context, event *brokerkit.Event) error {
 	var payload consumerPayload
 	if err := event.Decode(&payload); err != nil {
-		return f1.Terminal(fmt.Errorf("decode message payload: %w", err))
+		return brokerkit.Terminal(fmt.Errorf("decode message payload: %w", err))
 	}
 	if payload.Message == "" {
-		return f1.Terminal(errors.New("message field is empty"))
+		return brokerkit.Terminal(errors.New("message field is empty"))
 	}
 	fmt.Printf("handled message: %s\n", payload.Message)
 	return nil
 }
 
-func handleAudit(_ context.Context, event *f1.Event) error {
+func handleAudit(_ context.Context, event *brokerkit.Event) error {
 	var payload consumerPayload
 	if err := event.Decode(&payload); err != nil {
-		return f1.Terminal(fmt.Errorf("decode audit payload: %w", err))
+		return brokerkit.Terminal(fmt.Errorf("decode audit payload: %w", err))
 	}
 	if payload.Message == "" {
-		return f1.Terminal(errors.New("audit message field is empty"))
+		return brokerkit.Terminal(errors.New("audit message field is empty"))
 	}
 	fmt.Printf("handled audit: %s\n", payload.Message)
 	return nil

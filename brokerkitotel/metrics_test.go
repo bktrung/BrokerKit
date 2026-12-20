@@ -1,4 +1,4 @@
-package f1otel
+package brokerkitotel
 
 import (
 	"context"
@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/drivers/inmem"
-	"github.com/bktrung/edm_sdk/f1test"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/brokerkittest"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/drivers/inmem"
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
@@ -42,18 +42,18 @@ func TestMetricsAndSpansUseConsumerGroupPrecedence(t *testing.T) {
 			observer, err := New(WithMeterProvider(meterProvider), WithTracerProvider(tracerProvider))
 			require.NoError(t, err)
 			base := time.Unix(100, 0)
-			for _, kind := range []f1.ObserverKind{f1.ObserverProcess, f1.ObserverSettle} {
-				_, token := observer.Start(ctx, f1.StartEvent{
+			for _, kind := range []brokerkit.ObserverKind{brokerkit.ObserverProcess, brokerkit.ObserverSettle} {
+				_, token := observer.Start(ctx, brokerkit.StartEvent{
 					Kind: kind, At: base, Topic: "orders.created",
 					Subscription: "orders", ConsumerGroup: test.group,
 				})
-				observer.Finish(token, f1.FinishEvent{
+				observer.Finish(token, brokerkit.FinishEvent{
 					Kind: kind, At: base.Add(time.Second), Topic: "orders.created",
-					Subscription: "orders", ConsumerGroup: test.group, Outcome: f1.ObserverOutcomeOK,
+					Subscription: "orders", ConsumerGroup: test.group, Outcome: brokerkit.ObserverOutcomeOK,
 				})
 			}
-			observer.Record(f1.PointEvent{
-				Kind: f1.ObserverDeliveryReceived, At: base, Topic: "orders.created",
+			observer.Record(brokerkit.PointEvent{
+				Kind: brokerkit.ObserverDeliveryReceived, At: base, Topic: "orders.created",
 				Subscription: "orders", ConsumerGroup: test.group,
 			})
 			var collected metricdata.ResourceMetrics
@@ -85,26 +85,26 @@ func TestPublishBatchAttributesResolveIndependently(t *testing.T) {
 	tests := []struct {
 		name     string
 		topics   [2]string
-		priority [2]f1.Priority
+		priority [2]brokerkit.Priority
 		want     map[string]string
 	}{
 		{
 			name:     "same topic mixed priorities",
 			topics:   [2]string{"orders.created", "orders.created"},
-			priority: [2]f1.Priority{f1.PriorityHigh, f1.PriorityLow},
+			priority: [2]brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityLow},
 			want:     map[string]string{"messaging.destination.name": "orders.created"},
 		},
 		{
 			name:     "same topic high priority",
 			topics:   [2]string{"orders.created", "orders.created"},
-			priority: [2]f1.Priority{f1.PriorityHigh, f1.PriorityHigh},
-			want:     map[string]string{"messaging.destination.name": "orders.created", "f1.priority": "high"},
+			priority: [2]brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityHigh},
+			want:     map[string]string{"messaging.destination.name": "orders.created", "brokerkit.priority": "high"},
 		},
 		{
 			name:     "mixed topics high priority",
 			topics:   [2]string{"orders.created", "orders.updated"},
-			priority: [2]f1.Priority{f1.PriorityHigh, f1.PriorityHigh},
-			want:     map[string]string{"f1.priority": "high"},
+			priority: [2]brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityHigh},
+			want:     map[string]string{"brokerkit.priority": "high"},
 		},
 	}
 	for _, test := range tests {
@@ -118,16 +118,16 @@ func TestPublishBatchAttributesResolveIndependently(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, tracerProvider.Shutdown(ctx)) })
 			observer, err := New(WithMeterProvider(meterProvider), WithTracerProvider(tracerProvider))
 			require.NoError(t, err)
-			client, err := f1.New(ctx, f1.Config{
+			client, err := brokerkit.New(ctx, brokerkit.Config{
 				Env: "test", Service: "attribution",
-				Broker:   f1.BrokerConfig{Driver: "inmem"},
-				Topology: f1.TopologyConfig{AutoCreate: true},
-			}, f1.WithDriver(inmem.New()), f1.WithPublishTopics("orders.created", "orders.updated"), f1.WithObserver(observer))
+				Broker:   brokerkit.BrokerConfig{Driver: "inmem"},
+				Topology: brokerkit.TopologyConfig{AutoCreate: true},
+			}, brokerkit.WithDriver(inmem.New()), brokerkit.WithPublishTopics("orders.created", "orders.updated"), brokerkit.WithObserver(observer))
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, client.Close(ctx)) })
-			result, err := client.Publisher().PublishBatch(ctx, []f1.Message{
-				{EventType: "orders.created.v1", Payload: "first", Opts: []f1.PublishOption{f1.WithTopic(test.topics[0]), f1.WithPriority(test.priority[0])}},
-				{EventType: "orders.created.v1", Payload: "second", Opts: []f1.PublishOption{f1.WithTopic(test.topics[1]), f1.WithPriority(test.priority[1])}},
+			result, err := client.Publisher().PublishBatch(ctx, []brokerkit.Message{
+				{EventType: "orders.created.v1", Payload: "first", Opts: []brokerkit.PublishOption{brokerkit.WithTopic(test.topics[0]), brokerkit.WithPriority(test.priority[0])}},
+				{EventType: "orders.created.v1", Payload: "second", Opts: []brokerkit.PublishOption{brokerkit.WithTopic(test.topics[1]), brokerkit.WithPriority(test.priority[1])}},
 			})
 			require.NoError(t, err)
 			require.Len(t, result.Results, 2)
@@ -151,7 +151,7 @@ func TestPublishBatchAttributesResolveIndependently(t *testing.T) {
 			require.Equal(t, uint64(1), operation.DataPoints[0].Count)
 			want := maps.Clone(test.want)
 			want["messaging.operation.name"] = "publish"
-			want["messaging.system"] = "f1.inmem"
+			want["messaging.system"] = "brokerkit.inmem"
 			require.Equal(t, want, stringAttributes(sent.DataPoints[0].Attributes))
 			require.Equal(t, want, stringAttributes(operation.DataPoints[0].Attributes))
 			spanName := "send"
@@ -160,10 +160,10 @@ func TestPublishBatchAttributesResolveIndependently(t *testing.T) {
 			}
 			send := spanNamed(t, exporter.GetSpans(), spanName, 0)
 			attrs := spanAttributes(send)
-			if priority, known := test.want["f1.priority"]; known {
-				require.Equal(t, priority, attrs["f1.priority"])
+			if priority, known := test.want["brokerkit.priority"]; known {
+				require.Equal(t, priority, attrs["brokerkit.priority"])
 			} else {
-				require.NotContains(t, attrs, "f1.priority")
+				require.NotContains(t, attrs, "brokerkit.priority")
 			}
 		})
 	}
@@ -178,47 +178,47 @@ func TestMetricsUseEventTimesAndBoundedAttributes(t *testing.T) {
 	require.NoError(t, err)
 
 	base := time.Unix(100, 0)
-	observer.Record(f1.PointEvent{
-		Kind:          f1.ObserverDriverSelected,
+	observer.Record(brokerkit.PointEvent{
+		Kind:          brokerkit.ObserverDriverSelected,
 		At:            base,
 		DriverName:    "inmem",
 		ServerAddress: "127.0.0.1",
 		ServerPort:    19092,
 	})
 
-	publishStart := f1.StartEvent{
-		Kind:     f1.ObserverPublish,
+	publishStart := brokerkit.StartEvent{
+		Kind:     brokerkit.ObserverPublish,
 		At:       base,
 		Topic:    "orders.created",
-		Priority: f1.PriorityHigh,
+		Priority: brokerkit.PriorityHigh,
 	}
 	_, publishToken := observer.Start(context.Background(), publishStart)
-	observer.Finish(publishToken, f1.FinishEvent{
-		Kind:          f1.ObserverPublish,
+	observer.Finish(publishToken, brokerkit.FinishEvent{
+		Kind:          brokerkit.ObserverPublish,
 		At:            base.Add(2 * time.Second),
 		Topic:         publishStart.Topic,
 		Priority:      publishStart.Priority,
 		PriorityKnown: true,
-		Outcome:       f1.ObserverOutcomeOK,
-		Results: []f1.ObserverMessageResult{
+		Outcome:       brokerkit.ObserverOutcomeOK,
+		Results: []brokerkit.ObserverMessageResult{
 			{ID: "published-1"},
 			{ID: "published-2"},
-			{ErrorClass: f1.ErrorClassOther},
+			{ErrorClass: brokerkit.ErrorClassOther},
 		},
 	})
 
-	processStart := f1.StartEvent{
-		Kind:          f1.ObserverProcess,
+	processStart := brokerkit.StartEvent{
+		Kind:          brokerkit.ObserverProcess,
 		At:            base.Add(3 * time.Second),
 		Topic:         "orders.created",
 		Subscription:  "orders",
 		ConsumerGroup: "orders",
-		Priority:      f1.PriorityHigh,
+		Priority:      brokerkit.PriorityHigh,
 		Attempt:       2,
 	}
 	_, processToken := observer.Start(context.Background(), processStart)
-	observer.Finish(processToken, f1.FinishEvent{
-		Kind:          f1.ObserverProcess,
+	observer.Finish(processToken, brokerkit.FinishEvent{
+		Kind:          brokerkit.ObserverProcess,
 		At:            base.Add(4 * time.Second),
 		Topic:         processStart.Topic,
 		Subscription:  processStart.Subscription,
@@ -226,87 +226,87 @@ func TestMetricsUseEventTimesAndBoundedAttributes(t *testing.T) {
 		Priority:      processStart.Priority,
 		PriorityKnown: true,
 		Attempt:       2,
-		Outcome:       f1.ObserverOutcomeError,
-		ErrorClass:    f1.ErrorClassRetryable,
+		Outcome:       brokerkit.ObserverOutcomeError,
+		ErrorClass:    brokerkit.ErrorClassRetryable,
 		Terminal:      false,
 	})
 
-	settleStart := f1.StartEvent{
-		Kind:          f1.ObserverSettle,
+	settleStart := brokerkit.StartEvent{
+		Kind:          brokerkit.ObserverSettle,
 		At:            base.Add(5 * time.Second),
 		Topic:         "orders.created",
 		Subscription:  "orders",
 		ConsumerGroup: "orders",
-		Priority:      f1.PriorityHigh,
+		Priority:      brokerkit.PriorityHigh,
 	}
 	_, settleToken := observer.Start(context.Background(), settleStart)
-	observer.Finish(settleToken, f1.FinishEvent{
-		Kind:          f1.ObserverSettle,
+	observer.Finish(settleToken, brokerkit.FinishEvent{
+		Kind:          brokerkit.ObserverSettle,
 		At:            base.Add(6 * time.Second),
 		Topic:         settleStart.Topic,
 		Subscription:  settleStart.Subscription,
 		ConsumerGroup: settleStart.ConsumerGroup,
 		Priority:      settleStart.Priority,
 		PriorityKnown: true,
-		Outcome:       f1.ObserverOutcomeOK,
+		Outcome:       brokerkit.ObserverOutcomeOK,
 	})
 
-	observer.Record(f1.PointEvent{
-		Kind:             f1.ObserverDeliveryReceived,
+	observer.Record(brokerkit.PointEvent{
+		Kind:             brokerkit.ObserverDeliveryReceived,
 		At:               base.Add(8 * time.Second),
 		Topic:            "orders.created",
 		Subscription:     "orders",
 		ConsumerGroup:    "orders",
-		Priority:         f1.PriorityHigh,
+		Priority:         brokerkit.PriorityHigh,
 		EnqueuedAt:       base.Add(7 * time.Second),
-		EnqueuedAtSource: f1.EnqueuedAtBroker,
+		EnqueuedAtSource: brokerkit.EnqueuedAtBroker,
 	})
-	observer.Record(f1.PointEvent{
-		Kind:             f1.ObserverDeliveryReceived,
+	observer.Record(brokerkit.PointEvent{
+		Kind:             brokerkit.ObserverDeliveryReceived,
 		At:               base.Add(8 * time.Second),
 		Topic:            "orders.created",
 		Subscription:     "orders",
 		ConsumerGroup:    "orders",
-		Priority:         f1.PriorityHigh,
+		Priority:         brokerkit.PriorityHigh,
 		EnqueuedAt:       base.Add(7 * time.Second),
-		EnqueuedAtSource: f1.EnqueuedAtProducer,
+		EnqueuedAtSource: brokerkit.EnqueuedAtProducer,
 	})
-	observer.Record(f1.PointEvent{
-		Kind:             f1.ObserverBacklogSampled,
+	observer.Record(brokerkit.PointEvent{
+		Kind:             brokerkit.ObserverBacklogSampled,
 		At:               base.Add(9 * time.Second),
 		Topic:            "orders.created",
 		Subscription:     "orders",
-		Priority:         f1.PriorityHigh,
+		Priority:         brokerkit.PriorityHigh,
 		Backlog:          7,
 		HeadAge:          1500 * time.Millisecond,
 		HeadAgeKnown:     true,
-		EnqueuedAtSource: f1.EnqueuedAtBroker,
+		EnqueuedAtSource: brokerkit.EnqueuedAtBroker,
 	})
-	observer.Record(f1.PointEvent{
-		Kind:         f1.ObserverDeadlinePromoted,
+	observer.Record(brokerkit.PointEvent{
+		Kind:         brokerkit.ObserverDeadlinePromoted,
 		At:           base.Add(10 * time.Second),
 		Topic:        "orders.created",
 		Subscription: "orders",
-		Priority:     f1.PriorityHigh,
+		Priority:     brokerkit.PriorityHigh,
 		LaneWait:     250 * time.Millisecond,
 		Suppressed:   2,
 	})
-	observer.Record(f1.PointEvent{
-		Kind:         f1.ObserverRetryScheduled,
+	observer.Record(brokerkit.PointEvent{
+		Kind:         brokerkit.ObserverRetryScheduled,
 		At:           base.Add(11 * time.Second),
 		Topic:        "orders.created",
 		Subscription: "orders",
-		Priority:     f1.PriorityHigh,
-		ErrorClass:   f1.ErrorClassRetryable,
+		Priority:     brokerkit.PriorityHigh,
+		ErrorClass:   brokerkit.ErrorClassRetryable,
 	})
-	observer.Record(f1.PointEvent{
-		Kind:         f1.ObserverDeadLetterPublished,
+	observer.Record(brokerkit.PointEvent{
+		Kind:         brokerkit.ObserverDeadLetterPublished,
 		At:           base.Add(12 * time.Second),
 		Topic:        "orders.created",
 		Subscription: "orders",
-		Priority:     f1.PriorityHigh,
-		ErrorClass:   f1.ErrorClassMaxAttempts,
-		Reason:       f1.ReasonMaxAttempts,
+		Priority:     brokerkit.PriorityHigh,
+		ErrorClass:   brokerkit.ErrorClassMaxAttempts,
+		Reason:       brokerkit.ReasonMaxAttempts,
 	})
 
 	var metrics metricdata.ResourceMetrics
@@ -316,17 +316,17 @@ func TestMetricsUseEventTimesAndBoundedAttributes(t *testing.T) {
 		unit string
 		kind string
 	}{
-		"messaging.client.sent.messages":      {unit: "{message}", kind: "sum"},
-		"messaging.client.consumed.messages":  {unit: "{message}", kind: "sum"},
-		"messaging.client.operation.duration": {unit: "s", kind: "histogram"},
-		"messaging.process.duration":          {unit: "s", kind: "histogram"},
-		"f1.messaging.broker.wait.duration":   {unit: "s", kind: "histogram"},
-		"f1.messaging.backlog.messages":       {unit: "", kind: "gauge"},
-		"f1.messaging.backlog.oldest.age":     {unit: "s", kind: "gauge"},
-		"f1.messaging.deadline.promotions":    {unit: "", kind: "sum"},
-		"f1.messaging.lane.wait.duration":     {unit: "s", kind: "histogram"},
-		"f1.messaging.retries":                {unit: "", kind: "sum"},
-		"f1.messaging.dead_letters":           {unit: "", kind: "sum"},
+		"messaging.client.sent.messages":           {unit: "{message}", kind: "sum"},
+		"messaging.client.consumed.messages":       {unit: "{message}", kind: "sum"},
+		"messaging.client.operation.duration":      {unit: "s", kind: "histogram"},
+		"messaging.process.duration":               {unit: "s", kind: "histogram"},
+		"brokerkit.messaging.broker.wait.duration": {unit: "s", kind: "histogram"},
+		"brokerkit.messaging.backlog.messages":     {unit: "", kind: "gauge"},
+		"brokerkit.messaging.backlog.oldest.age":   {unit: "s", kind: "gauge"},
+		"brokerkit.messaging.deadline.promotions":  {unit: "", kind: "sum"},
+		"brokerkit.messaging.lane.wait.duration":   {unit: "s", kind: "histogram"},
+		"brokerkit.messaging.retries":              {unit: "", kind: "sum"},
+		"brokerkit.messaging.dead_letters":         {unit: "", kind: "sum"},
 	}
 	seen := make(map[string]metricdata.Metrics)
 	for _, scope := range metrics.ScopeMetrics {
@@ -343,7 +343,7 @@ func TestMetricsUseEventTimesAndBoundedAttributes(t *testing.T) {
 		case "sum":
 			_, ok = metric.Data.(metricdata.Sum[int64])
 		case "gauge":
-			if name == "f1.messaging.backlog.oldest.age" {
+			if name == "brokerkit.messaging.backlog.oldest.age" {
 				_, ok = metric.Data.(metricdata.Gauge[float64])
 			} else {
 				_, ok = metric.Data.(metricdata.Gauge[int64])
@@ -358,10 +358,10 @@ func TestMetricsUseEventTimesAndBoundedAttributes(t *testing.T) {
 	require.Len(t, sent.DataPoints, 1)
 	require.Equal(t, int64(2), sent.DataPoints[0].Value)
 	require.Equal(t, map[string]string{
-		"f1.priority":                "high",
+		"brokerkit.priority":         "high",
 		"messaging.destination.name": "orders.created",
 		"messaging.operation.name":   "publish",
-		"messaging.system":           "f1.inmem",
+		"messaging.system":           "brokerkit.inmem",
 		"server.address":             "127.0.0.1",
 		"server.port":                "19092",
 	}, stringAttributes(sent.DataPoints[0].Attributes))
@@ -370,24 +370,24 @@ func TestMetricsUseEventTimesAndBoundedAttributes(t *testing.T) {
 	require.Len(t, consumed.DataPoints, 1)
 	require.Equal(t, int64(2), consumed.DataPoints[0].Value)
 	require.Equal(t, map[string]string{
-		"f1.priority":                   "high",
+		"brokerkit.priority":            "high",
 		"messaging.consumer.group.name": "orders",
 		"messaging.destination.name":    "orders.created",
 		"messaging.operation.name":      "receive",
-		"messaging.system":              "f1.inmem",
+		"messaging.system":              "brokerkit.inmem",
 		"server.address":                "127.0.0.1",
 		"server.port":                   "19092",
 	}, stringAttributes(consumed.DataPoints[0].Attributes))
 
-	wait := asHistogram(t, seen["f1.messaging.broker.wait.duration"])
+	wait := asHistogram(t, seen["brokerkit.messaging.broker.wait.duration"])
 	require.Len(t, wait.DataPoints, 1)
 	require.Equal(t, uint64(1), wait.DataPoints[0].Count)
 	require.InDelta(t, 1.0, wait.DataPoints[0].Sum, 0.000001)
 	require.Equal(t, map[string]string{
-		"f1.priority":                   "high",
+		"brokerkit.priority":            "high",
 		"messaging.consumer.group.name": "orders",
 		"messaging.destination.name":    "orders.created",
-		"messaging.system":              "f1.inmem",
+		"messaging.system":              "brokerkit.inmem",
 		"server.address":                "127.0.0.1",
 		"server.port":                   "19092",
 	}, stringAttributes(wait.DataPoints[0].Attributes))
@@ -397,12 +397,12 @@ func TestMetricsUseEventTimesAndBoundedAttributes(t *testing.T) {
 	require.Equal(t, uint64(1), process.DataPoints[0].Count)
 	require.InDelta(t, 1.0, process.DataPoints[0].Sum, 0.000001)
 	require.Equal(t, map[string]string{
-		"error.type":                    "f1_retryable",
-		"f1.priority":                   "high",
+		"error.type":                    "brokerkit_retryable",
+		"brokerkit.priority":            "high",
 		"messaging.consumer.group.name": "orders",
 		"messaging.destination.name":    "orders.created",
 		"messaging.operation.name":      "process",
-		"messaging.system":              "f1.inmem",
+		"messaging.system":              "brokerkit.inmem",
 		"server.address":                "127.0.0.1",
 		"server.port":                   "19092",
 	}, stringAttributes(process.DataPoints[0].Attributes))
@@ -415,10 +415,10 @@ func TestMetricsUseEventTimesAndBoundedAttributes(t *testing.T) {
 			require.Equal(t, uint64(1), dataPoint.Count)
 			require.InDelta(t, 2.0, dataPoint.Sum, 0.000001)
 			require.Equal(t, map[string]string{
-				"f1.priority":                "high",
+				"brokerkit.priority":         "high",
 				"messaging.destination.name": "orders.created",
 				"messaging.operation.name":   "publish",
-				"messaging.system":           "f1.inmem",
+				"messaging.system":           "brokerkit.inmem",
 				"server.address":             "127.0.0.1",
 				"server.port":                "19092",
 			}, attrs)
@@ -426,11 +426,11 @@ func TestMetricsUseEventTimesAndBoundedAttributes(t *testing.T) {
 			require.Equal(t, uint64(1), dataPoint.Count)
 			require.InDelta(t, 1.0, dataPoint.Sum, 0.000001)
 			require.Equal(t, map[string]string{
-				"f1.priority":                   "high",
+				"brokerkit.priority":            "high",
 				"messaging.consumer.group.name": "orders",
 				"messaging.destination.name":    "orders.created",
 				"messaging.operation.name":      "settle",
-				"messaging.system":              "f1.inmem",
+				"messaging.system":              "brokerkit.inmem",
 				"server.address":                "127.0.0.1",
 				"server.port":                   "19092",
 			}, attrs)
@@ -440,43 +440,43 @@ func TestMetricsUseEventTimesAndBoundedAttributes(t *testing.T) {
 	}
 
 	commonPointAttrs := map[string]string{
-		"f1.priority":                   "high",
+		"brokerkit.priority":            "high",
 		"messaging.consumer.group.name": "orders",
 		"messaging.destination.name":    "orders.created",
-		"messaging.system":              "f1.inmem",
+		"messaging.system":              "brokerkit.inmem",
 		"server.address":                "127.0.0.1",
 		"server.port":                   "19092",
 	}
-	backlog := asGauge[int64](t, seen["f1.messaging.backlog.messages"])
+	backlog := asGauge[int64](t, seen["brokerkit.messaging.backlog.messages"])
 	require.Len(t, backlog.DataPoints, 1)
 	require.Equal(t, int64(7), backlog.DataPoints[0].Value)
 	require.Equal(t, commonPointAttrs, stringAttributes(backlog.DataPoints[0].Attributes))
-	oldest := asGauge[float64](t, seen["f1.messaging.backlog.oldest.age"])
+	oldest := asGauge[float64](t, seen["brokerkit.messaging.backlog.oldest.age"])
 	require.Len(t, oldest.DataPoints, 1)
 	require.InDelta(t, 1.5, oldest.DataPoints[0].Value, 0.000001)
 	require.Equal(t, commonPointAttrs, stringAttributes(oldest.DataPoints[0].Attributes))
-	promotions := asSum[int64](t, seen["f1.messaging.deadline.promotions"])
+	promotions := asSum[int64](t, seen["brokerkit.messaging.deadline.promotions"])
 	require.Equal(t, int64(3), promotions.DataPoints[0].Value)
 	require.Equal(t, commonPointAttrs, stringAttributes(promotions.DataPoints[0].Attributes))
-	laneWait := asHistogram(t, seen["f1.messaging.lane.wait.duration"])
+	laneWait := asHistogram(t, seen["brokerkit.messaging.lane.wait.duration"])
 	require.Len(t, laneWait.DataPoints, 1)
 	require.Equal(t, uint64(1), laneWait.DataPoints[0].Count)
 	require.InDelta(t, 0.25, laneWait.DataPoints[0].Sum, 0.000001)
 	require.Equal(t, commonPointAttrs, stringAttributes(laneWait.DataPoints[0].Attributes))
-	retries := asSum[int64](t, seen["f1.messaging.retries"])
+	retries := asSum[int64](t, seen["brokerkit.messaging.retries"])
 	require.Equal(t, int64(1), retries.DataPoints[0].Value)
 	retryAttrs := make(map[string]string, len(commonPointAttrs)+1)
 	maps.Copy(retryAttrs, commonPointAttrs)
-	retryAttrs["error.type"] = "f1_retryable"
+	retryAttrs["error.type"] = "brokerkit_retryable"
 	require.Equal(t, retryAttrs, stringAttributes(retries.DataPoints[0].Attributes))
-	deadLetters := asSum[int64](t, seen["f1.messaging.dead_letters"])
+	deadLetters := asSum[int64](t, seen["brokerkit.messaging.dead_letters"])
 	require.Equal(t, int64(1), deadLetters.DataPoints[0].Value)
 	require.Equal(t, map[string]string{
-		"error.type":                    "f1_max_attempts",
-		"f1.priority":                   "high",
+		"error.type":                    "brokerkit_max_attempts",
+		"brokerkit.priority":            "high",
 		"messaging.consumer.group.name": "orders",
 		"messaging.destination.name":    "orders.created",
-		"messaging.system":              "f1.inmem",
+		"messaging.system":              "brokerkit.inmem",
 		"reason":                        "max_attempts",
 		"server.address":                "127.0.0.1",
 		"server.port":                   "19092",
@@ -486,25 +486,25 @@ func TestMetricsUseEventTimesAndBoundedAttributes(t *testing.T) {
 func TestBothProvidersRecordMetricAndSpanKinds(t *testing.T) {
 	tests := []struct {
 		name       string
-		kind       f1.ObserverKind
+		kind       brokerkit.ObserverKind
 		metricName string
 		spanName   string
 	}{
 		{
 			name:       "publish",
-			kind:       f1.ObserverPublish,
+			kind:       brokerkit.ObserverPublish,
 			metricName: "messaging.client.operation.duration",
 			spanName:   "send orders.created",
 		},
 		{
 			name:       "process",
-			kind:       f1.ObserverProcess,
+			kind:       brokerkit.ObserverProcess,
 			metricName: "messaging.process.duration",
 			spanName:   "process orders.created",
 		},
 		{
 			name:       "settle",
-			kind:       f1.ObserverSettle,
+			kind:       brokerkit.ObserverSettle,
 			metricName: "messaging.client.operation.duration",
 			spanName:   "settle",
 		},
@@ -526,19 +526,19 @@ func TestBothProvidersRecordMetricAndSpanKinds(t *testing.T) {
 			require.NoError(t, err)
 
 			base := time.Unix(100, 0)
-			start := f1.StartEvent{
+			start := brokerkit.StartEvent{
 				Kind:         test.kind,
 				At:           base,
 				Topic:        "orders.created",
 				Subscription: "orders",
 			}
 			_, token := observer.Start(context.Background(), start)
-			observer.Finish(token, f1.FinishEvent{
+			observer.Finish(token, brokerkit.FinishEvent{
 				Kind:         test.kind,
 				At:           base.Add(time.Second),
 				Topic:        start.Topic,
 				Subscription: start.Subscription,
-				Outcome:      f1.ObserverOutcomeOK,
+				Outcome:      brokerkit.ObserverOutcomeOK,
 			})
 
 			var collected metricdata.ResourceMetrics
@@ -569,21 +569,21 @@ func TestUnknownErrorClassAndDeathReasonUseOther(t *testing.T) {
 	observer, err := New(WithMeterProvider(provider))
 	require.NoError(t, err)
 	base := time.Unix(100, 0)
-	_, token := observer.Start(context.Background(), f1.StartEvent{
-		Kind: f1.ObserverProcess,
+	_, token := observer.Start(context.Background(), brokerkit.StartEvent{
+		Kind: brokerkit.ObserverProcess,
 		At:   base,
 	})
-	observer.Finish(token, f1.FinishEvent{
-		Kind:       f1.ObserverProcess,
+	observer.Finish(token, brokerkit.FinishEvent{
+		Kind:       brokerkit.ObserverProcess,
 		At:         base.Add(time.Second),
-		Outcome:    f1.ObserverOutcomeError,
-		ErrorClass: f1.ErrorClass("future_error"),
+		Outcome:    brokerkit.ObserverOutcomeError,
+		ErrorClass: brokerkit.ErrorClass("future_error"),
 	})
-	observer.Record(f1.PointEvent{
-		Kind:       f1.ObserverDeadLetterPublished,
+	observer.Record(brokerkit.PointEvent{
+		Kind:       brokerkit.ObserverDeadLetterPublished,
 		At:         base.Add(2 * time.Second),
 		ErrorClass: "",
-		Reason:     f1.DeathReason("future_reason"),
+		Reason:     brokerkit.DeathReason("future_reason"),
 	})
 
 	var collected metricdata.ResourceMetrics
@@ -597,7 +597,7 @@ func TestUnknownErrorClassAndDeathReasonUseOther(t *testing.T) {
 	process := asHistogram(t, seen["messaging.process.duration"])
 	require.Len(t, process.DataPoints, 1)
 	require.Equal(t, "_OTHER", stringAttributes(process.DataPoints[0].Attributes)["error.type"])
-	deadLetters := asSum[int64](t, seen["f1.messaging.dead_letters"])
+	deadLetters := asSum[int64](t, seen["brokerkit.messaging.dead_letters"])
 	require.Len(t, deadLetters.DataPoints, 1)
 	require.Equal(t, "_OTHER", stringAttributes(deadLetters.DataPoints[0].Attributes)["error.type"])
 }
@@ -612,12 +612,12 @@ func TestMetricsOnlyForeignTokenRequiresStartTime(t *testing.T) {
 
 	base := time.Unix(100, 0)
 	observer.Finish(
-		f1.Token{Kind: f1.ObserverProcess, Handle: 999},
-		f1.FinishEvent{Kind: f1.ObserverProcess, At: base.Add(time.Second)},
+		brokerkit.Token{Kind: brokerkit.ObserverProcess, Handle: 999},
+		brokerkit.FinishEvent{Kind: brokerkit.ObserverProcess, At: base.Add(time.Second)},
 	)
 	observer.Finish(
-		f1.Token{Kind: f1.ObserverProcess, Start: base, Handle: 999},
-		f1.FinishEvent{Kind: f1.ObserverProcess, At: base.Add(time.Second)},
+		brokerkit.Token{Kind: brokerkit.ObserverProcess, Start: base, Handle: 999},
+		brokerkit.FinishEvent{Kind: brokerkit.ObserverProcess, At: base.Add(time.Second)},
 	)
 
 	var collected metricdata.ResourceMetrics
@@ -643,22 +643,22 @@ func TestMetricsOnlyMismatchedFinishKindIsIgnored(t *testing.T) {
 	require.NoError(t, err)
 
 	base := time.Unix(100, 0)
-	_, processToken := observer.Start(context.Background(), f1.StartEvent{
-		Kind: f1.ObserverProcess,
+	_, processToken := observer.Start(context.Background(), brokerkit.StartEvent{
+		Kind: brokerkit.ObserverProcess,
 		At:   base,
 	})
-	observer.Finish(processToken, f1.FinishEvent{
-		Kind: f1.ObserverProcess,
+	observer.Finish(processToken, brokerkit.FinishEvent{
+		Kind: brokerkit.ObserverProcess,
 		At:   base.Add(time.Second),
 	})
-	_, publishToken := observer.Start(context.Background(), f1.StartEvent{
-		Kind: f1.ObserverPublish,
+	_, publishToken := observer.Start(context.Background(), brokerkit.StartEvent{
+		Kind: brokerkit.ObserverPublish,
 		At:   base,
 	})
-	observer.Finish(publishToken, f1.FinishEvent{
-		Kind:    f1.ObserverPublish,
+	observer.Finish(publishToken, brokerkit.FinishEvent{
+		Kind:    brokerkit.ObserverPublish,
 		At:      base.Add(time.Second),
-		Outcome: f1.ObserverOutcomeOK,
+		Outcome: brokerkit.ObserverOutcomeOK,
 	})
 
 	collect := func() map[string]metricdata.Metrics {
@@ -680,8 +680,8 @@ func TestMetricsOnlyMismatchedFinishKindIsIgnored(t *testing.T) {
 	require.Len(t, beforeOperation.DataPoints, 1)
 
 	observer.Finish(
-		f1.Token{Kind: f1.ObserverProcess, Start: base, Handle: 999},
-		f1.FinishEvent{Kind: f1.ObserverPublish, At: base.Add(time.Second)},
+		brokerkit.Token{Kind: brokerkit.ObserverProcess, Start: base, Handle: 999},
+		brokerkit.FinishEvent{Kind: brokerkit.ObserverPublish, At: base.Add(time.Second)},
 	)
 
 	after := collect()
@@ -701,27 +701,27 @@ func TestInternalPublishSentMetric(t *testing.T) {
 	observer, err := New(WithMeterProvider(provider))
 	require.NoError(t, err)
 	base := time.Unix(200, 0)
-	observer.Record(f1.PointEvent{
-		Kind:       f1.ObserverDriverSelected,
+	observer.Record(brokerkit.PointEvent{
+		Kind:       brokerkit.ObserverDriverSelected,
 		At:         base,
 		DriverName: "inmem",
 	})
-	_, token := observer.Start(context.Background(), f1.StartEvent{
-		Kind:      f1.ObserverPublish,
+	_, token := observer.Start(context.Background(), brokerkit.StartEvent{
+		Kind:      brokerkit.ObserverPublish,
 		At:        base,
 		Topic:     "orders.retry",
-		Priority:  f1.PriorityLow,
-		Route:     f1.PublishRouteRetry,
+		Priority:  brokerkit.PriorityLow,
+		Route:     brokerkit.PublishRouteRetry,
 		BatchSize: 1,
 	})
-	observer.Finish(token, f1.FinishEvent{
-		Kind:          f1.ObserverPublish,
+	observer.Finish(token, brokerkit.FinishEvent{
+		Kind:          brokerkit.ObserverPublish,
 		At:            base.Add(time.Second),
 		Topic:         "orders.retry",
-		Priority:      f1.PriorityLow,
+		Priority:      brokerkit.PriorityLow,
 		PriorityKnown: true,
-		Destination:   "f1.test.orders.retry.1",
-		Outcome:       f1.ObserverOutcomeOK,
+		Destination:   "brokerkit.test.orders.retry.1",
+		Outcome:       brokerkit.ObserverOutcomeOK,
 	})
 
 	var metrics metricdata.ResourceMetrics
@@ -739,10 +739,10 @@ func TestInternalPublishSentMetric(t *testing.T) {
 	require.Len(t, data.DataPoints, 1)
 	require.Equal(t, int64(1), data.DataPoints[0].Value)
 	require.Equal(t, map[string]string{
-		"f1.priority":                "low",
+		"brokerkit.priority":         "low",
 		"messaging.destination.name": "orders.retry",
 		"messaging.operation.name":   "publish",
-		"messaging.system":           "f1.inmem",
+		"messaging.system":           "brokerkit.inmem",
 	}, stringAttributes(data.DataPoints[0].Attributes))
 }
 
@@ -775,12 +775,12 @@ func stringAttributes(set attribute.Set) map[string]string {
 	return out
 }
 
-func TestMetricsOnRealF1Scenarios(t *testing.T) {
+func TestMetricsOnRealBrokerKitScenarios(t *testing.T) {
 	t.Parallel()
 
 	scenarios := []struct {
 		name string
-		run  func(*testing.T, *f1test.Client, *f1test.Recorder)
+		run  func(*testing.T, *brokerkittest.Client, *brokerkittest.Recorder)
 	}{
 		{name: "success", run: runRealSuccess},
 		{name: "retry", run: runRealRetry},
@@ -797,12 +797,12 @@ func TestMetricsOnRealF1Scenarios(t *testing.T) {
 
 			observer, err := New(WithMeterProvider(provider))
 			require.NoError(t, err)
-			recorder := f1test.NewRecorder()
-			client := f1test.NewClient(t, f1.WithObserver(&realObserver{
+			recorder := brokerkittest.NewRecorder()
+			client := brokerkittest.NewClient(t, brokerkit.WithObserver(&realObserver{
 				metrics:  observer,
 				recorder: recorder,
 				tokens:   make(map[uint64]realTokens),
-			}), f1.WithBacklogPollInterval(-1))
+			}), brokerkit.WithBacklogPollInterval(-1))
 			scenario.run(t, client, recorder)
 
 			var collected metricdata.ResourceMetrics
@@ -820,24 +820,24 @@ func TestMetricsOnRealF1Scenarios(t *testing.T) {
 }
 
 type realRunner struct {
-	runner *f1.Runner
+	runner *brokerkit.Runner
 }
 
 type realTokens struct {
-	metrics  f1.Token
-	recorder f1.Token
+	metrics  brokerkit.Token
+	recorder brokerkit.Token
 }
 
 type realObserver struct {
-	metrics  f1.Observer
-	recorder *f1test.Recorder
+	metrics  brokerkit.Observer
+	recorder *brokerkittest.Recorder
 
 	mu     sync.Mutex
 	next   uint64
 	tokens map[uint64]realTokens
 }
 
-func (o *realObserver) Start(ctx context.Context, event f1.StartEvent) (context.Context, f1.Token) {
+func (o *realObserver) Start(ctx context.Context, event brokerkit.StartEvent) (context.Context, brokerkit.Token) {
 	ctx, metricsToken := o.metrics.Start(ctx, event)
 	ctx, recorderToken := o.recorder.Start(ctx, event)
 	o.mu.Lock()
@@ -845,10 +845,10 @@ func (o *realObserver) Start(ctx context.Context, event f1.StartEvent) (context.
 	handle := o.next
 	o.tokens[handle] = realTokens{metrics: metricsToken, recorder: recorderToken}
 	o.mu.Unlock()
-	return ctx, f1.Token{Kind: event.Kind, Start: event.At, Handle: handle}
+	return ctx, brokerkit.Token{Kind: event.Kind, Start: event.At, Handle: handle}
 }
 
-func (o *realObserver) Finish(token f1.Token, event f1.FinishEvent) {
+func (o *realObserver) Finish(token brokerkit.Token, event brokerkit.FinishEvent) {
 	o.mu.Lock()
 	tokens, ok := o.tokens[token.Handle]
 	if ok {
@@ -862,26 +862,26 @@ func (o *realObserver) Finish(token f1.Token, event f1.FinishEvent) {
 	o.recorder.Finish(tokens.recorder, event)
 }
 
-func (o *realObserver) Record(event f1.PointEvent) {
+func (o *realObserver) Record(event brokerkit.PointEvent) {
 	o.metrics.Record(event)
 	o.recorder.Record(event)
 }
 
-func realSubscription(handler f1.HandlerFunc, maxAttempts int) f1.Subscription {
-	return f1.Subscription{
+func realSubscription(handler brokerkit.HandlerFunc, maxAttempts int) brokerkit.Subscription {
+	return brokerkit.Subscription{
 		Name:            "orders",
 		Topics:          []string{"orders.created"},
 		Concurrency:     1,
 		Prefetch:        4,
-		Priorities:      []f1.Priority{f1.PriorityMedium},
-		Retry:           f1.RetryConfig{MaxAttempts: maxAttempts, Tiers: []time.Duration{time.Second}},
+		Priorities:      []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:           brokerkit.RetryConfig{MaxAttempts: maxAttempts, Tiers: []time.Duration{time.Second}},
 		HandlerTimeout:  time.Second,
-		UnmatchedPolicy: f1.Ignore,
-		Handlers:        map[string]f1.Handler{"orders.created.v1": handler},
+		UnmatchedPolicy: brokerkit.Ignore,
+		Handlers:        map[string]brokerkit.Handler{"orders.created.v1": handler},
 	}
 }
 
-func startRealRunner(t *testing.T, client *f1test.Client, subscription f1.Subscription) realRunner {
+func startRealRunner(t *testing.T, client *brokerkittest.Client, subscription brokerkit.Subscription) realRunner {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	runner, err := client.Subscribe(ctx, subscription)
@@ -898,12 +898,12 @@ func startRealRunner(t *testing.T, client *f1test.Client, subscription f1.Subscr
 	return realRunner{runner: runner}
 }
 
-func waitRealCounts(t *testing.T, recorder *f1test.Recorder, want map[f1.ObserverKind]int) {
+func waitRealCounts(t *testing.T, recorder *brokerkittest.Recorder, want map[brokerkit.ObserverKind]int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	err := recorder.Wait(ctx, func(calls []f1test.ObserverCall) bool {
-		got := make(map[f1.ObserverKind]int)
+	err := recorder.Wait(ctx, func(calls []brokerkittest.ObserverCall) bool {
+		got := make(map[brokerkit.ObserverKind]int)
 		for _, call := range calls {
 			got[call.Kind]++
 		}
@@ -917,31 +917,31 @@ func waitRealCounts(t *testing.T, recorder *f1test.Recorder, want map[f1.Observe
 	require.NoError(t, err)
 }
 
-func runRealSuccess(t *testing.T, client *f1test.Client, recorder *f1test.Recorder) {
+func runRealSuccess(t *testing.T, client *brokerkittest.Client, recorder *brokerkittest.Recorder) {
 	t.Helper()
 	handled := make(chan struct{})
-	startRealRunner(t, client, realSubscription(func(context.Context, *f1.Event) error {
+	startRealRunner(t, client, realSubscription(func(context.Context, *brokerkit.Event) error {
 		close(handled)
 		return nil
 	}, 1))
 	client.Deliver(t, "orders.created.v1", map[string]string{"id": "success"})
 	<-handled
-	waitRealCounts(t, recorder, map[f1.ObserverKind]int{
-		f1.ObserverDriverSelected:   1,
-		f1.ObserverPublish:          2,
-		f1.ObserverMessageBuilt:     2,
-		f1.ObserverDeliveryReceived: 1,
-		f1.ObserverProcess:          1,
-		f1.ObserverSettle:           1,
+	waitRealCounts(t, recorder, map[brokerkit.ObserverKind]int{
+		brokerkit.ObserverDriverSelected:   1,
+		brokerkit.ObserverPublish:          2,
+		brokerkit.ObserverMessageBuilt:     2,
+		brokerkit.ObserverDeliveryReceived: 1,
+		brokerkit.ObserverProcess:          1,
+		brokerkit.ObserverSettle:           1,
 	})
 }
 
-func runRealRetry(t *testing.T, client *f1test.Client, recorder *f1test.Recorder) {
+func runRealRetry(t *testing.T, client *brokerkittest.Client, recorder *brokerkittest.Recorder) {
 	t.Helper()
 	first, second := make(chan struct{}), make(chan struct{})
 	var mu sync.Mutex
 	attempts := 0
-	startRealRunner(t, client, realSubscription(func(context.Context, *f1.Event) error {
+	startRealRunner(t, client, realSubscription(func(context.Context, *brokerkit.Event) error {
 		mu.Lock()
 		attempts++
 		attempt := attempts
@@ -955,51 +955,51 @@ func runRealRetry(t *testing.T, client *f1test.Client, recorder *f1test.Recorder
 	}, 2))
 	client.Deliver(t, "orders.created.v1", map[string]string{"id": "retry"})
 	<-first
-	waitRealCounts(t, recorder, map[f1.ObserverKind]int{
-		f1.ObserverRetryScheduled: 1,
-		f1.ObserverSettle:         2,
+	waitRealCounts(t, recorder, map[brokerkit.ObserverKind]int{
+		brokerkit.ObserverRetryScheduled: 1,
+		brokerkit.ObserverSettle:         2,
 	})
 	client.Advance(time.Second)
 	<-second
-	waitRealCounts(t, recorder, map[f1.ObserverKind]int{
-		f1.ObserverProcess: 2,
+	waitRealCounts(t, recorder, map[brokerkit.ObserverKind]int{
+		brokerkit.ObserverProcess: 2,
 	})
 }
 
-func runRealDeadLetter(t *testing.T, client *f1test.Client, recorder *f1test.Recorder) {
+func runRealDeadLetter(t *testing.T, client *brokerkittest.Client, recorder *brokerkittest.Recorder) {
 	t.Helper()
 	handled := make(chan struct{})
-	startRealRunner(t, client, realSubscription(func(context.Context, *f1.Event) error {
+	startRealRunner(t, client, realSubscription(func(context.Context, *brokerkit.Event) error {
 		close(handled)
 		return errors.New("dead letter")
 	}, 1))
 	client.Deliver(t, "orders.created.v1", map[string]string{"id": "dead-letter"})
 	<-handled
-	waitRealCounts(t, recorder, map[f1.ObserverKind]int{
-		f1.ObserverDeadLetterPublished: 1,
-		f1.ObserverSettle:              1,
+	waitRealCounts(t, recorder, map[brokerkit.ObserverKind]int{
+		brokerkit.ObserverDeadLetterPublished: 1,
+		brokerkit.ObserverSettle:              1,
 	})
 }
 
-func runRealPanic(t *testing.T, client *f1test.Client, recorder *f1test.Recorder) {
+func runRealPanic(t *testing.T, client *brokerkittest.Client, recorder *brokerkittest.Recorder) {
 	t.Helper()
 	handled := make(chan struct{})
-	startRealRunner(t, client, realSubscription(func(context.Context, *f1.Event) error {
+	startRealRunner(t, client, realSubscription(func(context.Context, *brokerkit.Event) error {
 		defer close(handled)
 		panic("handler panic")
 	}, 1))
 	client.Deliver(t, "orders.created.v1", map[string]string{"id": "panic"})
 	<-handled
-	waitRealCounts(t, recorder, map[f1.ObserverKind]int{
-		f1.ObserverDeadLetterPublished: 1,
-		f1.ObserverSettle:              1,
+	waitRealCounts(t, recorder, map[brokerkit.ObserverKind]int{
+		brokerkit.ObserverDeadLetterPublished: 1,
+		brokerkit.ObserverSettle:              1,
 	})
 }
 
-func runRealDrain(t *testing.T, client *f1test.Client, recorder *f1test.Recorder) {
+func runRealDrain(t *testing.T, client *brokerkittest.Client, recorder *brokerkittest.Recorder) {
 	t.Helper()
 	started, release := make(chan struct{}), make(chan struct{})
-	run := startRealRunner(t, client, realSubscription(func(context.Context, *f1.Event) error {
+	run := startRealRunner(t, client, realSubscription(func(context.Context, *brokerkit.Event) error {
 		close(started)
 		<-release
 		return nil
@@ -1008,14 +1008,14 @@ func runRealDrain(t *testing.T, client *f1test.Client, recorder *f1test.Recorder
 	<-started
 	drained := make(chan error, 1)
 	go func() { drained <- run.runner.Drain(context.Background()) }()
-	waitRealCounts(t, recorder, map[f1.ObserverKind]int{
-		f1.ObserverDrain: 1,
+	waitRealCounts(t, recorder, map[brokerkit.ObserverKind]int{
+		brokerkit.ObserverDrain: 1,
 	})
 	close(release)
 	require.NoError(t, <-drained)
-	waitRealCounts(t, recorder, map[f1.ObserverKind]int{
-		f1.ObserverProcess: 1,
-		f1.ObserverSettle:  1,
+	waitRealCounts(t, recorder, map[brokerkit.ObserverKind]int{
+		brokerkit.ObserverProcess: 1,
+		brokerkit.ObserverSettle:  1,
 	})
 }
 
@@ -1063,7 +1063,7 @@ func (o ownershipTelemetry) sentByEndpoint(t *testing.T) map[string]int64 {
 			}
 			for _, point := range asSum[int64](t, metric).DataPoints {
 				attrs := stringAttributes(point.Attributes)
-				require.Equal(t, "f1.inmem", attrs["messaging.system"])
+				require.Equal(t, "brokerkit.inmem", attrs["messaging.system"])
 				out[attrs["server.address"]+":"+attrs["server.port"]] += point.Value
 			}
 		}
@@ -1090,39 +1090,39 @@ const (
 	ownershipEndpointB = "amqp://b.example:5672"
 	ownershipLabelA    = "a.example:5672"
 	ownershipLabelB    = "b.example:5672"
-	ownershipRemedy    = "create one f1otel.New per Client and share the OpenTelemetry providers"
+	ownershipRemedy    = "create one brokerkitotel.New per Client and share the OpenTelemetry providers"
 )
 
-func ownershipConfig(endpoint string) f1.Config {
-	return f1.Config{
+func ownershipConfig(endpoint string) brokerkit.Config {
+	return brokerkit.Config{
 		Env: "test", Service: "ownership",
-		Broker:   f1.BrokerConfig{Driver: "inmem", Endpoints: []string{endpoint}},
-		Topology: f1.TopologyConfig{AutoCreate: true},
+		Broker:   brokerkit.BrokerConfig{Driver: "inmem", Endpoints: []string{endpoint}},
+		Topology: brokerkit.TopologyConfig{AutoCreate: true},
 	}
 }
 
 // newOwnershipClient returns the New result unchanged so a test can assert a
 // refusal, and registers Close for any Client that New did return.
-func newOwnershipClient(t *testing.T, observer f1.Observer, endpoint string, d driver.Driver) (*f1.Client, error) {
+func newOwnershipClient(t *testing.T, observer brokerkit.Observer, endpoint string, d driver.Driver) (*brokerkit.Client, error) {
 	t.Helper()
-	client, err := f1.New(context.Background(), ownershipConfig(endpoint),
-		f1.WithDriver(d), f1.WithObserver(observer),
-		f1.WithPublishTopics("orders.created"), f1.WithBacklogPollInterval(-1))
+	client, err := brokerkit.New(context.Background(), ownershipConfig(endpoint),
+		brokerkit.WithDriver(d), brokerkit.WithObserver(observer),
+		brokerkit.WithPublishTopics("orders.created"), brokerkit.WithBacklogPollInterval(-1))
 	if client != nil {
 		t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
 	}
 	return client, err
 }
 
-func publishOwnershipMessage(t *testing.T, client *f1.Client) {
+func publishOwnershipMessage(t *testing.T, client *brokerkit.Client) {
 	t.Helper()
-	_, err := client.Publisher().Publish(context.Background(), "orders.created.v1", "payload", f1.WithTopic("orders.created"))
+	_, err := client.Publisher().Publish(context.Background(), "orders.created.v1", "payload", brokerkit.WithTopic("orders.created"))
 	require.NoError(t, err)
 }
 
-func requireOwnershipRefusal(t *testing.T, client *f1.Client, err error) {
+func requireOwnershipRefusal(t *testing.T, client *brokerkit.Client, err error) {
 	t.Helper()
-	require.ErrorContains(t, err, "f1otel: observer is already attached to a Client")
+	require.ErrorContains(t, err, "brokerkitotel: observer is already attached to a Client")
 	require.ErrorContains(t, err, ownershipRemedy)
 	require.Nil(t, client)
 }

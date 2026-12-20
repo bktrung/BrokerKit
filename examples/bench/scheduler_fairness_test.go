@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/drivers/inmem"
-	"github.com/bktrung/edm_sdk/internal/bench"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/drivers/inmem"
+	"github.com/bktrung/brokerkit/internal/bench"
 )
 
 const (
@@ -24,7 +24,7 @@ const (
 // scheduler ordering, rather than parallel handler capacity, the measured source
 // of medium-lane wait.
 func BenchmarkSchedulerFairness(b *testing.B) {
-	priorities := []f1.Priority{f1.PriorityHigh, f1.PriorityMedium, f1.PriorityLow}
+	priorities := []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityMedium, brokerkit.PriorityLow}
 	for range b.N {
 		h, err := bench.New(inmem.New(), bench.Config{
 			Namespace:   "scheduler-fairness",

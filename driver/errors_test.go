@@ -79,7 +79,7 @@ func TestPublishError_EmptyFailedIsRejected(t *testing.T) {
 	if err.Retryable() {
 		t.Fatal("empty PublishError was marked retryable")
 	}
-	if got := err.Error(); got != "f1/driver: publish error has no failed messages" {
+	if got := err.Error(); got != "brokerkit/driver: publish error has no failed messages" {
 		t.Fatalf("empty PublishError.Error() = %q", got)
 	}
 }
@@ -93,7 +93,7 @@ func TestPublishError_ErrorNamesTheCauseAtTheLowestIndex(t *testing.T) {
 	}{
 		"one failure": {
 			failed: map[int]error{0: errors.New("connection reset")},
-			want:   "f1/driver: 1 of the published messages failed; first at index 0: connection reset",
+			want:   "brokerkit/driver: 1 of the published messages failed; first at index 0: connection reset",
 		},
 		"first cause at a non-zero index": {
 			failed: map[int]error{
@@ -102,15 +102,15 @@ func TestPublishError_ErrorNamesTheCauseAtTheLowestIndex(t *testing.T) {
 				4: errors.New("connection reset"),
 				5: errors.New("denied"),
 			},
-			want: "f1/driver: 4 of the published messages failed; first at index 2: missing destination",
+			want: "brokerkit/driver: 4 of the published messages failed; first at index 2: missing destination",
 		},
 		"nil entry below the first cause": {
 			failed: map[int]error{0: nil, 1: errors.New("connection reset"), 4: errors.New("too large")},
-			want:   "f1/driver: 3 of the published messages failed; first at index 1: connection reset",
+			want:   "brokerkit/driver: 3 of the published messages failed; first at index 1: connection reset",
 		},
 		"every entry nil": {
 			failed: map[int]error{0: nil, 3: nil},
-			want:   "f1/driver: 2 of the published messages failed",
+			want:   "brokerkit/driver: 2 of the published messages failed",
 		},
 	}
 	for name, test := range tests {
@@ -136,8 +136,8 @@ func TestPublishError_ErrorNamesTheCauseThroughARetryWrap(t *testing.T) {
 	}}
 	err := &Error{Driver: "rabbitmq", Op: "retry", K: KindNotFound, Err: pe}
 
-	const before = "f1/rabbitmq: retry: f1/driver: 1 of the published messages failed (not_found)"
-	want := `f1/rabbitmq: retry: f1/driver: 1 of the published messages failed; ` +
+	const before = "brokerkit/rabbitmq: retry: brokerkit/driver: 1 of the published messages failed (not_found)"
+	want := `brokerkit/rabbitmq: retry: brokerkit/driver: 1 of the published messages failed; ` +
 		`first at index 0: rabbitmq: parking destination "orders" is missing (not_found)`
 	if got := err.Error(); got != want {
 		t.Fatalf("retry-wrapped PublishError.Error() = %q, want %q; before it was %q", got, want, before)
@@ -183,7 +183,7 @@ func TestError_FormatsUnwrapsAndClassifies(t *testing.T) {
 		K:      KindTransient,
 		Err:    cause,
 	}
-	if got, want := err.Error(), "f1/rabbitmq: publish: broker closed (transient)"; got != want {
+	if got, want := err.Error(), "brokerkit/rabbitmq: publish: broker closed (transient)"; got != want {
 		t.Fatalf("Error() = %q, want %q", got, want)
 	}
 	if !errors.Is(err, cause) {

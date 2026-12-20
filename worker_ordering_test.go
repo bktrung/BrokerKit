@@ -1,10 +1,10 @@
-package f1
+package brokerkit
 
 import (
 	"context"
 	"testing"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 func TestOpenRunnerConsumerPropagatesOrderingAsExclusive(t *testing.T) {

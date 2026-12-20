@@ -10,9 +10,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 func (c *conn) failNextAckForTest() {
@@ -85,7 +85,7 @@ func TestSettlementHookFailsExactlyOneAck(t *testing.T) {
 
 func TestRunnerRecoversFromInjectedAckFailure(t *testing.T) {
 	handled := make(chan struct{})
-	client, runner, conn := newSettlementRunner(t, func(context.Context, *f1.Event) error {
+	client, runner, conn := newSettlementRunner(t, func(context.Context, *brokerkit.Event) error {
 		select {
 		case <-handled:
 		default:
@@ -113,7 +113,7 @@ func TestRunnerRecoversFromInjectedAckFailure(t *testing.T) {
 func TestRunnerRecoversFromInjectedNackFailure(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
-	client, runner, conn := newSettlementRunner(t, func(context.Context, *f1.Event) error {
+	client, runner, conn := newSettlementRunner(t, func(context.Context, *brokerkit.Event) error {
 		select {
 		case <-started:
 		default:
@@ -144,7 +144,7 @@ func TestRunnerRedeliversAbandonedMessageAfterFreshConsumer(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var calls atomic.Int32
-	client, first, _ := newSettlementRunner(t, func(context.Context, *f1.Event) error {
+	client, first, _ := newSettlementRunner(t, func(context.Context, *brokerkit.Event) error {
 		if calls.Add(1) == 1 {
 			close(started)
 			<-release
@@ -161,7 +161,7 @@ func TestRunnerRedeliversAbandonedMessageAfterFreshConsumer(t *testing.T) {
 	require.NoError(t, <-firstDone)
 	close(release)
 
-	second, err := client.Subscribe(context.Background(), settlementSubscription(func(context.Context, *f1.Event) error {
+	second, err := client.Subscribe(context.Background(), settlementSubscription(func(context.Context, *brokerkit.Event) error {
 		calls.Add(1)
 		return nil
 	}))
@@ -171,13 +171,13 @@ func TestRunnerRedeliversAbandonedMessageAfterFreshConsumer(t *testing.T) {
 	require.NoError(t, client.Close(context.Background()))
 }
 
-func newSettlementRunner(t *testing.T, handler func(context.Context, *f1.Event) error) (*f1.Client, *f1.Runner, *conn) {
+func newSettlementRunner(t *testing.T, handler func(context.Context, *brokerkit.Event) error) (*brokerkit.Client, *brokerkit.Runner, *conn) {
 	t.Helper()
-	t.Setenv("F1_ENV", "test")
-	t.Setenv("F1_SERVICE", "settlement")
-	t.Setenv("F1_INSTANCE_ID", "settlement-test")
-	t.Setenv("F1_BROKER_DRIVER", "inmem")
-	cfg, err := f1.LoadConfig("")
+	t.Setenv("BROKERKIT_ENV", "test")
+	t.Setenv("BROKERKIT_SERVICE", "settlement")
+	t.Setenv("BROKERKIT_INSTANCE_ID", "settlement-test")
+	t.Setenv("BROKERKIT_BROKER_DRIVER", "inmem")
+	cfg, err := brokerkit.LoadConfig("")
 	require.NoError(t, err)
 	cfg.Env = "test"
 	cfg.Service = "settlement"
@@ -190,9 +190,9 @@ func newSettlementRunner(t *testing.T, handler func(context.Context, *f1.Event) 
 	cfg.Lifecycle.CloseTimeout = time.Second
 
 	driver := &settlementDriver{}
-	client, err := f1.New(context.Background(), cfg,
-		f1.WithDriver(driver),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+	client, err := brokerkit.New(context.Background(), cfg,
+		brokerkit.WithDriver(driver),
+		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -203,22 +203,22 @@ func newSettlementRunner(t *testing.T, handler func(context.Context, *f1.Event) 
 	return client, runner, driver.conn
 }
 
-func settlementSubscription(handler func(context.Context, *f1.Event) error) f1.Subscription {
-	return f1.Subscription{
+func settlementSubscription(handler func(context.Context, *brokerkit.Event) error) brokerkit.Subscription {
+	return brokerkit.Subscription{
 		Name:           "orders",
 		Topics:         []string{"orders.created"},
 		Concurrency:    1,
 		Prefetch:       1,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: 20 * time.Millisecond,
-		Handlers: map[string]f1.Handler{
-			"orders.created.v1": f1.HandlerFunc(handler),
+		Handlers: map[string]brokerkit.Handler{
+			"orders.created.v1": brokerkit.HandlerFunc(handler),
 		},
 	}
 }
 
-func runSettlementRunner(runner *f1.Runner) <-chan error {
+func runSettlementRunner(runner *brokerkit.Runner) <-chan error {
 	done := make(chan error, 1)
 	go func() {
 		done <- runner.Run(context.Background())
@@ -226,12 +226,12 @@ func runSettlementRunner(runner *f1.Runner) <-chan error {
 	return done
 }
 
-func publishSettlementEvent(t *testing.T, client *f1.Client, id string) {
+func publishSettlementEvent(t *testing.T, client *brokerkit.Client, id string) {
 	t.Helper()
-	t.Setenv("F1_ENV", "test")
-	t.Setenv("F1_SERVICE", "settlement")
-	t.Setenv("F1_INSTANCE_ID", "settlement-test")
-	t.Setenv("F1_BROKER_DRIVER", "inmem")
+	t.Setenv("BROKERKIT_ENV", "test")
+	t.Setenv("BROKERKIT_SERVICE", "settlement")
+	t.Setenv("BROKERKIT_INSTANCE_ID", "settlement-test")
+	t.Setenv("BROKERKIT_BROKER_DRIVER", "inmem")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	ticker := clock.NewReal().Ticker(time.Millisecond)
@@ -253,10 +253,10 @@ func publishSettlementEvent(t *testing.T, client *f1.Client, id string) {
 
 func waitSettlementSignal(t *testing.T, signal <-chan struct{}, message string) {
 	t.Helper()
-	t.Setenv("F1_ENV", "test")
-	t.Setenv("F1_SERVICE", "settlement")
-	t.Setenv("F1_INSTANCE_ID", "settlement-test")
-	t.Setenv("F1_BROKER_DRIVER", "inmem")
+	t.Setenv("BROKERKIT_ENV", "test")
+	t.Setenv("BROKERKIT_SERVICE", "settlement")
+	t.Setenv("BROKERKIT_INSTANCE_ID", "settlement-test")
+	t.Setenv("BROKERKIT_BROKER_DRIVER", "inmem")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	select {
@@ -268,10 +268,10 @@ func waitSettlementSignal(t *testing.T, signal <-chan struct{}, message string) 
 
 func waitSettlementCount(t *testing.T, calls *atomic.Int32, want int32, message string) {
 	t.Helper()
-	t.Setenv("F1_ENV", "test")
-	t.Setenv("F1_SERVICE", "settlement")
-	t.Setenv("F1_INSTANCE_ID", "settlement-test")
-	t.Setenv("F1_BROKER_DRIVER", "inmem")
+	t.Setenv("BROKERKIT_ENV", "test")
+	t.Setenv("BROKERKIT_SERVICE", "settlement")
+	t.Setenv("BROKERKIT_INSTANCE_ID", "settlement-test")
+	t.Setenv("BROKERKIT_BROKER_DRIVER", "inmem")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	ticker := clock.NewReal().Ticker(time.Millisecond)
@@ -288,7 +288,7 @@ func waitSettlementCount(t *testing.T, calls *atomic.Int32, want int32, message 
 	}
 }
 
-func runSettlementRunnerWithCancel(runner *f1.Runner) (<-chan error, context.CancelFunc) {
+func runSettlementRunnerWithCancel(runner *brokerkit.Runner) (<-chan error, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
