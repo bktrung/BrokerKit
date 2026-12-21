@@ -205,7 +205,7 @@ Test middleware at two levels:
 
 1. Unit-test the wrapper with a small fake handler to prove ordering, context
    propagation, and error preservation.
-2. Use `brokerkittest` to verify the wrapped handler's
+2. Use `testkit` to verify the wrapped handler's
    observable behavior through a real `Client`, `Subscription`, and `Runner`.
 
 Include cases for success, a wrapped retryable error, a wrapped terminal error,

@@ -20,7 +20,7 @@ flowchart TB
     INTERNAL[internal/]
     PORT[driver/]
     OBS[brokerkit.Observer]
-    OTEL[brokerkitotel/]
+    OTEL[otelkit/]
     INMEM[inmem]
     RABBIT[rabbitmq]
     KAFKA[kafka]
@@ -45,7 +45,7 @@ flowchart TB
 | `codec/` | Payload codecs |
 | `internal/` | Portable runtime primitives |
 | `driver/` | Broker-independent port |
-| `brokerkit.Observer` | Observer port; `brokerkitotel/` is its OpenTelemetry adapter |
+| `brokerkit.Observer` | Observer port; `otelkit/` is its OpenTelemetry adapter |
 | `drivers/inmem/` (inmem) | Reference driver |
 | `drivers/rabbitmq/`, `drivers/kafka/` | Broker adapters |
 
@@ -121,15 +121,15 @@ The verification packages sit beside the runtime and point at what they exercise
 ```mermaid
 flowchart TB
     CONFORMANCE[driver/conformance/<br/>port contract suite]
-    BROKERKITTEST[brokerkittest/<br/>deterministic test client]
+    TESTKIT[testkit/<br/>deterministic test client]
     TOOLS[tools/<br/>API and compatibility checks]
     CORE[Root package brokerkit]
     PORT[driver/ port]
     INMEM[drivers/inmem/]
 
     CONFORMANCE --> PORT
-    BROKERKITTEST --> CORE
-    BROKERKITTEST --> INMEM
+    TESTKIT --> CORE
+    TESTKIT --> INMEM
     TOOLS -. verifies .-> CORE
     TOOLS -. verifies .-> PORT
 ```
@@ -140,12 +140,12 @@ behavior into broker operations. The root package does not import concrete
 drivers or broker clients.
 
 The in-memory driver is both a deterministic reference implementation and the
-foundation of `brokerkittest`. RabbitMQ and Kafka provide connected broker adapters;
+foundation of `testkit`. RabbitMQ and Kafka provide connected broker adapters;
 their broker clients stay inside their respective packages.
 
 Observability follows the same boundary. The core emits lifecycle events through
 `brokerkit.Observer` and the optional `TraceInjector`, but never imports OpenTelemetry.
-`brokerkitotel` is the built-in adapter in its own package, outside the core. See the
+`otelkit` is the built-in adapter in its own package, outside the core. See the
 [Observer guide](/basics/observer) for the adapter contract and the
 [Observer event reference](/development/observer-events) for the generated event
 vocabulary.
@@ -169,11 +169,11 @@ own the details.
 | `internal/lifecycle/` | Runner lifecycle state machine and transition validation | [`internal/lifecycle/state.go`](https://github.com/bktrung/brokerkit/blob/main/internal/lifecycle/state.go) |
 | `internal/kafka/` | Standard-library-only Kafka timeout rules shared by core configuration validation and Kafka consumer admission | [`internal/kafka/drain.go`](https://github.com/bktrung/brokerkit/blob/main/internal/kafka/drain.go) |
 | `internal/wire/` | Wire header names shared by the envelope codec and the RabbitMQ property mapping | [`internal/wire/headers.go`](https://github.com/bktrung/brokerkit/blob/main/internal/wire/headers.go) |
-| `brokerkitotel/` | Application-owned OpenTelemetry metrics, spans, and trace propagation adapter for `brokerkit.Observer` | [`brokerkitotel/doc.go`](https://github.com/bktrung/brokerkit/blob/main/brokerkitotel/doc.go), [`brokerkitotel/observer.go`](https://github.com/bktrung/brokerkit/blob/main/brokerkitotel/observer.go) |
+| `otelkit/` | Application-owned OpenTelemetry metrics, spans, and trace propagation adapter for `brokerkit.Observer` | [`otelkit/doc.go`](https://github.com/bktrung/brokerkit/blob/main/otelkit/doc.go), [`otelkit/observer.go`](https://github.com/bktrung/brokerkit/blob/main/otelkit/observer.go) |
 | `drivers/inmem/` | Deterministic in-memory broker, including topology, delivery, settlement, and fault behavior for tests | [`drivers/inmem/inmem.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/inmem/inmem.go) |
 | `drivers/rabbitmq/` | RabbitMQ transport, topology, management, settlement, reconnect, and broker-specific tests | [`drivers/rabbitmq/rabbitmq.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/rabbitmq.go) |
 | `drivers/kafka/` | Kafka transport, classic consumer groups, topology, offsets, rebalancing, and broker-specific tests | [`drivers/kafka/kafka.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/kafka.go) |
-| `brokerkittest/` | Black-box handler-test client backed by the in-memory driver and a fake clock | [`brokerkittest/brokerkittest.go`](https://github.com/bktrung/brokerkit/blob/main/brokerkittest/brokerkittest.go) |
+| `testkit/` | Black-box handler-test client backed by the in-memory driver and a fake clock | [`testkit/testkit.go`](https://github.com/bktrung/brokerkit/blob/main/testkit/testkit.go) |
 | `tools/` | API-surface and API-diff checks for public packages | [`tools/apisurface/main.go`](https://github.com/bktrung/brokerkit/blob/main/tools/apisurface/main.go), [`tools/apidiff/normalize.go`](https://github.com/bktrung/brokerkit/blob/main/tools/apidiff/normalize.go) |
 
 ## Ownership of the runtime
@@ -223,7 +223,7 @@ primary owner:
   See [Topology and capabilities](/advanced-topics/topology-and-capabilities).
 - **Observability:** `observer.go` defines the public observer port; the core
   emits lifecycle events from publish, consume, settlement, drain, reconnect,
-  backlog, and scheduling paths. `brokerkitotel` implements that port for application-owned
+  backlog, and scheduling paths. `otelkit` implements that port for application-owned
   OpenTelemetry providers. See [Observer](/basics/observer) and
   [Observability](/advanced-topics/observability).
 
@@ -246,7 +246,7 @@ These boundaries keep the SDK broker-agnostic and are enforced by the
 - A concrete driver may import the standard library, the shared `driver` port,
   and its own broker client. It must not import another concrete driver.
 - `driver/conformance/**` tests the port and must not import a concrete driver.
-- `brokerkittest/` may use the SDK, `drivers/inmem`, the shared clock, and test
+- `testkit/` may use the SDK, `drivers/inmem`, the shared clock, and test
   support; it is not a second broker abstraction.
 - Examples may select a driver, but application code must reach the broker
   through BrokerKit rather than using a broker client directly.

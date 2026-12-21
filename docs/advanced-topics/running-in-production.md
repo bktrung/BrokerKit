@@ -18,7 +18,7 @@ When `env: prod` is validated, BrokerKit enforces these rules:
 | Topology auto-creation is not allowed. | Every driver |
 | RabbitMQ queues must use quorum type. | RabbitMQ |
 
-Set `topology.autoCreate: false` and provision destinations before startup. Use a CA file and normal certificate verification. Keep credentials and driver-specific settings in the service configuration layer, not in handler code. See [Security](/drivers-and-capabilities#security) for the transport fields.
+Set `topology.policy: verify` (or `none`) and provision destinations before startup. Use a CA file and normal certificate verification. Keep credentials and driver-specific settings in the service configuration layer, not in handler code. See [Security](/drivers-and-capabilities#security) for the transport fields.
 
 ## Use readiness and liveness probes
 
@@ -105,7 +105,7 @@ sets the key.
 
 ## Add observability
 
-Install `brokerkitotel` with `brokerkit.WithObserver` and use the [observability guide](/advanced-topics/observability) for metrics, tracing, provider ownership, and timestamp prerequisites. Use [Alerts](/advanced-topics/alerts) for starting PromQL and keep service-specific thresholds with the service or platform team.
+Install `otelkit` with `brokerkit.WithObserver` and use the [observability guide](/advanced-topics/observability) for metrics, tracing, provider ownership, and timestamp prerequisites. Use [Alerts](/advanced-topics/alerts) for starting PromQL and keep service-specific thresholds with the service or platform team.
 
 ## Pre-launch checklist
 
@@ -120,7 +120,7 @@ Install `brokerkitotel` with `brokerkit.WithObserver` and use the [observability
 - [ ] Keep liveness from restarting the process for a broker outage BrokerKit is reconnecting through.
 - [ ] Handle `SIGTERM` with a fresh shutdown context and a deadline shorter than the orchestrator grace period.
 - [ ] Set lifecycle time limits from handler and broker behavior.
-- [ ] Install `brokerkitotel` and review its timestamp and provider shutdown requirements.
+- [ ] Install `otelkit` and review its timestamp and provider shutdown requirements.
 
 ## Go further
 

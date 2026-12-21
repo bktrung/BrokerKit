@@ -149,7 +149,7 @@ Read adapters in this order:
 1. [`drivers/inmem/`](https://github.com/bktrung/brokerkit/tree/main/drivers/inmem) - the deterministic reference
    adapter and the easiest place to see topology, delivery, settlement,
    deferred work, and fault behavior.
-2. [`brokerkittest/`](https://github.com/bktrung/brokerkit/tree/main/brokerkittest) - the handler-facing deterministic test client
+2. [`testkit/`](https://github.com/bktrung/brokerkit/tree/main/testkit) - the handler-facing deterministic test client
    built on the in-memory adapter and fake clock.
 3. [`drivers/rabbitmq/`](https://github.com/bktrung/brokerkit/tree/main/drivers/rabbitmq) - AMQP translation,
    management inspection, queue/exchange behavior, reconnect, and settlement.
@@ -284,9 +284,9 @@ test in the repository. Good first stops are:
   [`worker_settlement_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_settlement_test.go) for shutdown;
 - [`reconnection_test.go`](https://github.com/bktrung/brokerkit/blob/main/reconnection_test.go) and
   [`lane_repair_test.go`](https://github.com/bktrung/brokerkit/blob/main/lane_repair_test.go) for recovery; and
-- [`brokerkittest/brokerkittest_test.go`](https://github.com/bktrung/brokerkit/blob/main/brokerkittest/brokerkittest_test.go),
-  [`brokerkittest/fanout_test.go`](https://github.com/bktrung/brokerkit/blob/main/brokerkittest/fanout_test.go), and
-  [`brokerkittest/ordered_test.go`](https://github.com/bktrung/brokerkit/blob/main/brokerkittest/ordered_test.go) for handler-facing
+- [`testkit/testkit_test.go`](https://github.com/bktrung/brokerkit/blob/main/testkit/testkit_test.go),
+  [`testkit/fanout_test.go`](https://github.com/bktrung/brokerkit/blob/main/testkit/fanout_test.go), and
+  [`testkit/ordered_test.go`](https://github.com/bktrung/brokerkit/blob/main/testkit/ordered_test.go) for handler-facing
   behavior.
 
 When a test fails, use the lowest owning layer to diagnose it: a primitive

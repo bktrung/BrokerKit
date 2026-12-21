@@ -191,11 +191,11 @@ shutdown](/advanced-topics/lifecycle-and-shutdown) shows the signal-driven patte
 
 ## Observe it
 
-One `brokerkit.WithObserver` option is all the instrumentation a service needs. The `brokerkitotel` adapter turns
+One `brokerkit.WithObserver` option is all the instrumentation a service needs. The `otelkit` adapter turns
 BrokerKit's lifecycle events into standard OpenTelemetry metrics and spans:
 
 ```go
-observer, err := brokerkitotel.New(brokerkitotel.WithMeterProvider(meterProvider))
+observer, err := otelkit.New(otelkit.WithMeterProvider(meterProvider))
 if err != nil {
 	return err
 }
@@ -211,7 +211,7 @@ Each guarantee below is tested, and the repository gates exercise them.
 
 <!--@include: ../../README.md#guarantees-->
 
-For poison-message loss, see [exceptions and prevention](/advanced-topics/failure-handling#follow-a-failed-delivery), the `brokerkitotel` [`brokerkit.messaging.poison_dropped` counter](/advanced-topics/observability#opentelemetry-metrics), and its [drop alert](/advanced-topics/alerts#poison-messages-dropped-without-a-retained-copy).
+For poison-message loss, see [exceptions and prevention](/advanced-topics/failure-handling#follow-a-failed-delivery), the `otelkit` [`brokerkit.messaging.poison_dropped` counter](/advanced-topics/observability#opentelemetry-metrics), and its [drop alert](/advanced-topics/alerts#poison-messages-dropped-without-a-retained-copy).
 
 ## What BrokerKit does not do
 

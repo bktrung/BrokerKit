@@ -167,11 +167,26 @@ compares `x-consumer-timeout` with the requested value. It logs a warning under
 `brokerkit topology argument drift` with `argument=x-consumer-timeout` instead of
 failing, and the queue keeps the broker default.
 
-Under `topology.autoCreate` (`TopologyDeclare`), there is no drift check. The
+Under `topology.policy: declare` (`TopologyDeclare`), there is no drift check. The
 existing queue is found and left as it was. The adapter never actively
 redeclares the argument because the broker refuses that operation with
 `406 PRECONDITION_FAILED`. Delete and recreate an existing queue to gain the
 setting; the drift warning is the signal to do so.
+
+### `OrderedByKey` queues and `x-single-active-consumer`
+
+Main and retry queues declared for `OrderedByKey` subscriptions include
+`x-single-active-consumer: true` so the consumer can attach with
+`exclusive=false`. This allows a replacement pod to open a standby consumer
+during a rolling deploy and take over automatically when the active consumer
+closes.
+
+Existing queues created without `x-single-active-consumer` cannot be altered
+in place (RabbitMQ rejects redeclaration with `406 PRECONDITION_FAILED`). Under
+`TopologyVerify`, startup logs argument drift for `x-single-active-consumer` and
+falls back to `exclusive=true` until the queue is deleted and recreated; under
+`TopologyDeclare`, the driver checks the queue's arguments and likewise keeps
+`exclusive=true` when `x-single-active-consumer` is absent.
 
 ## RabbitMQ options
 

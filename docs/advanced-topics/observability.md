@@ -1,6 +1,6 @@
 # Observability
 
-BrokerKit emits typed lifecycle events, and the `brokerkitotel` adapter turns them into OpenTelemetry metrics and spans without adding instrumentation to handlers.
+BrokerKit emits typed lifecycle events, and the `otelkit` adapter turns them into OpenTelemetry metrics and spans without adding instrumentation to handlers.
 
 The adapter uses an application-owned `MeterProvider`, `TracerProvider`, and propagator. It is safe for concurrent calls and uses event timestamps rather than the wall clock. See [Observer events](/development/observer-events) for the complete event and field reference.
 
@@ -13,12 +13,12 @@ import (
 	"context"
 
 	"github.com/bktrung/brokerkit"
-	"github.com/bktrung/brokerkit/brokerkitotel"
+	"github.com/bktrung/brokerkit/otelkit"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 )
 
 meterProvider := sdkmetric.NewMeterProvider()
-observer, err := brokerkitotel.New(brokerkitotel.WithMeterProvider(meterProvider))
+observer, err := otelkit.New(otelkit.WithMeterProvider(meterProvider))
 if err != nil {
 	return err
 }
@@ -31,11 +31,11 @@ client, err := brokerkit.New(
 )
 ```
 
-`brokerkitotel.New` creates no exporter and never selects the global OpenTelemetry provider. A nil provider, a zero observer, and a nil observer record no telemetry. The application owns exporter setup and provider shutdown. Configure views in the application when duration histograms need explicit buckets; `brokerkitotel` installs no view.
+`otelkit.New` creates no exporter and never selects the global OpenTelemetry provider. A nil provider, a zero observer, and a nil observer record no telemetry. The application owns exporter setup and provider shutdown. Configure views in the application when duration histograms need explicit buckets; `otelkit` installs no view.
 
 ## One observer per client
 
-Create one `brokerkitotel.New` per client and share the providers. An observer reports the broker endpoint of the client it is attached to, so it belongs to one live client at a time. Being safe for concurrent calls does not make it safe to share: two clients on one observer would label each other's metrics and spans with the wrong `server.address` and `server.port`.
+Create one `otelkit.New` per client and share the providers. An observer reports the broker endpoint of the client it is attached to, so it belongs to one live client at a time. Being safe for concurrent calls does not make it safe to share: two clients on one observer would label each other's metrics and spans with the wrong `server.address` and `server.port`.
 
 `brokerkit.New` enforces this. Given an observer that another live client already holds, it fails before opening the driver and returns an error naming the fix. The binding is per live client, not per observer lifetime:
 
@@ -46,9 +46,9 @@ Create one `brokerkitotel.New` per client and share the providers. An observer r
 Two clients reporting through the same providers:
 
 ```go
-observerA, err := brokerkitotel.New(
-	brokerkitotel.WithMeterProvider(meterProvider),
-	brokerkitotel.WithTracerProvider(tracerProvider),
+observerA, err := otelkit.New(
+	otelkit.WithMeterProvider(meterProvider),
+	otelkit.WithTracerProvider(tracerProvider),
 )
 if err != nil {
 	return err
@@ -58,9 +58,9 @@ if err != nil {
 	return err
 }
 
-observerB, err := brokerkitotel.New(
-	brokerkitotel.WithMeterProvider(meterProvider),
-	brokerkitotel.WithTracerProvider(tracerProvider),
+observerB, err := otelkit.New(
+	otelkit.WithMeterProvider(meterProvider),
+	otelkit.WithTracerProvider(tracerProvider),
 )
 if err != nil {
 	return errors.Join(err, clientA.Close(ctx))
@@ -71,7 +71,7 @@ if err != nil {
 }
 ```
 
-Close both clients before shutting the providers down; the providers stay application-owned. If you wrap an `brokerkitotel` observer in your own observer, forward `BindClient` to it, as the [observer guide](/basics/observer#bind-an-observer-to-one-client) describes. A wrapper that does not forward it is not checked, and sharing one relabels telemetry silently.
+Close both clients before shutting the providers down; the providers stay application-owned. If you wrap an `otelkit` observer in your own observer, forward `BindClient` to it, as the [observer guide](/basics/observer#bind-an-observer-to-one-client) describes. A wrapper that does not forward it is not checked, and sharing one relabels telemetry silently.
 
 ## Trace publish, process, and ack
 
@@ -93,7 +93,7 @@ The process span is a new root linked to the inbound trace context, and the cont
 
 ## OpenTelemetry metrics
 
-`brokerkitotel` records the following instruments. Names below are the OpenTelemetry names emitted by the adapter. `messaging.destination.name` is the [topic name from your code](/learn/glossary#logical-topic), not the [broker queue or topic name](/learn/glossary#physical-destination). `messaging.system` is `brokerkit.<driver>` when the driver is known.
+`otelkit` records the following instruments. Names below are the OpenTelemetry names emitted by the adapter. `messaging.destination.name` is the [topic name from your code](/learn/glossary#logical-topic), not the [broker queue or topic name](/learn/glossary#physical-destination). `messaging.system` is `brokerkit.<driver>` when the driver is known.
 
 | Name | Kind | Unit | Recorded when |
 | --- | --- | --- | --- |
@@ -125,7 +125,7 @@ Attributes are omitted when empty or undefined for an event kind. The adapter do
 Metrics and spans use `ConsumerGroup` for `messaging.consumer.group.name`, falling back to `Subscription` when the group is empty.
 
 Connection changes are not metrics. The observer receives `connection_lost` and
-`connection_restored` point events from the reconnect supervisor, but `brokerkitotel`
+`connection_restored` point events from the reconnect supervisor, but `otelkit`
 does not turn them into instruments. To alert on reconnects, handle those kinds
 in your own [observer](/basics/observer), or watch `Client.Health`.
 
@@ -178,15 +178,15 @@ import (
 	"context"
 
 	"github.com/bktrung/brokerkit"
-	"github.com/bktrung/brokerkit/brokerkitotel"
+	"github.com/bktrung/brokerkit/otelkit"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 tracerProvider := sdktrace.NewTracerProvider()
-observer, err := brokerkitotel.New(
-	brokerkitotel.WithTracerProvider(tracerProvider),
-	brokerkitotel.WithPropagator(propagation.TraceContext{}),
+observer, err := otelkit.New(
+	otelkit.WithTracerProvider(tracerProvider),
+	otelkit.WithPropagator(propagation.TraceContext{}),
 )
 if err != nil {
 	return err

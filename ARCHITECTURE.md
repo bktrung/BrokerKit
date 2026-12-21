@@ -22,7 +22,7 @@ changing.
 
 Observability crosses the core at `brokerkit.Observer`: the core emits typed lifecycle
 events and optional `TraceInjector` values, but imports no OpenTelemetry package.
-The built-in `brokerkitotel` adapter translates those events in its own package for
+The built-in `otelkit` adapter translates those events in its own package for
 application-owned OpenTelemetry providers. The [architecture map](docs/development/architecture.md)
 shows this boundary; the [Observer guide](docs/basics/observer.md) owns the
 adapter contract and the [event reference](docs/development/observer-events.md)

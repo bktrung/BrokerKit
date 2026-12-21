@@ -198,9 +198,7 @@ publish. Initialization follows this sequence:
 4. `driver.Admin.EnsureTopology` declares or verifies that spec.
 5. A topology error aborts client construction.
 
-`WithTopology` overrides the configured policy. Without an explicit option,
-`AutoCreate` selects `TopologyDeclare`, `VerifyOnStart` selects
-`TopologyVerify`, and neither setting selects `TopologyNone`. `TopologyNone`
+`WithTopology` overrides the configured `topology.policy`. `TopologyNone`
 performs no topology round trip and assumes the physical entry points already
 exist.
 

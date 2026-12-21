@@ -59,8 +59,7 @@ brokerkit:
     #   balancer: cooperative-sticky
 
   topology:
-    autoCreate: false
-    verifyOnStart: true
+    policy: verify
     priorities: [high, medium, low]
 
   codec:
@@ -146,12 +145,10 @@ refused. The driver pages hold the full rules.
 
 | Key | Default | Accepts | Notes |
 | --- | --- | --- | --- |
-| `topology.autoCreate` | `false` | Boolean | Creates missing destinations. Refused in `prod`. |
-| `topology.verifyOnStart` | `true` | Boolean | Checks destinations at startup without creating them. |
+| `topology.policy` | `verify` | `declare`, `verify`, `none` | Selects creation, verification, or no startup topology check. `declare` is refused in `prod`. |
 | `topology.priorities` | `[high, medium, low]` | `high`, `medium`, `low`, no duplicates | The priorities publisher entry points are declared for. |
 
-`autoCreate` wins when both are true, and neither means no topology work. The
-`WithTopology` option overrides both. See [Topology and
+The `WithTopology` option overrides `topology.policy`. See [Topology and
 capabilities](/advanced-topics/topology-and-capabilities).
 
 ## Codec
@@ -269,7 +266,7 @@ Some settings have no YAML key.
 | `WithCodec` | Extra codecs. The first one is used to publish. |
 | `WithLogger` | The `slog` logger. |
 | `WithPublishTopics` | Topics this client may publish. They are also set up at startup. |
-| `WithTopology` | Topology policy, overriding `topology.autoCreate` and `topology.verifyOnStart`. |
+| `WithTopology` | Topology policy, overriding `topology.policy`. |
 | `WithStrictPortability` | Use only behavior every driver supports. |
 | `WithMiddleware` | Handler middleware, outermost first. |
 | `WithErrorHandler` | Callback for driver errors and failed retry or dead-letter publishes. |

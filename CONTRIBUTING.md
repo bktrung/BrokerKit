@@ -20,7 +20,7 @@ make verify-self-contained
 make check-doc-source-links
 make check-observer-events
 make check-api-surface
-make check-api-surface-brokerkitotel
+make check-api-surface-otelkit
 make check-api-diff
 make otlp-boundary
 make test-fast

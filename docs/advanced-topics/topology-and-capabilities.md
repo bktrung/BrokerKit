@@ -14,16 +14,12 @@ BrokerKit exposes three policies.
 | `brokerkit.TopologyVerify` | Check that required topology exists and report drift without creating it | Infrastructure is provisioned separately but startup verification is useful |
 | `brokerkit.TopologyNone` | Assume topology exists and skip publisher administration | The platform owns provisioning and checks |
 
-The effective policy follows one precedence chain: an explicit `WithTopology` option wins, then `topology.autoCreate: true`, then `topology.verifyOnStart: true`, then `TopologyNone`. The default configuration sets `topology.verifyOnStart: true`, so without `WithTopology` or `autoCreate` the effective policy is `TopologyVerify`.
+The effective policy follows a single precedence chain: an explicit `WithTopology` option wins, otherwise `topology.policy` applies. The default configuration sets `topology.policy: verify`, so without `WithTopology` the effective policy is `TopologyVerify`.
 
 ```mermaid
 flowchart TB
     W{WithTopology?} -->|yes| E[explicit policy]
-    W -->|no| A{autoCreate?}
-    A -->|yes| D[TopologyDeclare]
-    A -->|no| V{verifyOnStart?}
-    V -->|yes| C[TopologyVerify]
-    V -->|no| N[TopologyNone]
+    W -->|no| P[topology.policy]
 ```
 
 At publisher startup, `TopologyNone` skips the administration call entirely. At subscription startup, `Runner.Run` still sends a `TopologyNone` specification through the driver's admin interface; the driver records the specification but does no broker work. This difference lets the consumer build its driver configuration without making `TopologyNone` perform a broker check.

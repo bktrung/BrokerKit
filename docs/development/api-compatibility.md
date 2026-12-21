@@ -7,8 +7,8 @@ BrokerKit's compatibility promise covers the exported API in these packages:
 - `brokerkit`
 - `driver`
 - `codec`
-- `brokerkittest`
-- `brokerkitotel`
+- `testkit`
+- `otelkit`
 
 The driver-specific configuration keys are also public compatibility surface:
 
@@ -28,10 +28,10 @@ A minor release in v0.x may break the public API. Every breaking change is named
 
 A patch release never breaks the public API.
 
-The observer API, including `brokerkit.Observer`, its event types, and `brokerkitotel`, is draft API. It may change
+The observer API, including `brokerkit.Observer`, its event types, and `otelkit`, is draft API. It may change
 within v0.x without the stability expected of the rest of the public surface.
 
-When tracing is enabled and the operation span is sampled, `brokerkitotel` duration metrics carry exemplars
+When tracing is enabled and the operation span is sampled, `otelkit` duration metrics carry exemplars
 that link each measurement to the operation span that recorded it. Point events emitted through
 `Record` carry no exemplar because the observer port supplies them no context; this is a deliberate
 draft-API decision.
@@ -40,10 +40,10 @@ draft-API decision.
 
 The `check-api-surface` target and the per-package
 `check-api-surface-codec`, `check-api-surface-driver`,
-`check-api-surface-brokerkittest`, and `check-api-surface-brokerkitotel` targets compare
+`check-api-surface-testkit`, and `check-api-surface-otelkit` targets compare
 exported symbols with committed surface fixtures. The `check-api-diff` target
-compares `brokerkit`, `driver`, `codec`, and `brokerkitotel` with recorded API-diff baselines;
-`brokerkittest` is not included. See [API and repository boundary checks](./testing.md#api-and-repository-boundary-checks) for
+compares `brokerkit`, `driver`, `codec`, `testkit`, and `otelkit` with recorded
+API-diff baselines. See [API and repository boundary checks](./testing.md#api-and-repository-boundary-checks) for
 the commands and their failure rules.
 
 ## Go further

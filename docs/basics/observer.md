@@ -292,7 +292,7 @@ binding. `unbind` runs outside client locks and does not wait for observer calls
 already in flight.
 
 The [OpenTelemetry adapter](/advanced-topics/observability#one-observer-per-client)
-implements it, which is why each client needs its own `brokerkitotel` observer.
+implements it, which is why each client needs its own `otelkit` observer.
 
 A wrapper must forward the call to keep the wrapped observer's binding
 enforced:
@@ -311,11 +311,11 @@ not checked.
 
 ## Test against a recorder
 
-`brokerkittest` ships a recording observer so a test can assert on events instead of
+`testkit` ships a recording observer so a test can assert on events instead of
 reimplementing one:
 
 ```go
-recorder := brokerkittest.NewRecorder()
+recorder := testkit.NewRecorder()
 client, err := brokerkit.New(ctx, cfg, brokerkit.WithObserver(recorder))
 
 // ... publish and consume ...

@@ -7,7 +7,7 @@ the behavior crosses a package or broker boundary.
 
 The practical default is:
 
-- use [`brokerkittest`](https://github.com/bktrung/brokerkit/blob/main/brokerkittest/brokerkittest.go) for handler behavior;
+- use [`testkit`](https://github.com/bktrung/brokerkit/blob/main/testkit/testkit.go) for handler behavior;
 - use the in-memory driver for end-to-end BrokerKit semantics;
 - use [driver conformance](/development/driver-conformance) for adapter portability;
 - use broker-backed suites for provider-specific behavior; and
@@ -30,14 +30,14 @@ pinned version.
 flowchart TB
     PURE[Pure package and internal tests]
     ROOT[Root-package behavior tests]
-    BROKERKITTEST[brokerkittest handler tests]
+    TESTKIT[testkit handler tests]
     INMEM[In-memory integration]
     CONF[Driver conformance]
     BROKER[RabbitMQ and Kafka suites]
     GATES[API, import, and self-contained gates]
 
     PURE --> ROOT
-    ROOT --> BROKERKITTEST
+    ROOT --> TESTKIT
     ROOT --> INMEM
     INMEM --> CONF
     CONF --> BROKER
@@ -111,9 +111,9 @@ be about BrokerKit behavior rather than an in-memory implementation detail. If t
 test needs to inspect a broker queue, offset, or provider-specific error, move
 it to the appropriate driver suite.
 
-## `brokerkittest` deterministic handler tests
+## `testkit` deterministic handler tests
 
-Prefer [`brokerkittest.Client`](https://github.com/bktrung/brokerkit/blob/main/brokerkittest/brokerkittest.go) for application handler tests.
+Prefer [`testkit.Client`](https://github.com/bktrung/brokerkit/blob/main/testkit/testkit.go) for application handler tests.
 It exposes the normal client, subscription, runner, and handler APIs while
 providing deterministic helpers for publishing and observing accepted output.
 It is backed by the in-memory driver and a manually advanced clock; the client
@@ -126,7 +126,7 @@ in-memory client supplies deterministic delivery:
 
 ```go
 func TestOrderHandler(t *testing.T) {
-	client := brokerkittest.NewClient(t)
+	client := testkit.NewClient(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -174,7 +174,7 @@ Use it to prove decisions such as:
 
 `Deliver`, `Published`, `DLQ`, and `Advance` are observation and timing tools,
 not alternate production APIs; they live in
-[`brokerkittest/brokerkittest.go`](https://github.com/bktrung/brokerkit/blob/main/brokerkittest/brokerkittest.go).
+[`testkit/testkit.go`](https://github.com/bktrung/brokerkit/blob/main/testkit/testkit.go).
 
 A publish waits up to one second for its destination to be set up, because a
 runner sets up its topics when `Run` starts. When the handler under test
@@ -182,7 +182,7 @@ publishes to a topic that no subscription in the test consumes, pass that topic
 to `brokerkit.WithPublishTopics` in `NewClient`. Otherwise the publish fails with the
 driver's not-found error after that second, and `Published` does not show it.
 
-For the intended test shape, read the package's own tests: `brokerkittest_test.go` for
+For the intended test shape, read the package's own tests: `testkit_test.go` for
 the basics, `fanout_test.go` for fanout, and `ordered_test.go` for ordered keys.
 
 When testing a retry path, wait until the retry publication is observable
@@ -192,22 +192,22 @@ channels are preferable to a real-time sleep.
 ### Recording observer events
 
 When a test needs to inspect observer traffic, use
-[`brokerkittest.NewRecorder`](https://github.com/bktrung/brokerkit/blob/main/brokerkittest/observer_recorder.go)
+[`testkit.NewRecorder`](https://github.com/bktrung/brokerkit/blob/main/testkit/observer_recorder.go)
 rather than writing a collector observer. It implements `brokerkit.Observer` and keeps
 every call:
 
 ```go
-recorder := brokerkittest.NewRecorder()
-client := brokerkittest.NewClient(t, brokerkit.WithObserver(recorder))
+recorder := testkit.NewRecorder()
+client := testkit.NewClient(t, brokerkit.WithObserver(recorder))
 
 // ... run the scenario ...
 
 waitCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 defer cancel()
 
-err := recorder.Wait(waitCtx, func(calls []brokerkittest.ObserverCall) bool {
+err := recorder.Wait(waitCtx, func(calls []testkit.ObserverCall) bool {
 	for _, call := range calls {
-		if call.Op == brokerkittest.ObserverOpRecord && call.Kind == brokerkit.ObserverRetryScheduled {
+		if call.Op == testkit.ObserverOpRecord && call.Kind == brokerkit.ObserverRetryScheduled {
 			return true
 		}
 	}
@@ -250,7 +250,7 @@ recorder's locking and copying.
 ## OTLP metric export boundary tests
 
 Use the OTLP boundary test when a change crosses from observer events, through
-`brokerkitotel`, into the exported metric wire format. Everything below that boundary
+`otelkit`, into the exported metric wire format. Everything below that boundary
 is covered by ordinary unit tests; this one exists because exporter setup can
 look correct while the bytes on the wire are wrong.
 
@@ -264,7 +264,7 @@ compressed request rather than the exporter configuration.
 
 The scenarios drive an in-memory client on a fake clock through deadline
 promotion, backlog sampling with a known head age, retry scheduling, and
-dead-letter publication. A forwarding observer feeds both `brokerkitotel.Observer` and
+dead-letter publication. A forwarding observer feeds both `otelkit.Observer` and
 a recorder, and the recorder waits synchronize on the observer events before
 the provider is flushed.
 
@@ -286,12 +286,12 @@ The adapter is deterministic and provides the reference implementation for the
 port. Its integration tests live under
 [`drivers/inmem/`](https://github.com/bktrung/brokerkit/tree/main/drivers/inmem), including settlement, drain,
 successor-family, topology, and reconnect cases. The in-memory suite is also
-the transport used by `brokerkittest`, but direct adapter tests can inspect port-level
+the transport used by `testkit`, but direct adapter tests can inspect port-level
 state more closely when that is the behavior under test.
 
 Keep the distinction clear:
 
-- `brokerkittest` asks whether a service author sees the right handler-facing result;
+- `testkit` asks whether a service author sees the right handler-facing result;
 - root-package tests ask whether BrokerKit orchestration produces that result; and
 - in-memory driver tests ask whether the reference adapter fulfills the port
   while supporting that orchestration.
@@ -512,7 +512,7 @@ state or error.
 
 Use [`internal/clock`](https://github.com/bktrung/brokerkit/tree/main/internal/clock) and its fake implementation when
 time is part of the behavior: retry delays, deferred delivery, acknowledgement
-deadlines, drain budgets, backoff, or deadline promotion. `brokerkittest.Client.Advance`
+deadlines, drain budgets, backoff, or deadline promotion. `testkit.Client.Advance`
 advances the same fake clock used by the core and in-memory driver, so a test
 can release due work without waiting for wall time.
 
@@ -538,7 +538,7 @@ deterministic:
 
 - test a scheduler, retry ladder, clock, or drain transition directly in
   its package;
-- use the in-memory driver or `brokerkittest` for BrokerKit behavior instead of mocking the
+- use the in-memory driver or `testkit` for BrokerKit behavior instead of mocking the
   worker's internal queues;
 - use a driver conformance fixture to inject a port-level failure instead of
   reaching into core goroutines; and
@@ -555,17 +555,17 @@ Tests protect runtime behavior, but repository gates protect the surfaces that
 make those tests meaningful:
 
 - API-surface checks compare exported symbols in the root package, `codec`,
-  `driver`, `brokerkittest`, and `brokerkitotel` with their committed fixtures, including
-  [`testdata/public-api-brokerkitotel.json`](https://github.com/bktrung/brokerkit/blob/main/testdata/public-api-brokerkitotel.json).
+  `driver`, `testkit`, and `otelkit` with their committed fixtures, including
+  [`testdata/public-api-otelkit.json`](https://github.com/bktrung/brokerkit/blob/main/testdata/public-api-otelkit.json).
   The checker lives in
   [`tools/apisurface`](https://github.com/bktrung/brokerkit/tree/main/tools/apisurface), and the owning Makefile
   targets are `check-api-surface` and its package-specific variants, including
-  `check-api-surface-brokerkitotel`.
-- API-diff checks compare the current root, driver, codec, and `brokerkitotel`
+  `check-api-surface-otelkit`.
+- API-diff checks compare the current root, driver, codec, `testkit`, and `otelkit`
   surfaces with their committed baselines in
   [`testdata/api-diff/`](https://github.com/bktrung/brokerkit/tree/main/testdata/api-diff); the
-  `brokerkitotel` baseline is
-  [`brokerkitotel.export`](https://github.com/bktrung/brokerkit/blob/main/testdata/api-diff/brokerkitotel.export).
+  `otelkit` baseline is
+  [`otelkit.export`](https://github.com/bktrung/brokerkit/blob/main/testdata/api-diff/otelkit.export).
   An incompatible change fails the check and is a release decision, not a
   baseline-maintenance detail; record it only through the Makefile's explicitly
   approved baseline workflow. An addition fails too, until the same commit
@@ -612,7 +612,7 @@ Ask where the claimed behavior lives:
 
 | Change | First test layer | Add when needed |
 | --- | --- | --- |
-| Handler result, retry policy, dead letter, event payload | `brokerkittest` | Root or in-memory integration for orchestration boundaries |
+| Handler result, retry policy, dead letter, event payload | `testkit` | Root or in-memory integration for orchestration boundaries |
 | Root publish, subscribe, dispatch, settlement, topology, lifecycle | Root-package behavior tests | In-memory integration and failure/reconnect cases |
 | Clock, retry ladder, scheduler, dispatch, lifecycle state | Pure package tests | Root behavior test if the public contract is also at risk |
 | Port behavior or driver capability | Shared conformance | Provider-specific broker tests |

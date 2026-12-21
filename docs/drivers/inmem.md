@@ -7,7 +7,7 @@ For shared configuration and security, see [Drivers and capabilities](/drivers-a
 ## How the driver works
 
 The in-memory adapter is the deterministic reference implementation used by
-integration tests and [`brokerkittest`](https://github.com/bktrung/brokerkit/tree/main/brokerkittest). It supports isolated or shared
+integration tests and [`testkit`](https://github.com/bktrung/brokerkit/tree/main/testkit). It supports isolated or shared
 state, delayed delivery on a fake clock, [consumer groups](/learn/glossary#consumer-group),
 delivery counters, redelivery, topology administration, and injectable test
 failures. Messages with the same key go to the same consumer within a group.

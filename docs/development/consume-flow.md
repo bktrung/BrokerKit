@@ -271,7 +271,7 @@ dispatch so the handler-side ordering invariant is visible in the core.
 
 The pool implementation is in
 [`internal/dispatch/pool.go`](https://github.com/bktrung/brokerkit/blob/main/internal/dispatch/pool.go). Behavioral
-coverage includes [`brokerkittest/ordered_test.go`](https://github.com/bktrung/brokerkit/blob/main/brokerkittest/ordered_test.go),
+coverage includes [`testkit/ordered_test.go`](https://github.com/bktrung/brokerkit/blob/main/testkit/ordered_test.go),
 [`worker_ordering_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_ordering_test.go), and the scheduler
 tests in [`internal/sched/scheduler_test.go`](https://github.com/bktrung/brokerkit/blob/main/internal/sched/scheduler_test.go).
 
@@ -592,7 +592,7 @@ When changing consume behavior, follow this order:
    [`driver/driver.go`](https://github.com/bktrung/brokerkit/blob/main/driver/driver.go) and
    [`driver/message.go`](https://github.com/bktrung/brokerkit/blob/main/driver/message.go).
 7. Reconnect and shutdown handoff in [`reconnect.go`](https://github.com/bktrung/brokerkit/blob/main/reconnect.go).
-8. Root, `brokerkittest`, conformance, and provider tests before changing a port or
+8. Root, `testkit`, conformance, and provider tests before changing a port or
    lifecycle contract.
 
 ## Go further

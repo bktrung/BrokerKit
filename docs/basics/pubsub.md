@@ -234,7 +234,7 @@ access broker-specific behavior.
 
 ## Testing the pub/sub boundary
 
-Use `brokerkittest` for deterministic handler tests. It
+Use `testkit` for deterministic handler tests. It
 provides the normal client and runner APIs backed by an in-memory driver, plus
 helpers for delivering events, observing accepted messages, advancing deferred
 delivery time, and inspecting dead-letter output.

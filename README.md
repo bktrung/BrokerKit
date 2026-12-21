@@ -54,11 +54,11 @@ each push to `main` and each pull request, through the same [Makefile](Makefile)
   are selected by the application and import-boundary linting is enforced by `make verify-agnostic`.
 <!-- #endregion guarantees -->
 
-For poison-message loss, see [exceptions and prevention](docs/advanced-topics/failure-handling.md#follow-a-failed-delivery), the `brokerkitotel` [`brokerkit.messaging.poison_dropped` counter](docs/advanced-topics/observability.md#opentelemetry-metrics), and its [drop alert](docs/advanced-topics/alerts.md#poison-messages-dropped-without-a-retained-copy).
+For poison-message loss, see [exceptions and prevention](docs/advanced-topics/failure-handling.md#follow-a-failed-delivery), the `otelkit` [`brokerkit.messaging.poison_dropped` counter](docs/advanced-topics/observability.md#opentelemetry-metrics), and its [drop alert](docs/advanced-topics/alerts.md#poison-messages-dropped-without-a-retained-copy).
 
 ## Observability
 
-Attach `brokerkitotel` with one `brokerkit.WithObserver` option for standard OpenTelemetry
+Attach `otelkit` with one `brokerkit.WithObserver` option for standard OpenTelemetry
 metrics without adding instrumentation to handlers. The adapter uses an
 application-owned `MeterProvider` and records publish, receive, process,
 ack, retry, dead-letter, backlog, and scheduler metrics. It is safe for
@@ -119,7 +119,7 @@ This repository includes two separate services that use the public SDK API again
 RabbitMQ fixture. The [compose fixture](docker/docker-compose.yml) also defines Kafka for driver
 tests and acceptance runs. The services share `examples/config.yaml`;
 change the broker endpoint there when using a real broker. The development config sets
-`topology.autoCreate: true` so the publisher can declare its entry point. Production should
+`topology.policy: declare` so the publisher can declare its entry point. Production should
 provision topology separately and leave auto-creation disabled.
 
 The fixture's RabbitMQ image includes the management plugin. The consumer's subscription path

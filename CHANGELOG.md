@@ -12,7 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The project is renamed from F1 to BrokerKit. The module path is now
   `github.com/bktrung/brokerkit`, replacing `github.com/bktrung/edm_sdk`, and the root package is
   `brokerkit`, so imports no longer need an alias. The `f1otel` and `f1test` subpackages are now
-  `brokerkitotel` and `brokerkittest`.
+  `otelkit` and `testkit`.
 - Message headers use the `brokerkit` prefix instead of `f1`: `f1attempt` is now
   `brokerkitattempt`, `f1deathreason` is now `brokerkitdeathreason`, and so on for every header,
   including the `f1detail<key>` detail headers.
@@ -22,11 +22,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - OpenTelemetry metric, span and attribute names use the `brokerkit.` prefix instead of `f1.`, for
   example `brokerkit.messaging.dead_letters` and `brokerkit.attempt`. Error and log messages begin
   with `brokerkit` instead of `f1`.
+- RabbitMQ queues declared for `OrderedByKey` subscriptions now set
+  `x-single-active-consumer: true` and consume with `exclusive=false` to support zero-downtime
+  rolling deploys.
+- `driver.ConsumerConfig.Effective` and `driver.ProducerConfig.Effective` are now
+  `*driver.Capabilities` so a `nil` pointer (unset) is distinct from a non-nil pointer to an
+  all-zero `driver.Capabilities{}` strict-portability profile.
+- `brokerkit.TopologyConfig` replaces the dual booleans `AutoCreate` and `VerifyOnStart` with a
+  single `Policy TopologyPolicy` field (`topology.policy: declare | verify | none` in YAML;
+  `declare` is refused in `prod`, default is `verify`).
+- `driver.Consumer` no longer requires `Pause` and `Resume`; those methods moved to the optional
+  `driver.Pauser` interface (implemented by `kafka`, `rabbitmq`, and `inmem`).
+- Added optional `driver.ConfigValidator` (`ValidateDriverOptions(opts map[string]string) error`).
+  `brokerkit.New` now accepts custom `Broker.Driver` names when matched by `WithDriver` and
+  delegates `DriverOptions` validation to `ConfigValidator` when implemented.
+- `make check-api-diff` and `make record-api-diff-baseline` now cover `testkit` via
+  `testdata/api-diff/testkit.export`.
 
 ### Upgrade notes
 
 - Replace every import of `github.com/bktrung/edm_sdk` with `github.com/bktrung/brokerkit`, rename
-  the `f1`, `f1otel` and `f1test` identifiers to `brokerkit`, `brokerkitotel` and `brokerkittest`,
+  the `f1`, `f1otel` and `f1test` identifiers to `brokerkit`, `otelkit` and `testkit`,
   then run `go get github.com/bktrung/brokerkit@latest` and `go mod tidy`.
 - Rename the `f1:` root key in configuration files to `brokerkit:`, and every `F1_` environment
   variable to `BROKERKIT_`.
@@ -34,6 +50,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   which this version does not read, so its attempt count, retry state and identity are lost.
 - Update dashboards and alerts that query `f1.messaging.*` metrics, or `f1_messaging_*` in
   Prometheus, to the `brokerkit` names.
+- RabbitMQ `OrderedByKey` queue migration: existing queues created without
+  `x-single-active-consumer` cannot be updated in place (`406 PRECONDITION_FAILED`). Delete and
+  recreate them to enable `x-single-active-consumer` rolling deploys; until then, `TopologyVerify`
+  reports argument drift and the driver falls back to `exclusive=true` consumers to preserve ordering.
 
 ## [0.3.0] - 2026-11-03
 
