@@ -3,19 +3,18 @@ package dispatch
 import (
 	"context"
 	"errors"
-	"hash/fnv"
 	"runtime"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 func TestPoolRunsAllWork(t *testing.T) {
-	pool, err := NewPool(context.Background(), 4, false, 8)
+	pool, err := NewPool(context.Background(), 4, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,95 +31,27 @@ func TestPoolRunsAllWork(t *testing.T) {
 	}
 }
 
-func TestOrderedPoolKeepsEqualKeysOnOneWorker(t *testing.T) {
-	pool, err := NewPool(context.Background(), 4, true, 8)
-	if err != nil {
-		t.Fatal(err)
+func TestMaxOrderedBufferEntriesMatchesWorkSize(t *testing.T) {
+	want := int((64 << 20) / unsafe.Sizeof(Work{}))
+	if MaxOrderedBufferEntries != want || MaxOrderedBufferEntries <= 0 {
+		t.Fatalf("MaxOrderedBufferEntries = %d, want %d", MaxOrderedBufferEntries, want)
 	}
-	var mu sync.Mutex
-	sequence := make([]int, 0, 10)
-	for i := range 10 {
-		value := i
-		if err := pool.Submit(context.Background(), Work{Key: []byte("same"), Run: func(context.Context) { mu.Lock(); sequence = append(sequence, value); mu.Unlock() }}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	pool.Close()
-	if len(sequence) != 10 {
-		t.Fatalf("ordered sequence length = %d, want 10", len(sequence))
-	}
-	for i, value := range sequence {
-		if value != i {
-			t.Fatalf("ordered sequence = %v", sequence)
-		}
-	}
-}
-
-func TestPoolBoundsOrderedBuffer(t *testing.T) {
-	const concurrency = 2
-	queueSize := MaxOrderedBufferEntries / concurrency
-	if queueSize*concurrency != MaxOrderedBufferEntries {
-		t.Fatalf("MaxOrderedBufferEntries = %d, want an even value", MaxOrderedBufferEntries)
-	}
-
-	if pool, err := NewPool(context.Background(), concurrency, true, queueSize+1); err == nil {
-		pool.Close()
-		t.Fatal("ordered pool above the buffer bound must fail")
-	}
-
-	ordered, err := NewPool(context.Background(), concurrency, true, queueSize)
-	if err != nil {
-		t.Fatalf("ordered pool at the buffer bound failed: %v", err)
-	}
-	ordered.Close()
-
-	unordered, err := NewPool(context.Background(), concurrency, false, queueSize)
-	if err != nil {
-		t.Fatalf("unordered pool at the ordered buffer bound failed: %v", err)
-	}
-	unordered.Close()
-}
-
-func TestQueueIndexPreservesFNVDistribution(t *testing.T) {
-	const queueCount uint32 = 4
-	tests := []struct {
-		key      string
-		hash     uint32
-		expected uint32
-	}{
-		{key: "", hash: 2166136261, expected: 1},
-		{key: "same", hash: 3440134715, expected: 3},
-		{key: "alpha", hash: 1569418667, expected: 3},
-		{key: "beta", hash: 2944525511, expected: 3},
-		{key: "key-0", hash: 1491088857, expected: 1},
-		{key: "key-1", hash: 1474311238, expected: 2},
-		{key: "key-10", hash: 3421672898, expected: 2}, // high bit set
-		{key: "key-11", hash: 3438450517, expected: 1},
-	}
-
-	for _, test := range tests {
-		hash := fnv.New32a()
-		_, _ = hash.Write([]byte(test.key))
-		if got := hash.Sum32(); got != test.hash {
-			t.Fatalf("FNV-1a sum for %q = %d, want %d", test.key, got, test.hash)
-		}
-		if got := queueIndex(hash.Sum32(), queueCount); got != test.expected {
-			t.Fatalf("queue index for %q = %d, want %d", test.key, got, test.expected)
-		}
+	if unsafe.Sizeof(Work{}) != 32 {
+		t.Fatalf("unsafe.Sizeof(Work{}) = %d, want 32", unsafe.Sizeof(Work{}))
 	}
 }
 
 func TestPoolValidationFreeSignalAndClosedSubmit(t *testing.T) {
-	if _, err := NewPool(context.Background(), 0, false, 1); err == nil {
+	if _, err := NewPool(context.Background(), 0, 1); err == nil {
 		t.Fatal("zero concurrency must fail")
 	}
 	var parent context.Context
-	nilParentPool, err := NewPool(parent, 1, false, 1)
+	nilParentPool, err := NewPool(parent, 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	nilParentPool.Close()
-	p, err := NewPool(context.Background(), 1, false, 1)
+	p, err := NewPool(context.Background(), 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +74,7 @@ func TestPoolValidationFreeSignalAndClosedSubmit(t *testing.T) {
 }
 
 func TestPoolFreeTracksAcceptedWorkAndNeverBlocksSubmit(t *testing.T) {
-	p, err := NewPool(context.Background(), 1, false, 1)
+	p, err := NewPool(context.Background(), 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,120 +116,8 @@ func TestPoolFreeTracksAcceptedWorkAndNeverBlocksSubmit(t *testing.T) {
 	}
 }
 
-// TestOrderedPoolFreeTracksIdleWorkers covers the ordered rule: the pool can
-// take more work while some worker has nothing queued and nothing running, even
-// though another worker already has this key's next item behind the running
-// one. Reporting on the total instead would stall the idle worker.
-func TestOrderedPoolFreeTracksIdleWorkers(t *testing.T) {
-	const workers = 2
-	pool, err := NewPool(context.Background(), workers, true, 4)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
-	keys := distinctQueueKeys(t, workers)
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	// Deferred after pool.Close, so it runs before it: a failure below must
-	// unblock the handlers, or Close would wait on them until the test binary
-	// times out.
-	defer unblock()
-	started := make(chan string, workers+1)
-	submit := func(key string) {
-		t.Helper()
-		if err := pool.Submit(context.Background(), Work{Key: []byte(key), Run: func(context.Context) {
-			started <- key
-			<-release
-		}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	submit(keys[0])
-	select {
-	case <-started:
-	case <-clock.NewReal().Timer(5 * time.Second).C:
-		t.Fatal("first worker did not start")
-	}
-	// Three more of the same key: the worker runs one and queues the rest, so
-	// the accepted count reaches the queue depth while the other worker is
-	// still idle. Ordered mode must keep reporting free there; the depth is the
-	// caller's bound, not this check's.
-	submit(keys[0])
-	submit(keys[0])
-	submit(keys[0])
-	if !pool.Free() {
-		t.Fatal("ordered pool reported busy at the queue depth while one worker was idle")
-	}
-	submit(keys[1])
-	select {
-	case key := <-started:
-		if key != keys[1] {
-			t.Fatalf("second worker started key %q, want %q", key, keys[1])
-		}
-	case <-clock.NewReal().Timer(5 * time.Second).C:
-		t.Fatal("idle worker did not start the other key")
-	}
-	if pool.Free() {
-		t.Fatal("ordered pool reported free while every worker had work")
-	}
-	unblock()
-	waitUntilFree(t, pool)
-}
-
-// distinctQueueKeys returns one key per worker, at index i for worker i.
-func distinctQueueKeys(t *testing.T, workers int) []string {
-	t.Helper()
-	byWorker := make([]string, workers)
-	found := 0
-	for i := 0; found < workers; i++ {
-		if i == 10000 {
-			t.Fatalf("found keys for %d of %d workers", found, workers)
-		}
-		key := "ordered-key-" + strconv.Itoa(i)
-		hash := fnv.New32a()
-		_, _ = hash.Write([]byte(key))
-		worker := queueIndex(hash.Sum32(), uint32(workers)) //nolint:gosec // worker count is the test's own, far below MaxUint32.
-		if byWorker[worker] == "" {
-			byWorker[worker] = key
-			found++
-		}
-	}
-	return byWorker
-}
-
-func waitForFreeSignal(t *testing.T, p *Pool) {
-	t.Helper()
-	select {
-	case <-p.FreeSignal():
-	case <-clock.NewReal().Timer(5 * time.Second).C:
-		t.Fatal("no free signal after an item finished")
-	}
-}
-
-// waitUntilFree blocks until the pool reports free, re-checking Free after
-// every hint.
-//
-// A hint is sent after every finished item and is never a count of idle
-// workers, so the first hint after unblock can come from the first of one
-// key's items while other items of that key are still queued and the other
-// worker is still running. One deadline covers the whole loop: a timer
-// re-created per pass could never fire while hints keep arriving.
-func waitUntilFree(t *testing.T, p *Pool) {
-	t.Helper()
-	deadline := clock.NewReal().Timer(5 * time.Second)
-	defer deadline.Stop()
-	for !p.Free() {
-		select {
-		case <-p.FreeSignal():
-		case <-deadline.C:
-			t.Fatal("ordered pool did not report free after both keys finished")
-		}
-	}
-}
-
 func TestPoolSubmitHonorsCancellationWhenQueueIsFull(t *testing.T) {
-	p, err := NewPool(context.Background(), 1, false, 1)
+	p, err := NewPool(context.Background(), 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -332,11 +151,12 @@ func TestPoolNilOperations(t *testing.T) {
 	if pool.FreeSignal() != nil {
 		t.Fatal("nil pool must not expose a wake-up channel")
 	}
+	pool.Close()
 }
 
 func TestPoolSubmitCancellationPaths(t *testing.T) {
 	parent, cancelParent := context.WithCancel(context.Background())
-	pool, err := NewPool(parent, 1, false, 1)
+	pool, err := NewPool(parent, 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +182,7 @@ func TestPoolSubmitCancellationPaths(t *testing.T) {
 	close(release)
 	pool.Close()
 
-	resized, err := NewPool(context.Background(), 2, false, 1)
+	resized, err := NewPool(context.Background(), 2, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +199,7 @@ func TestPoolSubmitCancellationPaths(t *testing.T) {
 }
 
 func TestPoolSubmitReturnsClosedDuringClose(t *testing.T) {
-	pool, err := NewPool(context.Background(), 1, false, 1)
+	pool, err := NewPool(context.Background(), 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,4 +242,13 @@ func TestPoolSubmitReturnsClosedDuringClose(t *testing.T) {
 	}
 	close(release)
 	<-closeDone
+}
+
+func waitForFreeSignal(t *testing.T, p *Pool) {
+	t.Helper()
+	select {
+	case <-p.FreeSignal():
+	case <-clock.NewReal().Timer(5 * time.Second).C:
+		t.Fatal("no free signal after an item finished")
+	}
 }

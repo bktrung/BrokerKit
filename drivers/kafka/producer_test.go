@@ -114,7 +114,7 @@ func TestFailedPublishIndexesRejectsUnaccountedResults(t *testing.T) {
 func TestPublishRejectsEntryPoint(t *testing.T) {
 	t.Parallel()
 
-	p := &producer{cfg: driver.ProducerConfig{Effective: driver.Capabilities{MaxMessageBytes: 1}}}
+	p := &producer{cfg: driver.ProducerConfig{Effective: &driver.Capabilities{MaxMessageBytes: 1}}}
 	err := p.Publish(context.Background(), driver.OutboundMessage{
 		Destination: "topic",
 		Body:        []byte("oversized"),

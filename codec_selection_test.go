@@ -83,7 +83,7 @@ func TestDispatchCodecSelection(t *testing.T) {
 			cfg := testClientConfig(t)
 			if tc.handBuilt {
 				cfg = Config{Env: "test", Service: "orders", Broker: BrokerConfig{Driver: "inmem"}}
-				cfg.Topology.AutoCreate = true
+				cfg.Topology.Policy = TopologyDeclare
 			}
 			var opts []Option
 			if tc.marker != nil {

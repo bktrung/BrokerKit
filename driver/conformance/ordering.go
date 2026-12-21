@@ -114,7 +114,7 @@ func runOrdering(group *groupContext) {
 
 	group.Check("zero-value producer configuration preserves ordered receipt", func(t *testing.T) {
 		const dest = "ordering.zero"
-		producer := openProducer(t, group, dest)
+		producer := newProducer(t, group, profileDestination(group, dest), driver.ProducerConfig{})
 		consumer := orderingConsumer(t, group, dest, 1, true)
 		publishKeyed(t, group, producer, dest, "k", "one", "two")
 		assertOrderedBodies(t, group, consumer, 1, "one", "two")
@@ -126,7 +126,7 @@ func orderingConsumer(t *testing.T, group *groupContext, destination string, pre
 	t.Helper()
 	warmTopology(t, group, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: destination}}, Effective: group.effective})
 	return newConsumerFor(t, group, driver.ConsumerConfig{
-		Destinations: []string{destination}, Prefetch: prefetch, Exclusive: exclusive, Effective: group.effective,
+		Destinations: []string{destination}, Prefetch: prefetch, Exclusive: exclusive, Effective: &group.effective,
 	})
 }
 

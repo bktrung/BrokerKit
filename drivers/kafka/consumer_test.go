@@ -3,15 +3,23 @@ package kafka
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
+	"github.com/twmb/franz-go/pkg/kversion"
 
 	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/clock"
@@ -647,4 +655,344 @@ func TestFlushPendingVisitedKeys(t *testing.T) {
 			t.Fatalf("visitedAll=%t keys=%v", c.visitedAll, c.visitedKeys)
 		}
 	})
+}
+
+func TestConsumerRevokeWhileDrainingWaitsAndPreservesRetained(t *testing.T) {
+	p0 := partitionKey{destination: "topic", partition: 0}
+	p1 := partitionKey{destination: "topic", partition: 1}
+	t0, t1 := newAckTracker(10), newAckTracker(20)
+	s0 := &settler{record: &kgo.Record{Topic: "topic", Partition: 0, Offset: 10}, tracker: t0, key: p0}
+	s1 := &settler{record: &kgo.Record{Topic: "topic", Partition: 1, Offset: 20}, tracker: t1, key: p1}
+	var commitMu sync.Mutex
+	var committed []map[partitionKey]int64
+	var leaveCalls atomic.Int32
+	clk := clock.NewFake(time.Unix(0, 0))
+	c := &consumer{
+		errors:                make(chan error, 8),
+		clock:                 clk,
+		rebalanceDrainTimeout: 500 * time.Millisecond,
+		trackers:              map[partitionKey]*ackTracker{p0: t0, p1: t1},
+		owned:                 map[partitionKey]bool{p0: true, p1: true},
+		settlers:              map[*settler]struct{}{s0: {}, s1: {}},
+		settlerCh:             make(chan struct{}, 1),
+		unsettled:             map[string]int{"topic": 2},
+		admitted:              2,
+		budgets:               map[string]int{"topic": 2},
+		pauseReasons:          make(map[string]pauseReasonSet),
+		draining:              true,
+		leaveRequestC:         make(chan struct{}, 1),
+		leaveStopC:            make(chan struct{}),
+		leaveFinished:         make(chan struct{}),
+		leaveLoopDone:         make(chan struct{}),
+		leaveFn: func(context.Context, leaveRequest) error {
+			leaveCalls.Add(1)
+			return nil
+		},
+	}
+	s0.owner = c
+	s1.owner = c
+	c.commitFn = func(_ context.Context, points map[partitionKey]int64) map[partitionKey]error {
+		cp := make(map[partitionKey]int64, len(points))
+		for k, v := range points {
+			cp[k] = v
+		}
+		commitMu.Lock()
+		committed = append(committed, cp)
+		commitMu.Unlock()
+		return nil
+	}
+
+	revokeDone := make(chan struct{})
+	go func() {
+		c.onPartitionsRevoked(context.Background(), nil, map[string][]int32{"topic": {0}})
+		close(revokeDone)
+	}()
+
+	waitForKafkaConsumerState(t, c, "p0 unowned", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return !c.owned[p0]
+	})
+
+	// While s0 is still in flight, revoke must wait and leave must not be requested.
+	select {
+	case <-revokeDone:
+		t.Fatal("onPartitionsRevoked returned before revoked settler finished")
+	default:
+	}
+	c.mu.Lock()
+	if c.leaveRequested {
+		c.mu.Unlock()
+		t.Fatal("leaveRequested set prematurely while settlers remain active")
+	}
+	c.mu.Unlock()
+
+	// Settle s0: Ack must succeed (not ErrRevoked) because dropTracker no longer tombstones draining settlers.
+	if err := s0.Ack(context.Background()); err != nil {
+		t.Fatalf("s0.Ack during draining revoke = %v, want nil", err)
+	}
+	select {
+	case <-revokeDone:
+	case <-time.After(time.Second):
+		t.Fatal("onPartitionsRevoked did not complete after s0 settled")
+	}
+
+	// s1 on retained p1 is still active, so leave must NOT have been requested yet.
+	c.mu.Lock()
+	leaveReq := c.leaveRequested
+	c.mu.Unlock()
+	if leaveReq || leaveCalls.Load() != 0 {
+		t.Fatalf("leaveRequested=%t leaveCalls=%d while retained p1 settler still active", leaveReq, leaveCalls.Load())
+	}
+
+	// Settled prefix commit for p0 must have recorded offset 11.
+	commitMu.Lock()
+	sawPrefix := false
+	for _, m := range committed {
+		if m[p0] == 11 {
+			sawPrefix = true
+		}
+	}
+	commitMu.Unlock()
+	if !sawPrefix {
+		t.Fatalf("committed = %v, expected p0:11", committed)
+	}
+
+	// Settling retained s1 now triggers leaveRequested.
+	if err := s1.Ack(context.Background()); err != nil {
+		t.Fatalf("s1.Ack = %v, want nil", err)
+	}
+	c.mu.Lock()
+	leaveReq = c.leaveRequested
+	c.mu.Unlock()
+	if !leaveReq {
+		t.Fatal("leaveRequested = false after final retained settler settled")
+	}
+}
+
+func TestWaitForSettlersWakesOnDetachAllTrackers(t *testing.T) {
+	key := partitionKey{destination: "topic", partition: 0}
+	fake := clock.NewFake(time.Unix(0, 0))
+	s := &settler{key: key}
+	c := &consumer{
+		clock:     fake,
+		settlerCh: make(chan struct{}, 1),
+		settlers:  map[*settler]struct{}{s: {}},
+		trackers:  map[partitionKey]*ackTracker{key: newAckTracker(0)},
+		owned:     map[partitionKey]bool{key: true},
+	}
+	done := make(chan struct{})
+	go func() {
+		c.waitForSettlers(map[partitionKey]struct{}{key: {}}, 25*time.Second)
+		close(done)
+	}()
+	guard := clock.NewReal().Timer(time.Second)
+	defer guard.Stop()
+	for fake.NumWaiters() == 0 {
+		select {
+		case <-guard.C:
+			t.Fatal("timer not registered")
+		default:
+			runtime.Gosched()
+		}
+	}
+	c.mu.Lock()
+	_ = c.detachAllTrackersLocked()
+	c.mu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("waitForSettlers did not wake immediately after detachAllTrackersLocked")
+	}
+}
+
+func TestConsumerCommitOffsetSkipsRevokedWaiterAfterOffsetSem(t *testing.T) {
+	var offsetCommits atomic.Int32
+	versions := kversion.FromString("2.0.0")
+	versions.SetMaxKeyVersion(18, -1)
+	versions.SetMaxKeyVersion(3, 4)
+	versions.SetMaxKeyVersion(10, 1) // FindCoordinator
+	versions.SetMaxKeyVersion(8, 2)  // OffsetCommit
+
+	var (
+		mu      sync.Mutex
+		pipes   []net.Conn
+		workers sync.WaitGroup
+		closed  bool
+	)
+	cl, err := kgo.NewClient(
+		kgo.SeedBrokers("commit-guard:9092"),
+		kgo.ConsumerGroup("g"),
+		kgo.MaxVersions(versions),
+		kgo.RequestRetries(0),
+		kgo.Dialer(func(_ context.Context, _, _ string) (net.Conn, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if closed {
+				return nil, net.ErrClosed
+			}
+			front, back := net.Pipe()
+			pipes = append(pipes, front, back)
+			workers.Go(func() {
+				defer back.Close()
+				for {
+					var size [4]byte
+					if _, err := io.ReadFull(back, size[:]); err != nil {
+						return
+					}
+					n := binary.BigEndian.Uint32(size[:])
+					frame := make([]byte, n)
+					if _, err := io.ReadFull(back, frame); err != nil {
+						return
+					}
+					key := binary.BigEndian.Uint16(frame)
+					version := int16(binary.BigEndian.Uint16(frame[2:])) //nolint:gosec // pinned test API version
+					corrID := frame[4:8]
+					clientIDLen := int(binary.BigEndian.Uint16(frame[8:10]))
+					payload := frame[10+clientIDLen:]
+					var body []byte
+					switch key {
+					case 3:
+						resp := kmsg.NewPtrMetadataResponse()
+						resp.Version = version
+						resp.ControllerID = 1
+						resp.Brokers = []kmsg.MetadataResponseBroker{{NodeID: 1, Host: "commit-guard", Port: 9092}}
+						body = resp.AppendTo(nil)
+					case 10:
+						resp := kmsg.NewPtrFindCoordinatorResponse()
+						resp.Version = version
+						resp.NodeID = 1
+						resp.Host = "commit-guard"
+						resp.Port = 9092
+						body = resp.AppendTo(nil)
+					case 8:
+						offsetCommits.Add(1)
+						req := kmsg.NewPtrOffsetCommitRequest()
+						req.SetVersion(version)
+						_ = req.ReadFrom(payload)
+						resp := kmsg.NewPtrOffsetCommitResponse()
+						resp.Version = version
+						for _, topic := range req.Topics {
+							rt := kmsg.OffsetCommitResponseTopic{Topic: topic.Topic}
+							for _, part := range topic.Partitions {
+								rt.Partitions = append(rt.Partitions, kmsg.OffsetCommitResponseTopicPartition{Partition: part.Partition})
+							}
+							resp.Topics = append(resp.Topics, rt)
+						}
+						body = resp.AppendTo(nil)
+					default:
+						return
+					}
+					respFrame := make([]byte, 8+len(body))
+					binary.BigEndian.PutUint32(respFrame[:4], uint32(4+len(body))) //nolint:gosec // bounded fixture frame
+					copy(respFrame[4:8], corrID)
+					copy(respFrame[8:], body)
+					if _, err := back.Write(respFrame); err != nil {
+						return
+					}
+				}
+			})
+			return front, nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() {
+		cl.Close()
+		mu.Lock()
+		closed = true
+		for _, p := range pipes {
+			_ = p.Close()
+		}
+		mu.Unlock()
+		workers.Wait()
+	})
+	c := &consumer{
+		client:    cl,
+		group:     "g",
+		offsetSem: make(chan struct{}, 1),
+	}
+	// Hold offsetSem so commitOffset blocks after claiming the round.
+	c.offsetSem <- struct{}{}
+	key := partitionKey{destination: "topic", partition: 0}
+	tr := newAckTracker(0)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- c.commitOffset(context.Background(), key, tr, 42)
+	}()
+	// Wait until the round is claimed (o.sending == true) so the goroutine is blocked on offsetSem.
+	waitForKafkaConsumerState(t, c, "commit round claimed", func() bool {
+		c.committer.mu.Lock()
+		defer c.committer.mu.Unlock()
+		return c.committer.sending
+	})
+	// Revoke tracker while blocked on offsetSem, then release offsetSem.
+	tr.Drop()
+	<-c.offsetSem
+	if err := <-errCh; !errors.Is(err, ErrRevoked) {
+		t.Fatalf("commitOffset = %v, want ErrRevoked", err)
+	}
+	if got := offsetCommits.Load(); got != 0 {
+		t.Fatalf("OffsetCommit RPCs = %d, want 0", got)
+	}
+	// Detached commitSettledPrefix still sends directly via sendCommits.
+	res := c.sendCommits(context.Background(), map[partitionKey]int64{key: 7})
+	if res[key] != nil || offsetCommits.Load() != 1 {
+		t.Fatalf("sendCommits res=%v rpcs=%d, want nil and 1 RPC", res[key], offsetCommits.Load())
+	}
+}
+
+func TestReserveConsumerExclusiveScopedByGroup(t *testing.T) {
+	cn := &conn{consumers: make(map[*consumer]struct{})}
+	add := func(group string, dest string, excl bool) error {
+		return cn.reserveConsumer(&consumer{
+			cfg:          driver.ConsumerConfig{Group: group, Destinations: []string{dest}, Exclusive: excl},
+			destinations: []string{dest},
+		})
+	}
+	if err := add("g1", "orders", true); err != nil {
+		t.Fatalf("first named group failed: %v", err)
+	}
+	if err := add("g2", "orders", true); err != nil {
+		t.Fatalf("distinct named group should be allowed: %v", err)
+	}
+	if err := add("g3", "orders", false); err != nil {
+		t.Fatalf("distinct non-exclusive named group should be allowed: %v", err)
+	}
+	if err := add("g1", "orders", true); !errors.Is(err, errExclusiveConsumer) {
+		t.Fatalf("same named group = %v, want errExclusiveConsumer", err)
+	}
+	if err := add("", "orders", true); !errors.Is(err, errExclusiveConsumer) {
+		t.Fatalf("anonymous exclusive group = %v, want errExclusiveConsumer", err)
+	}
+	if err := add("", "events", true); err != nil {
+		t.Fatalf("anonymous on disjoint topic failed: %v", err)
+	}
+	if err := add("g4", "events", true); !errors.Is(err, errExclusiveConsumer) {
+		t.Fatalf("named colliding with anonymous exclusive = %v, want errExclusiveConsumer", err)
+	}
+}
+
+func TestHandleFetchesExitsOnFencedInstanceID(t *testing.T) {
+	cl, err := kgo.NewClient(noDialKafkaOption())
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer cl.Close()
+	c := &consumer{
+		client: cl,
+		errors: make(chan error, 4),
+	}
+	if cont := c.handleFetches(kafkaTestFetchError("orders", 0, kerr.FencedInstanceID), false); cont {
+		t.Fatal("handleFetches returned true on FencedInstanceID, want false")
+	}
+	select {
+	case err := <-c.Errors():
+		if kind, ok := driver.Classify(err); !ok || kind != driver.KindFatal || !errors.Is(err, kerr.FencedInstanceID) {
+			t.Fatalf("error = %v (kind=%v ok=%t), want fatal FencedInstanceID", err, kind, ok)
+		}
+	default:
+		t.Fatal("expected fatal FencedInstanceID error on c.Errors()")
+	}
 }

@@ -19,7 +19,7 @@ func Example() {
 		Service: "godoc",
 		Broker:  brokerkit.BrokerConfig{Driver: "inmem"},
 		Topology: brokerkit.TopologyConfig{
-			AutoCreate: true,
+			Policy: brokerkit.TopologyDeclare,
 		},
 	},
 		brokerkit.WithDriver(inmem.New()),

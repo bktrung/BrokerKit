@@ -649,7 +649,7 @@ func (h *Harness) clientConfig() brokerkit.Config {
 		InstanceID: h.subscription,
 		Broker:     broker,
 		Topology: brokerkit.TopologyConfig{
-			AutoCreate: true,
+			Policy: brokerkit.TopologyDeclare,
 			Priorities: h.priorities(),
 		},
 		Codec: brokerkit.CodecConfig{

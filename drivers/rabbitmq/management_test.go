@@ -73,6 +73,9 @@ func TestManagementClientListsAndDeletesExchanges(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode([]managementExchange{{Name: exchange}})
 		case r.Method == http.MethodDelete && r.URL.EscapedPath() == "/api/exchanges/%2F/orders%2Ffanout":
+			if got := r.URL.Query().Get("if-unused"); got != "true" {
+				t.Errorf("if-unused = %q, want true", got)
+			}
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.NotFound(w, r)
@@ -645,4 +648,181 @@ func TestVerifyTopologyDeduplicatesExchangesAndDestinations(t *testing.T) {
 		}
 		seen[key] = true
 	}
+}
+
+func TestPruneExchangeIfUnusedAndIncomingE2EAndRefresh(t *testing.T) {
+	t.Run("incoming e2e binding refused", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.EscapedPath() {
+			case "/api/queues/%2F":
+				_, _ = io.WriteString(w, `[]`)
+			case "/api/exchanges/%2F":
+				_, _ = io.WriteString(w, `[{"name":"src.ex"},{"name":"dst.ex"}]`)
+			case "/api/bindings/%2F":
+				_, _ = io.WriteString(w, `[{"source":"src.ex","destination":"dst.ex","destination_type":"exchange","routing_key":""}]`)
+			case "/api/exchanges/%2F/dst.ex":
+				t.Errorf("unexpected DELETE on bound exchange %s", r.URL.String())
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+		adm := &admin{conn: &conn{amqp: &amqp.Connection{}, management: &managementClient{baseURL: server.URL, vhost: "/", client: *server.Client()}}}
+		res, err := adm.Prune(t.Context(), []string{"dst.ex"})
+		want := `exchange "dst.ex" has incoming binding from exchange "src.ex"`
+		if err != nil || len(res) != 1 || res[0].Deleted || res[0].Reason != want {
+			t.Fatalf("Prune = (%+v, %v), want reason %q", res, err, want)
+		}
+	})
+
+	t.Run("HTTP 400 if-unused race returns non-deleted result", func(t *testing.T) {
+		var sawIfUnused bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/queues/%2F":
+				_, _ = io.WriteString(w, `[]`)
+			case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/exchanges/%2F":
+				_, _ = io.WriteString(w, `[{"name":"race.ex"}]`)
+			case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/bindings/%2F":
+				_, _ = io.WriteString(w, `[]`)
+			case r.Method == http.MethodDelete && r.URL.EscapedPath() == "/api/exchanges/%2F/race.ex":
+				sawIfUnused = r.URL.Query().Get("if-unused") == "true"
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":"bad_request","reason":"in use"}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+		adm := &admin{conn: &conn{amqp: &amqp.Connection{}, management: &managementClient{baseURL: server.URL, vhost: "/", client: *server.Client()}}}
+		res, err := adm.Prune(t.Context(), []string{"race.ex"})
+		if err != nil || !sawIfUnused || len(res) != 1 || res[0].Deleted || res[0].Reason != "exchange is in use" {
+			t.Fatalf("Prune = (%+v, %v) sawIfUnused=%t, want reason %q", res, err, sawIfUnused, "exchange is in use")
+		}
+	})
+
+	t.Run("refreshes bindings per exchange", func(t *testing.T) {
+		bindingCalls := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/queues/%2F":
+				_, _ = io.WriteString(w, `[]`)
+			case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/exchanges/%2F":
+				_, _ = io.WriteString(w, `[{"name":"ex1"},{"name":"ex2"}]`)
+			case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/bindings/%2F":
+				bindingCalls++
+				if bindingCalls == 1 {
+					_, _ = io.WriteString(w, `[{"source":"ex2","destination":"q","destination_type":"queue","routing_key":""}]`)
+					return
+				}
+				_, _ = io.WriteString(w, `[]`)
+			case r.Method == http.MethodDelete && r.URL.Query().Get("if-unused") == "true":
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+		adm := &admin{conn: &conn{amqp: &amqp.Connection{}, management: &managementClient{baseURL: server.URL, vhost: "/", client: *server.Client()}}}
+		res, err := adm.Prune(t.Context(), []string{"ex1", "ex2"})
+		if err != nil || bindingCalls != 2 || len(res) != 2 || !res[0].Deleted || !res[1].Deleted {
+			t.Fatalf("Prune = (%+v, %v) bindingCalls=%d, want 2 calls and both deleted", res, err, bindingCalls)
+		}
+	})
+}
+
+func TestSingleActiveConsumerQueueArgumentsAndTracking(t *testing.T) {
+	args := queueArguments(driver.DestinationSpec{Name: "orders", SingleActiveConsumer: true}, queueKindQuorum, 0)
+	if args["x-single-active-consumer"] != true {
+		t.Fatalf("queueArguments = %v, want x-single-active-consumer=true", args)
+	}
+	nonSAC := queueArguments(driver.DestinationSpec{Name: "orders", SingleActiveConsumer: false}, queueKindQuorum, 0)
+	if _, present := nonSAC["x-single-active-consumer"]; present {
+		t.Fatalf("queueArguments(non-SAC) = %v, want x-single-active-consumer omitted", nonSAC)
+	}
+
+	t.Run("TopologyVerify records SAC when present and clears when drifted", func(t *testing.T) {
+		present := true
+		c := &conn{
+			queueKind: queueKindQuorum,
+			deferred:  make(map[string]time.Duration),
+			management: &managementClient{baseURL: "http://localhost:15672", vhost: "/", client: http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				if present {
+					return jsonResponse(http.StatusOK, `{"name":"orders","arguments":{"x-queue-type":"quorum","x-single-active-consumer":true}}`), nil
+				}
+				return jsonResponse(http.StatusOK, `{"name":"orders","arguments":{"x-queue-type":"quorum"}}`), nil
+			})}},
+		}
+		adm := &admin{conn: c, queueExistsHook: func(context.Context, string, bool, amqp.Table) (bool, error) { return true, nil }}
+		spec := driver.TopologySpec{
+			Policy:       driver.TopologyVerify,
+			Destinations: []driver.DestinationSpec{{Name: "orders", Durable: true, SingleActiveConsumer: true}},
+		}
+		diff, err := adm.verifyTopology(t.Context(), spec)
+		if err != nil || len(diff.Drifted) != 0 || !c.isSingleActiveConsumer("orders") {
+			t.Fatalf("verify present: diff=%+v err=%v sac=%t", diff, err, c.isSingleActiveConsumer("orders"))
+		}
+		present = false
+		diff, err = adm.verifyTopology(t.Context(), spec)
+		if err != nil || len(diff.Drifted) != 1 || diff.Drifted[0].Argument != "x-single-active-consumer" || c.isSingleActiveConsumer("orders") {
+			t.Fatalf("verify drifted: diff=%+v err=%v sac=%t", diff, err, c.isSingleActiveConsumer("orders"))
+		}
+	})
+
+	t.Run("TopologyDeclare records SAC on create and checks existing queue", func(t *testing.T) {
+		c := &conn{
+			queueKind: queueKindQuorum,
+			deferred:  make(map[string]time.Duration),
+			management: &managementClient{baseURL: "http://localhost:15672", vhost: "/", client: http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return jsonResponse(http.StatusOK, `{"name":"existing","arguments":{"x-queue-type":"quorum"}}`), nil
+			})}},
+		}
+		adm := &admin{
+			conn: c,
+			queueExistsHook: func(_ context.Context, name string, _ bool, _ amqp.Table) (bool, error) {
+				return name == "existing", nil
+			},
+			declareQueueHook: func(context.Context, string, bool, amqp.Table) error { return nil },
+		}
+		spec := driver.TopologySpec{
+			Policy: driver.TopologyDeclare,
+			Destinations: []driver.DestinationSpec{
+				{Name: "fresh", Durable: true, SingleActiveConsumer: true},
+				{Name: "existing", Durable: true, SingleActiveConsumer: true},
+			},
+		}
+		if _, err := adm.ensureTopology(t.Context(), spec); err != nil {
+			t.Fatal(err)
+		}
+		if !c.isSingleActiveConsumer("fresh") {
+			t.Fatal("fresh SAC queue should be recorded as single-active")
+		}
+		if c.isSingleActiveConsumer("existing") {
+			t.Fatal("existing non-SAC queue should not be recorded as single-active")
+		}
+	})
+
+	t.Run("TopologyNone keeps isSingleActiveConsumer false for safe exclusive fallback", func(t *testing.T) {
+		c := &conn{
+			queueKind:    queueKindQuorum,
+			deferred:     make(map[string]time.Duration),
+			singleActive: map[string]struct{}{"previously-sac": {}},
+		}
+		adm := &admin{conn: c}
+		spec := driver.TopologySpec{
+			Policy: driver.TopologyNone,
+			Destinations: []driver.DestinationSpec{
+				{Name: "previously-sac", Durable: true, SingleActiveConsumer: true},
+				{Name: "unverified", Durable: true, SingleActiveConsumer: true},
+			},
+		}
+		if _, err := adm.ensureTopology(t.Context(), spec); err != nil {
+			t.Fatal(err)
+		}
+		if c.isSingleActiveConsumer("previously-sac") || c.isSingleActiveConsumer("unverified") {
+			t.Fatalf("TopologyNone must not mark destinations as single-active: previously-sac=%t unverified=%t",
+				c.isSingleActiveConsumer("previously-sac"), c.isSingleActiveConsumer("unverified"))
+		}
+	})
 }

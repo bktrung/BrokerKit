@@ -339,7 +339,9 @@ func TestAggregateAdmission(t *testing.T) {
 		if err := c.Drain(context.Background()); err != nil {
 			t.Fatalf("Drain: %v", err)
 		}
-		c.dropTracker(first.destination, first.partition)
+		if tr := c.dropTracker(first.destination, first.partition); tr != nil {
+			tr.Drop()
+		}
 		if err := held.Settle.Ack(context.Background()); !errors.Is(err, ErrRevoked) {
 			t.Fatalf("Ack = %v, want ErrRevoked", err)
 		}

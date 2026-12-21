@@ -36,6 +36,7 @@ type watcherReply struct {
 	busy     <-chan struct{}
 	returned map[string]error
 	closed   bool
+	shared   bool
 	closeErr error
 }
 
@@ -115,6 +116,7 @@ type watcherState struct {
 	returns     <-chan amqp.Return
 	closes      <-chan *amqp.Error
 	closed      bool
+	overlapping bool
 	closeReason *amqp.Error
 	shut        chan struct{}
 }
@@ -174,7 +176,7 @@ func (s *watcherState) serve(request watcherRequest) {
 	case watchRegister:
 		request.reply <- s.registerIDs(request.ids)
 	case watchSettle:
-		reply := watcherReply{closed: s.closed}
+		reply := watcherReply{closed: s.closed, shared: s.overlapping}
 		for _, id := range request.ids {
 			if registration := s.registered[id]; registration != nil && registration.returned != nil {
 				if reply.returned == nil {
@@ -206,6 +208,9 @@ func (s *watcherState) registerIDs(ids []string) watcherReply {
 			return watcherReply{live: true, busy: held.released}
 		}
 	}
+	if len(s.registered) != 0 {
+		s.overlapping = true
+	}
 	for _, id := range ids {
 		s.registered[id] = &watcherRegistration{}
 	}
@@ -222,6 +227,9 @@ func (s *watcherState) unregister(ids []string) {
 			close(registration.released)
 		}
 		delete(s.registered, id)
+	}
+	if !s.closed && len(s.registered) == 0 {
+		s.overlapping = false
 	}
 }
 

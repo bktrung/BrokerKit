@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/bktrung/brokerkit"
-	"github.com/bktrung/brokerkit/brokerkitotel"
 	"github.com/bktrung/brokerkit/drivers/rabbitmq"
+	"github.com/bktrung/brokerkit/otelkit"
 
 	//nolint:depguard // application-owned providers are configured in this composition root.
 	"go.opentelemetry.io/otel/propagation"
@@ -57,10 +57,10 @@ func run() (runErr error) {
 		cancel()
 	}()
 
-	observer, err := brokerkitotel.New(
-		brokerkitotel.WithMeterProvider(meterProvider),
-		brokerkitotel.WithTracerProvider(tracerProvider),
-		brokerkitotel.WithPropagator(propagation.TraceContext{}),
+	observer, err := otelkit.New(
+		otelkit.WithMeterProvider(meterProvider),
+		otelkit.WithTracerProvider(tracerProvider),
+		otelkit.WithPropagator(propagation.TraceContext{}),
 	)
 	if err != nil {
 		return err

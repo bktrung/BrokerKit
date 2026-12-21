@@ -193,7 +193,7 @@ func runDeferred(group *groupContext) {
 		cfg, logical := profileConsumerConfig(group, driver.ConsumerConfig{
 			Destinations: []string{name, control}, Prefetch: 2,
 			Delays:    scopeDelays(group, map[string]time.Duration{name: deferredDelay}),
-			Effective: group.effective,
+			Effective: &group.effective,
 		})
 		rawConsumer, err := group.deadline.Consumer(group.ctx, 10*time.Millisecond, cfg)
 		if err != nil {
@@ -256,14 +256,14 @@ func newDeferredProducer(t *testing.T, group *groupContext, destination string, 
 
 func newDeferredProducerFor(t *testing.T, group *groupContext, spec driver.DestinationSpec) driver.Producer {
 	t.Helper()
-	return newProducerForSpec(t, group, spec, driver.ProducerConfig{Effective: group.effective})
+	return newProducerForSpec(t, group, spec, driver.ProducerConfig{Effective: &group.effective})
 }
 
 func deferredConsumer(t *testing.T, group *groupContext, destinations []string, delays map[string]time.Duration, prefetch int) driver.Consumer {
 	t.Helper()
 	return newConsumerFor(t, group, driver.ConsumerConfig{
 		Destinations: destinations, Prefetch: prefetch,
-		Delays: scopeDelays(group, delays), Effective: group.effective,
+		Delays: scopeDelays(group, delays), Effective: &group.effective,
 	})
 }
 

@@ -139,6 +139,13 @@ func (f *Fake) registerLocked(d, interval time.Duration) *waiter {
 		interval: interval,
 		c:        make(chan time.Time, 1),
 	}
+	// Match time.NewTimer(d): non-positive one-shots fire immediately without
+	// registering a pending waiter, so Stop() reports false and Sleep returns
+	// without waiting for Advance.
+	if interval == 0 && d <= 0 {
+		w.c <- f.now
+		return w
+	}
 	f.waiters = append(f.waiters, w)
 	f.cond.Broadcast()
 	return w

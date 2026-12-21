@@ -60,10 +60,10 @@ linters:
             - "**/*.go"
             - "!**/driver/**"
             - "!**/drivers/**"
-            - "!**/brokerkittest/**"
+            - "!**/testkit/**"
             - "!**/cmd/**"
             - "!**/examples/**"
-            - "!**/brokerkitotel/**"
+            - "!**/otelkit/**"
           deny:
             - pkg: github.com/bktrung/brokerkit/drivers
               desc: "core must not import drivers"
@@ -72,7 +72,7 @@ linters:
             - pkg: github.com/rabbitmq/amqp091-go
               desc: "core must not import a broker client directly"
             - pkg: go.opentelemetry.io/
-              desc: "OpenTelemetry imports belong in brokerkitotel"
+              desc: "OpenTelemetry imports belong in otelkit"
 
         driver-port:
           files:
@@ -109,7 +109,7 @@ linters:
             - pkg: github.com/rabbitmq/amqp091-go
               desc: "cmd registers drivers and must not import broker clients directly"
             - pkg: go.opentelemetry.io/
-              desc: "OpenTelemetry imports belong in brokerkitotel"
+              desc: "OpenTelemetry imports belong in otelkit"
 
         # An example service is a composition root, like cmd/: it is the layer that
         # chooses a driver, so it may import one. It must still reach the broker only
@@ -124,11 +124,11 @@ linters:
             - pkg: github.com/rabbitmq/amqp091-go
               desc: "an example selects a driver and must not import a broker client directly"
             - pkg: go.opentelemetry.io/
-              desc: "OpenTelemetry imports belong in brokerkitotel"
+              desc: "OpenTelemetry imports belong in otelkit"
 
-        brokerkittest:
+        testkit:
           files:
-            - "**/brokerkittest/**"
+            - "**/testkit/**"
           allow:
             - $gostd
             - github.com/stretchr/testify
@@ -139,7 +139,7 @@ linters:
             - github.com/bktrung/brokerkit/internal/testhook
           deny:
             - pkg: $all
-              desc: "brokerkittest may import only the SDK, in-memory driver, clock, test hook, test assertions, and metric reader"
+              desc: "testkit may import only the SDK, in-memory driver, clock, test hook, test assertions, and metric reader"
 
         # Driver production files use strict allowlists. Test files are a separate
         # lax rule: tests may import the SDK and their own driver, but the broad
@@ -153,7 +153,7 @@ linters:
             - github.com/twmb/franz-go
             - github.com/bktrung/brokerkit/driver
             - github.com/bktrung/brokerkit/internal/clock
-            - github.com/bktrung/brokerkit/internal/driverutil
+            - github.com/bktrung/brokerkit/internal/util
             - github.com/bktrung/brokerkit/internal/kafka
             - github.com/bktrung/brokerkit/internal/version
           deny:
@@ -181,7 +181,7 @@ linters:
             - github.com/rabbitmq/amqp091-go
             - github.com/bktrung/brokerkit/driver
             - github.com/bktrung/brokerkit/internal/clock
-            - github.com/bktrung/brokerkit/internal/driverutil
+            - github.com/bktrung/brokerkit/internal/util
             - github.com/bktrung/brokerkit/internal/wire
           deny:
             - pkg: github.com/bktrung/brokerkit/drivers
@@ -207,13 +207,13 @@ linters:
             - $gostd
             - github.com/bktrung/brokerkit/driver
             - github.com/bktrung/brokerkit/internal/clock
-            - github.com/bktrung/brokerkit/internal/driverutil
+            - github.com/bktrung/brokerkit/internal/util
             - github.com/bktrung/brokerkit/internal/testhook
           deny:
             - pkg: github.com/bktrung/brokerkit/drivers
               desc: "a driver must not import another driver"
             - pkg: $all
-              desc: "the in-memory driver may import only the standard library, port, clock, driverutil, and test hook"
+              desc: "the in-memory driver may import only the standard library, port, clock, internal/util, and test hook"
 
         drivers-inmem-tests:
           list-mode: lax

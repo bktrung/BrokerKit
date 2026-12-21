@@ -377,7 +377,7 @@ func schedulingConfig() brokerkit.Config {
 	return brokerkit.Config{
 		Env: "test", Service: "scheduler", InstanceID: "worker-scheduling",
 		Broker:    brokerkit.BrokerConfig{Driver: "inmem", DefaultPrefetch: 64},
-		Topology:  brokerkit.TopologyConfig{AutoCreate: true, VerifyOnStart: true, Priorities: []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityLow}},
+		Topology:  brokerkit.TopologyConfig{Policy: brokerkit.TopologyDeclare, Priorities: []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityLow}},
 		Codec:     brokerkit.CodecConfig{Default: "json", MaxHeaderBytes: brokerkit.CoreMaxHeaderBytes, MaxBodyBytes: 1 << 20},
 		Lifecycle: brokerkit.LifecycleConfig{DrainTimeout: 10 * time.Second, HandlerGrace: time.Second, CloseTimeout: time.Second},
 	}

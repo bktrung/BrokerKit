@@ -135,8 +135,6 @@ func (a *admin) Prune(ctx context.Context, names []string) ([]driver.PruneResult
 	var (
 		exchangeListLoaded bool
 		exchanges          []managementExchange
-		bindingsLoaded     bool
-		bindings           []managementBinding
 	)
 	for _, name := range names {
 		result := driver.PruneResult{Name: name}
@@ -158,16 +156,17 @@ func (a *admin) Prune(ctx context.Context, names []string) ([]driver.PruneResult
 				results = append(results, result)
 				continue
 			}
-			if !bindingsLoaded {
-				bindings, err = a.conn.management.listBindings(ctx)
-				if err != nil {
-					return nil, classifyManagement("prune", err)
-				}
-				bindingsLoaded = true
+			bindings, bindErr := a.conn.management.listBindings(ctx)
+			if bindErr != nil {
+				return nil, classifyManagement("prune", bindErr)
 			}
 			for _, binding := range bindings {
 				if binding.Source == name {
 					result.Reason = fmt.Sprintf("exchange %q has binding to destination %q", name, binding.Destination)
+					break
+				}
+				if binding.DestinationType == "exchange" && binding.Destination == name {
+					result.Reason = fmt.Sprintf("exchange %q has incoming binding from exchange %q", name, binding.Source)
 					break
 				}
 			}
@@ -176,6 +175,11 @@ func (a *admin) Prune(ctx context.Context, names []string) ([]driver.PruneResult
 				continue
 			}
 			deleted, deleteErr := a.conn.management.deleteExchange(ctx, name)
+			if errors.Is(deleteErr, errExchangeInUse) {
+				result.Reason = "exchange is in use"
+				results = append(results, result)
+				continue
+			}
 			if deleteErr != nil {
 				return nil, classifyManagement("prune", deleteErr)
 			}

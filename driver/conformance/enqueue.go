@@ -122,18 +122,22 @@ func runEnqueue(group *groupContext) {
 		if !ok {
 			return
 		}
-		if err := consumer.Pause(name); err != nil {
+		pauser, hasPause := requirePauser(t, group, consumer)
+		if !hasPause {
+			return
+		}
+		if err := pauser.Pause(name); err != nil {
 			t.Fatal(err)
 		}
 		assertNoDelivery(t, group, consumer, "paused destination before backlog publish")
 		publishDistinctCount(t, group, producer, name, 3)
 		waitForLag(t, group, consumer, name, 2, true)
 		firstSample := mustBacklogSample(t, group, reader, name)
-		if err := consumer.Resume(name); err != nil {
+		if err := pauser.Resume(name); err != nil {
 			t.Fatal(err)
 		}
 		message := receiveMessage(t, group, consumer)
-		if err := consumer.Pause(name); err != nil {
+		if err := pauser.Pause(name); err != nil {
 			t.Fatal(err)
 		}
 		if !firstSample.HeadEnqueuedAt.IsZero() && !message.EnqueuedAt.IsZero() &&

@@ -17,7 +17,7 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/bktrung/brokerkit/driver"
-	"github.com/bktrung/brokerkit/internal/driverutil"
+	"github.com/bktrung/brokerkit/internal/util"
 )
 
 const (
@@ -147,7 +147,7 @@ func managementClientForEndpoint(endpoint resolvedEndpoint, cfg driver.Config) (
 	var tlsClientConfig *tls.Config
 	if cfg.TLS != nil && cfg.TLS.Enabled {
 		var tlsErr error
-		tlsClientConfig, tlsErr = driverutil.BuildTLSConfig(cfg.TLS, "rabbitmq")
+		tlsClientConfig, tlsErr = util.BuildTLSConfig(cfg.TLS, "rabbitmq")
 		if tlsErr != nil {
 			return nil, tlsErr
 		}
@@ -321,14 +321,20 @@ func (m *managementClient) listBindings(ctx context.Context) ([]managementBindin
 	return managementGet[[]managementBinding](ctx, m, m.bindingsPath(), "bindings")
 }
 
+var errExchangeInUse = errors.New("rabbitmq: exchange is in use")
+
 func (m *managementClient) deleteExchange(ctx context.Context, name string) (bool, error) {
-	response, err := m.do(ctx, http.MethodDelete, m.exchangePath(name))
+	response, err := m.do(ctx, http.MethodDelete, m.exchangePath(name)+"?if-unused=true")
 	if err != nil {
 		return false, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusNotFound {
 		return false, nil
+	}
+	if response.StatusCode == http.StatusBadRequest {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		return false, errExchangeInUse
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		return false, newManagementHTTPError(response, http.MethodDelete, fmt.Sprintf("exchange %q", name))

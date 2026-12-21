@@ -23,7 +23,7 @@ import (
 
 	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/clock"
-	"github.com/bktrung/brokerkit/internal/driverutil"
+	"github.com/bktrung/brokerkit/internal/util"
 	"github.com/bktrung/brokerkit/internal/version"
 )
 
@@ -247,7 +247,7 @@ func (Driver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) 
 		if err := validateTLSConfig(cfg.Endpoints, cfg.TLS); err != nil {
 			return nil, classify("open", driver.KindFatal, err)
 		}
-		tlsConfig, err := driverutil.BuildTLSConfig(cfg.TLS, "kafka")
+		tlsConfig, err := util.BuildTLSConfig(cfg.TLS, "kafka")
 		if err != nil {
 			return nil, classify("open", driver.KindFatal, err)
 		}
@@ -581,7 +581,7 @@ func brokerInfo(metadata kadm.Metadata, versions *kmsg.ApiVersionsResponse) driv
 func (c *conn) Capabilities() driver.Capabilities { return c.caps }
 
 // BrokerInfo returns metadata for the connected Kafka brokers.
-func (c *conn) BrokerInfo() driver.BrokerInfo { return driverutil.CopyBrokerInfo(c.info) }
+func (c *conn) BrokerInfo() driver.BrokerInfo { return util.CopyBrokerInfo(c.info) }
 
 // Producer creates a producer using cfg.
 func (c *conn) Producer(ctx context.Context, cfg driver.ProducerConfig) (driver.Producer, error) {
@@ -743,10 +743,10 @@ func makeSASLMechanism(settings *driver.SASLConfig) (sasl.Mechanism, error) {
 }
 
 func validateTLSConfig(endpoints []string, settings *driver.TLSConfig) error {
-	if settings != nil && settings.Enabled && settings.InsecureSkipVerify && !driverutil.IsTestEndpoint(endpoints, isLoopbackEndpoint) {
+	if settings != nil && settings.Enabled && settings.InsecureSkipVerify && !util.IsTestEndpoint(endpoints, isLoopbackEndpoint) {
 		return errors.New("kafka: insecure TLS is only allowed for a test endpoint")
 	}
-	return driverutil.ValidateTLSConfig(settings)
+	return util.ValidateTLSConfig(settings)
 }
 
 func isLoopbackEndpoint(endpoint string) bool {
@@ -758,7 +758,7 @@ func isLoopbackEndpoint(endpoint string) bool {
 		ip := net.ParseIP(host)
 		return ip != nil && ip.IsLoopback()
 	}
-	return driverutil.IsLoopbackHost(host)
+	return util.IsLoopbackHost(host)
 }
 
 func retryOpen(ctx context.Context, err error) error {
@@ -766,7 +766,7 @@ func retryOpen(ctx context.Context, err error) error {
 	if kind != driver.KindTransient {
 		return classify("open", kind, err)
 	}
-	if waitErr := driverutil.WaitRetry(ctx, 250*time.Millisecond); waitErr != nil {
+	if waitErr := util.WaitRetry(ctx, 250*time.Millisecond); waitErr != nil {
 		return classify("open", driver.KindTransient, errors.Join(waitErr, err))
 	}
 	return nil
@@ -780,7 +780,8 @@ func kafkaErrorKind(err error) driver.Kind {
 		errors.Is(err, kerr.TransactionalIDAuthorizationFailed),
 		errors.Is(err, kerr.DelegationTokenAuthorizationFailed):
 		return driver.KindPermission
-	case errors.Is(err, kerr.MessageTooLarge):
+	case errors.Is(err, kerr.MessageTooLarge),
+		errors.Is(err, kerr.RecordListTooLarge):
 		return driver.KindTooLarge
 	case errors.Is(err, kerr.UnknownTopicOrPartition), errors.Is(err, kerr.UnknownTopicID):
 		return driver.KindNotFound
@@ -790,6 +791,14 @@ func kafkaErrorKind(err error) driver.Kind {
 		errors.Is(err, kerr.UnsupportedVersion),
 		errors.Is(err, kerr.InvalidRequest),
 		errors.Is(err, kerr.SecurityDisabled),
+		errors.Is(err, kerr.FencedInstanceID),
+		errors.Is(err, kerr.InvalidTopicException),
+		errors.Is(err, kerr.InvalidRecord),
+		errors.Is(err, kerr.InvalidTimestamp),
+		errors.Is(err, kerr.InvalidGroupID),
+		errors.Is(err, kerr.InconsistentGroupProtocol),
+		errors.Is(err, kerr.InvalidSessionTimeout),
+		errors.Is(err, kerr.UnreleasedInstanceID),
 		errors.Is(err, errBrokerConfig),
 		errors.Is(err, errProtocolResponse):
 		return driver.KindFatal

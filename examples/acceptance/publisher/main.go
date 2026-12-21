@@ -101,7 +101,7 @@ func serviceConfig(service string) brokerkit.Config {
 			DefaultPrefetch: 16,
 		},
 		Topology: brokerkit.TopologyConfig{
-			AutoCreate: true,
+			Policy: brokerkit.TopologyDeclare,
 			Priorities: []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityMedium, brokerkit.PriorityLow},
 		},
 		Codec: brokerkit.CodecConfig{

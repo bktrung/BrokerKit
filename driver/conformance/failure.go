@@ -57,6 +57,7 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("failed Close keeps admission closed and remains retryable", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		conn, inject := newPrivateFailureConnection(t, group)
 		assertPrivateCloseFailure(t, group, conn, inject, profileDestination(group, privateCloseDestination), 100*time.Millisecond, group.ctx)
 		conn, inject = newPrivateFailureConnection(t, group)
@@ -65,7 +66,18 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("rejected Close leaves admission open", func(t *testing.T) {
-		conn, _ := newPrivateFailureConnection(t, group)
+		if group.drv == nil {
+			t.Fatal("private failure connection requires driver")
+		}
+		conn, err := group.drv.Open(group.ctx, group.cfg)
+		if err != nil {
+			t.Fatalf("open private failure connection: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := conn.Close(context.Background()); err != nil && !errors.Is(err, driver.ErrResourcesOutstanding) {
+				t.Errorf("close private failure connection: %v", err)
+			}
+		})
 		admin := conn.Admin()
 		destination := profileDestination(group, privateCloseDestination)
 		if _, err := admin.EnsureTopology(group.ctx, profileTopologySpec(group, driver.TopologySpec{
@@ -100,6 +112,7 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("transient publish failure is classified", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		const name = "failure.publish.transient"
 		producer := openProducer(t, group, name)
 		injectFailure(t, group, FaultPublishFailure)
@@ -108,6 +121,7 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("publish recovers after a transient outage", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		const name = "failure.publish.recovery"
 		producer := openProducer(t, group, name)
 		injectFailure(t, group, FaultPublishFailure)
@@ -122,6 +136,7 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("failed publish leaves no phantom message", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		const name = "failure.publish.no-phantom"
 		producer := openProducer(t, group, name)
 		injectFailure(t, group, FaultPublishFailure)
@@ -136,6 +151,7 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("connection fault reports a transient error", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		const name = "failure.errors.classified"
 		_, consumer := openPair(t, group, name, 1)
 		injectFailure(t, group, FaultConnectionDrop)
@@ -144,6 +160,7 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("transient error does not close Errors", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		const name = "failure.errors.open"
 		_, consumer := openPair(t, group, name, 1)
 		injectFailure(t, group, FaultConnectionDrop)
@@ -154,6 +171,7 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("transient error does not close Messages", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		const name = "failure.messages.open"
 		producer, consumer := openPair(t, group, name, 1)
 		injectFailure(t, group, FaultConnectionDrop)
@@ -163,6 +181,7 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("unread Errors do not block delivery", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		const name = "failure.errors.unread"
 		producer, consumer := openPair(t, group, name, 1)
 		injectFailureAsync(t, group, FaultConnectionDrop)
@@ -172,6 +191,7 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("connection drop redelivers an unsettled message", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		const name = "failure.redelivery.once"
 		producer, consumer := openPair(t, group, name, 1)
 		mustPublish(t, group, producer, name, []byte("redeliver")...)
@@ -182,6 +202,7 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("delivery failure causes no duplicate after recovery", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		const name = "failure.redelivery.no-duplicate"
 		producer, consumer := openPair(t, group, name, 1)
 		mustPublish(t, group, producer, name, []byte("unique")...)
@@ -194,6 +215,7 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("delivery count survives a delivery fault", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		const name = "failure.redelivery.count"
 		producer, consumer := openPair(t, group, name, 1)
 		mustPublish(t, group, producer, name)
@@ -212,6 +234,7 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("stale settlement after connection drop is fatal", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		const name = "failure.settlement.fatal"
 		producer, consumer := openPair(t, group, name, 1)
 		mustPublish(t, group, producer, name)
@@ -223,6 +246,7 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("recovered delivery remains settleable", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		const name = "failure.settlement.recovered"
 		producer, consumer := openPair(t, group, name, 1)
 		mustPublish(t, group, producer, name)
@@ -234,6 +258,7 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("fatal publish failure is non-retryable", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		const name = "failure.publish.fatal"
 		producer := openProducer(t, group, name)
 		injectFailure(t, group, FaultFatalPublish)
@@ -242,6 +267,7 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("stale settlement preserves its sentinel", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		const name = "failure.settlement.sentinel"
 		producer, consumer := openPair(t, group, name, 1)
 		mustPublish(t, group, producer, name)
@@ -255,6 +281,7 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("repeating a fault sequence is deterministic", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		first := runDeterministicFaultSequence(t, group, "failure.deterministic.a")
 		second := runDeterministicFaultSequence(t, group, "failure.deterministic.b")
 		if first != second {
@@ -264,12 +291,14 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("lane channel closure reports a transient error", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		producer, consumer, first, _ := setupClosedLane(t, group, "errors")
 		assertLaneClosed(t, group, producer, consumer, first)
 		group.vector.add(BehaviorEvent{ID: "failure-lane-close-errors", Outcome: "transient", FinalDestination: first})
 	})
 
 	group.Check("lane channel closure leaves Messages open", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		producer, consumer, first, second := setupClosedLane(t, group, "messages")
 		assertLaneClosed(t, group, producer, consumer, first)
 		mustPublish(t, group, producer, second, []byte("survivor")...)
@@ -283,6 +312,7 @@ func runFailure(group *groupContext) {
 	})
 
 	group.Check("lane channel closure permits clean Stop", func(t *testing.T) {
+		group.requireFaultInjector(t)
 		producer, consumer, first, _ := setupClosedLane(t, group, "stop")
 		assertLaneClosed(t, group, producer, consumer, first)
 		if err := consumer.Stop(group.ctx); err != nil {
@@ -367,7 +397,7 @@ func setupClosedLane(t *testing.T, group *groupContext, suffix string) (driver.P
 	})); err != nil {
 		t.Fatalf("EnsureTopology lane close: %v", err)
 	}
-	producer, err := group.conn.Producer(group.ctx, driver.ProducerConfig{Effective: group.effective})
+	producer, err := group.conn.Producer(group.ctx, driver.ProducerConfig{Effective: &group.effective})
 	if err != nil {
 		t.Fatalf("Producer lane close: %v", err)
 	}
@@ -386,7 +416,7 @@ func setupClosedLane(t *testing.T, group *groupContext, suffix string) (driver.P
 	consumer := newConsumerFor(t, group, driver.ConsumerConfig{
 		Destinations: []string{first, second}, Prefetch: 2,
 		PerDestination: map[string]int{first: 1, second: 1},
-		Effective:      group.effective,
+		Effective:      &group.effective,
 	})
 	wrappedProducer := &profileProducer{group: group, producer: producer, scoped: true}
 	for _, step := range []struct{ dest, body string }{{first, "first-before"}, {second, "second-before"}} {
@@ -408,11 +438,16 @@ func assertLaneClosed(t *testing.T, group *groupContext, producer driver.Produce
 	assertNoDelivery(t, group, consumer, fmt.Sprintf("closed lane %q after channel closure", destination))
 }
 
+func (g *groupContext) requireFaultInjector(t *testing.T) {
+	t.Helper()
+	if g.inject == nil {
+		g.Skip(t, g.currentCheck, "conformance fault injector is not configured")
+	}
+}
+
 func injectFailure(t *testing.T, group *groupContext, kind FaultKind) {
 	t.Helper()
-	if group.inject == nil {
-		t.Fatal("fault injector is not configured")
-	}
+	group.requireFaultInjector(t)
 	if err := group.inject(group.ctx, kind); err != nil {
 		t.Fatalf("inject %s: %v", kind, err)
 	}
@@ -420,9 +455,7 @@ func injectFailure(t *testing.T, group *groupContext, kind FaultKind) {
 
 func injectFailureAsync(t *testing.T, group *groupContext, kind FaultKind) {
 	t.Helper()
-	if group.inject == nil {
-		t.Fatal("fault injector is not configured")
-	}
+	group.requireFaultInjector(t)
 	done := make(chan error, 1)
 	go func() { done <- group.inject(group.ctx, kind) }()
 	ctx, cancel := context.WithTimeout(group.ctx, waitTimeout)

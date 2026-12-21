@@ -166,7 +166,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Client, error) {
 		logDriverIdentityMismatch(options.logger, configuredDriverName, driverName)
 	}
 	cfg = normalizeConfig(cfg)
-	if err := validateConfig(cfg, driverName); err != nil {
+	if err := validateConfigWithDriver(cfg, driverName, options.driver); err != nil {
 		return nil, err
 	}
 
@@ -272,13 +272,7 @@ func (c *Client) topologyPolicy() driver.TopologyPolicy {
 	if c.options.topologyPolicySet {
 		return c.options.topologyPolicy
 	}
-	if c.config.Topology.AutoCreate {
-		return driver.TopologyDeclare
-	}
-	if c.config.Topology.VerifyOnStart {
-		return driver.TopologyVerify
-	}
-	return driver.TopologyNone
+	return c.config.Topology.Policy
 }
 
 func (c *Client) ensurePublisherTopology(ctx context.Context) error {
@@ -391,7 +385,7 @@ func (c *Client) Health(ctx context.Context) error {
 	}
 	c.mu.Lock()
 	if err := c.admit(workHealth, 0); err != nil {
-		if c.connStateLocked() == connFailed && c.lifecycleLocked() != lifecycle.Closed {
+		if (c.connStateLocked() == connFailed || c.connStateLocked() == connReconnecting) && c.lifecycleLocked() != lifecycle.Closed {
 			if failed := failedRunnerHealthLocked(c); failed != nil {
 				err = errors.Join(err, failed)
 			}
@@ -541,19 +535,30 @@ func (c *Client) Close(ctx context.Context) error {
 	if alreadyClosed {
 		return nil
 	}
-	if err := c.drainRunners(ctx, runners); err != nil {
-		return c.failClose(err)
+	drainErr := c.drainRunners(ctx, runners)
+	if !allRunnersExited(runners) {
+		return c.failClose(drainErr)
 	}
 	if err := c.waitForPublishes(ctx); err != nil {
-		return c.failClose(err)
+		return c.failClose(joinNonNil(drainErr, err))
 	}
 	if err := c.waitForSupervisor(ctx); err != nil {
-		return c.failClose(err)
+		return c.failClose(joinNonNil(drainErr, err))
 	}
 	if err := c.closeRetirements(ctx); err != nil {
-		return c.failClose(err)
+		return c.failClose(joinNonNil(drainErr, err))
 	}
-	return c.closeResources(ctx)
+	return joinNonNil(drainErr, c.closeResources(ctx))
+}
+
+func joinNonNil(first, second error) error {
+	if first == nil {
+		return second
+	}
+	if second == nil {
+		return first
+	}
+	return errors.Join(first, second)
 }
 
 // waitForSupervisor transfers retirement ownership to Close. If the supervisor
@@ -629,6 +634,15 @@ func (c *Client) drainRunners(ctx context.Context, runners []*Runner) error {
 		}
 		return errors.Join(drainErrors...)
 	})
+}
+
+func allRunnersExited(runners []*Runner) bool {
+	for _, runner := range runners {
+		if !runner.drainedOrExited() {
+			return false
+		}
+	}
+	return true
 }
 
 // publishQuiescence waits until activePublishes reaches zero, re-checking
@@ -873,7 +887,7 @@ func (c *Client) sharedProducer(ctx context.Context, kind workKind, claim uint64
 	}
 	c.mu.Unlock()
 
-	built, err := conn.Producer(ctx, driver.ProducerConfig{Effective: effective})
+	built, err := conn.Producer(ctx, driver.ProducerConfig{Effective: &effective})
 	if err == nil && built == nil {
 		err = errNilProducer
 	}

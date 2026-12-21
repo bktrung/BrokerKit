@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/bktrung/brokerkit/driver"
-	"github.com/bktrung/brokerkit/internal/driverutil"
+	"github.com/bktrung/brokerkit/internal/util"
 )
 
 func TestInsecureTLSRefusedOffLoopback(t *testing.T) {
@@ -74,9 +74,9 @@ func TestMakeTLSConfigUsesConfiguredServerName(t *testing.T) {
 		{name: "empty"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			config, err := driverutil.BuildTLSConfig(&driver.TLSConfig{ServerName: test.serverName}, "kafka")
+			config, err := util.BuildTLSConfig(&driver.TLSConfig{ServerName: test.serverName}, "kafka")
 			if err != nil {
-				t.Fatalf("driverutil.BuildTLSConfig() error = %v", err)
+				t.Fatalf("util.BuildTLSConfig() error = %v", err)
 			}
 			if config.ServerName != test.serverName {
 				t.Fatalf("tls.Config.ServerName = %q, want %q", config.ServerName, test.serverName)

@@ -201,11 +201,11 @@ func TestProducerSharedChannelFaultIsolation(t *testing.T) {
 		const queue, ex = "rabbitmq-driver-producer-shared-missing-exchange", "rabbitmq-driver-producer-shared-missing-exchange-absent"
 		assertBystandersPublished(t, ctx, queue, func(i int) driver.OutboundMessage {
 			return driver.OutboundMessage{Destination: ex, EntryPoint: true, Headers: []driver.Header{{Key: "id", Value: fmt.Appendf(nil, "absent-%d", i)}}, Body: []byte("absent")}
-		}, driver.KindTransient)
+		}, driver.KindNotFound, driver.ErrDestinationMissing)
 	})
 }
 
-func assertBystandersPublished(t *testing.T, ctx context.Context, queue string, refused func(int) driver.OutboundMessage, want driver.Kind) {
+func assertBystandersPublished(t *testing.T, ctx context.Context, queue string, refused func(int) driver.OutboundMessage, want driver.Kind, wantIs ...error) {
 	t.Helper()
 	const bystanders, batch, culprits = 8 * publishChannelCount, 200, 2 * publishChannelCount
 	_, ch, p := openSharedProducer(t, ctx, queue)
@@ -231,6 +231,11 @@ func assertBystandersPublished(t *testing.T, ctx context.Context, queue string, 
 	for i, err := range culpritErrs {
 		if kind, ok := driver.Classify(err); !ok || kind != want {
 			t.Fatalf("refused %d = %v (kind=%v), want %v", i, err, kind, want)
+		}
+		for _, target := range wantIs {
+			if !errors.Is(err, target) {
+				t.Fatalf("refused %d = %v, want errors.Is(%v)", i, err, target)
+			}
 		}
 	}
 	received := make(map[string]bool, bystanders*batch)

@@ -41,8 +41,7 @@ type consumer struct {
 	lanes                []*lane
 	byName               map[string]*lane
 	messages             chan driver.InboundMessage
-	errors               chan error
-	errorsMu             sync.Mutex // serializes eviction + send on errors
+	errors               *errorBuffer
 	stoppedC             chan struct{}
 	forwarderStopC       chan struct{}
 	// Test-only synchronization seams; nil in production.
@@ -76,9 +75,11 @@ type lane struct {
 	closeOutcome *laneCloseOutcome
 	tag          string
 	prefetch     int
-	deliveriesMu sync.Mutex // guards deliveries and generation together
-	deliveries   <-chan amqp.Delivery
-	generation   uint64
+	deliveriesMu    sync.Mutex // guards deliveries, staleDeliveries, draining, and generation together
+	deliveries      <-chan amqp.Delivery
+	staleDeliveries []<-chan amqp.Delivery
+	draining        <-chan amqp.Delivery
+	generation      uint64
 	replacedC    chan struct{}
 	pending      chan laneDelivery
 	resume       chan struct{}
@@ -135,7 +136,7 @@ func newConsumer(ctx context.Context, conn *conn, cfg driver.ConsumerConfig) (*c
 		trustBrokerTimestamp: conn.trustBrokerTimestamp,
 		byName:               make(map[string]*lane, len(cfg.Destinations)),
 		messages:             make(chan driver.InboundMessage, totalPrefetch(cfg, conn.brokerPrefetch)),
-		errors:               make(chan error, 8),
+		errors:               newErrorBuffer(),
 		stoppedC:             make(chan struct{}),
 		forwarderStopC:       make(chan struct{}),
 		settlers:             make(map[*settler]struct{}),
@@ -161,10 +162,11 @@ func newConsumer(ctx context.Context, conn *conn, cfg driver.ConsumerConfig) (*c
 		// Register cancel/close listeners before Consume so early shutdowns are not dropped silently.
 		cancels := channel.NotifyCancel(make(chan string, 1))
 		closes := channel.NotifyClose(make(chan *amqp.Error, 1))
-		deliveries, err := channel.Consume(destination, tag, false, cfg.Exclusive, false, false, nil)
+		exclusive := c.consumeExclusive(destination)
+		deliveries, err := channel.Consume(destination, tag, false, exclusive, false, false, nil)
 		if err != nil {
 			_ = conn.awaitChannelClose(ctx, conn.startChannelClose(channel))
-			if cfg.Exclusive && isPermission(err) {
+			if exclusive && isExclusiveUseRefusal(err) {
 				return rollback(classify("consumer", driver.KindFatal, fmt.Errorf("exclusive consumer refused: %w", err)))
 			}
 			return rollback(classifyAMQP("consumer", driver.KindNotFound, err))
@@ -339,6 +341,9 @@ func (c *consumer) rollbackConstruction() error {
 	c.readers.Wait()
 	c.forward.Wait()
 	c.events.Wait()
+	if c.errors != nil {
+		c.errors.close()
+	}
 	return nil
 }
 
@@ -346,11 +351,20 @@ func (c *consumer) rollbackConstruction() error {
 func (c *consumer) Messages() <-chan driver.InboundMessage { return c.messages }
 
 // Errors returns asynchronous consumer errors. The channel closes when Stop or Release completes.
-func (c *consumer) Errors() <-chan error { return c.errors }
+func (c *consumer) Errors() <-chan error { return c.errors.out }
 
 // nextConsumerTag generates a fresh tag; RabbitMQ rejects reusing a cancelled tag with NOT_ALLOWED.
 func nextConsumerTag() string {
 	return "brokerkit-consumer-" + strconv.FormatUint(consumerSequence.Add(1), 10)
+}
+
+func (c *consumer) consumeExclusive(destination string) bool {
+	return c.cfg.Exclusive && (c.conn == nil || !c.conn.isSingleActiveConsumer(destination))
+}
+
+func isExclusiveUseRefusal(err error) bool {
+	amqpErr, ok := errors.AsType[*amqp.Error](err)
+	return ok && amqpErr.Code == 403 && strings.Contains(amqpErr.Reason, "in exclusive use")
 }
 
 func (l *lane) deliveriesState() (<-chan amqp.Delivery, uint64) {
@@ -359,12 +373,43 @@ func (l *lane) deliveriesState() (<-chan amqp.Delivery, uint64) {
 	return l.deliveries, l.generation
 }
 
+func (l *lane) takeDeliveries(drained uint64) (stale []<-chan amqp.Delivery, deliveries <-chan amqp.Delivery, generation uint64) {
+	l.deliveriesMu.Lock()
+	defer l.deliveriesMu.Unlock()
+	if len(l.staleDeliveries) > 0 {
+		stale = l.staleDeliveries
+		l.staleDeliveries = nil
+	}
+	deliveries = l.deliveries
+	generation = l.generation
+	if deliveries != nil && generation > drained {
+		l.draining = deliveries
+	} else {
+		l.draining = nil
+	}
+	return stale, deliveries, generation
+}
+
+func (l *lane) takeStaleDeliveries() []<-chan amqp.Delivery {
+	l.deliveriesMu.Lock()
+	defer l.deliveriesMu.Unlock()
+	if len(l.staleDeliveries) == 0 {
+		return nil
+	}
+	stale := l.staleDeliveries
+	l.staleDeliveries = nil
+	return stale
+}
+
 func (c *consumer) attachReplacement(lane *lane, deliveries <-chan amqp.Delivery) {
 	c.mu.Lock()
 	if c.state != teardownOpen {
 		deliveries = nil
 	}
 	lane.deliveriesMu.Lock()
+	if lane.deliveries != nil && lane.deliveries != lane.draining {
+		lane.staleDeliveries = append(lane.staleDeliveries, lane.deliveries)
+	}
 	lane.deliveries = deliveries
 	lane.generation++
 	lane.deliveriesMu.Unlock()
@@ -427,13 +472,33 @@ func (c *consumer) awaitAttachment(lane *lane, drained uint64) bool {
 	}
 }
 
+func (c *consumer) drainStaleDeliveries(stale []<-chan amqp.Delivery) bool {
+	for _, ch := range stale {
+		for ch != nil {
+			select {
+			case _, ok := <-ch:
+				if !ok {
+					ch = nil
+				}
+			case <-c.stoppedC:
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (c *consumer) readDeliveries(lane *lane) {
 	defer close(lane.pending)
 	drained := uint64(0)
 	for {
-		deliveries, generation := lane.deliveriesState()
+		stale, deliveries, generation := lane.takeDeliveries(drained)
+		if !c.drainStaleDeliveries(stale) {
+			return
+		}
 		if deliveries == nil || generation <= drained {
 			if !c.awaitAttachment(lane, drained) {
+				c.drainStaleDeliveries(lane.takeStaleDeliveries())
 				return
 			}
 			continue
@@ -543,8 +608,10 @@ func (c *consumer) hasDestination(destination string) bool {
 	return false
 }
 
+var _ driver.Pauser = (*consumer)(nil)
+
 func (c *consumer) nativeDeliveryCount() bool {
-	if c.cfg.Effective == (driver.Capabilities{}) {
+	if c.cfg.Effective == nil {
 		return c.conn.caps.NativeDeliveryCount
 	}
 	return c.cfg.Effective.NativeDeliveryCount
@@ -554,9 +621,21 @@ func (c *consumer) watchClose(closes <-chan *amqp.Error) {
 	defer c.events.Done()
 	select {
 	case err, ok := <-closes:
-		if ok && err != nil {
-			c.sendError(classifyAMQP("consumer", driver.KindTransient, err))
+		if !ok || err == nil {
+			if !c.ending() {
+				c.sendError(classify("consumer", driver.KindTransient, amqp.ErrClosed))
+			}
+			return
 		}
+		if err.Server && err.Code >= 501 && err.Code <= 504 {
+			c.sendError(classify("consumer", driver.KindFatal, err))
+			return
+		}
+		var cause error = err
+		if err.Code == 404 {
+			cause = errors.Join(driver.ErrDestinationMissing, err)
+		}
+		c.sendError(classify("consumer", driver.KindTransient, cause))
 	case <-c.stoppedC:
 	}
 }
@@ -591,7 +670,7 @@ func (c *consumer) reestablish(lane *lane) {
 		return
 	}
 	tag := nextConsumerTag()
-	deliveries, err := lane.channel.Consume(lane.destination, tag, false, c.cfg.Exclusive, false, false, nil)
+	deliveries, err := lane.channel.Consume(lane.destination, tag, false, c.consumeExclusive(lane.destination), false, false, nil)
 	if err == nil {
 		lane.tag = tag
 	}
@@ -616,74 +695,209 @@ func reestablishFailure(destination string, err error) error {
 	return classify("consumer", driver.KindTransient, fmt.Errorf("re-establishing destination %q: %w", destination, cause))
 }
 
+const maxSevereErrors = 4
+
+type errorTier uint8
+
+const (
+	tierFatal errorTier = iota + 1
+	tierSevere
+	tierRecovery
+	tierNote
+)
+
+type errorEntry struct {
+	err error
+	seq uint64
+}
+
+// errorBuffer coalesces consumer errors by severity so notifications and severe
+// non-fatal reports can never evict fatal errors or the sole recovery signal.
+// Pending tiers are delivered in order: fatal, severe non-fatal, recovery, notification.
+// The relay goroutine starts lazily only when out is full and errors remain queued.
+type errorBuffer struct {
+	out chan error
+
+	mu          sync.Mutex
+	fatal       errorEntry
+	fatalSeen   bool
+	severe      []errorEntry
+	recovery    errorEntry
+	note        errorEntry
+	seq         uint64
+	closed      bool
+	started     bool
+	relayActive bool
+	wake        chan struct{}
+	stop        chan struct{}
+	done        chan struct{}
+}
+
+func newErrorBuffer() *errorBuffer {
+	return &errorBuffer{
+		out:  make(chan error, 1),
+		wake: make(chan struct{}, 1),
+		stop: make(chan struct{}),
+		done: make(chan struct{}),
+	}
+}
+
 func (c *consumer) sendError(err error) {
+	c.errors.send(err)
+}
+
+func (b *errorBuffer) send(err error) {
 	if err == nil {
 		return
 	}
-	c.errorsMu.Lock()
-	defer c.errorsMu.Unlock()
-	select {
-	case c.errors <- err:
-		return
-	default:
-	}
-	kind, classified := driver.Classify(err)
-	if !classified || kind == driver.KindTransient {
-		c.evictForRecoveryLocked(err)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
 		return
 	}
-	if kind == driver.KindNotification {
-		return
-	}
-	select {
-	case evicted := <-c.errors:
-		if evictedKind, evictedClassified := driver.Classify(evicted); evictedClassified && evictedKind == driver.KindFatal && kind != driver.KindFatal {
-			err = evicted
+	b.addLocked(err)
+	if !b.relayActive {
+		if entry, tier := b.peekLocked(); entry.err != nil {
+			select {
+			case b.out <- entry.err:
+				b.consumeLocked(entry.seq, tier)
+			default:
+			}
 		}
-	default:
+		if next, _ := b.peekLocked(); next.err != nil {
+			b.relayActive = true
+			if !b.started {
+				b.started = true
+				go b.run()
+			}
+			select {
+			case b.wake <- struct{}{}:
+			default:
+			}
+		}
+		return
 	}
 	select {
-	case c.errors <- err:
+	case b.wake <- struct{}{}:
 	default:
 	}
 }
 
-func (c *consumer) evictForRecoveryLocked(err error) {
-	queued := make([]error, 0, cap(c.errors))
-drain:
+func (b *errorBuffer) close() {
+	b.mu.Lock()
+	alreadyClosed, started := b.closed, b.started
+	if !alreadyClosed {
+		b.closed = true
+		if started {
+			close(b.stop)
+		} else {
+			close(b.out)
+		}
+	}
+	b.mu.Unlock()
+	if started {
+		<-b.done
+	}
+}
+
+func (b *errorBuffer) run() {
+	defer close(b.done)
+	defer close(b.out)
 	for {
-		select {
-		case queuedErr := <-c.errors:
-			queued = append(queued, queuedErr)
-		default:
-			break drain
+		b.mu.Lock()
+		if b.closed {
+			b.mu.Unlock()
+			return
 		}
-	}
-	recoveryQueued := false
-	for _, queuedErr := range queued {
-		if queuedKind, queuedClassified := driver.Classify(queuedErr); !queuedClassified || queuedKind == driver.KindTransient || queuedKind == driver.KindFatal {
-			recoveryQueued = true
-			break
-		}
-	}
-	victim := -1
-	if !recoveryQueued {
-		victim = 0
-		for index, queuedErr := range queued {
-			if queuedKind, queuedClassified := driver.Classify(queuedErr); queuedClassified && queuedKind == driver.KindNotification {
-				victim = index
-				break
+		if !b.relayActive {
+			b.mu.Unlock()
+			select {
+			case <-b.wake:
+			case <-b.stop:
+				return
 			}
-		}
-	}
-	for index, queuedErr := range queued {
-		if index == victim {
 			continue
 		}
-		c.errors <- queuedErr
+		entry, tier := b.peekLocked()
+		if entry.err == nil {
+			b.relayActive = false
+			b.mu.Unlock()
+			continue
+		}
+		b.mu.Unlock()
+		select {
+		case b.out <- entry.err:
+			b.mu.Lock()
+			b.consumeLocked(entry.seq, tier)
+			b.mu.Unlock()
+		case <-b.wake:
+		case <-b.stop:
+			return
+		}
 	}
-	if !recoveryQueued {
-		c.errors <- err
+}
+
+func (b *errorBuffer) addLocked(err error) {
+	b.seq++
+	entry := errorEntry{err: err, seq: b.seq}
+	kind, classified := driver.Classify(err)
+	switch {
+	case classified && kind == driver.KindFatal:
+		b.fatalSeen = true
+		if b.fatal.err == nil {
+			b.fatal = entry
+		}
+	case classified && (kind == driver.KindNotFound || kind == driver.KindPermission || kind == driver.KindTooLarge):
+		if len(b.severe) < maxSevereErrors {
+			b.severe = append(b.severe, entry)
+		}
+	case classified && kind == driver.KindNotification:
+		b.note = entry
+	default:
+		// Unclassified, KindTransient, or any unknown kind acts as a recovery signal.
+		if !b.fatalSeen && b.recovery.err == nil {
+			b.recovery = entry
+		}
+	}
+}
+
+func (b *errorBuffer) peekLocked() (errorEntry, errorTier) {
+	switch {
+	case b.fatal.err != nil:
+		return b.fatal, tierFatal
+	case len(b.severe) > 0:
+		return b.severe[0], tierSevere
+	case b.recovery.err != nil:
+		return b.recovery, tierRecovery
+	case b.note.err != nil:
+		return b.note, tierNote
+	default:
+		return errorEntry{}, 0
+	}
+}
+
+func (b *errorBuffer) consumeLocked(seq uint64, tier errorTier) {
+	switch tier {
+	case tierFatal:
+		if b.fatal.seq == seq {
+			b.fatal = errorEntry{}
+		}
+	case tierSevere:
+		if len(b.severe) > 0 && b.severe[0].seq == seq {
+			b.severe[0] = errorEntry{}
+			b.severe = b.severe[1:]
+			if len(b.severe) == 0 {
+				b.severe = nil
+			}
+		}
+	case tierRecovery:
+		if b.recovery.seq == seq {
+			b.recovery = errorEntry{}
+		}
+	case tierNote:
+		if b.note.seq == seq {
+			b.note = errorEntry{}
+		}
 	}
 }
 
@@ -807,7 +1021,7 @@ func (c *consumer) readLag(ctx context.Context, operation string) (map[string]in
 	if err := ctx.Err(); err != nil {
 		return nil, classify(operation, driver.KindTransient, err)
 	}
-	if !c.cfg.Effective.LagQueryable {
+	if c.cfg.Effective == nil || !c.cfg.Effective.LagQueryable {
 		return nil, classify(operation, driver.KindFatal, driver.ErrUnsupported)
 	}
 	a := &admin{conn: c.conn}
@@ -1132,7 +1346,7 @@ func (c *consumer) teardown(ctx context.Context, op string) error {
 		if err == nil {
 			c.conn.removeConsumer(c)
 			close(c.messages)
-			close(c.errors)
+			c.errors.close()
 		}
 		c.mu.Lock()
 		if err == nil {

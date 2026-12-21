@@ -280,6 +280,47 @@ func TestPruneRefusesBoundExchange(t *testing.T) {
 	assertPruneExchangePresent(t, ctx, facade, ex, true)
 }
 
+func TestPruneRefusesIncomingE2EBoundExchangeAndAllowsIntraBatchQueueThenExchange(t *testing.T) {
+	t.Run("incoming e2e binding refused", func(t *testing.T) {
+		const srcEx, dstEx = "rabbitmq-driver-prune-e2e-src", "rabbitmq-driver-prune-e2e-dst"
+		ctx, c, facade := setupPruneExchangeTest(t, driver.TopologySpec{
+			Exchanges: []driver.ExchangeSpec{
+				{Name: srcEx, Kind: "fanout", Durable: true},
+				{Name: dstEx, Kind: "fanout", Durable: true},
+			},
+		})
+		ch, err := c.openChannel(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ch.Close()
+		if err := ch.ExchangeBind(dstEx, "", srcEx, false, nil); err != nil {
+			t.Fatalf("ExchangeBind: %v", err)
+		}
+		res, err := facade.Prune(ctx, []string{dstEx})
+		want := fmt.Sprintf("exchange %q has incoming binding from exchange %q", dstEx, srcEx)
+		if err != nil || len(res) != 1 || res[0].Deleted || res[0].Reason != want {
+			t.Fatalf("Prune = (%+v, %v), want reason %q", res, err, want)
+		}
+		assertPruneExchangePresent(t, ctx, facade, dstEx, true)
+	})
+
+	t.Run("intra-batch queue then exchange", func(t *testing.T) {
+		const ex, dest = "rabbitmq-driver-prune-batch-ex", "rabbitmq-driver-prune-batch-q"
+		ctx, _, facade := setupPruneExchangeTest(t, driver.TopologySpec{
+			Exchanges:    []driver.ExchangeSpec{{Name: ex, Kind: "fanout", Durable: true}},
+			Destinations: []driver.DestinationSpec{{Name: dest, Durable: true}},
+			Bindings:     []driver.BindingSpec{{Source: ex, Destination: dest}},
+		})
+		res, err := facade.Prune(ctx, []string{dest, ex})
+		if err != nil || len(res) != 2 || !res[0].Deleted || !res[1].Deleted {
+			t.Fatalf("Prune([queue, ex]) = (%+v, %v), want both deleted", res, err)
+		}
+		assertPruneQueuePresent(t, ctx, facade, dest, false)
+		assertPruneExchangePresent(t, ctx, facade, ex, false)
+	})
+}
+
 func TestPruneReportsUnknownBuiltInNameAsMissing(t *testing.T) {
 	const name = "amq.not-created-by-rabbitmq-driver"
 	ctx, _, facade := setupPruneExchangeTest(t, driver.TopologySpec{})

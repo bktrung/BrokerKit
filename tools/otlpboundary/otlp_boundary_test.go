@@ -17,8 +17,8 @@ import (
 	"time"
 
 	"github.com/bktrung/brokerkit"
-	"github.com/bktrung/brokerkit/brokerkitotel"
-	"github.com/bktrung/brokerkit/brokerkittest"
+	"github.com/bktrung/brokerkit/otelkit"
+	"github.com/bktrung/brokerkit/testkit"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -49,12 +49,12 @@ func TestOTLPBoundaryRecordsWireMetrics(t *testing.T) {
 		}
 	})
 
-	observer, err := brokerkitotel.New(brokerkitotel.WithMeterProvider(provider))
+	observer, err := otelkit.New(otelkit.WithMeterProvider(provider))
 	if err != nil {
 		t.Fatal(err)
 	}
-	recorder := brokerkittest.NewRecorder()
-	client := brokerkittest.NewClient(t,
+	recorder := testkit.NewRecorder()
+	client := testkit.NewClient(t,
 		brokerkit.WithObserver(&recordingObserver{
 			metrics:  observer,
 			recorder: recorder,
@@ -116,9 +116,9 @@ func TestOTLPBoundaryAttachesProcessExemplarToOperationSpan(t *testing.T) {
 		}
 	})
 
-	observer, err := brokerkitotel.New(
-		brokerkitotel.WithMeterProvider(meterProvider),
-		brokerkitotel.WithTracerProvider(tracerProvider),
+	observer, err := otelkit.New(
+		otelkit.WithMeterProvider(meterProvider),
+		otelkit.WithTracerProvider(tracerProvider),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -265,7 +265,7 @@ func receiveRequest(t *testing.T, received <-chan *collectormetricspb.ExportMetr
 	}
 }
 
-func driveInMemoryScenarios(t *testing.T, client *brokerkittest.Client, recorder *brokerkittest.Recorder) {
+func driveInMemoryScenarios(t *testing.T, client *testkit.Client, recorder *testkit.Recorder) {
 	t.Helper()
 
 	started := make(chan struct{})
@@ -409,7 +409,7 @@ func singleSubscription(name, topic string, maxAttempts int, handler brokerkit.H
 	}
 }
 
-func startRunner(t *testing.T, client *brokerkittest.Client, subscription brokerkit.Subscription) {
+func startRunner(t *testing.T, client *testkit.Client, subscription brokerkit.Subscription) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	runner, err := client.Subscribe(ctx, subscription)
@@ -456,7 +456,7 @@ type recordedTokens struct {
 
 type recordingObserver struct {
 	metrics  brokerkit.Observer
-	recorder *brokerkittest.Recorder
+	recorder *testkit.Recorder
 
 	mu     sync.Mutex
 	next   uint64
@@ -493,13 +493,13 @@ func (o *recordingObserver) Record(event brokerkit.PointEvent) {
 	o.recorder.Record(event)
 }
 
-func waitForObserverKind(t *testing.T, recorder *brokerkittest.Recorder, kind brokerkit.ObserverKind, message string) {
+func waitForObserverKind(t *testing.T, recorder *testkit.Recorder, kind brokerkit.ObserverKind, message string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := recorder.Wait(ctx, func(calls []brokerkittest.ObserverCall) bool {
+	err := recorder.Wait(ctx, func(calls []testkit.ObserverCall) bool {
 		for _, call := range calls {
-			if call.Op == brokerkittest.ObserverOpRecord && call.Kind == kind {
+			if call.Op == testkit.ObserverOpRecord && call.Kind == kind {
 				return true
 			}
 		}
@@ -510,13 +510,13 @@ func waitForObserverKind(t *testing.T, recorder *brokerkittest.Recorder, kind br
 	}
 }
 
-func waitForBacklogAge(t *testing.T, recorder *brokerkittest.Recorder) {
+func waitForBacklogAge(t *testing.T, recorder *testkit.Recorder) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := recorder.Wait(ctx, func(calls []brokerkittest.ObserverCall) bool {
+	err := recorder.Wait(ctx, func(calls []testkit.ObserverCall) bool {
 		for _, call := range calls {
-			if call.Op == brokerkittest.ObserverOpRecord &&
+			if call.Op == testkit.ObserverOpRecord &&
 				call.Kind == brokerkit.ObserverBacklogSampled &&
 				call.Point.HeadAgeKnown {
 				return true

@@ -216,11 +216,11 @@ func runDrain(group *groupContext) {
 
 		// An ack of a later message must not drop an earlier unsettled one on Release.
 		const ordered = "drain.release-after-ack"
-		orderedProducer := newPlacedProducer(t, group, ordered, driver.ProducerConfig{Effective: group.effective})
+		orderedProducer := newPlacedProducer(t, group, ordered, driver.ProducerConfig{Effective: &group.effective})
 		orderedGroup := "drain-release-after-ack-" + group.runID + "-" + group.profile.String()
 		holder := newConsumerFor(t, group, driver.ConsumerConfig{
 			Group: orderedGroup, Destinations: []string{ordered}, Prefetch: 2,
-			StartAt: driver.StartEarliest, Effective: group.effective,
+			StartAt: driver.StartEarliest, Effective: &group.effective,
 		})
 		mustPublishMsgs(t, group, orderedProducer,
 			driver.OutboundMessage{Destination: ordered, Key: []byte(placementKey(0)), Body: []byte("release-unsettled")},
@@ -233,7 +233,7 @@ func runDrain(group *groupContext) {
 		}
 		rejoiner := newConsumerFor(t, group, driver.ConsumerConfig{
 			Group: orderedGroup, Destinations: []string{ordered}, Prefetch: 1,
-			StartAt: driver.StartEarliest, Effective: group.effective,
+			StartAt: driver.StartEarliest, Effective: &group.effective,
 		})
 		returned := false
 		for range 2 {

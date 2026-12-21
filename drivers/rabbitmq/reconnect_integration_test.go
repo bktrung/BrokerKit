@@ -543,3 +543,74 @@ func TestRabbitMQCoreRebuildsAfterLaneChannelClosure(t *testing.T) {
 		t.Fatalf("Run() = %v", err)
 	}
 }
+
+// TestRabbitMQPostRealDropSettlementIsTransient documents the real AMQP
+// post-connection-drop settlement contract (settlement.go:60): unlike the
+// synthetic FaultConnectionDrop injector (which triggers ErrAlreadySettled /
+// KindFatal), calling Ack or Nack on a delivery after the underlying TCP socket
+// drops returns a classified KindTransient error.
+func TestRabbitMQPostRealDropSettlementIsTransient(t *testing.T) {
+	requireBroker(t)
+	for _, settle := range []struct {
+		name string
+		call func(context.Context, driver.Settler) error
+	}{
+		{name: "ack", call: func(ctx context.Context, s driver.Settler) error { return s.Ack(ctx) }},
+		{name: "nack", call: func(ctx context.Context, s driver.Settler) error { return s.Nack(ctx, driver.NackOptions{Requeue: true}) }},
+	} {
+		t.Run(settle.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			seq := rabbitReconnectSequence.Add(1)
+			queue := fmt.Sprintf("rabbitmq-post-drop-settle-%s-%d-%d", settle.name, os.Getpid(), seq)
+			proxy := newRabbitResetProxy(t, brokerAddress(defaultEndpoint))
+			raw, err := (Driver{}).Open(ctx, driver.Config{
+				Endpoints: []string{proxy.endpoint(t)},
+				ClientID:  queue,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			c := raw.(*conn)
+			_ = openRawChannelWithCleanup(t, []string{queue})
+			if _, err := c.Admin().EnsureTopology(ctx, driver.TopologySpec{
+				Destinations: []driver.DestinationSpec{{Name: queue, Durable: true}},
+			}); err != nil {
+				_ = c.Close(context.Background())
+				t.Fatalf("EnsureTopology: %v", err)
+			}
+			p, err := c.Producer(ctx, driver.ProducerConfig{})
+			if err != nil {
+				_ = c.Close(context.Background())
+				t.Fatalf("Producer: %v", err)
+			}
+			if err := p.Publish(ctx, driver.OutboundMessage{Destination: queue, Body: []byte("drop-me")}); err != nil {
+				_ = p.Close(context.Background())
+				_ = c.Close(context.Background())
+				t.Fatalf("Publish: %v", err)
+			}
+			cs, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{queue}, Prefetch: 1})
+			if err != nil {
+				_ = p.Close(context.Background())
+				_ = c.Close(context.Background())
+				t.Fatalf("Consumer: %v", err)
+			}
+			msg := mustReceiveMsg(t, ctx, cs)
+			proxy.reset()
+			waitRabbit(t, func() bool { return c.amqp.IsClosed() })
+			settleErr := settle.call(ctx, msg.Settle)
+			if settleErr == nil {
+				t.Fatalf("%s after real TCP reset returned nil, want KindTransient", settle.name)
+			}
+			if kind, ok := driver.Classify(settleErr); !ok || kind != driver.KindTransient {
+				t.Fatalf("%s error = %v (kind=%v, ok=%t), want (KindTransient, true)", settle.name, settleErr, kind, ok)
+			}
+			if errors.Is(settleErr, driver.ErrAlreadySettled) {
+				t.Fatalf("%s error = %v, must not masquerade as ErrAlreadySettled after real drop", settle.name, settleErr)
+			}
+			_ = cs.Release(context.Background())
+			_ = p.Close(context.Background())
+			_ = c.Close(context.Background())
+		})
+	}
+}

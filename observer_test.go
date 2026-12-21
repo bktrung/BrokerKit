@@ -589,10 +589,10 @@ func TestObserverEnqueueFields(t *testing.T) {
 				runner.mu.Lock()
 				consumer := runner.consumer
 				runner.mu.Unlock()
-				require.NoError(t, consumer.Pause())
+				require.NoError(t, consumer.(driver.Pauser).Pause())
 				id := publishConsumeOne(t, client, ctx, map[string]string{"id": tc.name})
 				fake.Advance(3 * time.Second)
-				require.NoError(t, consumer.Resume())
+				require.NoError(t, consumer.(driver.Pauser).Resume())
 				if !tc.terminal {
 					rec.waitFor(t, 5*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
 						for _, s := range rec.startsOf(ObserverProcess) {

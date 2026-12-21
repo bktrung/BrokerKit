@@ -50,8 +50,9 @@ func setupConsumerTopic(t *testing.T, label string, partitions int32) (context.C
 
 func openTestConsumer(t *testing.T, ctx context.Context, c *conn, cfg driver.ConsumerConfig) driver.Consumer {
 	t.Helper()
-	if cfg.Effective == (driver.Capabilities{}) {
-		cfg.Effective = c.Capabilities()
+	if cfg.Effective == nil {
+		caps := c.Capabilities()
+		cfg.Effective = &caps
 	}
 	sub, err := c.Consumer(ctx, cfg)
 	if err != nil {
@@ -185,14 +186,14 @@ func TestConsumerRequeueRedeliversInRun(t *testing.T) {
 	for i := range first.Body {
 		first.Body[i] = 'x'
 	}
-	if err := sub.Pause(topic); err != nil {
+	if err := sub.(driver.Pauser).Pause(topic); err != nil {
 		t.Fatalf("Pause: %v", err)
 	}
 	if err := first.Settle.Nack(ctx, driver.NackOptions{Requeue: true}); err != nil {
 		t.Fatalf("Nack(requeue): %v", err)
 	}
 	expectNoKafkaMessage(t, sub, 200*time.Millisecond)
-	if err := sub.Resume(topic); err != nil {
+	if err := sub.(driver.Pauser).Resume(topic); err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
 	again := receiveKafkaMessage(t, sub)
@@ -324,7 +325,7 @@ func TestConsumerCommittedPrefixRestartsAtBase(t *testing.T) {
 	ctx, c1, _, topic, group := setupConsumerTopic(t, "prefix-restart", 1)
 	publishKafkaCount(t, openTestProducer(t, ctx, c1, c1.Capabilities()), ctx, topic, 3)
 
-	s1, err := c1.Consumer(ctx, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 3, Effective: c1.Capabilities()})
+	s1, err := c1.Consumer(ctx, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 3, Effective: capsPtr(c1.Capabilities())})
 	if err != nil {
 		t.Fatalf("Consumer 1: %v", err)
 	}
@@ -387,7 +388,7 @@ func TestConsumerPauseResume(t *testing.T) {
 		Group: group, Destinations: []string{first, second}, Prefetch: 2, PerDestination: map[string]int{first: 1, second: 1},
 	})
 
-	if err := sub.Pause(first); err != nil {
+	if err := sub.(driver.Pauser).Pause(first); err != nil {
 		t.Fatalf("Pause(first): %v", err)
 	}
 	publishKafkaMessage(t, p, ctx, first, "first-paused")
@@ -396,15 +397,15 @@ func TestConsumerPauseResume(t *testing.T) {
 	if active.Destination != second {
 		t.Fatalf("active = %q, want %q", active.Destination, second)
 	}
-	if err := sub.Pause(second); err != nil {
+	if err := sub.(driver.Pauser).Pause(second); err != nil {
 		t.Fatalf("Pause(second): %v", err)
 	}
 	ackOrFatal(t, ctx, active)
 	expectNoKafkaMessage(t, sub, 300*time.Millisecond)
-	if err := sub.Resume(second); err != nil {
+	if err := sub.(driver.Pauser).Resume(second); err != nil {
 		t.Fatalf("Resume(second): %v", err)
 	}
-	if err := sub.Resume(first); err != nil {
+	if err := sub.(driver.Pauser).Resume(first); err != nil {
 		t.Fatalf("Resume(first): %v", err)
 	}
 	resumed := receiveKafkaMessage(t, sub)
@@ -413,13 +414,13 @@ func TestConsumerPauseResume(t *testing.T) {
 	}
 	ackOrFatal(t, ctx, resumed)
 
-	if err := sub.Pause(); err != nil {
+	if err := sub.(driver.Pauser).Pause(); err != nil {
 		t.Fatalf("Pause(all): %v", err)
 	}
 	publishKafkaMessage(t, p, ctx, first, "first-all")
 	publishKafkaMessage(t, p, ctx, second, "second-all")
 	expectNoKafkaMessage(t, sub, 300*time.Millisecond)
-	if err := sub.Resume(); err != nil {
+	if err := sub.(driver.Pauser).Resume(); err != nil {
 		t.Fatalf("Resume(all): %v", err)
 	}
 	seen := map[string]bool{}
@@ -472,7 +473,7 @@ func TestConsumerExclusiveAdmissionAndRelease(t *testing.T) {
 	createKafkaTopic(t, admin, ctx, t2, 1)
 	newSub := func(t *testing.T, dests []string, excl bool) driver.Consumer {
 		t.Helper()
-		v, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: dests, Prefetch: len(dests), Exclusive: excl, Effective: c.Capabilities()})
+		v, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: dests, Prefetch: len(dests), Exclusive: excl, Effective: capsPtr(c.Capabilities())})
 		if err != nil {
 			t.Fatalf("Consumer(%v, excl=%t): %v", dests, excl, err)
 		}
@@ -495,7 +496,7 @@ func TestConsumerExclusiveAdmissionAndRelease(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				newSub(t, tc.a, tc.aEx)
-				v, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: tc.b, Prefetch: len(tc.b), Exclusive: tc.bX, Effective: c.Capabilities()})
+				v, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: tc.b, Prefetch: len(tc.b), Exclusive: tc.bX, Effective: capsPtr(c.Capabilities())})
 				if tc.refuse {
 					assertExclusiveRefused(t, err)
 					return
@@ -507,6 +508,25 @@ func TestConsumerExclusiveAdmissionAndRelease(t *testing.T) {
 			})
 		}
 	})
+	t.Run("distinct named groups allowed on same topic", func(t *testing.T) {
+		g1 := kafkaTestTopic(t, "excl-g1")
+		g2 := kafkaTestTopic(t, "excl-g2")
+		v1, err := c.Consumer(ctx, driver.ConsumerConfig{Group: g1, Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: capsPtr(c.Capabilities())})
+		if err != nil {
+			t.Fatalf("Consumer(g1): %v", err)
+		}
+		t.Cleanup(func() { _ = v1.Stop(ctx) })
+		v2, err := c.Consumer(ctx, driver.ConsumerConfig{Group: g2, Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: capsPtr(c.Capabilities())})
+		if err != nil {
+			t.Fatalf("Consumer(g2): %v", err)
+		}
+		t.Cleanup(func() { _ = v2.Stop(ctx) })
+		if _, err := c.Consumer(ctx, driver.ConsumerConfig{Group: g1, Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: capsPtr(c.Capabilities())}); err == nil {
+			t.Fatal("same named group with Exclusive=true should be refused")
+		} else {
+			assertExclusiveRefused(t, err)
+		}
+	})
 	t.Run("separate connections independent", func(t *testing.T) {
 		newSub(t, []string{t1}, true)
 		opened, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{kafkaEndpoint}, ClientID: "bk-excl-2"})
@@ -515,7 +535,7 @@ func TestConsumerExclusiveAdmissionAndRelease(t *testing.T) {
 		}
 		c2 := opened.(*conn)
 		t.Cleanup(func() { _ = c2.Close(ctx) })
-		v, err := c2.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: c2.Capabilities()})
+		v, err := c2.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: capsPtr(c2.Capabilities())})
 		if err != nil {
 			t.Fatalf("Consumer 2: %v", err)
 		}
@@ -538,7 +558,7 @@ func TestConsumerExclusiveAdmissionAndRelease(t *testing.T) {
 		var wg sync.WaitGroup
 		for range n {
 			wg.Go(func() {
-				v, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: c.Capabilities()})
+				v, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: capsPtr(c.Capabilities())})
 				ch <- res{v: v, err: err}
 			})
 		}
@@ -794,7 +814,7 @@ func TestConsumerRealRebalanceOwnershipTransfer(t *testing.T) {
 			client: connection.client, clientOpts: connection.clientOpts,
 			driverOptions: map[string]string{"kafka.staticMembership": "false"}, rebalanceDrainTimeout: 200 * time.Millisecond,
 			caps: connection.caps, info: connection.info, consumers: make(map[*consumer]struct{}),
-		}, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 10, Effective: connection.Capabilities()})
+		}, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 10, Effective: capsPtr(connection.Capabilities())})
 		if err != nil {
 			t.Fatalf("newConsumer: %v", err)
 		}
@@ -857,7 +877,7 @@ func TestConsumerRealRebalanceNoGoroutineOrTimerLeak(t *testing.T) {
 	base := runtime.NumGoroutine()
 	counts := make([]int, 4)
 	for i := range counts {
-		c2, err := c.Consumer(ctx, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 1, Effective: c.Capabilities()})
+		c2, err := c.Consumer(ctx, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 1, Effective: capsPtr(c.Capabilities())})
 		if err != nil {
 			t.Fatalf("Consumer C2: %v", err)
 		}
@@ -907,7 +927,7 @@ func TestConsumerStaticDrainGivesUpAssignment(t *testing.T) {
 		client: connection.client, clientOpts: connection.clientOpts,
 		driverOptions: map[string]string{"kafka.staticMembership": "true"}, rebalanceDrainTimeout: time.Second,
 		caps: connection.caps, info: connection.info, instanceID: instance, consumers: make(map[*consumer]struct{}),
-	}, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 2, Effective: connection.Capabilities()})
+	}, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 2, Effective: capsPtr(connection.Capabilities())})
 	if err != nil {
 		t.Fatalf("newConsumer: %v", err)
 	}
@@ -960,11 +980,11 @@ func TestConsumerBudgetRefusedRecordsResumeOnAck(t *testing.T) {
 	})
 	publishKafkaMessage(t, p, ctx, parked, "parked")
 	waitForDeferredPause(t, sub, parked)
-	if err := sub.Pause(ready); err != nil {
+	if err := sub.(driver.Pauser).Pause(ready); err != nil {
 		t.Fatalf("Pause: %v", err)
 	}
 	publishKafkaCount(t, p, ctx, ready, 4)
-	if err := sub.Resume(ready); err != nil {
+	if err := sub.(driver.Pauser).Resume(ready); err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
 	for range 4 {

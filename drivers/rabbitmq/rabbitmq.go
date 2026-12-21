@@ -16,7 +16,7 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/bktrung/brokerkit/driver"
-	"github.com/bktrung/brokerkit/internal/driverutil"
+	"github.com/bktrung/brokerkit/internal/util"
 )
 
 var (
@@ -112,7 +112,7 @@ func (Driver) Capabilities() driver.Capabilities {
 const openRefusalPasses = 20
 
 var openRetryWait = func(ctx context.Context) error {
-	return driverutil.WaitRetry(ctx, 250*time.Millisecond)
+	return util.WaitRetry(ctx, 250*time.Millisecond)
 }
 
 // Open establishes a RabbitMQ connection, retrying failed dials until ctx or ConnectTimeout expires
@@ -255,6 +255,7 @@ type conn struct {
 	publishFault         atomic.Int32 // 0 = unset; otherwise driver.Kind + 1
 	closeFault           atomic.Bool
 	deferred             map[string]time.Duration
+	singleActive         map[string]struct{}
 	durabilityUpgrades   map[string]struct{}
 	// blocked is outside mu so Ping and publish never queue behind write locks.
 	blocked     atomic.Pointer[blockedState]
@@ -521,7 +522,7 @@ func (c *conn) Capabilities() driver.Capabilities { return c.caps }
 func (c *conn) BrokerInfo() driver.BrokerInfo {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return driverutil.CopyBrokerInfo(c.info)
+	return util.CopyBrokerInfo(c.info)
 }
 
 // Producer creates a producer using cfg.
@@ -848,10 +849,10 @@ func makeAMQPConfig(cfg driver.Config) (amqp.Config, error) {
 	if cfg.TLS == nil || !cfg.TLS.Enabled {
 		return config, nil
 	}
-	if cfg.TLS.InsecureSkipVerify && !driverutil.IsTestEndpoint(cfg.Endpoints, isLoopbackEndpoint) {
+	if cfg.TLS.InsecureSkipVerify && !util.IsTestEndpoint(cfg.Endpoints, isLoopbackEndpoint) {
 		return config, errors.New("rabbitmq: insecure TLS is only allowed for a test endpoint")
 	}
-	tlsConfig, err := driverutil.BuildTLSConfig(cfg.TLS, "rabbitmq")
+	tlsConfig, err := util.BuildTLSConfig(cfg.TLS, "rabbitmq")
 	if err != nil {
 		return config, err
 	}
@@ -878,7 +879,7 @@ func validateSASL(settings *driver.SASLConfig) error {
 
 func isLoopbackEndpoint(endpoint string) bool {
 	parsed, err := url.Parse(endpoint)
-	return err == nil && driverutil.IsLoopbackHost(parsed.Hostname())
+	return err == nil && util.IsLoopbackHost(parsed.Hostname())
 }
 
 func brokerInfo(connection *amqp.Connection) driver.BrokerInfo {
@@ -924,11 +925,20 @@ func classifyAMQP(op string, fallback driver.Kind, err error) error {
 	return classify(op, kind, err)
 }
 
-// classifyPublishClose reports size refusals as KindTooLarge and all other channel closes
-// (including server 501-504 frame errors) as transient so the core reconnects.
+// classifyPublishClose reports size refusals as KindTooLarge, missing destinations
+// as KindNotFound (joining driver.ErrDestinationMissing), permission denials as
+// KindPermission, and all other channel closes as transient so the core reconnects.
 func classifyPublishClose(err error) error {
 	if _, refused := sizeRefusalLimit(err); refused {
 		return classify("publish", driver.KindTooLarge, err)
+	}
+	if amqpErr, ok := errors.AsType[*amqp.Error](err); ok {
+		switch amqpErr.Code {
+		case amqp.NotFound:
+			return classify("publish", driver.KindNotFound, errors.Join(driver.ErrDestinationMissing, err))
+		case amqp.AccessRefused:
+			return classify("publish", driver.KindPermission, err)
+		}
 	}
 	return classify("publish", driver.KindTransient, err)
 }

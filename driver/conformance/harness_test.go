@@ -218,7 +218,7 @@ func TestTrackedAdminRecordsMaintenanceDestinations(t *testing.T) {
 func TestMaintenanceLessDriverSkipsMaintenanceChecksLoudly(t *testing.T) {
 	useOnlyGroups(t, []manifestEntry{{name: "topology", declared: 19}}, map[string]groupRunner{"topology": runTopology})
 	report := Run(t, Suite{
-		Driver:       fakeDriver{opts: fakeOptions{name: "no-maintenance", noMaintenance: true}},
+		Driver:       fakeDriver{opts: fakeOptions{name: "no-maintenance", noMaintenance: true, scanOrphans: true}},
 		NewInspector: fakeInspector,
 	})
 	if len(report.Profiles) != 2 {
@@ -229,16 +229,16 @@ func TestMaintenanceLessDriverSkipsMaintenanceChecksLoudly(t *testing.T) {
 		if group.Name != "topology" || group.Declared != 19 || group.Observed != 19 || group.Status != "passed-with-skips" {
 			t.Fatalf("%s topology result = %+v", profile.Profile, group)
 		}
-		if len(group.Skipped) != 16 {
-			t.Fatalf("%s skipped %d checks, want 16", profile.Profile, len(group.Skipped))
+		if len(group.Skipped) != 6 {
+			t.Fatalf("%s skipped %d checks, want 6", profile.Profile, len(group.Skipped))
 		}
 		for _, skipped := range group.Skipped {
 			if !strings.Contains(skipped.Reason, "driver.Maintenance") {
-				t.Fatalf("%s skip %q reason = %q, want driver.Maintenance", profile.Profile, skipped.Name, skipped.Reason)
+				t.Fatalf("%s unexpected skip %q reason = %q, want driver.Maintenance", profile.Profile, skipped.Name, skipped.Reason)
 			}
 		}
-		if len(profile.Vector) != 3 {
-			t.Fatalf("%s vector = %+v, want 3 non-maintenance events", profile.Profile, profile.Vector)
+		if len(profile.Vector) != 13 {
+			t.Fatalf("%s vector = %+v, want 13 non-maintenance events", profile.Profile, profile.Vector)
 		}
 	}
 }
@@ -435,4 +435,98 @@ func TestReceiveBeforeWaitsForTheDeliveryAfterAFixtureClockStall(t *testing.T) {
 			t.Fatalf("body=%q, want released", message.Body)
 		}
 	})
+}
+
+type nonFaultFakeDriver struct{ fakeDriver }
+
+func (d nonFaultFakeDriver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, &driver.Error{Driver: d.Name(), Op: "open", K: driver.KindTransient, Err: err}
+	}
+	conn, err := d.fakeDriver.Open(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &nonFaultFakeConn{fakeConn: conn.(*fakeConn)}, nil
+}
+
+type nonFaultFakeConn struct {
+	*fakeConn
+	openProducers int
+}
+
+func (c *nonFaultFakeConn) Ping(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return &driver.Error{Driver: c.opts.name, Op: "ping", K: driver.KindTransient, Err: err}
+	}
+	return c.fakeConn.Ping(ctx)
+}
+
+func (c *nonFaultFakeConn) Producer(ctx context.Context, cfg driver.ProducerConfig) (driver.Producer, error) {
+	p, err := c.fakeConn.Producer(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	c.openProducers++
+	c.mu.Unlock()
+	return &nonFaultFakeProducer{Producer: p, conn: c}, nil
+}
+
+func (c *nonFaultFakeConn) Close(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return &driver.Error{Driver: c.opts.name, Op: "close", K: driver.KindTransient, Err: err}
+	}
+	c.mu.Lock()
+	open := c.openProducers
+	c.mu.Unlock()
+	if open > 0 {
+		return driver.ErrResourcesOutstanding
+	}
+	return c.fakeConn.Close(ctx)
+}
+
+type nonFaultFakeProducer struct {
+	driver.Producer
+	conn   *nonFaultFakeConn
+	closed bool
+}
+
+func (p *nonFaultFakeProducer) Close(ctx context.Context) error {
+	err := p.Producer.Close(ctx)
+	if err == nil && !p.closed {
+		p.closed = true
+		p.conn.mu.Lock()
+		p.conn.openProducers--
+		p.conn.mu.Unlock()
+	}
+	return err
+}
+
+func TestFaultInjectorLessDriverRunsNonFaultChecks(t *testing.T) {
+	useOnlyGroups(t, []manifestEntry{{name: "failure", declared: 23}}, map[string]groupRunner{"failure": runFailure})
+	report := Run(t, Suite{
+		Driver:       nonFaultFakeDriver{fakeDriver: fakeDriver{opts: fakeOptions{name: "no-fault-injector"}}},
+		NewInspector: func(raw driver.Conn) (Inspect, error) { return fakeInspect(raw.(*nonFaultFakeConn).fakeConn), nil },
+	})
+	if len(report.Profiles) != 2 {
+		t.Fatalf("profiles = %d, want 2", len(report.Profiles))
+	}
+	for _, profile := range report.Profiles {
+		group := profile.Groups[0]
+		if group.Name != "failure" || group.Declared != 23 || group.Observed != 23 || group.Status != "passed-with-skips" {
+			t.Fatalf("%s failure result = %+v", profile.Profile, group)
+		}
+		if len(group.Skipped) != 19 {
+			t.Fatalf("%s skipped %d checks, want 19 fault-injecting checks", profile.Profile, len(group.Skipped))
+		}
+		for _, skipped := range group.Skipped {
+			if !strings.Contains(skipped.Reason, "fault injector") {
+				t.Fatalf("%s skip %q reason = %q, want fault injector", profile.Profile, skipped.Name, skipped.Reason)
+			}
+		}
+		if len(profile.Vector) != 4 {
+			t.Fatalf("%s vector = %+v, want 4 non-fault events", profile.Profile, profile.Vector)
+		}
+	}
 }

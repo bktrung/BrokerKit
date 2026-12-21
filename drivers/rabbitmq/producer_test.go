@@ -140,6 +140,59 @@ func TestDecideCloseHandling(t *testing.T) {
 			t.Fatalf("decide = %+v failed=%v", out, failed)
 		}
 	})
+	t.Run("isolates matched 403 exchange refusal", func(t *testing.T) {
+		culprit := segmentMessage(0, "culprit", "denied", resolved(false))
+		bystander := segmentMessage(1, "bystander", "allowed", resolved(false))
+		p, ch, fx := decideFixture(t, culprit, bystander)
+		fx.shutDown(&amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - access to exchange 'denied' in vhost '/' refused for user 'app'"})
+		failed := make(map[int]error)
+		out := p.decide(context.Background(), ch, []outboundMessage{culprit, bystander}, nil, nil, failed)
+		if len(out.republish) != 0 {
+			t.Fatalf("expected no republish when culprit present, got %+v", out)
+		}
+		if kind, ok := driver.Classify(failed[0]); !ok || kind != driver.KindPermission {
+			t.Fatalf("culprit = %v (kind=%v), want KindPermission", failed[0], kind)
+		}
+		if kind, ok := driver.Classify(failed[1]); !ok || kind != driver.KindTransient {
+			t.Fatalf("bystander = %v (kind=%v), want KindTransient", failed[1], kind)
+		}
+	})
+	t.Run("republishes unmatched 403 on multi-message segment", func(t *testing.T) {
+		first := segmentMessage(0, "first", "a", resolved(false))
+		second := segmentMessage(1, "second", "b", resolved(false))
+		p, ch, fx := decideFixture(t, first, second)
+		fx.shutDown(&amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - denied"})
+		failed := make(map[int]error)
+		out := p.decide(context.Background(), ch, []outboundMessage{first, second}, nil, nil, failed)
+		if out.err != nil || len(failed) != 0 || len(out.republish) != 2 {
+			t.Fatalf("decide = %+v failed=%v, want republish of 2", out, failed)
+		}
+	})
+	t.Run("republishes unmatched 403 on shared channel", func(t *testing.T) {
+		mine := segmentMessage(0, "mine", "a", resolved(false))
+		other := segmentMessage(1, "other", "b", resolved(false))
+		p, ch, fx := decideFixture(t, mine)
+		mustRegister(t, fx.watcher, other.publishing.MessageId)
+		fx.shutDown(&amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - denied"})
+		failed := make(map[int]error)
+		out := p.decide(context.Background(), ch, []outboundMessage{mine}, nil, nil, failed)
+		if out.err != nil || len(failed) != 0 || len(out.republish) != 1 {
+			t.Fatalf("decide = %+v failed=%v, want republish of 1", out, failed)
+		}
+	})
+	t.Run("unmatched 403 fails single unshared caller with KindPermission", func(t *testing.T) {
+		sole := segmentMessage(0, "sole", "denied", resolved(false))
+		p, ch, fx := decideFixture(t, sole)
+		fx.shutDown(&amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - denied"})
+		failed := make(map[int]error)
+		out := p.decide(context.Background(), ch, []outboundMessage{sole}, nil, nil, failed)
+		if len(out.republish) != 0 {
+			t.Fatalf("unexpected republish: %+v", out)
+		}
+		if kind, ok := driver.Classify(failed[0]); !ok || kind != driver.KindPermission {
+			t.Fatalf("sole = %v (kind=%v), want KindPermission", failed[0], kind)
+		}
+	})
 }
 
 func TestProducerCloseIsBoundedByItsContext(t *testing.T) {

@@ -9,14 +9,14 @@ import (
 	"time"
 
 	"github.com/bktrung/brokerkit"
-	"github.com/bktrung/brokerkit/brokerkitotel"
+	"github.com/bktrung/brokerkit/otelkit"
 
 	//nolint:depguard // the lifecycle test exercises the public client through the in-memory driver.
 	"github.com/bktrung/brokerkit/drivers/inmem"
 
-	//nolint:depguard // provider construction is part of the brokerkitotel lifecycle check.
+	//nolint:depguard // provider construction is part of the otelkit lifecycle check.
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	//nolint:depguard // provider construction is part of the brokerkitotel lifecycle check.
+	//nolint:depguard // provider construction is part of the otelkit lifecycle check.
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
@@ -82,13 +82,13 @@ func TestClientGoroutineLeak(t *testing.T) {
 			waitGoroutineLeakRun(t, runDone)
 		})
 	})
-	t.Run("subscribe run drain close with brokerkitotel", func(t *testing.T) {
+	t.Run("subscribe run drain close with otelkit", func(t *testing.T) {
 		assertNoClientGoroutineLeak(t, func(t *testing.T) {
 			meterProvider := sdkmetric.NewMeterProvider()
 			tracerProvider := sdktrace.NewTracerProvider()
-			observer, err := brokerkitotel.New(
-				brokerkitotel.WithMeterProvider(meterProvider),
-				brokerkitotel.WithTracerProvider(tracerProvider),
+			observer, err := otelkit.New(
+				otelkit.WithMeterProvider(meterProvider),
+				otelkit.WithTracerProvider(tracerProvider),
 			)
 			if err != nil {
 				t.Fatal(err)
@@ -172,7 +172,7 @@ func goroutineLeakConfig() brokerkit.Config {
 		Service: "orders",
 		Broker:  brokerkit.BrokerConfig{Driver: "inmem"},
 		Topology: brokerkit.TopologyConfig{
-			AutoCreate: true,
+			Policy: brokerkit.TopologyDeclare,
 		},
 	}
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/dispatch"
+	"github.com/bktrung/brokerkit/internal/wire"
 )
 
 type scriptedNackSettler struct {
@@ -480,4 +481,72 @@ func TestDeferredAckRetryPreservesHandledFlag(t *testing.T) {
 			require.Equal(t, tc.wantHandled, gotHandled)
 		})
 	}
+}
+
+func TestRetryAndSettleUsesConsumingDestinationPriority(t *testing.T) {
+	newRunner := func(t *testing.T, priorities []Priority) (*Client, *Runner, *dispatchProducer) {
+		t.Helper()
+		prod := &dispatchProducer{}
+		client, err := New(context.Background(), testClientConfig(t), WithDriver(&publishFanoutDriver{conn: &dispatchConn{producer: prod}}))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = client.Close(context.Background()) })
+		return client, &Runner{
+			client: client,
+			subscription: Subscription{
+				Name:           "orders",
+				Topics:         []string{"orders.created"},
+				Priorities:     priorities,
+				Retry:          RetryConfig{MaxAttempts: 3, Tiers: []time.Duration{time.Second}},
+				HandlerTimeout: time.Second,
+			},
+		}, prod
+	}
+
+	for _, tc := range []struct {
+		name         string
+		priorities   []Priority
+		deliveryPrio Priority
+		headerPrio   Priority
+		omitHeader   bool
+		wantPrio     Priority
+	}{
+		{"high-only omitted priority retries to high", []Priority{PriorityHigh}, PriorityHigh, 0, true, PriorityHigh},
+		{"high-only spoofed low retries to high", []Priority{PriorityHigh}, PriorityHigh, PriorityLow, false, PriorityHigh},
+		{"multi-priority spoofed low on high lane retries to high", []Priority{PriorityHigh, PriorityLow}, PriorityHigh, PriorityLow, false, PriorityHigh},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, runner, prod := newRunner(t, tc.priorities)
+			env := Envelope{SpecVersion: "1.0", ID: "prio-test", Source: client.source, Type: "orders.created.v1", Priority: tc.headerPrio, Attempt: 1}
+			headers, err := env.EncodeHeaders(CoreMaxHeaderBytes)
+			require.NoError(t, err)
+			if tc.omitHeader {
+				delete(headers, wire.Priority)
+				env.Priority = PriorityMedium
+			}
+			dest := consumeDestination(client.effective, client.source, "orders.created", tc.deliveryPrio, "orders")
+			msg := driver.InboundMessage{Destination: dest, Headers: headerSlice(headers), Body: []byte("{}"), Settle: &dispatchSettler{}}
+			require.True(t, retryAndSettle(runner, context.Background(), msg, env, errors.New("boom"), &deliveryState{headerMaxBytes: CoreMaxHeaderBytes}))
+
+			prod.mu.Lock()
+			require.Len(t, prod.messages, 1)
+			published := prod.messages[0]
+			prod.mu.Unlock()
+			require.Equal(t, retryDestinationFor(client.source, "orders.created", tc.wantPrio, 1, "orders"), published.Destination)
+			decoded, err := DecodeHeaders(inboundHeaders(published.Headers))
+			require.NoError(t, err)
+			require.Equal(t, tc.wantPrio, decoded.Priority)
+		})
+	}
+
+	t.Run("undeclared destination falls back to envelope priority", func(t *testing.T) {
+		client, runner, prod := newRunner(t, []Priority{PriorityHigh})
+		env := Envelope{SpecVersion: "1.0", ID: "undeclared", Source: client.source, Type: "other.event.v1", Priority: PriorityLow, Attempt: 1}
+		msg := driver.InboundMessage{Destination: "external.unbound.queue", Body: []byte("{}"), Settle: &dispatchSettler{}}
+		require.True(t, retryAndSettle(runner, context.Background(), msg, env, errors.New("boom"), &deliveryState{headerMaxBytes: CoreMaxHeaderBytes}))
+		prod.mu.Lock()
+		require.Len(t, prod.messages, 1)
+		gotDest := prod.messages[0].Destination
+		prod.mu.Unlock()
+		require.Equal(t, retryDestinationFor(client.source, "other.event", PriorityLow, 1, "orders"), gotDest)
+	})
 }

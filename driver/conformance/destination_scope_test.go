@@ -45,7 +45,7 @@ func TestRunReclaimsEveryDestinationItCreates(t *testing.T) {
 		"reclaim": func(group *groupContext) {
 			group.Check("a check's destinations outlive neither the check nor the run", func(t *testing.T) {
 				dest := profileDestination(group, "reclaim.created")
-				producer := newProducer(t, group, dest, driver.ProducerConfig{Effective: group.effective})
+				producer := newProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 				if err := producer.Publish(group.ctx, driver.OutboundMessage{Destination: "reclaim.created"}); err != nil {
 					t.Fatalf("Publish(%q): %v", dest, err)
 				}
@@ -67,7 +67,7 @@ func TestRunReclaimsADestinationItDidNotRecord(t *testing.T) {
 		"reclaim": func(group *groupContext) {
 			group.Check("a destination on a private connection is reclaimed too", func(t *testing.T) {
 				recorded := profileDestination(group, "reclaim.recorded")
-				producer := newProducer(t, group, recorded, driver.ProducerConfig{Effective: group.effective})
+				producer := newProducer(t, group, recorded, driver.ProducerConfig{Effective: &group.effective})
 				if err := producer.Publish(group.ctx, driver.OutboundMessage{Destination: "reclaim.recorded"}); err != nil {
 					t.Fatalf("Publish(%q): %v", recorded, err)
 				}

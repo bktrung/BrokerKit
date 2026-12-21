@@ -3,6 +3,7 @@ package brokerkit
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 
 	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
 func TestClientCloseDefersConnCloseUntilProducerCloseReturns(t *testing.T) {
@@ -104,4 +106,151 @@ func TestPublishRejectedAfterProducerCloseTimeout(t *testing.T) {
 	producer.mu.Unlock()
 	release()
 	require.NoError(t, client.Close(context.Background()))
+}
+
+type drainOnceConsumer struct {
+	*laneRepairConsumer
+	err    error
+	drains atomic.Int32
+}
+
+func (c *drainOnceConsumer) Drain(context.Context) error {
+	if c.drains.Add(1) == 1 {
+		return c.err
+	}
+	return nil
+}
+
+func TestClientCloseSucceedsAfterTransientReconnectDrainError(t *testing.T) {
+	created := make(chan *drainOnceConsumer, 4)
+	prod := &dispatchProducer{}
+	var connCloses atomic.Int32
+	var pendingErr atomic.Pointer[error]
+	drainErr := errors.New("transient gen1 consumer drain failed")
+	pendingErr.Store(&drainErr)
+	conn := &stubConn{
+		info:       driver.BrokerInfo{Kind: "test"},
+		admin:      &stubAdmin{},
+		onProducer: func(context.Context, driver.ProducerConfig) (driver.Producer, error) { return prod, nil },
+		onClose:    func(context.Context) error { connCloses.Add(1); return nil },
+		onConsume: func(_ context.Context, cfg driver.ConsumerConfig) (driver.Consumer, error) {
+			var err error
+			if p := pendingErr.Swap(nil); p != nil {
+				err = *p
+			}
+			c := &drainOnceConsumer{
+				laneRepairConsumer: &laneRepairConsumer{group: cfg.Group, messages: make(chan driver.InboundMessage, 8), errors: make(chan error, 8)},
+				err:                err,
+			}
+			created <- c
+			return c, nil
+		},
+	}
+	client, err := New(context.Background(), testClientConfig(t), WithDriver(&stubDriver{name: "inmem", conn: conn}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close(context.Background()) })
+
+	_, err = client.Publisher().Publish(context.Background(), "orders.created", "seed")
+	require.NoError(t, err)
+
+	var handled atomic.Int32
+	runner, err := client.Subscribe(context.Background(), laneRepairSubscription("orders", &handled))
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	runDone := make(chan error, 1)
+	go func() { runDone <- runner.Run(ctx) }()
+
+	gen1 := waitCh(t, created, 2*time.Second, "gen1 consumer")
+	waitOwnerReady(t, runner)
+	gen1.sendError(&driver.Error{Driver: "inmem", Op: "consumer", K: driver.KindTransient, Err: errors.New("transient consumer error")})
+
+	gen2 := waitCh(t, created, 2*time.Second, "gen2 consumer")
+	require.GreaterOrEqual(t, gen1.drains.Load(), int32(1))
+	gen2.send(laneRepairMessage(t, "after-reconnect", "orders.created"))
+	waitAtomicCount(t, &handled, 1)
+
+	require.NoError(t, client.Close(context.Background()))
+	require.NoError(t, waitCh(t, runDone, 2*time.Second, "runner exit"))
+	require.Equal(t, 1, prod.closeCount())
+	require.Equal(t, int32(1), connCloses.Load())
+}
+
+func TestClientCloseClosesResourcesWhenRunnerExitedWithStopRefusal(t *testing.T) {
+	consumer := newAbortTeardownConsumer(outstandingStopError(2), nil)
+	prod := &dispatchProducer{}
+	var connCloses atomic.Int32
+	conn := &stubConn{
+		info:       driver.BrokerInfo{Kind: "test"},
+		admin:      &stubAdmin{},
+		onProducer: func(context.Context, driver.ProducerConfig) (driver.Producer, error) { return prod, nil },
+		onConsume: func(context.Context, driver.ConsumerConfig) (driver.Consumer, error) {
+			consumer.openedOnce.Do(func() { close(consumer.opened) })
+			return consumer, nil
+		},
+		onClose: func(context.Context) error { connCloses.Add(1); return nil },
+	}
+	cfg := testClientConfig(t)
+	cfg.Lifecycle.DrainTimeout = 20 * time.Millisecond
+	cfg.Lifecycle.HandlerGrace = 0
+	cfg.Lifecycle.CloseTimeout = time.Second
+	client, err := New(context.Background(), cfg, WithDriver(&stubDriver{name: "abort-test", conn: conn}))
+	require.NoError(t, err)
+	_, err = client.Publisher().Publish(context.Background(), "orders.created", "seed")
+	require.NoError(t, err)
+
+	runner, err := client.Subscribe(context.Background(), abortTeardownSub())
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	runDone := make(chan error, 1)
+	go func() { runDone <- runner.Run(ctx) }()
+	waitSignal(t, consumer.opened, time.Second, "consumer opened")
+	runner.mu.Lock()
+	runner.inflight.Add()
+	runner.mu.Unlock()
+
+	require.ErrorIs(t, client.Close(context.Background()), driver.ErrResourcesOutstanding)
+	require.ErrorIs(t, waitCh(t, runDone, time.Second, "runner stopped"), driver.ErrResourcesOutstanding)
+	require.Equal(t, 1, prod.closeCount())
+	require.Equal(t, int32(1), connCloses.Load())
+	client.mu.Lock()
+	require.Equal(t, lifecycle.Closed, client.lifecycleLocked())
+	client.mu.Unlock()
+}
+
+func TestClientCloseAbortsWithoutClosingWhenRunnerStillAlive(t *testing.T) {
+	fake := clock.NewFake(time.Unix(100, 0))
+	prod := &dispatchProducer{}
+	var connCloses atomic.Int32
+	conn := &stubConn{
+		info:       driver.BrokerInfo{Kind: "test"},
+		admin:      &stubAdmin{},
+		onProducer: func(context.Context, driver.ProducerConfig) (driver.Producer, error) { return prod, nil },
+		onClose:    func(context.Context) error { connCloses.Add(1); return nil },
+	}
+	cfg := testClientConfig(t)
+	cfg.Lifecycle.ConsumerDrainTimeout = 50 * time.Millisecond
+	client, err := New(context.Background(), cfg, WithDriver(&stubDriver{name: "inmem", conn: conn}), withClock(fake))
+	require.NoError(t, err)
+	_, err = client.Publisher().Publish(context.Background(), "orders.created", "seed")
+	require.NoError(t, err)
+
+	runner := parkedRunner(t, client)
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- client.Close(context.Background()) }()
+	waitForFakeTimer(t, fake)
+	fake.Advance(50 * time.Millisecond)
+
+	require.ErrorIs(t, waitCh(t, closeDone, time.Second, "Close timeout"), context.DeadlineExceeded)
+	require.Zero(t, prod.closeCount())
+	require.Zero(t, connCloses.Load())
+	client.mu.Lock()
+	require.Equal(t, lifecycle.Aborted, client.lifecycleLocked())
+	client.mu.Unlock()
+
+	close(runner.done)
+	require.NoError(t, client.Close(context.Background()))
+	require.Equal(t, 1, prod.closeCount())
+	require.Equal(t, int32(1), connCloses.Load())
 }

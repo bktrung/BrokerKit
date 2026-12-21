@@ -109,7 +109,7 @@ func newRabbitBrokerConfig(service, instanceID, endpoint string, maxReconnect, p
 			DefaultPrefetch:      prefetch,
 			DriverOptions:        opts,
 		},
-		Topology: brokerkit.TopologyConfig{AutoCreate: true},
+		Topology: brokerkit.TopologyConfig{Policy: brokerkit.TopologyDeclare},
 		Lifecycle: brokerkit.LifecycleConfig{
 			DrainTimeout: 5 * time.Second,
 			HandlerGrace: 500 * time.Millisecond,

@@ -320,6 +320,17 @@ func (p *producer) decide(ctx context.Context, channel *publishChannel, written,
 	}
 	blamed, named := closeBlame(reply.closeErr)
 	if !named {
+		// Unmatched 403 on a multi-message or shared channel cannot pin blame to one
+		// culprit, so republish bystanders safely instead of falsely failing with KindPermission.
+		if kind, ok := driver.Classify(reply.closeErr); ok && kind == driver.KindPermission &&
+			(len(undecided) > 1 || reply.shared) {
+			if republishable {
+				return segmentOutcome{republish: undecided}
+			}
+			lost := classify("publish", driver.KindTransient, amqp.ErrClosed)
+			failAll(undecided, lost, failed)
+			return segmentOutcome{err: lost}
+		}
 		failAll(undecided, reply.closeErr, failed)
 		return segmentOutcome{err: reply.closeErr}
 	}
@@ -445,20 +456,38 @@ func (p *producer) retire(slot int, channel *publishChannel) {
 	}
 }
 
-// closeBlame identifies messages blamed by a size-refusal 406 or a missing-exchange 404.
+// closeBlame identifies messages blamed by a size-refusal 406, a missing-exchange 404,
+// or an exchange/queue ACCESS_REFUSED 403.
 func closeBlame(closeErr error) (blamed func(outboundMessage) bool, named bool) {
 	if limit, refused := sizeRefusalLimit(closeErr); refused {
 		return func(message outboundMessage) bool { return len(message.publishing.Body) > limit }, true
 	}
-	if amqpErr, ok := errors.AsType[*amqp.Error](closeErr); ok && amqpErr.Code == amqp.NotFound && strings.HasPrefix(amqpErr.Reason, missingExchangePrefix) {
+	amqpErr, ok := errors.AsType[*amqp.Error](closeErr)
+	if !ok {
+		return nil, false
+	}
+	switch {
+	case amqpErr.Code == amqp.NotFound && strings.HasPrefix(amqpErr.Reason, missingExchangePrefix):
 		return func(message outboundMessage) bool {
 			return message.exchange != "" && strings.HasPrefix(amqpErr.Reason, missingExchangePrefix+message.exchange+"' in vhost '")
+		}, true
+	case amqpErr.Code == amqp.AccessRefused && strings.HasPrefix(amqpErr.Reason, refusedExchangePrefix):
+		return func(message outboundMessage) bool {
+			return message.exchange != "" && strings.HasPrefix(amqpErr.Reason, refusedExchangePrefix+message.exchange+"' in vhost '")
+		}, true
+	case amqpErr.Code == amqp.AccessRefused && strings.HasPrefix(amqpErr.Reason, refusedQueuePrefix):
+		return func(message outboundMessage) bool {
+			return message.exchange == "" && message.routingKey != "" && strings.HasPrefix(amqpErr.Reason, refusedQueuePrefix+message.routingKey+"' in vhost '")
 		}, true
 	}
 	return nil, false
 }
 
-const missingExchangePrefix = "NOT_FOUND - no exchange '"
+const (
+	missingExchangePrefix = "NOT_FOUND - no exchange '"
+	refusedExchangePrefix = "ACCESS_REFUSED - access to exchange '"
+	refusedQueuePrefix    = "ACCESS_REFUSED - access to queue '"
+)
 
 func (p *producer) target(message driver.OutboundMessage) (exchange, routingKey, expiration string) {
 	p.conn.mu.RLock()

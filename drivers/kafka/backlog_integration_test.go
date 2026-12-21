@@ -36,7 +36,7 @@ func TestKafkaBacklogReportsLagHeadAndPreservesGroup(t *testing.T) {
 
 	val, err := c.Consumer(ctx, driver.ConsumerConfig{
 		Group: group, Destinations: []string{dest, empty}, Prefetch: 1,
-		StartAt: driver.StartEarliest, Effective: c.Capabilities(),
+		StartAt: driver.StartEarliest, Effective: capsPtr(c.Capabilities()),
 	})
 	if err != nil {
 		t.Fatalf("Consumer: %v", err)

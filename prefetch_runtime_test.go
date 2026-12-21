@@ -44,7 +44,7 @@ func TestPrefetchOverridePrecedenceControlsAdmission(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")
-			content := fmt.Sprintf("brokerkit:\n  env: test\n  service: prefetch\n  broker:\n    driver: inmem\n    defaultPrefetch: %d\n  topology:\n    autoCreate: true\n  subscriptions:\n    prefetch-test:\n      topics: [prefetch.a, prefetch.b]\n      concurrency: 16\n      prefetch: %d\n      priorities: [medium]\n      handlerTimeout: 1s\n", tc.broker, tc.loaded)
+			content := fmt.Sprintf("brokerkit:\n  env: test\n  service: prefetch\n  broker:\n    driver: inmem\n    defaultPrefetch: %d\n  topology:\n    policy: declare\n  subscriptions:\n    prefetch-test:\n      topics: [prefetch.a, prefetch.b]\n      concurrency: 16\n      prefetch: %d\n      priorities: [medium]\n      handlerTimeout: 1s\n", tc.broker, tc.loaded)
 			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 				t.Fatal(err)
 			}

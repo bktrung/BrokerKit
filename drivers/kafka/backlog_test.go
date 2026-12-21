@@ -254,6 +254,7 @@ func TestKafkaBacklogProbeOwnership(t *testing.T) {
 type kafkaBacklogPoller struct {
 	batches []kgo.Fetches
 	polls   int
+	removed []map[string][]int32
 }
 
 func (p *kafkaBacklogPoller) PollFetches(context.Context) kgo.Fetches {
@@ -264,6 +265,74 @@ func (p *kafkaBacklogPoller) PollFetches(context.Context) kgo.Fetches {
 	b := p.batches[0]
 	p.batches = p.batches[1:]
 	return b
+}
+
+func (p *kafkaBacklogPoller) RemoveConsumePartitions(partitions map[string][]int32) {
+	p.removed = append(p.removed, partitions)
+}
+
+func TestPollKafkaBacklogBoundsRetainedFetches(t *testing.T) {
+	t.Parallel()
+	firstAt := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	batches := make([]kgo.Fetches, 100)
+	for i := range batches {
+		batch := append(
+			kafkaTestFetches(t, "orders", 0, 0, kafkaTestRecord(t, "orders", 0, int64(i), firstAt.Add(time.Duration(i)*time.Second), 0, false)),
+			kafkaTestFetches(t, "unwanted", 0, 0, kafkaTestRecord(t, "unwanted", 0, int64(i), firstAt, 0, false))...,
+		)
+		batches[i] = batch
+	}
+	poller := &kafkaBacklogPoller{batches: batches}
+	wanted := map[partitionKey]struct{}{
+		{destination: "orders", partition: 0}: {},
+		{destination: "orders", partition: 1}: {},
+	}
+	fetches := pollKafkaBacklog(context.Background(), poller, wanted)
+	if poller.polls != 101 {
+		t.Fatalf("polls = %d, want 101", poller.polls)
+	}
+	retained := 0
+	for _, fetch := range fetches {
+		for _, topic := range fetch.Topics {
+			retained += len(topic.Partitions)
+			if topic.Topic != "orders" {
+				t.Fatalf("retained unwanted topic %q", topic.Topic)
+			}
+		}
+	}
+	if retained != 1 {
+		t.Fatalf("retained partition entries = %d, want 1", retained)
+	}
+	at, src, ok := selectKafkaBacklogHead(indexBacklogFetches(fetches), []backlogPartitionProbe{{destination: "orders", partition: 0, lag: 1}})
+	if !ok || !at.Equal(firstAt) || src != driver.EnqueueSourceProducer {
+		t.Fatalf("head = (%v, %v, %t), want (%v, producer, true)", at, src, ok, firstAt)
+	}
+	if len(poller.removed) != 1 || len(poller.removed[0]["orders"]) != 1 || poller.removed[0]["orders"][0] != 0 {
+		t.Fatalf("RemoveConsumePartitions calls = %v, want single removal of orders[0]", poller.removed)
+	}
+}
+
+func TestKafkaOffsetSnapshotPartitionGrowthIsTransient(t *testing.T) {
+	t.Parallel()
+	snap := kafkaOffsetSnapshot{
+		destinations: []string{"orders"},
+		starts:       kadm.ListedOffsets{"orders": {0: {Offset: 0}}},
+		ends:         kadm.ListedOffsets{"orders": {0: {Offset: 5}, 1: {Offset: 3}}},
+	}
+	_, _, err := snap.lagAndProbes("backlog")
+	if kind, ok := driver.Classify(err); !ok || kind != driver.KindTransient || !errors.Is(err, errOffsetSnapshotMismatch) {
+		t.Fatalf("lagAndProbes = %v (kind=%v ok=%t), want transient snapshot mismatch", err, kind, ok)
+	}
+
+	missingSnap := kafkaOffsetSnapshot{
+		destinations: []string{"orders"},
+		starts:       kadm.ListedOffsets{},
+		ends:         kadm.ListedOffsets{"orders": {0: {Offset: 5}}},
+	}
+	_, _, err = missingSnap.lagAndProbes("backlog")
+	if kind, ok := driver.Classify(err); !ok || kind != driver.KindNotFound {
+		t.Fatalf("lagAndProbes(missing start) = %v (kind=%v ok=%t), want not_found", err, kind, ok)
+	}
 }
 
 func kafkaTestBacklogProbes() map[string][]backlogPartitionProbe {

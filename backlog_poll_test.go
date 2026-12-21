@@ -180,7 +180,7 @@ func TestBacklogPollInmemHeadAgeAndEmpty(t *testing.T) {
 		runner.mu.Lock()
 		consumer := runner.consumer
 		runner.mu.Unlock()
-		require.NoError(t, consumer.Pause())
+		require.NoError(t, consumer.(driver.Pauser).Pause())
 		_, err := client.Publisher().Publish(context.Background(), "orders.created", map[string]string{"id": "first"})
 		require.NoError(t, err)
 		fake.Advance(time.Second)
@@ -419,4 +419,84 @@ func (c *panicLagConn) Consumer(ctx context.Context, cfg driver.ConsumerConfig) 
 		return nil, err
 	}
 	return &panicLagConsumer{Consumer: consumer}, nil
+}
+
+func TestBacklogPollTransitionLogging(t *testing.T) {
+	t.Run("logs one warn on failure transition and info on recovery", func(t *testing.T) {
+		fake := clock.NewFake(time.Unix(0, 0))
+		var logs logSink
+		consumer := newBacklogConsumer(nil)
+		conn := &stubConn{
+			onConsume: func(context.Context, driver.ConsumerConfig) (driver.Consumer, error) { return consumer, nil },
+		}
+		client, err := New(context.Background(), testClientConfig(t),
+			WithDriver(&stubDriver{name: "inmem", conn: conn}),
+			WithObserver(&stubObserver{}),
+			WithLogger(slog.New(slog.NewTextHandler(&logs, nil))),
+			withClock(fake),
+			WithBacklogPollInterval(time.Second),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = client.Close(context.Background()) })
+		dest := consumeDestination(client.effective, client.source, "orders.created", PriorityMedium, "orders")
+		consumer.lagMap = map[string]int64{dest: 5}
+		consumer.lagErr = errors.New("mgmt auth failed")
+
+		startBacklogRunnerSub(t, client, backlogTestSubscription())
+		waitForFakeTimer(t, fake)
+		fake.Advance(time.Second)
+		waitUntil(t, 2*time.Second, func() bool { return consumer.lags() >= 1 })
+		waitUntil(t, 2*time.Second, func() bool { return strings.Count(logs.String(), "backlog poll failed") == 1 })
+		fake.Advance(time.Second)
+		waitUntil(t, 2*time.Second, func() bool { return consumer.lags() >= 2 })
+		time.Sleep(30 * time.Millisecond)
+		require.Equal(t, 1, strings.Count(logs.String(), "backlog poll failed"))
+
+		consumer.mu.Lock()
+		consumer.lagErr = nil
+		consumer.mu.Unlock()
+		fake.Advance(time.Second)
+		waitUntil(t, 2*time.Second, func() bool { return strings.Count(logs.String(), "backlog poll recovered") == 1 })
+	})
+
+	t.Run("ignores ErrUnsupported and context cancellation", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{"unsupported", driver.ErrUnsupported},
+			{"canceled", context.Canceled},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fake := clock.NewFake(time.Unix(0, 0))
+				var logs logSink
+				consumer := newBacklogConsumer(nil)
+				consumer.lagErr = tc.err
+				conn := &stubConn{
+					onConsume: func(context.Context, driver.ConsumerConfig) (driver.Consumer, error) { return consumer, nil },
+				}
+				client, err := New(context.Background(), testClientConfig(t),
+					WithDriver(&stubDriver{name: "inmem", conn: conn}),
+					WithObserver(&stubObserver{}),
+					WithLogger(slog.New(slog.NewTextHandler(&logs, nil))),
+					withClock(fake),
+					WithBacklogPollInterval(time.Second),
+				)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = client.Close(context.Background()) })
+				if tc.name == "canceled" {
+					ctx, cancel := context.WithCancel(context.Background())
+					cancel()
+					pollBacklog(&Runner{client: client, subscription: backlogTestSubscription()}, ctx, consumer)
+				} else {
+					startBacklogRunnerSub(t, client, backlogTestSubscription())
+					waitForFakeTimer(t, fake)
+					fake.Advance(time.Second)
+					waitUntil(t, 2*time.Second, func() bool { return consumer.lags() >= 1 })
+					time.Sleep(30 * time.Millisecond)
+				}
+				require.NotContains(t, logs.String(), "backlog poll failed")
+			})
+		}
+	})
 }

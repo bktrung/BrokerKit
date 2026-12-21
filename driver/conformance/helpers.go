@@ -44,6 +44,18 @@ func (g *groupContext) maintenance(t *testing.T) driver.Maintenance {
 	return &profileMaintenance{group: g, maintenance: maintenance}
 }
 
+// optionalMaintenance returns a profile-scoped Maintenance handle when the
+// driver implements it, or nil without skipping the check. Use this strictly
+// for cleanup helpers; checks that assert Purge/Prune behavior must call
+// maintenance(t).
+func (g *groupContext) optionalMaintenance() driver.Maintenance {
+	maintenance, ok := g.conn.Admin().(driver.Maintenance)
+	if !ok {
+		return nil
+	}
+	return &profileMaintenance{group: g, maintenance: maintenance}
+}
+
 const (
 	waitTimeout  = 5 * time.Second
 	waitInterval = 5 * time.Millisecond
@@ -191,6 +203,19 @@ type profileConsumer struct {
 	stopOnce sync.Once
 }
 
+type profilePauserConsumer struct {
+	*profileConsumer
+	pauser driver.Pauser
+}
+
+func (c *profilePauserConsumer) Pause(destinations ...string) error {
+	return c.pauser.Pause(profileDestinationsForCall(c.group, destinations)...)
+}
+
+func (c *profilePauserConsumer) Resume(destinations ...string) error {
+	return c.pauser.Resume(profileDestinationsForCall(c.group, destinations)...)
+}
+
 func newProfileConsumer(group *groupContext, consumer driver.Consumer, logical map[string]string) driver.Consumer {
 	messages := make(chan driver.InboundMessage)
 	done := make(chan struct{})
@@ -207,7 +232,21 @@ func newProfileConsumer(group *groupContext, consumer driver.Consumer, logical m
 			}
 		}
 	}()
-	return &profileConsumer{group: group, consumer: consumer, logical: logical, messages: messages, done: done}
+	base := &profileConsumer{group: group, consumer: consumer, logical: logical, messages: messages, done: done}
+	if pauser, ok := consumer.(driver.Pauser); ok {
+		return &profilePauserConsumer{profileConsumer: base, pauser: pauser}
+	}
+	return base
+}
+
+func requirePauser(t *testing.T, group *groupContext, consumer driver.Consumer) (driver.Pauser, bool) {
+	t.Helper()
+	pauser, ok := consumer.(driver.Pauser)
+	if !ok {
+		group.Skip(t, group.currentCheck, "driver.Consumer does not implement driver.Pauser")
+		return nil, false
+	}
+	return pauser, true
 }
 
 func (c *profileConsumer) Messages() <-chan driver.InboundMessage {
@@ -216,14 +255,6 @@ func (c *profileConsumer) Messages() <-chan driver.InboundMessage {
 
 func (c *profileConsumer) Errors() <-chan error {
 	return c.consumer.Errors()
-}
-
-func (c *profileConsumer) Pause(destinations ...string) error {
-	return c.consumer.Pause(profileDestinationsForCall(c.group, destinations)...)
-}
-
-func (c *profileConsumer) Resume(destinations ...string) error {
-	return c.consumer.Resume(profileDestinationsForCall(c.group, destinations)...)
 }
 
 func (c *profileConsumer) Drain(ctx context.Context) error {
@@ -415,7 +446,7 @@ func newProducerForSpec(t *testing.T, group *groupContext, spec driver.Destinati
 
 func openProducer(t *testing.T, group *groupContext, destination string) driver.Producer {
 	t.Helper()
-	return newProducer(t, group, profileDestination(group, destination), driver.ProducerConfig{Effective: group.effective})
+	return newProducer(t, group, profileDestination(group, destination), driver.ProducerConfig{Effective: &group.effective})
 }
 
 func openConsumer(t *testing.T, group *groupContext, destination string, prefetch int) driver.Consumer {
@@ -531,7 +562,7 @@ func newConsumer(t *testing.T, group *groupContext, destination string, prefetch
 	t.Helper()
 	logicalDestination := unprofileDestination(group, destination)
 	cfg := driver.ConsumerConfig{
-		Destinations: []string{destination}, Prefetch: prefetch, Effective: group.effective,
+		Destinations: []string{destination}, Prefetch: prefetch, Effective: &group.effective,
 	}
 	logical := map[string]string{destination: logicalDestination}
 	consumer, err := group.conn.Consumer(group.ctx, cfg)

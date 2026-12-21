@@ -13,23 +13,21 @@ import (
 
 func TestTopologyPolicyDerivesFromOptionAndConfig(t *testing.T) {
 	cases := []struct {
-		name          string
-		autoCreate    bool
-		verifyOnStart bool
-		option        TopologyPolicy
-		supplied      bool
-		want          TopologyPolicy
+		name     string
+		policy   TopologyPolicy
+		option   TopologyPolicy
+		supplied bool
+		want     TopologyPolicy
 	}{
-		{"option wins", true, true, TopologyNone, true, TopologyNone},
-		{"auto create", true, true, TopologyDeclare, false, TopologyDeclare},
-		{"verify", false, true, TopologyDeclare, false, TopologyVerify},
-		{"none", false, false, TopologyDeclare, false, TopologyNone},
+		{"option wins", TopologyDeclare, TopologyNone, true, TopologyNone},
+		{"declare", TopologyDeclare, TopologyDeclare, false, TopologyDeclare},
+		{"verify", TopologyVerify, TopologyDeclare, false, TopologyVerify},
+		{"none", TopologyNone, TopologyDeclare, false, TopologyNone},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := testClientConfig(t)
-			cfg.Topology.AutoCreate = test.autoCreate
-			cfg.Topology.VerifyOnStart = test.verifyOnStart
+			cfg.Topology.Policy = test.policy
 			testDriver := &topologyTestDriver{conn: &topologyTestConn{
 				testConn: &testConn{caps: driver.Capabilities{MaxHeaderBytes: CoreMaxHeaderBytes}},
 				admin:    &topologyRecordingAdmin{},
@@ -48,15 +46,14 @@ func TestTopologyPolicyDerivesFromOptionAndConfig(t *testing.T) {
 
 func TestPublisherTopologyPolicyUsesDerivedConfig(t *testing.T) {
 	cases := []struct {
-		name          string
-		autoCreate    bool
-		verifyOnStart bool
-		wantSpecs     int
-		wantPolicy    TopologyPolicy
+		name       string
+		policy     TopologyPolicy
+		wantSpecs  int
+		wantPolicy TopologyPolicy
 	}{
-		{"none", false, false, 0, TopologyNone},
-		{"verify", false, true, 1, TopologyVerify},
-		{"declare", true, false, 1, TopologyDeclare},
+		{"none", TopologyNone, 0, TopologyNone},
+		{"verify", TopologyVerify, 1, TopologyVerify},
+		{"declare", TopologyDeclare, 1, TopologyDeclare},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -66,8 +63,7 @@ func TestPublisherTopologyPolicyUsesDerivedConfig(t *testing.T) {
 				admin:    admin,
 			}
 			cfg := testClientConfig(t)
-			cfg.Topology.AutoCreate = test.autoCreate
-			cfg.Topology.VerifyOnStart = test.verifyOnStart
+			cfg.Topology.Policy = test.policy
 			client, err := New(context.Background(), cfg,
 				WithDriver(&topologyTestDriver{conn: conn}),
 				WithPublishTopics("orders.created"),
@@ -86,19 +82,18 @@ func TestPublisherTopologyPolicyUsesDerivedConfig(t *testing.T) {
 
 func TestConsumerTopologyPolicyUsesDerivedConfig(t *testing.T) {
 	cases := []struct {
-		name          string
-		autoCreate    bool
-		verifyOnStart bool
-		wantSpecs     int
-		wantPolicy    TopologyPolicy
+		name       string
+		policy     TopologyPolicy
+		wantSpecs  int
+		wantPolicy TopologyPolicy
 	}{
 		// The consumer path ensures topology under every policy. Under
 		// TopologyNone the call still arrives: it does no broker work, but it
 		// is how a retry tier's delay reaches the consumer, which the publisher
 		// table above has no use for and where the row stays at 0.
-		{"none", false, false, 1, TopologyNone},
-		{"verify", false, true, 1, TopologyVerify},
-		{"declare", true, false, 1, TopologyDeclare},
+		{"none", TopologyNone, 1, TopologyNone},
+		{"verify", TopologyVerify, 1, TopologyVerify},
+		{"declare", TopologyDeclare, 1, TopologyDeclare},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -110,8 +105,7 @@ func TestConsumerTopologyPolicyUsesDerivedConfig(t *testing.T) {
 				consumerOpened: make(chan struct{}, 1),
 			}
 			cfg := testClientConfig(t)
-			cfg.Topology.AutoCreate = test.autoCreate
-			cfg.Topology.VerifyOnStart = test.verifyOnStart
+			cfg.Topology.Policy = test.policy
 			client, err := New(context.Background(), cfg, WithDriver(&topologyTestDriver{conn: conn}))
 			require.NoError(t, err)
 			runner, err := client.Subscribe(context.Background(), topologyTestSubscription())
@@ -147,7 +141,7 @@ func TestConsumerTopologyPolicyUsesDerivedConfig(t *testing.T) {
 }
 
 func TestConsumerTopologyErrorsWithoutAdmin(t *testing.T) {
-	cfg := testClientConfig(t) // AutoCreate = true derives TopologyDeclare
+	cfg := testClientConfig(t) // Policy = TopologyDeclare
 	consumer := newDispatchConsumer()
 	client, err := New(context.Background(), cfg,
 		WithDriver(&dispatchDriver{conn: &dispatchConn{producer: &dispatchProducer{}, consumer: consumer}}))
@@ -179,4 +173,32 @@ func topologyTestSubscription() Subscription {
 		Retry:          RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: time.Second,
 	}
+}
+
+func TestTopologyPolicyYAMLDecodingAndProdGuard(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		policy string
+		want   TopologyPolicy
+	}{
+		{"declare", "declare", TopologyDeclare},
+		{"verify", "verify", TopologyVerify},
+		{"none", "none", TopologyNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  topology:\n    policy: "+tc.policy+"\n"))
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.Topology.Policy)
+		})
+	}
+	_, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  topology:\n    policy: bogus\n"))
+	require.ErrorContains(t, err, `unsupported topology policy "bogus"`)
+
+	_, err = LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  topology:\n    autoCreate: true\n"))
+	require.ErrorContains(t, err, `unknown key "autoCreate"`)
+
+	_, err = LoadConfig(writeConfig(t, "brokerkit:\n  env: prod\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [localhost:19092]\n  topology:\n    policy: declare\n"))
+	require.ErrorContains(t, err, "topology.policy must not be declare in prod")
 }

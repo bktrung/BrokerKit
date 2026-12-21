@@ -7,7 +7,7 @@ import (
 	"sort"
 
 	"github.com/bktrung/brokerkit/driver"
-	"github.com/bktrung/brokerkit/internal/driverutil"
+	"github.com/bktrung/brokerkit/internal/util"
 )
 
 type admin struct {
@@ -30,7 +30,7 @@ func (a *admin) begin(ctx context.Context, operation string) error {
 	if a.handle != nil && a.handle.isClosed() {
 		return classify(operation, driver.KindTransient, errors.New("connection closed"))
 	}
-	a.conn.mu.Lock()
+	a.conn.lock()
 	if a.conn.closed || a.conn.closing {
 		a.conn.mu.Unlock()
 		return classify(operation, driver.KindTransient, errors.New("connection closed"))
@@ -95,7 +95,7 @@ func (a *admin) scanOrphans(spec driver.TopologySpec, diff *driver.TopologyDiff)
 	sort.Strings(names)
 	for _, name := range names {
 		item := a.conn.destinations[name]
-		if !driverutil.MatchesScope(name, spec.Scope) {
+		if !util.MatchesScope(name, spec.Scope) {
 			continue
 		}
 		if _, ok := wanted[name]; !ok {
@@ -204,6 +204,7 @@ func (a *admin) Prune(ctx context.Context, names []string) ([]driver.PruneResult
 		delete(a.conn.history, name)
 		for _, group := range a.conn.groups {
 			delete(group.members, name)
+			delete(group.positions, name)
 		}
 		results = append(results, driver.PruneResult{Name: name, Deleted: true})
 	}

@@ -139,7 +139,7 @@ func waitSettlementFailure(t *testing.T, c *conn, wantAck, wantNack uint64) {
 
 func TestSettlementHookFailsExactlyOneAck(t *testing.T) {
 	ctx, c, p := openConn(t, clock.NewReal(), driver.DestinationSpec{Name: "orders"})
-	cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 1, Effective: testCaps()})
+	cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 1, Effective: testCapsPtr()})
 	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("one")})
 	msg := receiveTest(t, cs)
 	c.failNextAckForTest()

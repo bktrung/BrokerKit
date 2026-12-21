@@ -12,7 +12,7 @@ func TestPoolCloseRunsEveryAcceptedSubmission(t *testing.T) {
 	const submitters = 4
 
 	for iteration := range iterations {
-		pool, err := NewPool(context.Background(), 1, false, 1)
+		pool, err := NewPool(context.Background(), 1, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -88,7 +88,7 @@ func TestPoolCloseRunsDrainedWorkWithALiveContext(t *testing.T) {
 	const iterations = 100
 
 	for iteration := range iterations {
-		pool, err := NewPool(context.Background(), 1, false, 2)
+		pool, err := NewPool(context.Background(), 1, 2)
 		if err != nil {
 			t.Fatal(err)
 		}

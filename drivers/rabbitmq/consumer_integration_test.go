@@ -135,10 +135,10 @@ func TestConsumerPauseResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cs.Pause(qA); err != nil {
+	if err := cs.(driver.Pauser).Pause(qA); err != nil {
 		t.Fatal(err)
 	}
-	if err := cs.Pause(qA); err != nil {
+	if err := cs.(driver.Pauser).Pause(qA); err != nil {
 		t.Fatal(err)
 	}
 	mustPublishOne(t, ctx, ch, qA, "a-1")
@@ -157,7 +157,7 @@ func TestConsumerPauseResume(t *testing.T) {
 		t.Fatalf("received paused destination: %q/%q", m.Destination, m.Body)
 	case <-time.After(100 * time.Millisecond):
 	}
-	if err := cs.Resume(qA); err != nil {
+	if err := cs.(driver.Pauser).Resume(qA); err != nil {
 		t.Fatal(err)
 	}
 	if m := mustReceiveMsg(t, rCtx, cs); m.Destination != qA || string(m.Body) != "a-1" || m.Settle.Ack(ctx) != nil {
@@ -210,7 +210,7 @@ func TestStopReleasesReaderBlockedOnFullLane(t *testing.T) {
 	l := built.lanes[0]
 	t.Cleanup(func() { _ = cs.Release(context.Background()) })
 	ch := rabbitRawChannel(t)
-	if err := cs.Pause(queue); err != nil {
+	if err := cs.(driver.Pauser).Pause(queue); err != nil {
 		t.Fatal(err)
 	}
 	for range cap(built.messages) {
@@ -418,10 +418,24 @@ func TestNewConsumerRollsBackAfterLateFailure(t *testing.T) {
 		built.messages <- driver.InboundMessage{}
 	}
 	l.pending <- laneDelivery{DeliveryTag: 1001, generation: 1}
-	waitForwarderState(t, "paused first-lane forwarder", func() bool { return len(l.pending) == 0 })
+	waitRabbit(t, func() bool { return l.emitting.Load() == 1 && len(l.pending) == 0 })
 	l.pending <- laneDelivery{DeliveryTag: 1002, generation: 1}
-	mustPublishOne(t, context.Background(), rabbitRawChannel(t), queue, "rollback")
-	waitForwarderState(t, "blocked first-lane reader", func() bool { return blockedSends.Load() == 1 && len(l.pending) == cap(l.pending) })
+	pubCh := rabbitRawChannel(t)
+	if err := pubCh.Confirm(false); err != nil {
+		t.Fatalf("Confirm: %v", err)
+	}
+	pubCtx, pubCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer pubCancel()
+	confirm, err := pubCh.PublishWithDeferredConfirmWithContext(pubCtx, "", queue, false, false, amqp.Publishing{
+		DeliveryMode: amqp.Persistent, Body: []byte("rollback"),
+	})
+	if err != nil {
+		t.Fatalf("PublishWithDeferredConfirm(%q): %v", queue, err)
+	}
+	if ok, err := confirm.WaitContext(pubCtx); err != nil || !ok {
+		t.Fatalf("WaitContext(%q) = (%t, %v), want (true, nil)", queue, ok, err)
+	}
+	waitRabbit(t, func() bool { return blockedSends.Load() >= 1 && len(l.pending) == cap(l.pending) })
 	unblock()
 	res := waitConsumerResult(t, resC, "late construction failure")
 	if res.consumer != nil || res.err == nil {
@@ -659,7 +673,7 @@ func TestRabbitMQCoreFailsTheSubscriptionWhenTheReattachedDestinationStaysGone(t
 	<-declDone
 
 	cfg := newRabbitBrokerConfig("reattach", fmt.Sprint(seq), defaultEndpoint, 3, 1, nil)
-	cfg.Topology.AutoCreate = false
+	cfg.Topology.Policy = brokerkit.TopologyNone
 	capture := &captureRabbitDriver{base: Driver{}}
 	client := newRabbitClient(t, cfg, capture, nil, brokerkit.WithTopology(driver.TopologyNone))
 	runner, err := client.Subscribe(ctx, sub())

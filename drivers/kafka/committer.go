@@ -12,6 +12,23 @@ var errCommitRoundAbandoned = errors.New("kafka: offset commit round abandoned b
 // commitSender sends one batched offset commit request and returns per-partition errors.
 type commitSender func(ctx context.Context, points map[partitionKey]int64) map[partitionKey]error
 
+// commitBatchSender sends one batched offset commit request. When filter is
+// non-nil, the sender invokes it after acquiring any transport serialization
+// lock and immediately before sending the RPC so revoked waiters are excluded.
+type commitBatchSender func(ctx context.Context, points map[partitionKey]int64, filter func() map[partitionKey]int64) map[partitionKey]error
+
+func wrapCommitSender(send commitSender) commitBatchSender {
+	return func(ctx context.Context, points map[partitionKey]int64, filter func() map[partitionKey]int64) map[partitionKey]error {
+		if filter != nil {
+			points = filter()
+			if len(points) == 0 {
+				return nil
+			}
+		}
+		return send(ctx, points)
+	}
+}
+
 // offsetCommitter coalesces concurrent offset commits into a single in-flight
 // request without a background goroutine. Each partition keeps its highest
 // requested offset; the first caller sends and hands off queued callers on return.
@@ -23,7 +40,9 @@ type offsetCommitter struct {
 }
 
 type commitWaiter struct {
-	point int64
+	point   int64
+	tracker *ackTracker
+	revoked bool // written by the claiming sender before closing round.done
 }
 
 type commitRound struct {
@@ -34,13 +53,44 @@ type commitRound struct {
 	lead    chan struct{} // closed when the preceding flight ends
 }
 
+// filterLiveWaiters marks waiters whose tracker was dropped as revoked and
+// returns the highest commit point per partition among remaining live waiters.
+// Must be called only by the goroutine that claimed this round.
+func (r *commitRound) filterLiveWaiters() map[partitionKey]int64 {
+	live := make(map[partitionKey]int64, len(r.waiters))
+	for key, waiters := range r.waiters {
+		var maxPoint int64
+		hasLive := false
+		for _, w := range waiters {
+			if w.tracker != nil && w.tracker.IsRevoked() {
+				w.revoked = true
+				continue
+			}
+			if !hasLive || w.point > maxPoint {
+				maxPoint = w.point
+				hasLive = true
+			}
+		}
+		if hasLive {
+			live[key] = maxPoint
+		}
+	}
+	return live
+}
+
 // commit commits point (offset+1) for key's partition and waits for its round.
 func (o *offsetCommitter) commit(ctx context.Context, key partitionKey, point int64, send commitSender) error {
+	return o.commitWithTracker(ctx, key, nil, point, wrapCommitSender(send))
+}
+
+// commitWithTracker commits point (offset+1) for key's partition, excluding
+// the waiter before RPC send if tracker is dropped before the send executes.
+func (o *offsetCommitter) commitWithTracker(ctx context.Context, key partitionKey, tracker *ackTracker, point int64, send commitBatchSender) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		round, waiter := o.join(key, point)
+		round, waiter := o.join(key, tracker, point)
 		err := o.await(ctx, round, key, waiter, send)
 		if !errors.Is(err, errCommitRoundAbandoned) {
 			return err
@@ -51,7 +101,7 @@ func (o *offsetCommitter) commit(ctx context.Context, key partitionKey, point in
 	}
 }
 
-func (o *offsetCommitter) join(key partitionKey, point int64) (*commitRound, *commitWaiter) {
+func (o *offsetCommitter) join(key partitionKey, tracker *ackTracker, point int64) (*commitRound, *commitWaiter) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.round == nil {
@@ -62,7 +112,7 @@ func (o *offsetCommitter) join(key partitionKey, point int64) (*commitRound, *co
 			lead:    make(chan struct{}),
 		}
 	}
-	waiter := &commitWaiter{point: point}
+	waiter := &commitWaiter{point: point, tracker: tracker}
 	o.round.waiters[key] = append(o.round.waiters[key], waiter)
 	if current, queued := o.round.points[key]; !queued || point > current {
 		o.round.points[key] = point
@@ -107,14 +157,17 @@ func (o *offsetCommitter) withdraw(round *commitRound, key partitionKey, waiter 
 	return true
 }
 
-func (o *offsetCommitter) await(ctx context.Context, round *commitRound, key partitionKey, waiter *commitWaiter, send commitSender) error {
+func (o *offsetCommitter) await(ctx context.Context, round *commitRound, key partitionKey, waiter *commitWaiter, send commitBatchSender) error {
 	lead := round.lead
 	for {
 		if o.claim(round) {
-			o.send(ctx, round, send)
+			o.sendBatch(ctx, round, send)
 		}
 		select {
 		case <-round.done:
+			if waiter.revoked {
+				return ErrRevoked
+			}
 			return round.errs[key]
 		case <-lead:
 			lead = nil
@@ -138,7 +191,14 @@ func (o *offsetCommitter) claim(round *commitRound) bool {
 
 // send executes round and closes next.lead only after clearing sending.
 func (o *offsetCommitter) send(ctx context.Context, round *commitRound, send commitSender) {
-	errs := send(ctx, round.points)
+	o.sendBatch(ctx, round, wrapCommitSender(send))
+}
+
+func (o *offsetCommitter) sendBatch(ctx context.Context, round *commitRound, send commitBatchSender) {
+	errs := send(ctx, round.points, round.filterLiveWaiters)
+	if errs == nil {
+		errs = make(map[partitionKey]error)
+	}
 	if ctx.Err() != nil {
 		for key, err := range errs {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

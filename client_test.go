@@ -252,7 +252,7 @@ func testClientConfig(t *testing.T) Config {
 	t.Helper()
 	cfg, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n"))
 	require.NoError(t, err)
-	cfg.Topology.AutoCreate = true
+	cfg.Topology.Policy = TopologyDeclare
 	return cfg
 }
 

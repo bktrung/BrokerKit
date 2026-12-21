@@ -265,13 +265,14 @@ func TestStopTakesOverFailedReleaseTeardown(t *testing.T) {
 }
 
 func TestWatchCloseReportsBufferedClose(t *testing.T) {
-	c := &consumer{errors: make(chan error, 1), stoppedC: make(chan struct{})}
+	c := &consumer{errors: newErrorBuffer(), stoppedC: make(chan struct{})}
+	t.Cleanup(c.errors.close)
 	closes := make(chan *amqp.Error, 1)
 	closes <- &amqp.Error{Code: 504, Reason: "channel closed"}
 	c.events.Add(1)
 	c.watchClose(closes)
 	select {
-	case err := <-c.errors:
+	case err := <-c.Errors():
 		if kind, ok := driver.Classify(err); !ok || kind != driver.KindTransient {
 			t.Fatalf("close error = %v (kind=%v, ok=%t)", err, kind, ok)
 		}
@@ -346,13 +347,14 @@ func TestNewConsumerRespectsContextAndClosing(t *testing.T) {
 }
 
 func TestReestablishSkipsConsumeWhenEndingUnderLock(t *testing.T) {
-	c := &consumer{errors: make(chan error, 4), stoppedC: make(chan struct{})}
+	c := &consumer{errors: newErrorBuffer(), stoppedC: make(chan struct{})}
+	t.Cleanup(c.errors.close)
 	l := &lane{owner: c, destination: "orders", generation: 1, replacedC: make(chan struct{}, 1)}
 	l.channelMu.Lock()
 	done := make(chan struct{})
 	go func() { defer close(done); c.reestablish(l) }()
 	select {
-	case err := <-c.errors:
+	case err := <-c.Errors():
 		if kind, ok := driver.Classify(err); !ok || kind != driver.KindNotification {
 			t.Fatalf("unexpected error kind: %v", err)
 		}
@@ -371,4 +373,73 @@ func TestReestablishSkipsConsumeWhenEndingUnderLock(t *testing.T) {
 	if d, gen := l.deliveriesState(); d != nil || gen != 2 {
 		t.Fatalf("deliveriesState() = (%v, %d), want (nil, 2)", d, gen)
 	}
+}
+
+func TestIsExclusiveUseRefusalAndConsumeExclusive(t *testing.T) {
+	exclusiveErr := &amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - queue 'orders' in vhost '/' in exclusive use"}
+	rbacErr := &amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - access to queue 'orders' in vhost '/' refused for user 'app'"}
+	if !isExclusiveUseRefusal(exclusiveErr) {
+		t.Fatal("expected exclusive-use 403 to match")
+	}
+	if isExclusiveUseRefusal(rbacErr) {
+		t.Fatal("RBAC 403 must not match exclusive-use refusal")
+	}
+	if kind, ok := driver.Classify(classifyAMQP("consumer", driver.KindNotFound, rbacErr)); !ok || kind != driver.KindPermission {
+		t.Fatalf("RBAC 403 classified as (%v, %t), want KindPermission", kind, ok)
+	}
+
+	c := &consumer{
+		conn: &conn{singleActive: map[string]struct{}{"sac-q": {}}},
+		cfg:  driver.ConsumerConfig{Exclusive: true},
+	}
+	if c.consumeExclusive("sac-q") {
+		t.Fatal("SAC destination should consume with exclusive=false")
+	}
+	if !c.consumeExclusive("legacy-q") {
+		t.Fatal("non-SAC destination should fall back to exclusive=true")
+	}
+}
+
+func TestReadDeliveriesDrainsSupersededChannel(t *testing.T) {
+	d1 := make(chan amqp.Delivery)
+	d2 := make(chan amqp.Delivery, 1)
+	d3 := make(chan amqp.Delivery, 1)
+	d2 <- amqp.Delivery{Body: []byte("stale")}
+	close(d2)
+	d3 <- amqp.Delivery{Body: []byte("fresh")}
+	close(d3)
+
+	c := &consumer{
+		stoppedC:       make(chan struct{}),
+		forwarderStopC: make(chan struct{}),
+	}
+	l := &lane{
+		owner:       c,
+		destination: "orders",
+		deliveries:  d1,
+		generation:  1,
+		replacedC:   make(chan struct{}, 1),
+		pending:     make(chan laneDelivery, 4),
+	}
+	c.readers.Go(func() { c.readDeliveries(l) })
+	waitForwarderState(t, "reader drains d1", func() bool {
+		l.deliveriesMu.Lock()
+		defer l.deliveriesMu.Unlock()
+		return l.draining == d1
+	})
+
+	// Rapid replacement: D1 -> D2 (buffered) -> D3 before D1 finishes.
+	c.attachReplacement(l, d2)
+	c.attachReplacement(l, d3)
+	close(d1)
+
+	got := <-l.pending
+	if string(got.Body) != "fresh" || got.generation != 3 {
+		t.Fatalf("pending = (%q, gen=%d), want (fresh, gen=3)", got.Body, got.generation)
+	}
+	if _, ok := <-d2; ok {
+		t.Fatal("superseded delivery channel d2 was not drained to closure")
+	}
+	close(c.stoppedC)
+	c.readers.Wait()
 }

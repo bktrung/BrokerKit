@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/bktrung/brokerkit"
-	"github.com/bktrung/brokerkit/brokerkitotel"
+	"github.com/bktrung/brokerkit/otelkit"
 
 	//nolint:depguard // the log context test exercises the public client through the in-memory driver.
 	"github.com/bktrung/brokerkit/drivers/inmem"
@@ -215,7 +215,7 @@ func newLogContextObserver(t *testing.T) brokerkit.Observer {
 			t.Error(err)
 		}
 	})
-	observer, err := brokerkitotel.New(brokerkitotel.WithTracerProvider(tracerProvider))
+	observer, err := otelkit.New(otelkit.WithTracerProvider(tracerProvider))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,7 @@ func newLogContextClient(t *testing.T, capture *logCapture, observer brokerkit.O
 		Service: "orders",
 		Broker:  brokerkit.BrokerConfig{Driver: "inmem"},
 		Topology: brokerkit.TopologyConfig{
-			AutoCreate: true,
+			Policy: brokerkit.TopologyDeclare,
 		},
 	},
 		brokerkit.WithDriver(inmem.New()),

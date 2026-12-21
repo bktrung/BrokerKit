@@ -77,7 +77,7 @@ func backlogTestConsumer(connection *conn, destination string) *consumer {
 	return &consumer{
 		conn:  connection,
 		clock: clock.NewReal(),
-		cfg:   driver.ConsumerConfig{Effective: driver.Capabilities{LagQueryable: true}},
+		cfg:   driver.ConsumerConfig{Effective: &driver.Capabilities{LagQueryable: true}},
 		lanes: []*lane{{destination: destination}},
 	}
 }

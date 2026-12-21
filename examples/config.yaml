@@ -23,8 +23,7 @@ brokerkit:
     defaultPrefetch: 1
   topology:
     # Development creates entry points and queues; production should provision them instead.
-    autoCreate: true
-    verifyOnStart: false
+    policy: declare
     priorities: [medium]
   subscriptions:
     quickstart:

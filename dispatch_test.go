@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
+	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -494,4 +497,325 @@ func (c *dispatchConsumer) Release(context.Context) error {
 
 func invokeHandler(r *Runner, parent context.Context, handler Handler, event *Event, destination string, deliveryCount int) handlerResult {
 	return invokeHandlerMessage(r, parent, handler, event, driver.InboundMessage{Destination: destination, DeliveryCount: deliveryCount})
+}
+
+func TestRunnerLanePlanSaturatesRetryBudgetOnOverflow(t *testing.T) {
+	client, err := New(context.Background(), testClientConfig(t), WithDriver(&dispatchDriver{conn: &dispatchConn{producer: &dispatchProducer{}}}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close(context.Background()) })
+	runner := &Runner{
+		client: client,
+		subscription: Subscription{
+			Name:        "orders",
+			Topics:      []string{"orders.created"},
+			Priorities:  []Priority{PriorityMedium},
+			Concurrency: 1,
+			Fairness:    FairnessConfig{Budgets: map[Priority]time.Duration{PriorityMedium: math.MaxInt64/2 + 10}},
+			Retry:       RetryConfig{MaxAttempts: 2, Tiers: []time.Duration{time.Second}},
+		},
+	}
+	foundRetry := false
+	for _, lane := range runnerLanePlan(runner) {
+		if strings.Contains(lane.id, retryDestinationSegment) {
+			foundRetry = true
+			require.Equal(t, time.Duration(math.MaxInt64), lane.budget)
+		}
+	}
+	require.True(t, foundRetry)
+}
+
+func collidingOrderedKeys(t *testing.T, workers int) (string, string) {
+	t.Helper()
+	hash := func(s string) uint32 {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(s))
+		return h.Sum32() % uint32(workers) //nolint:gosec // tiny test worker count.
+	}
+	bucket := hash("k-0")
+	for i := 1; i < 10000; i++ {
+		if candidate := "k-" + strconv.Itoa(i); hash(candidate) == bucket {
+			return "k-0", candidate
+		}
+	}
+	t.Fatalf("could not find colliding keys for %d workers", workers)
+	return "", ""
+}
+
+func orderedTestMessage(t *testing.T, id, key string, priority Priority) driver.InboundMessage {
+	t.Helper()
+	msg := retryBridgeMessage(t, Envelope{SpecVersion: "1.0", ID: id, Source: "/test/orders", Type: "orders.created", Priority: priority, Attempt: 1}, &dispatchSettler{})
+	msg.Key = []byte(key)
+	msg.Body = []byte(fmt.Sprintf(`{"id":%q}`, id))
+	return msg
+}
+
+func newOrderedTestRunner(t *testing.T, clk clock.Clock, obs Observer, concurrency int, budgets map[Priority]time.Duration, handler HandlerFunc) *Runner {
+	t.Helper()
+	opts := []Option{WithDriver(&dispatchDriver{conn: &dispatchConn{producer: &dispatchProducer{}}}), withClock(clk)}
+	if obs != nil {
+		opts = append(opts, WithObserver(obs))
+	}
+	client, err := New(context.Background(), testClientConfig(t), opts...)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close(context.Background()) })
+	runner := &Runner{
+		client:   client,
+		inflight: dispatch.NewRegistry(),
+		subscription: Subscription{
+			Name:           "orders",
+			Topics:         []string{"orders.created"},
+			Mode:           OrderedByKey,
+			Concurrency:    concurrency,
+			Prefetch:       64,
+			Priorities:     []Priority{PriorityHigh, PriorityLow},
+			Fairness:       FairnessConfig{Weights: map[Priority]int{PriorityHigh: 8, PriorityLow: 1}, Budgets: budgets, DisableDeadlinePromotion: budgets == nil, PrefetchFactor: 2},
+			Retry:          RetryConfig{MaxAttempts: 1},
+			HandlerTimeout: 5 * time.Second,
+			Handlers:       map[string]Handler{"orders.created": handler},
+		},
+	}
+	meta := map[string]destinationMetadata{}
+	for _, p := range runner.subscription.Priorities {
+		meta["brokerkit.test.orders.created."+p.String()] = destinationMetadata{topic: "orders.created", priority: p}
+	}
+	runner.destinationMetadataSnapshot.Store(&meta)
+	return runner
+}
+
+func TestOrderedDispatchCollidingHighPriorityRunsImmediatelyOnIdleWorker(t *testing.T) {
+	k1, k2 := collidingOrderedKeys(t, 2)
+	k1Started, k2Started, releaseK1 := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(releaseK1) }) }
+	t.Cleanup(unblock)
+	runner := newOrderedTestRunner(t, clock.NewFake(time.Unix(0, 0)), nil, 2, nil, func(_ context.Context, ev *Event) error {
+		switch ev.ID() {
+		case "k1-0":
+			close(k1Started)
+			<-releaseK1
+		case "k2-high":
+			close(k2Started)
+		}
+		return nil
+	})
+	deliveries, done := make(chan delivery, 32), make(chan error, 1)
+	go func() { done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch) }()
+	deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, "k1-0", k1, PriorityLow)}
+	waitSignal(t, k1Started, 2*time.Second, "k1-0 did not start")
+	for i := 1; i <= 8; i++ {
+		deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, fmt.Sprintf("k1-%d", i), k1, PriorityLow)}
+	}
+	deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, "k2-high", k2, PriorityHigh)}
+	close(deliveries)
+	waitSignal(t, k2Started, 2*time.Second, "colliding PriorityHigh k2 was blocked behind PriorityLow burst on k1")
+	unblock()
+	require.NoError(t, waitCh(t, done, 2*time.Second, "ordered dispatch pipeline"))
+}
+
+func TestOrderedDispatchPriorityAndDeadlinePromotionWhenWorkersSaturated(t *testing.T) {
+	fake := clock.NewFake(time.Unix(0, 0))
+	rec := &stubObserver{}
+	w0Started, w1Started, releaseW0, releaseW1 := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var o0, o1, allOnce sync.Once
+	unblockW0 := func() { o0.Do(func() { close(releaseW0) }) }
+	unblockW1 := func() { o1.Do(func() { close(releaseW1) }) }
+	t.Cleanup(func() { unblockW0(); unblockW1() })
+	var mu sync.Mutex
+	var order []string
+	firstQueued := make(chan string, 1)
+	allDone := make(chan struct{})
+	runner := newOrderedTestRunner(t, fake, rec, 2, map[Priority]time.Duration{PriorityHigh: time.Hour, PriorityLow: 50 * time.Millisecond}, func(_ context.Context, ev *Event) error {
+		switch ev.ID() {
+		case "sat-0":
+			close(w0Started)
+			<-releaseW0
+			return nil
+		case "sat-1":
+			close(w1Started)
+			<-releaseW1
+			return nil
+		}
+		select {
+		case firstQueued <- ev.ID():
+		default:
+		}
+		mu.Lock()
+		if order = append(order, ev.ID()); len(order) == 4 {
+			allOnce.Do(func() { close(allDone) })
+		}
+		mu.Unlock()
+		return nil
+	})
+	deliveries, done := make(chan delivery, 32), make(chan error, 1)
+	go func() { done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch) }()
+	for i := range 2 {
+		deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, fmt.Sprintf("sat-%d", i), fmt.Sprintf("sat-key-%d", i), PriorityHigh)}
+	}
+	waitSignal(t, w0Started, 2*time.Second, "sat-0 did not start")
+	waitSignal(t, w1Started, 2*time.Second, "sat-1 did not start")
+	kLow, kHigh := collidingOrderedKeys(t, 2)
+	deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, "low-overdue", "low-"+kLow, PriorityLow)}
+	for i := 1; i <= 3; i++ {
+		deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, fmt.Sprintf("high-%d", i), fmt.Sprintf("h%d-%s", i, kHigh), PriorityHigh)}
+	}
+	close(deliveries)
+	waitUntil(t, 2*time.Second, func() bool { return len(deliveries) == 0 })
+	time.Sleep(20 * time.Millisecond)
+	fake.Advance(200 * time.Millisecond)
+	unblockW0()
+	require.Equal(t, "low-overdue", waitCh(t, firstQueued, 2*time.Second, "promoted item"))
+	unblockW1()
+	waitSignal(t, allDone, 2*time.Second, "queued ordered items")
+	require.NoError(t, waitCh(t, done, 2*time.Second, "ordered dispatch pipeline"))
+	promos := promotionPoints(rec)
+	require.NotEmpty(t, promos)
+	require.Equal(t, ObserverDeadlinePromoted, promos[0].Kind)
+}
+
+func TestOrderedDispatchPriorityHighOvertakesLowWhenWorkersSaturated(t *testing.T) {
+	w0Started, w1Started, releaseW0, releaseW1 := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var o0, o1, allOnce sync.Once
+	unblockW0 := func() { o0.Do(func() { close(releaseW0) }) }
+	unblockW1 := func() { o1.Do(func() { close(releaseW1) }) }
+	t.Cleanup(func() { unblockW0(); unblockW1() })
+	var mu sync.Mutex
+	var order []string
+	allDone := make(chan struct{})
+	runner := newOrderedTestRunner(t, clock.NewFake(time.Unix(0, 0)), nil, 2, nil, func(_ context.Context, ev *Event) error {
+		switch ev.ID() {
+		case "sat-0":
+			close(w0Started)
+			<-releaseW0
+			return nil
+		case "sat-1":
+			close(w1Started)
+			<-releaseW1
+			return nil
+		}
+		mu.Lock()
+		if order = append(order, ev.ID()); len(order) == 4 {
+			allOnce.Do(func() { close(allDone) })
+		}
+		mu.Unlock()
+		return nil
+	})
+	deliveries, done := make(chan delivery, 32), make(chan error, 1)
+	go func() { done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch) }()
+	for i := range 2 {
+		deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, fmt.Sprintf("sat-%d", i), fmt.Sprintf("sat-key-%d", i), PriorityHigh)}
+	}
+	waitSignal(t, w0Started, 2*time.Second, "sat-0 did not start")
+	waitSignal(t, w1Started, 2*time.Second, "sat-1 did not start")
+	deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, "low-1", "lk-1", PriorityLow)}
+	for i := 1; i <= 3; i++ {
+		deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, fmt.Sprintf("high-%d", i), fmt.Sprintf("hk-%d", i), PriorityHigh)}
+	}
+	close(deliveries)
+	waitUntil(t, 2*time.Second, func() bool { return len(deliveries) == 0 })
+	time.Sleep(20 * time.Millisecond)
+	unblockW0()
+	waitSignal(t, allDone, 2*time.Second, "queued ordered items")
+	unblockW1()
+	require.NoError(t, waitCh(t, done, 2*time.Second, "ordered dispatch pipeline"))
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"high-1", "high-2", "high-3", "low-1"}, order)
+}
+
+func TestOrderedDispatchSameKeyStrictArrivalOrderAcrossMixedPriorities(t *testing.T) {
+	firstStarted, releaseFirst := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(releaseFirst) }) }
+	t.Cleanup(unblock)
+	var mu sync.Mutex
+	active, overlap := 0, false
+	var order []string
+	runner := newOrderedTestRunner(t, clock.NewFake(time.Unix(0, 0)), nil, 2, nil, func(_ context.Context, ev *Event) error {
+		mu.Lock()
+		active++
+		overlap = overlap || active > 1
+		mu.Unlock()
+		if ev.ID() == "k1-1" {
+			close(firstStarted)
+			<-releaseFirst
+		} else {
+			time.Sleep(time.Millisecond)
+		}
+		mu.Lock()
+		order = append(order, ev.ID())
+		active--
+		mu.Unlock()
+		return nil
+	})
+	deliveries, done := make(chan delivery, 16), make(chan error, 1)
+	go func() { done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch) }()
+	deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, "k1-1", "K1", PriorityLow)}
+	waitSignal(t, firstStarted, 2*time.Second, "k1-1 did not start")
+	for _, tc := range []struct {
+		id   string
+		prio Priority
+	}{{"k1-2", PriorityLow}, {"k1-3", PriorityHigh}, {"k1-4", PriorityLow}, {"k1-5", PriorityHigh}} {
+		deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, tc.id, "K1", tc.prio)}
+	}
+	close(deliveries)
+	time.Sleep(20 * time.Millisecond)
+	unblock()
+	require.NoError(t, waitCh(t, done, 2*time.Second, "ordered dispatch pipeline"))
+	mu.Lock()
+	defer mu.Unlock()
+	require.False(t, overlap, "same-key deliveries overlapped")
+	require.Equal(t, []string{"k1-1", "k1-2", "k1-3", "k1-4", "k1-5"}, order)
+}
+
+func TestOrderedDispatchBlockedDeferredKeyNotOvertakenByHigherPriority(t *testing.T) {
+	k1ZeroStarted, releaseK1Zero := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(releaseK1Zero) }) }
+	t.Cleanup(unblock)
+	var mu sync.Mutex
+	var order []string
+	runner := newOrderedTestRunner(t, clock.NewFake(time.Unix(0, 0)), nil, 1, nil, func(_ context.Context, ev *Event) error {
+		if ev.ID() == "k1-0" {
+			close(k1ZeroStarted)
+			<-releaseK1Zero
+		}
+		mu.Lock()
+		order = append(order, ev.ID())
+		mu.Unlock()
+		return nil
+	})
+	deliveries, done := make(chan delivery, 16), make(chan error, 1)
+	go func() { done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch) }()
+	deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, "k1-0", "K1", PriorityHigh)}
+	waitSignal(t, k1ZeroStarted, 2*time.Second, "k1-0 did not start")
+	for _, tc := range []struct {
+		id, key string
+		prio    Priority
+	}{
+		{"other-low-1", "L1", PriorityLow},
+		{"other-low-2", "L2", PriorityLow},
+		{"k1-low", "K1", PriorityLow},
+		{"k1-high", "K1", PriorityHigh},
+	} {
+		deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, tc.id, tc.key, tc.prio)}
+	}
+	close(deliveries)
+	waitUntil(t, 2*time.Second, func() bool { return len(deliveries) == 0 })
+	time.Sleep(20 * time.Millisecond)
+	unblock()
+	require.NoError(t, waitCh(t, done, 2*time.Second, "ordered dispatch pipeline"))
+	mu.Lock()
+	defer mu.Unlock()
+	lowIdx, highIdx := -1, -1
+	for i, id := range order {
+		if id == "k1-low" {
+			lowIdx = i
+		}
+		if id == "k1-high" {
+			highIdx = i
+		}
+	}
+	require.NotEqual(t, -1, lowIdx, "k1-low missing from %v", order)
+	require.NotEqual(t, -1, highIdx, "k1-high missing from %v", order)
+	require.Less(t, lowIdx, highIdx, "k1-high overtook k1-low: %v", order)
 }

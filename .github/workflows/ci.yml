@@ -39,8 +39,8 @@ jobs:
           - make check-api-surface
           - make check-api-surface-codec
           - make check-api-surface-driver
-          - make check-api-surface-brokerkittest
-          - make check-api-surface-brokerkitotel
+          - make check-api-surface-testkit
+          - make check-api-surface-otelkit
           - make check-api-diff
           - make otlp-boundary
           - make test-fast

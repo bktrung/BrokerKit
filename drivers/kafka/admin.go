@@ -148,30 +148,42 @@ func (a *admin) Prune(ctx context.Context, names []string) ([]driver.PruneResult
 	}
 
 	uniqueNames := uniqueStrings(names)
-	starts, ends, err := a.listTopicOffsets(ctx, "prune", uniqueNames...)
-	if err != nil {
-		return nil, err
-	}
 	localAttached := a.localAttachedTopics()
 	candidates := make([]int, 0, len(names))
-	for i, name := range names {
-		depth, present, depthErr := topicDepth(name, starts, ends)
-		if depthErr != nil {
-			return nil, classifyAdminError("prune", depthErr)
+	for attempt := range 2 {
+		starts, ends, err := a.listTopicOffsets(ctx, "prune", uniqueNames...)
+		if err != nil {
+			return nil, err
 		}
-		if !present {
-			results[i] = driver.PruneResult{Name: name, Reason: "destination does not exist"}
-			continue
+		clear(results)
+		candidates = candidates[:0]
+		retry := false
+		for i, name := range names {
+			depth, present, depthErr := topicDepth(name, starts, ends)
+			if depthErr != nil {
+				if attempt == 0 && errors.Is(depthErr, errOffsetSnapshotMismatch) {
+					retry = true
+					break
+				}
+				return nil, classifyAdminError("prune", depthErr)
+			}
+			if !present {
+				results[i] = driver.PruneResult{Name: name, Reason: "destination does not exist"}
+				continue
+			}
+			if depth != 0 {
+				results[i] = driver.PruneResult{Name: name, Reason: fmt.Sprintf("destination holds %d records", depth)}
+				continue
+			}
+			if _, attached := localAttached[name]; attached {
+				results[i] = driver.PruneResult{Name: name, Reason: "consumer attached"}
+				continue
+			}
+			candidates = append(candidates, i)
 		}
-		if depth != 0 {
-			results[i] = driver.PruneResult{Name: name, Reason: fmt.Sprintf("destination holds %d records", depth)}
-			continue
+		if !retry {
+			break
 		}
-		if _, attached := localAttached[name]; attached {
-			results[i] = driver.PruneResult{Name: name, Reason: "consumer attached"}
-			continue
-		}
-		candidates = append(candidates, i)
 	}
 	if len(candidates) == 0 {
 		return results, nil

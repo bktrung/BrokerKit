@@ -64,18 +64,18 @@ func runConsume(group *groupContext) {
 		producerA, producerB := openProducer(t, group, a), openProducer(t, group, b)
 		mustPublish(t, group, producerA, a, 'a')
 		mustPublish(t, group, producerB, b, 'b')
-		consumer := newConsumerFor(t, group, driver.ConsumerConfig{Destinations: []string{a, b}, Prefetch: 2, Effective: group.effective})
+		consumer := newConsumerFor(t, group, driver.ConsumerConfig{Destinations: []string{a, b}, Prefetch: 2, Effective: &group.effective})
 		receiveAndAckDestinations(t, group, consumer, a, b)
 		group.vector.add(BehaviorEvent{ID: "multi-destination", Outcome: "ok", FinalDestination: a + "," + b})
 	})
 
 	group.Check("prefetch saturates at the subscription budget", func(t *testing.T) {
 		const a, b = "consume.prefetch-total-a", "consume.prefetch-total-b"
-		producerA := newPlacedProducer(t, group, a, driver.ProducerConfig{Effective: group.effective})
-		producerB := newPlacedProducer(t, group, b, driver.ProducerConfig{Effective: group.effective})
+		producerA := newPlacedProducer(t, group, a, driver.ProducerConfig{Effective: &group.effective})
+		producerB := newPlacedProducer(t, group, b, driver.ProducerConfig{Effective: &group.effective})
 		consumer := newConsumerFor(t, group, driver.ConsumerConfig{
 			Destinations: []string{a, b}, Prefetch: 4,
-			PerDestination: map[string]int{a: 2, b: 2}, Effective: group.effective,
+			PerDestination: map[string]int{a: 2, b: 2}, Effective: &group.effective,
 		})
 		publishPlacedCount(t, group, producerA, a, 4)
 		publishPlacedCount(t, group, producerB, b, 4)
@@ -99,11 +99,11 @@ func runConsume(group *groupContext) {
 
 	group.Check("prefetch caps admitted deliveries below destination capacity sum", func(t *testing.T) {
 		const a, b = "consume.prefetch-cap-a", "consume.prefetch-cap-b"
-		producerA := newPlacedProducer(t, group, a, driver.ProducerConfig{Effective: group.effective})
-		producerB := newPlacedProducer(t, group, b, driver.ProducerConfig{Effective: group.effective})
+		producerA := newPlacedProducer(t, group, a, driver.ProducerConfig{Effective: &group.effective})
+		producerB := newPlacedProducer(t, group, b, driver.ProducerConfig{Effective: &group.effective})
 		consumer := newConsumerFor(t, group, driver.ConsumerConfig{
 			Destinations: []string{a, b}, Prefetch: 2,
-			PerDestination: map[string]int{a: 2, b: 2}, Effective: group.effective,
+			PerDestination: map[string]int{a: 2, b: 2}, Effective: &group.effective,
 		})
 		publishPlacedCount(t, group, producerA, a, 4)
 		publishPlacedCount(t, group, producerB, b, 4)
@@ -123,11 +123,11 @@ func runConsume(group *groupContext) {
 
 	group.Check("prefetch applies each destination share", func(t *testing.T) {
 		const a, b = "consume.prefetch-share-a", "consume.prefetch-share-b"
-		producerA := newPlacedProducer(t, group, a, driver.ProducerConfig{Effective: group.effective})
-		producerB := newPlacedProducer(t, group, b, driver.ProducerConfig{Effective: group.effective})
+		producerA := newPlacedProducer(t, group, a, driver.ProducerConfig{Effective: &group.effective})
+		producerB := newPlacedProducer(t, group, b, driver.ProducerConfig{Effective: &group.effective})
 		consumer := newConsumerFor(t, group, driver.ConsumerConfig{
 			Destinations: []string{a, b}, Prefetch: 4,
-			PerDestination: map[string]int{a: 1, b: 3}, Effective: group.effective,
+			PerDestination: map[string]int{a: 1, b: 3}, Effective: &group.effective,
 		})
 		publishPlacedCount(t, group, producerA, a, 3)
 		publishPlacedCount(t, group, producerB, b, 5)
@@ -143,20 +143,24 @@ func runConsume(group *groupContext) {
 	group.Check("pause and resume reject mixed held destinations atomically", func(t *testing.T) {
 		const a, missing = "consume.pause-atomic-a", "consume.pause-atomic-missing"
 		producer, consumer := openPair(t, group, a, 1)
-		if err := consumer.Pause(a, missing); !errors.Is(err, driver.ErrDestinationMissing) {
+		pauser, ok := requirePauser(t, group, consumer)
+		if !ok {
+			return
+		}
+		if err := pauser.Pause(a, missing); !errors.Is(err, driver.ErrDestinationMissing) {
 			t.Fatalf("Pause(a, missing) error = %v, want ErrDestinationMissing", err)
 		}
 		mustPublish(t, group, producer, a)
 		ackMessage(t, group, receiveMessage(t, group, consumer))
-		if err := consumer.Pause(a); err != nil {
+		if err := pauser.Pause(a); err != nil {
 			t.Fatalf("Pause(a) error = %v", err)
 		}
 		mustPublish(t, group, producer, a)
-		if err := consumer.Resume(a, missing); !errors.Is(err, driver.ErrDestinationMissing) {
+		if err := pauser.Resume(a, missing); !errors.Is(err, driver.ErrDestinationMissing) {
 			t.Fatalf("Resume(a, missing) error = %v, want ErrDestinationMissing", err)
 		}
 		assertNoDelivery(t, group, consumer, "failed mixed Resume to keep destination paused")
-		if err := consumer.Resume(a); err != nil {
+		if err := pauser.Resume(a); err != nil {
 			t.Fatalf("Resume(a) error = %v", err)
 		}
 		ackMessage(t, group, receiveMessage(t, group, consumer))
@@ -166,8 +170,12 @@ func runConsume(group *groupContext) {
 	group.Check("pause stops only the requested destination", func(t *testing.T) {
 		const a, b = "consume.pause-a", "consume.pause-b"
 		producerA, producerB := openProducer(t, group, a), openProducer(t, group, b)
-		consumer := newConsumerFor(t, group, driver.ConsumerConfig{Destinations: []string{a, b}, Prefetch: 2, Effective: group.effective})
-		if err := consumer.Pause(a); err != nil {
+		consumer := newConsumerFor(t, group, driver.ConsumerConfig{Destinations: []string{a, b}, Prefetch: 2, Effective: &group.effective})
+		pauser, ok := requirePauser(t, group, consumer)
+		if !ok {
+			return
+		}
+		if err := pauser.Pause(a); err != nil {
 			t.Fatalf("Pause(a) error = %v", err)
 		}
 		mustPublish(t, group, producerA, a)
@@ -178,7 +186,7 @@ func runConsume(group *groupContext) {
 		}
 		ackMessage(t, group, message)
 		assertNoDelivery(t, group, consumer, "paused destination to remain empty")
-		if err := consumer.Resume(a); err != nil {
+		if err := pauser.Resume(a); err != nil {
 			t.Fatalf("Resume(a) error = %v", err)
 		}
 		ackMessage(t, group, receiveMessage(t, group, consumer))
@@ -188,14 +196,18 @@ func runConsume(group *groupContext) {
 	group.Check("empty pause stops every destination and resume restarts delivery", func(t *testing.T) {
 		const a, b = "consume.pause-all-a", "consume.pause-all-b"
 		producerA, producerB := openProducer(t, group, a), openProducer(t, group, b)
-		consumer := newConsumerFor(t, group, driver.ConsumerConfig{Destinations: []string{a, b}, Prefetch: 2, Effective: group.effective})
-		if err := consumer.Pause(); err != nil {
+		consumer := newConsumerFor(t, group, driver.ConsumerConfig{Destinations: []string{a, b}, Prefetch: 2, Effective: &group.effective})
+		pauser, ok := requirePauser(t, group, consumer)
+		if !ok {
+			return
+		}
+		if err := pauser.Pause(); err != nil {
 			t.Fatalf("Pause() error = %v", err)
 		}
 		mustPublish(t, group, producerA, a)
 		mustPublish(t, group, producerB, b)
 		assertNoDelivery(t, group, consumer, "empty Pause to stop every destination")
-		if err := consumer.Resume(); err != nil {
+		if err := pauser.Resume(); err != nil {
 			t.Fatalf("Resume() error = %v", err)
 		}
 		receiveAndAckDestinations(t, group, consumer, a, b)
@@ -205,11 +217,15 @@ func runConsume(group *groupContext) {
 	group.Check("repeated pause is idempotent", func(t *testing.T) {
 		const a, b = "consume.pause-repeat-a", "consume.pause-repeat-b"
 		producerA, producerB := openProducer(t, group, a), openProducer(t, group, b)
-		consumer := newConsumerFor(t, group, driver.ConsumerConfig{Destinations: []string{a, b}, Prefetch: 2, Effective: group.effective})
-		if err := consumer.Pause(a); err != nil {
+		consumer := newConsumerFor(t, group, driver.ConsumerConfig{Destinations: []string{a, b}, Prefetch: 2, Effective: &group.effective})
+		pauser, ok := requirePauser(t, group, consumer)
+		if !ok {
+			return
+		}
+		if err := pauser.Pause(a); err != nil {
 			t.Fatalf("first Pause() error = %v", err)
 		}
-		if err := consumer.Pause(a); err != nil {
+		if err := pauser.Pause(a); err != nil {
 			t.Fatalf("second Pause() error = %v", err)
 		}
 		mustPublish(t, group, producerA, a)
@@ -220,7 +236,7 @@ func runConsume(group *groupContext) {
 		}
 		ackMessage(t, group, message)
 		assertNoDelivery(t, group, consumer, "repeatedly paused destination to remain empty")
-		if err := consumer.Resume(a); err != nil {
+		if err := pauser.Resume(a); err != nil {
 			t.Fatalf("Resume() error = %v", err)
 		}
 		ackMessage(t, group, receiveMessage(t, group, consumer))
@@ -230,11 +246,15 @@ func runConsume(group *groupContext) {
 	group.Check("resume delivers every message that arrived while paused", func(t *testing.T) {
 		const dest = "consume.resume"
 		producer, consumer := openPair(t, group, dest, 3)
-		if err := consumer.Pause(dest); err != nil {
+		pauser, ok := requirePauser(t, group, consumer)
+		if !ok {
+			return
+		}
+		if err := pauser.Pause(dest); err != nil {
 			t.Fatalf("Pause() error = %v", err)
 		}
 		publishCount(t, group, producer, dest, 3)
-		if err := consumer.Resume(dest); err != nil {
+		if err := pauser.Resume(dest); err != nil {
 			t.Fatalf("Resume() error = %v", err)
 		}
 		ackAll(t, group, consumer, 3)
@@ -246,12 +266,16 @@ func runConsume(group *groupContext) {
 
 	group.Check("paused destination stays within its prefetch share", func(t *testing.T) {
 		const dest = "consume.pause-bound"
-		producer := newPlacedProducer(t, group, dest, driver.ProducerConfig{Effective: group.effective})
+		producer := newPlacedProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 		consumer := openConsumer(t, group, dest, 2)
+		pauser, ok := requirePauser(t, group, consumer)
+		if !ok {
+			return
+		}
 		publishPlacedCount(t, group, producer, dest, 2)
 		first, second := receiveMessage(t, group, consumer), receiveMessage(t, group, consumer)
 		waitForView(t, group, "prefetch saturation before pause", dest, func(v BrokerView) bool { return v.Unsettled == 2 })
-		if err := consumer.Pause(dest); err != nil {
+		if err := pauser.Pause(dest); err != nil {
 			t.Fatalf("Pause() error = %v", err)
 		}
 		publishCount(t, group, producer, dest, 5)
@@ -268,11 +292,13 @@ func runConsume(group *groupContext) {
 		const dest = "consume.errors"
 		_, consumer := openPair(t, group, dest, 1)
 		assertErrorsOpen(t, consumer, "Errors() was closed before Stop")
-		if err := consumer.Pause(dest); err != nil {
-			t.Fatalf("Pause() error = %v", err)
-		}
-		if err := consumer.Resume(dest); err != nil {
-			t.Fatalf("Resume() error = %v", err)
+		if pauser, ok := consumer.(driver.Pauser); ok {
+			if err := pauser.Pause(dest); err != nil {
+				t.Fatalf("Pause() error = %v", err)
+			}
+			if err := pauser.Resume(dest); err != nil {
+				t.Fatalf("Resume() error = %v", err)
+			}
 		}
 		if err := consumer.Drain(group.ctx); err != nil {
 			t.Fatalf("Drain() error = %v", err)
@@ -284,11 +310,11 @@ func runConsume(group *groupContext) {
 	group.Check("StartEarliest includes retained messages for a new group", func(t *testing.T) {
 		const dest = "consume.earliest"
 		groupName := "consume-earliest-new-" + group.runID + "-" + group.profile.String()
-		purgeAndCleanupTopologyDestinations(t, group.maintenance(t), group.ctx, dest)
+		purgeAndCleanupTopologyDestinations(t, group.optionalMaintenance(), group.ctx, dest)
 		mustPublish(t, group, openProducer(t, group, dest), dest, []byte("retained")...)
 		consumer := newConsumerFor(t, group, driver.ConsumerConfig{
 			Group: groupName, Destinations: []string{dest}, Prefetch: 1,
-			StartAt: driver.StartEarliest, Effective: group.effective,
+			StartAt: driver.StartEarliest, Effective: &group.effective,
 		})
 		ackMessage(t, group, receiveBody(t, group, consumer, "retained"))
 		group.vector.add(BehaviorEvent{ID: "start-earliest", Outcome: "ok", FinalDestination: dest})
@@ -297,12 +323,12 @@ func runConsume(group *groupContext) {
 	group.Check("StartAt does not reposition an existing group", func(t *testing.T) {
 		const dest = "consume.existing-group"
 		groupName := "consume-existing-" + group.runID + "-" + group.profile.String()
-		purgeAndCleanupTopologyDestinations(t, group.maintenance(t), group.ctx, dest)
+		purgeAndCleanupTopologyDestinations(t, group.optionalMaintenance(), group.ctx, dest)
 		producer := openProducer(t, group, dest)
 		mustPublish(t, group, producer, dest, []byte("first")...)
 		firstConsumer := newConsumerFor(t, group, driver.ConsumerConfig{
 			Group: groupName, Destinations: []string{dest}, Prefetch: 1,
-			StartAt: driver.StartEarliest, Effective: group.effective,
+			StartAt: driver.StartEarliest, Effective: &group.effective,
 		})
 		ackMessage(t, group, receiveMessage(t, group, firstConsumer))
 		if err := firstConsumer.Stop(group.ctx); err != nil {
@@ -311,7 +337,7 @@ func runConsume(group *groupContext) {
 		mustPublish(t, group, producer, dest, []byte("second")...)
 		secondConsumer := newConsumerFor(t, group, driver.ConsumerConfig{
 			Group: groupName, Destinations: []string{dest}, Prefetch: 1,
-			StartAt: driver.StartEarliest, Effective: group.effective,
+			StartAt: driver.StartEarliest, Effective: &group.effective,
 		})
 		ackMessage(t, group, receiveBody(t, group, secondConsumer, "second"))
 		group.vector.add(BehaviorEvent{ID: "start-existing", Outcome: "ok", FinalDestination: dest})
@@ -324,11 +350,11 @@ func runConsume(group *groupContext) {
 		}
 		const dest = "consume.two-groups"
 		groupName := "consume-two-groups-" + group.runID + "-" + group.profile.String()
-		purgeAndCleanupTopologyDestinations(t, group.maintenance(t), group.ctx, dest)
-		producer := newPlacedProducer(t, group, dest, driver.ProducerConfig{Effective: group.effective})
+		purgeAndCleanupTopologyDestinations(t, group.optionalMaintenance(), group.ctx, dest)
+		producer := newPlacedProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 		consumers := []driver.Consumer{
-			newConsumerFor(t, group, driver.ConsumerConfig{Group: groupName + "-a", Destinations: []string{dest}, Prefetch: 2, StartAt: driver.StartEarliest, Effective: group.effective}),
-			newConsumerFor(t, group, driver.ConsumerConfig{Group: groupName + "-b", Destinations: []string{dest}, Prefetch: 2, StartAt: driver.StartEarliest, Effective: group.effective}),
+			newConsumerFor(t, group, driver.ConsumerConfig{Group: groupName + "-a", Destinations: []string{dest}, Prefetch: 2, StartAt: driver.StartEarliest, Effective: &group.effective}),
+			newConsumerFor(t, group, driver.ConsumerConfig{Group: groupName + "-b", Destinations: []string{dest}, Prefetch: 2, StartAt: driver.StartEarliest, Effective: &group.effective}),
 		}
 		mustPublishMsgs(t, group, producer,
 			driver.OutboundMessage{Destination: dest, Key: []byte(placementKey(0)), Body: []byte("shared")},
@@ -353,16 +379,16 @@ func runConsume(group *groupContext) {
 		}
 		const dest = "consume.detached-group"
 		groupName := "consume-detached-group-" + group.runID + "-" + group.profile.String()
-		purgeAndCleanupTopologyDestinations(t, group.maintenance(t), group.ctx, dest)
+		purgeAndCleanupTopologyDestinations(t, group.optionalMaintenance(), group.ctx, dest)
 		producer := openProducer(t, group, dest)
-		attached := newConsumerFor(t, group, driver.ConsumerConfig{Group: groupName + "-a", Destinations: []string{dest}, Prefetch: 1, StartAt: driver.StartEarliest, Effective: group.effective})
-		away := newConsumerFor(t, group, driver.ConsumerConfig{Group: groupName + "-b", Destinations: []string{dest}, Prefetch: 1, StartAt: driver.StartEarliest, Effective: group.effective})
+		attached := newConsumerFor(t, group, driver.ConsumerConfig{Group: groupName + "-a", Destinations: []string{dest}, Prefetch: 1, StartAt: driver.StartEarliest, Effective: &group.effective})
+		away := newConsumerFor(t, group, driver.ConsumerConfig{Group: groupName + "-b", Destinations: []string{dest}, Prefetch: 1, StartAt: driver.StartEarliest, Effective: &group.effective})
 		if err := away.Stop(group.ctx); err != nil {
 			t.Fatalf("Stop(away consumer) error = %v", err)
 		}
 		mustPublish(t, group, producer, dest, []byte("while-away")...)
 		ackMessage(t, group, receiveMessage(t, group, attached))
-		returned := newConsumerFor(t, group, driver.ConsumerConfig{Group: groupName + "-b", Destinations: []string{dest}, Prefetch: 1, StartAt: driver.StartEarliest, Effective: group.effective})
+		returned := newConsumerFor(t, group, driver.ConsumerConfig{Group: groupName + "-b", Destinations: []string{dest}, Prefetch: 1, StartAt: driver.StartEarliest, Effective: &group.effective})
 		ackMessage(t, group, receiveBody(t, group, returned, "while-away"))
 		group.vector.add(BehaviorEvent{ID: "detached-group", Outcome: "ok", FinalDestination: dest})
 	})

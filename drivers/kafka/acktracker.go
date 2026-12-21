@@ -91,6 +91,13 @@ func (t *ackTracker) Drop() {
 	t.mu.Unlock()
 }
 
+// IsRevoked reports whether this tracker has been dropped.
+func (t *ackTracker) IsRevoked() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.revoked
+}
+
 // CommitPoint returns the next offset this tracker has not committed.
 func (t *ackTracker) CommitPoint() int64 {
 	t.mu.Lock()

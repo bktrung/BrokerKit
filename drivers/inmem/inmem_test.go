@@ -2,6 +2,7 @@ package inmem
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +17,11 @@ import (
 var _ driver.BacklogReader = (*consumer)(nil)
 
 func testCaps() driver.Capabilities { return (Driver{}).Capabilities() }
+
+func testCapsPtr() *driver.Capabilities {
+	caps := testCaps()
+	return &caps
+}
 
 func openTest(t *testing.T, clk clock.Clock, specs ...driver.DestinationSpec) (context.Context, driver.Conn, driver.Producer) {
 	t.Helper()
@@ -125,8 +131,7 @@ func testBrokerConfig(service, instanceID string, drainTimeout, handlerGrace, cl
 			DefaultPrefetch: 64,
 		},
 		Topology: brokerkit.TopologyConfig{
-			AutoCreate:    true,
-			VerifyOnStart: true,
+			Policy: brokerkit.TopologyDeclare,
 			Priorities:    []brokerkit.Priority{brokerkit.PriorityMedium},
 		},
 		Codec: brokerkit.CodecConfig{
@@ -310,12 +315,12 @@ func TestInboundMessage_EnqueuedAtAndBacklog(t *testing.T) {
 		publishAt := time.Date(2026, time.January, 2, 3, 4, 5, 6, time.UTC)
 		fake := clock.NewFake(publishAt)
 		ctx, c, p := openWithDriver(t, testhook.Driver(fake), driver.DestinationSpec{Name: "orders"})
-		cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Effective: testCaps()})
-		require.NoError(t, cs.Pause("orders"))
+		cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Effective: testCapsPtr()})
+		require.NoError(t, cs.(driver.Pauser).Pause("orders"))
 		mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("one")})
 		receiveAt := publishAt.Add(time.Minute)
 		fake.Advance(time.Minute)
-		require.NoError(t, cs.Resume("orders"))
+		require.NoError(t, cs.(driver.Pauser).Resume("orders"))
 
 		msg := receiveTest(t, cs)
 		require.Equal(t, publishAt, msg.EnqueuedAt)
@@ -329,7 +334,7 @@ func TestInboundMessage_EnqueuedAtAndBacklog(t *testing.T) {
 		publishAt := time.Date(2026, time.February, 3, 4, 5, 6, 7, time.UTC)
 		fake := clock.NewFake(publishAt)
 		ctx, c, p := openWithDriver(t, testhook.Driver(fake), driver.DestinationSpec{Name: "orders", Delay: time.Hour})
-		cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Effective: testCaps()})
+		cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Effective: testCapsPtr()})
 		mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("later")})
 		fake.BlockUntil(1)
 		fake.Advance(time.Hour)
@@ -349,8 +354,8 @@ func TestInboundMessage_EnqueuedAtAndBacklog(t *testing.T) {
 			driver.DestinationSpec{Name: "orders"},
 			driver.DestinationSpec{Name: "empty"},
 		)
-		cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders", "empty"}, Effective: testCaps()})
-		require.NoError(t, cs.Pause())
+		cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders", "empty"}, Effective: testCapsPtr()})
+		require.NoError(t, cs.(driver.Pauser).Pause())
 		mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("first")})
 		fake.Advance(time.Minute)
 		mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("second")})
@@ -391,7 +396,7 @@ func TestLagAndBacklog_AfterStopAndPruneReturnClassifiedError(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, c, p := openTest(t, clock.NewFake(time.Unix(0, 0)), driver.DestinationSpec{Name: "orders"})
-			cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Effective: testCaps()})
+			cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Effective: testCapsPtr()})
 			require.NoError(t, cs.Stop(ctx))
 			results, err := c.Admin().(driver.Maintenance).Prune(ctx, []string{"orders"})
 			require.NoError(t, err)
@@ -410,7 +415,7 @@ func TestHistoryBoundsAndClearOnDetach(t *testing.T) {
 		ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
 		t.Cleanup(func() { _ = impl.Close(ctx) })
 		cs := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 1})
-		require.NoError(t, cs.Pause("orders"))
+		require.NoError(t, cs.(driver.Pauser).Pause("orders"))
 		const overflow = 5
 		total := maxDestinationHistory + overflow
 		for range total {
@@ -424,11 +429,11 @@ func TestHistoryBoundsAndClearOnDetach(t *testing.T) {
 		require.Equal(t, uint64(total), entries[len(entries)-1].sequence)
 	})
 
-	t.Run("cleared-on-last-consumer-detach", func(t *testing.T) {
+	t.Run("retained-on-detach-cleared-on-purge-and-prune", func(t *testing.T) {
 		ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
-		t.Cleanup(func() { _ = impl.Close(ctx) })
+		t.Cleanup(func() { _ = p.Close(ctx); _ = impl.Close(ctx) })
 		cs := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 1})
-		require.NoError(t, cs.Pause("orders"))
+		require.NoError(t, cs.(driver.Pauser).Pause("orders"))
 		mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("x")})
 		impl.mu.Lock()
 		before := len(impl.history["orders"])
@@ -436,10 +441,104 @@ func TestHistoryBoundsAndClearOnDetach(t *testing.T) {
 		require.Equal(t, 1, before)
 		require.NoError(t, cs.Stop(ctx))
 		impl.mu.Lock()
-		after := impl.history["orders"]
+		afterDetach := len(impl.history["orders"])
 		impl.mu.Unlock()
-		require.Nil(t, after)
+		require.Equal(t, 1, afterDetach)
+
+		// A late-joining StartEarliest group receives the retained message.
+		late := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "late", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartEarliest})
+		got := receiveNow(t, impl, late)
+		require.Equal(t, []byte("x"), got.Body)
+		require.NoError(t, got.Settle.Ack(ctx))
+		require.NoError(t, late.Stop(ctx))
+
+		// History stays bounded and retained until Purge/Prune clears it.
+		maint := impl.Admin().(driver.Maintenance)
+		_, err := maint.Purge(ctx, "orders")
+		require.NoError(t, err)
+		impl.mu.Lock()
+		afterPurge := impl.history["orders"]
+		impl.mu.Unlock()
+		require.Nil(t, afterPurge)
+
+		// Repopulate, consume with existing group "late" so queue depth is 0
+		// while history still retains "y", detach, then verify Prune clears history.
+		mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("y")})
+		late2 := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "late", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartEarliest})
+		require.NoError(t, receiveNow(t, impl, late2).Settle.Ack(ctx))
+		require.NoError(t, late2.Stop(ctx))
+		impl.mu.Lock()
+		require.Len(t, impl.history["orders"], 1)
+		impl.mu.Unlock()
+		res, err := maint.Prune(ctx, []string{"orders"})
+		require.NoError(t, err)
+		require.Len(t, res, 1)
+		require.True(t, res[0].Deleted, "Prune failed: %s", res[0].Reason)
+		impl.mu.Lock()
+		afterPrune := impl.history["orders"]
+		impl.mu.Unlock()
+		require.Nil(t, afterPrune)
 	})
+}
+
+func TestSharedConn_CloseClassificationAndPerHandleResources(t *testing.T) {
+	ctx := context.Background()
+	shared := NewShared()
+	h1, err := shared.Open(ctx, driver.Config{})
+	require.NoError(t, err)
+	h2, err := shared.Open(ctx, driver.Config{})
+	require.NoError(t, err)
+	_, err = h1.Admin().EnsureTopology(ctx, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: "orders"}}})
+	require.NoError(t, err)
+
+	// Cancelled Close on a shared handle (refs == 2) must return a classified transient error.
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	err = h1.Close(cancelledCtx)
+	var dErr *driver.Error
+	require.ErrorAs(t, err, &dErr)
+	require.Equal(t, driver.KindTransient, dErr.Kind())
+	require.ErrorIs(t, err, context.Canceled)
+
+	// Handle 1 opens a producer and consumer. Close on handle 1 must fail with
+	// ErrResourcesOutstanding even while refs == 2.
+	p1, err := h1.Producer(ctx, driver.ProducerConfig{})
+	require.NoError(t, err)
+	cs1 := mustConsumer(t, ctx, h1, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 1, Effective: testCapsPtr()})
+	err = h1.Close(ctx)
+	require.ErrorIs(t, err, driver.ErrResourcesOutstanding)
+	require.ErrorAs(t, err, &dErr)
+	require.Equal(t, driver.KindFatal, dErr.Kind())
+
+	// Handle 2 holds no resources of its own, so closing handle 2 must succeed
+	// even though handle 1 still holds open resources.
+	require.NoError(t, h2.Close(ctx))
+
+	// Re-open handle 2 so refs == 2 again. Closing only p1 still leaves cs1 open.
+	h2, err = shared.Open(ctx, driver.Config{})
+	require.NoError(t, err)
+	require.NoError(t, p1.Close(ctx))
+	// Double-closing p1 must not underflow handle 1's counter.
+	require.NoError(t, p1.Close(ctx))
+	err = h1.Close(ctx)
+	require.ErrorIs(t, err, driver.ErrResourcesOutstanding)
+
+	// Cancelled Stop/Release must not decrement handle 1's consumer counter.
+	require.Error(t, cs1.Stop(cancelledCtx))
+	require.Error(t, cs1.Release(cancelledCtx))
+	err = h1.Close(ctx)
+	require.ErrorIs(t, err, driver.ErrResourcesOutstanding)
+
+	// Verify BacklogReader stays accessible through sharedConsumer.
+	_, err = cs1.(driver.BacklogReader).Backlog(ctx)
+	require.NoError(t, err)
+
+	// Once cs1 is stopped (and double-stopped safely), handle 1 closes cleanly while h2 stays open.
+	require.NoError(t, cs1.Stop(ctx))
+	require.NoError(t, cs1.Stop(ctx))
+	require.NoError(t, h1.Close(ctx))
+	require.NoError(t, h2.Ping(ctx))
+	require.NoError(t, h2.Close(ctx))
 }
 
 func TestSharedConn_ClosedHandleRejectsNewResources(t *testing.T) {
@@ -512,4 +611,113 @@ func TestSharedDriverRefcountsConnectionsAndKeepsDefaultIsolated(t *testing.T) {
 	require.ErrorIs(t, err, driver.ErrDestinationMissing)
 	require.NoError(t, iso1.Close(ctx))
 	require.NoError(t, iso2.Close(ctx))
+}
+
+func TestMinimalStrictPortabilityPreservesZeroCapabilities(t *testing.T) {
+	ctx := context.Background()
+	drv := Driver{minimal: true}
+	strict := drv.Capabilities().Strict()
+	require.Equal(t, driver.Capabilities{}, strict, "minimal strict profile must be all zero")
+
+	// Direct driver contract: nil falls back to conn.caps, while &Capabilities{} is preserved.
+	_, raw, p := openWithDriver(t, drv, driver.DestinationSpec{Name: "orders"})
+
+	nilEffective := mustConsumer(t, ctx, raw, driver.ConsumerConfig{Group: "nil-caps", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartEarliest})
+	lag, err := nilEffective.Lag(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), lag["orders"])
+
+	zeroEffective := mustConsumer(t, ctx, raw, driver.ConsumerConfig{Group: "zero-caps", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartEarliest, Effective: &strict})
+	_, err = zeroEffective.Lag(ctx)
+	require.ErrorIs(t, err, driver.ErrUnsupported, "all-zero Effective must not fall back to conn.caps.LagQueryable")
+
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("hello")})
+	msgNil := receiveNow(t, raw.(*conn), nilEffective)
+	require.Equal(t, 0, msgNil.DeliveryCount, "nil Effective must fall back to conn.caps.NativeDeliveryCount (0 on first delivery)")
+	require.NoError(t, msgNil.Settle.Ack(ctx))
+
+	msgZero := receiveNow(t, raw.(*conn), zeroEffective)
+	require.Equal(t, -1, msgZero.DeliveryCount, "all-zero Effective must not fall back to conn.caps.NativeDeliveryCount")
+	require.NoError(t, msgZero.Settle.Ack(ctx))
+	closeTest(t, ctx, raw, p, nilEffective, zeroEffective)
+
+	// Core end-to-end: WithStrictPortability passes a non-nil pointer to all-zero Capabilities.
+	var gotCfg driver.ConsumerConfig
+	wrapper := &capturingMinimalDriver{
+		Driver:     drv,
+		onConsumer: func(cfg driver.ConsumerConfig) { gotCfg = cfg },
+	}
+	cfg := brokerkit.Config{
+		Env:           "test",
+		Service:       "orders",
+		Broker:        brokerkit.BrokerConfig{Driver: "inmem"},
+		Topology:      brokerkit.TopologyConfig{Policy: brokerkit.TopologyDeclare, Priorities: []brokerkit.Priority{brokerkit.PriorityMedium}},
+		Codec:         brokerkit.CodecConfig{Default: "json", MaxHeaderBytes: 1024, MaxBodyBytes: 4096},
+		Lifecycle:     brokerkit.LifecycleConfig{DrainTimeout: 5 * time.Second, HandlerGrace: time.Second, CloseTimeout: time.Second},
+		Subscriptions: map[string]brokerkit.SubscriptionConfig{},
+	}
+	client, err := brokerkit.New(ctx, cfg, brokerkit.WithDriver(wrapper), brokerkit.WithStrictPortability())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, client.Close(ctx)) }()
+
+	runner, err := client.Subscribe(ctx, brokerkit.Subscription{
+		Name:           "minimal-worker",
+		Topics:         []string{"orders.created"},
+		Concurrency:    1,
+		Prefetch:       1,
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
+		HandlerTimeout: time.Second,
+		Handlers: map[string]brokerkit.Handler{
+			"orders.created": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error { return nil }),
+		},
+	})
+	require.NoError(t, err)
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- runner.Run(runCtx) }()
+	require.Eventually(t, func() bool { return len(wrapper.captured()) > 0 }, 5*time.Second, 10*time.Millisecond)
+	cancel()
+	require.NoError(t, <-done)
+	gotCfg = wrapper.captured()[0]
+	require.NotNil(t, gotCfg.Effective)
+	require.Equal(t, driver.Capabilities{}, *gotCfg.Effective)
+}
+
+type capturingMinimalDriver struct {
+	Driver
+	onConsumer func(driver.ConsumerConfig)
+	mu         sync.Mutex
+	configs    []driver.ConsumerConfig
+}
+
+func (d *capturingMinimalDriver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) {
+	c, err := d.Driver.Open(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &capturingMinimalConn{Conn: c, drv: d}, nil
+}
+
+func (d *capturingMinimalDriver) captured() []driver.ConsumerConfig {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]driver.ConsumerConfig, len(d.configs))
+	copy(out, d.configs)
+	return out
+}
+
+type capturingMinimalConn struct {
+	driver.Conn
+	drv *capturingMinimalDriver
+}
+
+func (c *capturingMinimalConn) Consumer(ctx context.Context, cfg driver.ConsumerConfig) (driver.Consumer, error) {
+	c.drv.mu.Lock()
+	c.drv.configs = append(c.drv.configs, cfg)
+	c.drv.mu.Unlock()
+	if c.drv.onConsumer != nil {
+		c.drv.onConsumer(cfg)
+	}
+	return c.Conn.Consumer(ctx, cfg)
 }

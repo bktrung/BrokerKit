@@ -40,7 +40,7 @@ KAFKA_PORT ?= 19092
 KAFKA_PROJECT ?= docker
 KAFKA_COMPOSE := KAFKA_PORT=$(KAFKA_PORT) $(CONTAINER_CLI) compose --project-name "$(KAFKA_PROJECT)" -f docker/docker-compose.yml
 
-.PHONY: build format format-check test-fast coverage-split test lint vulncheck otlp-boundary verify-agnostic verify-self-contained check-fixture check-doc-source-links check-observer-events check-api-surface check-api-surface-codec check-api-surface-driver check-api-surface-brokerkittest check-api-surface-brokerkitotel check-api-diff record-api-diff-baseline
+.PHONY: build format format-check test-fast coverage-split test lint vulncheck otlp-boundary verify-agnostic verify-self-contained check-fixture check-doc-source-links check-observer-events check-api-surface check-api-surface-codec check-api-surface-driver check-api-surface-testkit check-api-surface-otelkit check-api-diff record-api-diff-baseline
 
 ## build: compile all packages with reproducible build flags.
 build:
@@ -174,7 +174,7 @@ verify-self-contained:
 ## docs/development/testing.md.
 check-fixture:
 	go test -count=1 ./...
-	$(MAKE) check-api-surface check-api-surface-codec check-api-surface-driver check-api-surface-brokerkittest check-api-surface-brokerkitotel check-api-diff check-doc-source-links check-observer-events
+	$(MAKE) check-api-surface check-api-surface-codec check-api-surface-driver check-api-surface-testkit check-api-surface-otelkit check-api-diff check-doc-source-links check-observer-events
 
 ## check-doc-source-links: reject source line references in published docs and simulators.
 check-doc-source-links:
@@ -219,13 +219,13 @@ check-api-surface-codec: $(APISURFACE)
 check-api-surface-driver: $(APISURFACE)
 	$(APISURFACE) -package driver -fixture testdata/public-api-driver.json
 
-## check-api-surface-brokerkittest: verify exported brokerkittest symbols against its fixture.
-check-api-surface-brokerkittest: $(APISURFACE)
-	$(APISURFACE) -package brokerkittest -fixture testdata/public-api-brokerkittest.json
+## check-api-surface-testkit: verify exported testkit symbols against its fixture.
+check-api-surface-testkit: $(APISURFACE)
+	$(APISURFACE) -package testkit -fixture testdata/public-api-testkit.json
 
-## check-api-surface-brokerkitotel: verify exported brokerkitotel symbols against its fixture.
-check-api-surface-brokerkitotel: $(APISURFACE)
-	$(APISURFACE) -package brokerkitotel -fixture testdata/public-api-brokerkitotel.json
+## check-api-surface-otelkit: verify exported otelkit symbols against its fixture.
+check-api-surface-otelkit: $(APISURFACE)
+	$(APISURFACE) -package otelkit -fixture testdata/public-api-otelkit.json
 
 ## check-api-diff: report API changes; fail on incompatible changes unless
 ## API_DIFF_ENFORCE=0, and on unrecorded compatible changes unless
@@ -243,7 +243,8 @@ check-api-diff: $(APIDIFF) $(APIDIFF_NORMALIZE)
 		"brokerkit:$(MODULE):brokerkit.export" \
 		"driver:$(MODULE)/driver:driver.export" \
 		"codec:$(MODULE)/codec:codec.export" \
-		"brokerkitotel:$(MODULE)/brokerkitotel:brokerkitotel.export"; do \
+		"testkit:$(MODULE)/testkit:testkit.export" \
+		"otelkit:$(MODULE)/otelkit:otelkit.export"; do \
 		package=$${spec%%:*}; rest=$${spec#*:}; import_path=$${rest%%:*}; baseline=$${rest#*:}; \
 		report=$$(mktemp); current=$$(mktemp); normalized_old=$$(mktemp); normalized_new=$$(mktemp); \
 		trap 'rm -f "$$report" "$$current" "$$normalized_old" "$$normalized_new"' EXIT; \
@@ -280,6 +281,7 @@ record-api-diff-baseline: $(APIDIFF) $(APIDIFF_NORMALIZE)
 	@if [ -f "$(API_DIFF_BASELINE_DIR)/brokerkit.export" ] && \
 		[ -f "$(API_DIFF_BASELINE_DIR)/driver.export" ] && \
 		[ -f "$(API_DIFF_BASELINE_DIR)/codec.export" ] && \
+		[ -f "$(API_DIFF_BASELINE_DIR)/testkit.export" ] && \
 		[ "$(API_DIFF_BREAKING_CHANGE)" != "1" ]; then \
 		$(MAKE) check-api-diff API_DIFF_ADDITIONS_ENFORCE=0; \
 	elif [ "$(API_DIFF_BREAKING_CHANGE)" = "1" ]; then \
@@ -295,7 +297,8 @@ record-api-diff-baseline: $(APIDIFF) $(APIDIFF_NORMALIZE)
 		"$(MODULE):brokerkit.export" \
 		"$(MODULE)/driver:driver.export" \
 		"$(MODULE)/codec:codec.export" \
-		"$(MODULE)/brokerkitotel:brokerkitotel.export"; do \
+		"$(MODULE)/testkit:testkit.export" \
+		"$(MODULE)/otelkit:otelkit.export"; do \
 		import_path=$${spec%%:*}; baseline=$${spec#*:}; \
 		raw=$$(mktemp); \
 		$(APIDIFF) -w "$$raw" "$$import_path"; \

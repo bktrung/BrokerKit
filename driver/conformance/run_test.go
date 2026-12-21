@@ -14,7 +14,7 @@ func reclaimGroupRunners(destination string) map[string]groupRunner {
 	return map[string]groupRunner{
 		"reclaim": func(group *groupContext) {
 			group.Check("a check creates a destination and leaves it to the run", func(t *testing.T) {
-				producer := newProducer(t, group, profileDestination(group, destination), driver.ProducerConfig{Effective: group.effective})
+				producer := newProducer(t, group, profileDestination(group, destination), driver.ProducerConfig{Effective: &group.effective})
 				if err := producer.Publish(group.ctx, driver.OutboundMessage{Destination: destination, Body: []byte("reclaim")}); err != nil {
 					t.Fatalf("Publish(%q): %v", destination, err)
 				}

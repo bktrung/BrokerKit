@@ -158,14 +158,13 @@ type consumer struct {
 }
 
 type settler struct {
-	owner           *consumer
-	record          *kgo.Record
-	tracker         *ackTracker // guarded by owner.mu
-	drainingRevoked bool        // guarded by owner.mu
-	slotReleased    bool
-	key             partitionKey
-	mu              sync.Mutex
-	settled         bool
+	owner        *consumer
+	record       *kgo.Record
+	tracker      *ackTracker // guarded by owner.mu
+	slotReleased bool
+	key          partitionKey
+	mu           sync.Mutex
+	settled      bool
 }
 
 func (s *settler) completeRevocation() {
@@ -179,7 +178,7 @@ func (s *settler) completeRevocation() {
 
 func (s *settler) commitRecord(ctx context.Context, tracker, admitted *ackTracker) error {
 	commit := func(commitPoint int64) error {
-		return s.owner.commitOffset(ctx, s.key, commitPoint)
+		return s.owner.commitOffset(ctx, s.key, tracker, commitPoint)
 	}
 	if tracker == admitted {
 		return tracker.AckOwn(s.record.Offset, commit)
@@ -247,15 +246,10 @@ func (s *settler) Nack(ctx context.Context, options driver.NackOptions) error {
 	tracker := s.owner.settlementTrackerLocked(s)
 	admitted := s.tracker
 	draining := s.owner.draining
-	drainingRevoked := s.drainingRevoked && draining
 	s.owner.mu.Unlock()
 	if tracker == nil {
 		if options.Requeue {
-			if drainingRevoked {
-				s.owner.completeSettlement(s, false)
-			} else {
-				s.completeRevocation()
-			}
+			s.completeRevocation()
 			return nil
 		}
 		s.completeRevocation()
@@ -404,7 +398,6 @@ func newConsumer(ctx context.Context, connection *conn, cfg driver.ConsumerConfi
 		backlogProbeToken:     make(chan struct{}, 1),
 	}
 	c.leaveFn = c.leaveGroup
-	c.commitFn = c.sendCommits
 	for index, destination := range cfg.Destinations {
 		c.budgets[destination] = cfg.DestinationPrefetch(index)
 	}
@@ -1097,6 +1090,7 @@ func (c *consumer) detachAllTrackersLocked() []*ackTracker {
 		delete(c.trackers, key)
 	}
 	clear(c.settlers)
+	c.signalSettlerDoneLocked()
 	clear(c.requeued)
 	clear(c.unsettled)
 	c.admitted = 0
@@ -1178,15 +1172,21 @@ func (c *consumer) requeueLocked(s *settler) {
 	c.markDirtyLocked(s.key)
 }
 
-func (c *consumer) commitOffset(ctx context.Context, key partitionKey, commitPoint int64) error {
-	send := c.commitFn
-	if send == nil {
-		send = c.sendCommits
+func (c *consumer) commitOffset(ctx context.Context, key partitionKey, tracker *ackTracker, commitPoint int64) error {
+	var send commitBatchSender
+	if c.commitFn != nil {
+		send = wrapCommitSender(c.commitFn)
+	} else {
+		send = c.sendCommitsFiltered
 	}
-	return c.committer.commit(ctx, key, commitPoint, send)
+	return c.committer.commitWithTracker(ctx, key, tracker, commitPoint, send)
 }
 
 func (c *consumer) sendCommits(ctx context.Context, points map[partitionKey]int64) map[partitionKey]error {
+	return c.sendCommitsFiltered(ctx, points, nil)
+}
+
+func (c *consumer) sendCommitsFiltered(ctx context.Context, points map[partitionKey]int64, filter func() map[partitionKey]int64) map[partitionKey]error {
 	results := make(map[partitionKey]error, len(points))
 	fail := func(err error) map[partitionKey]error {
 		for key := range points {
@@ -1204,13 +1204,6 @@ func (c *consumer) sendCommits(ctx context.Context, points map[partitionKey]int6
 	if client == nil {
 		return fail(classify("consumer", driver.KindFatal, errors.New("consumer has no client")))
 	}
-	offsets := make(map[string]map[int32]kgo.EpochOffset, 1)
-	for key, point := range points {
-		if offsets[key.destination] == nil {
-			offsets[key.destination] = make(map[int32]kgo.EpochOffset)
-		}
-		offsets[key.destination][key.partition] = kgo.EpochOffset{Epoch: -1, Offset: point}
-	}
 	if err := ctx.Err(); err != nil {
 		return fail(err)
 	}
@@ -1222,6 +1215,19 @@ func (c *consumer) sendCommits(ctx context.Context, points map[partitionKey]int6
 	defer func() { <-sem }()
 	if err := ctx.Err(); err != nil {
 		return fail(err)
+	}
+	if filter != nil {
+		points = filter()
+		if len(points) == 0 {
+			return results
+		}
+	}
+	offsets := make(map[string]map[int32]kgo.EpochOffset, 1)
+	for key, point := range points {
+		if offsets[key.destination] == nil {
+			offsets[key.destination] = make(map[int32]kgo.EpochOffset)
+		}
+		offsets[key.destination][key.partition] = kgo.EpochOffset{Epoch: -1, Offset: point}
 	}
 	client.CommitOffsetsSync(ctx, offsets, func(_ *kgo.Client, _ *kmsg.OffsetCommitRequest, response *kmsg.OffsetCommitResponse, err error) {
 		if err != nil {
@@ -1665,11 +1671,13 @@ func listKafkaOffsetsWithTimeout(ctx context.Context, clk clock.Clock, maxWait t
 	}
 }
 
+var _ driver.Pauser = (*consumer)(nil)
+
 func (c *consumer) effectiveCapabilities() driver.Capabilities {
-	if c.cfg.Effective == (driver.Capabilities{}) {
+	if c.cfg.Effective == nil {
 		return c.conn.caps
 	}
-	return c.cfg.Effective
+	return *c.cfg.Effective
 }
 
 func (c *conn) reserveConsumer(csm *consumer) error {
@@ -1683,6 +1691,9 @@ func (c *conn) reserveConsumer(csm *consumer) error {
 	}
 	for active := range c.consumers {
 		if !csm.cfg.Exclusive && !active.cfg.Exclusive {
+			continue
+		}
+		if csm.cfg.Group != "" && active.cfg.Group != "" && csm.cfg.Group != active.cfg.Group {
 			continue
 		}
 		for _, destination := range csm.destinations {
@@ -1813,14 +1824,6 @@ func (c *consumer) dropTracker(destination string, partition int32) *ackTracker 
 	}
 	if len(buffered) > 0 {
 		c.signalSettlerDoneLocked()
-	}
-	if c.draining {
-		for s := range c.settlers {
-			if s.key == key {
-				s.drainingRevoked = true
-				s.tracker = nil
-			}
-		}
 	}
 	return tracker
 }
@@ -2024,7 +2027,7 @@ func (c *consumer) detachPartitions(partitions map[string][]int32) (revoked []re
 	c.mu.Lock()
 	c.partialScan = false
 	draining = c.draining
-	requestLeave = draining && !c.leaveRequested
+	requestLeave = draining && len(c.settlers) == 0 && !c.leaveRequested
 	if requestLeave {
 		c.leaveRequested = true
 	}
@@ -2039,13 +2042,6 @@ func (c *consumer) onPartitionsRevoked(ctx context.Context, _ *kgo.Client, parti
 	}
 	revoked, draining, requestLeave := c.detachPartitions(partitions)
 	c.sendRebalanceError("revoked", partitions)
-	if draining {
-		c.revokeTrackers(revoked)
-		if requestLeave {
-			c.requestLeave()
-		}
-		return
-	}
 	keys := make(map[partitionKey]struct{}, len(revoked))
 	for _, assignment := range revoked {
 		keys[assignment.key] = struct{}{}
@@ -2053,6 +2049,17 @@ func (c *consumer) onPartitionsRevoked(ctx context.Context, _ *kgo.Client, parti
 	c.waitForSettlers(keys, c.settleBound())
 	c.revokeTrackers(revoked)
 	c.commitSettledPrefix(ctx, revoked)
+	if draining {
+		c.mu.Lock()
+		if !requestLeave && c.draining && len(c.settlers) == 0 && !c.leaveRequested {
+			c.leaveRequested = true
+			requestLeave = true
+		}
+		c.mu.Unlock()
+		if requestLeave {
+			c.requestLeave()
+		}
+	}
 }
 
 func (c *consumer) onPartitionsLost(_ context.Context, _ *kgo.Client, partitions map[string][]int32) {

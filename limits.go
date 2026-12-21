@@ -136,9 +136,13 @@ func limitsFor(driverName string, info driver.BrokerInfo, caps driver.Capabiliti
 	} else {
 		dlqBackstop.Detail = "the core's dead-letter path publishes a successor and settles the source after publication; this feature reports only broker-native dead-letter routing"
 	}
+	orderedByKey := feature(capabilityOrderedByKey, caps.OrderedByKey, FeatureUnavailable)
+	if driverName == "rabbitmq" && caps.OrderedByKey {
+		orderedByKey.Detail = "queues declared for OrderedByKey use x-single-active-consumer with non-exclusive consumers for rolling deploys; existing non-SAC queues fall back to exclusive consumers and report drift until recreated"
+	}
 	return Limits{Driver: driverName, Broker: info.Display(), Features: []FeatureStatus{
 		perMessageAck,
-		feature(capabilityOrderedByKey, caps.OrderedByKey, FeatureUnavailable),
+		orderedByKey,
 		priorityFairness,
 		nativeDelay,
 		deliveryCount,

@@ -225,4 +225,83 @@ func TestCommitter(t *testing.T) {
 			t.Fatalf("rounds = %v, want 1", rounds)
 		}
 	})
+	t.Run("revoked waiter excluded and fails with ErrRevoked", func(t *testing.T) {
+		var o offsetCommitter
+		s := newGatedSender()
+		res := make(chan commitResult, 4)
+		liveT0 := newAckTracker(0)
+		revokedT1 := newAckTracker(0)
+		liveT1 := newAckTracker(0)
+
+		commitAsync(&o, context.Background(), p0, 1, s.send, res)
+		<-s.started
+
+		go func() {
+			res <- commitResult{key: p1, err: o.commitWithTracker(context.Background(), p1, revokedT1, 99, wrapCommitSender(s.send))}
+		}()
+		waitRound(t, &o, func(p map[partitionKey]int64) bool { return p[p1] == 99 })
+
+		go func() {
+			res <- commitResult{key: p1, err: o.commitWithTracker(context.Background(), p1, liveT1, 5, wrapCommitSender(s.send))}
+		}()
+		go func() {
+			res <- commitResult{key: p2, err: o.commitWithTracker(context.Background(), p2, liveT0, 7, wrapCommitSender(s.send))}
+		}()
+		waitRound(t, &o, func(p map[partitionKey]int64) bool { return len(p) == 2 })
+
+		revokedT1.Drop()
+		close(s.gate)
+
+		var gotRevoked, gotLive int
+		for range 4 {
+			r := <-res
+			if errors.Is(r.err, ErrRevoked) {
+				gotRevoked++
+				if r.key != p1 {
+					t.Fatalf("unexpected ErrRevoked for %v", r.key)
+				}
+				continue
+			}
+			if r.err != nil {
+				t.Fatalf("live %v = %v", r.key, r.err)
+			}
+			gotLive++
+		}
+		if gotRevoked != 1 || gotLive != 3 {
+			t.Fatalf("gotRevoked=%d gotLive=%d, want 1/3", gotRevoked, gotLive)
+		}
+		if rounds := s.sent(); len(rounds) != 2 || !maps.Equal(rounds[1], map[partitionKey]int64{p1: 5, p2: 7}) {
+			t.Fatalf("rounds = %v, want second round {p1:5 p2:7}", rounds)
+		}
+	})
+	t.Run("all waiters revoked skips send RPC", func(t *testing.T) {
+		var o offsetCommitter
+		s := newGatedSender()
+		res := make(chan commitResult, 2)
+		revoked := newAckTracker(0)
+
+		commitAsync(&o, context.Background(), p0, 1, s.send, res)
+		<-s.started
+
+		go func() {
+			res <- commitResult{key: p1, err: o.commitWithTracker(context.Background(), p1, revoked, 42, wrapCommitSender(s.send))}
+		}()
+		waitRound(t, &o, func(p map[partitionKey]int64) bool { return p[p1] == 42 })
+
+		revoked.Drop()
+		close(s.gate)
+
+		for range 2 {
+			r := <-res
+			if r.key == p1 && !errors.Is(r.err, ErrRevoked) {
+				t.Fatalf("revoked = %v, want ErrRevoked", r.err)
+			}
+			if r.key == p0 && r.err != nil {
+				t.Fatalf("live p0 = %v", r.err)
+			}
+		}
+		if rounds := s.sent(); len(rounds) != 1 {
+			t.Fatalf("rounds = %v, want 1 (revoked round skipped)", rounds)
+		}
+	})
 }

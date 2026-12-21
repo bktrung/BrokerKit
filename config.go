@@ -14,6 +14,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/bktrung/brokerkit/driver"
 	kafkarules "github.com/bktrung/brokerkit/internal/kafka"
 	"github.com/bktrung/brokerkit/internal/retry"
 )
@@ -46,12 +47,11 @@ type Config struct {
 }
 
 // TopologyConfig controls which broker destinations a Client creates or
-// verifies at startup. With no override, AutoCreate selects creation,
-// VerifyOnStart selects verification, and neither selects no topology check.
+// verifies at startup. Policy selects creation, verification, or no startup
+// topology check.
 type TopologyConfig struct {
-	AutoCreate    bool       `yaml:"autoCreate"`
-	VerifyOnStart bool       `yaml:"verifyOnStart"`
-	Priorities    []Priority `yaml:"priorities"`
+	Policy     TopologyPolicy `yaml:"policy"`
+	Priorities []Priority     `yaml:"priorities"`
 }
 
 // CodecConfig selects the default codec and sets envelope header and body
@@ -208,7 +208,7 @@ func LoadConfig(path string) (Config, error) {
 func defaultConfig() Config {
 	return Config{
 		Broker:        BrokerConfig{ConnectTimeout: 30 * time.Second},
-		Topology:      TopologyConfig{VerifyOnStart: true, Priorities: []Priority{PriorityHigh, PriorityMedium, PriorityLow}},
+		Topology:      TopologyConfig{Policy: TopologyVerify, Priorities: []Priority{PriorityHigh, PriorityMedium, PriorityLow}},
 		Codec:         CodecConfig{Default: "json", MaxHeaderBytes: CoreMaxHeaderBytes, MaxBodyBytes: 1024 * 1024},
 		Lifecycle:     LifecycleConfig{DrainTimeout: time.Minute, HandlerGrace: 5 * time.Second, CloseTimeout: 10 * time.Second, RebalanceDrainTimeout: 25 * time.Second},
 		Subscriptions: map[string]SubscriptionConfig{},
@@ -367,19 +367,20 @@ func decodeBrokerKit(node *yaml.Node, cfg *Config) error {
 }
 
 func decodeTopology(node *yaml.Node, dst *TopologyConfig) error {
-	if err := requireKnownKeys(node, "autoCreate", "verifyOnStart", "priorities"); err != nil {
+	if err := requireKnownKeys(node, "policy", "priorities"); err != nil {
 		return err
 	}
 	var raw struct {
-		AutoCreate    bool          `yaml:"autoCreate"`
-		VerifyOnStart bool          `yaml:"verifyOnStart"`
-		Priorities    []rawPriority `yaml:"priorities"`
+		Policy     rawTopologyPolicy `yaml:"policy"`
+		Priorities []rawPriority     `yaml:"priorities"`
 	}
-	raw.AutoCreate, raw.VerifyOnStart = dst.AutoCreate, dst.VerifyOnStart
+	raw.Policy = rawTopologyPolicy(dst.Policy)
 	if err := node.Decode(&raw); err != nil {
 		return err
 	}
-	dst.AutoCreate, dst.VerifyOnStart = raw.AutoCreate, raw.VerifyOnStart
+	if hasMappingKey(node, "policy") {
+		dst.Policy = TopologyPolicy(raw.Policy)
+	}
 	if hasMappingKey(node, "priorities") {
 		dst.Priorities = toPriorities(raw.Priorities)
 	}
@@ -453,6 +454,10 @@ var productionEnvironmentAliases = map[string]struct{}{
 }
 
 func validateConfig(cfg Config, driverName string) error {
+	return validateConfigWithDriver(cfg, driverName, nil)
+}
+
+func validateConfigWithDriver(cfg Config, driverName string, drv driver.Driver) error {
 	if cfg.Env == "" {
 		return fmt.Errorf("brokerkit: env must not be empty")
 	}
@@ -465,7 +470,9 @@ func validateConfig(cfg Config, driverName string) error {
 	if _, ok := productionEnvironmentAliases[strings.ToLower(cfg.Env)]; ok && cfg.Env != "prod" {
 		return fmt.Errorf("brokerkit: env %q must be exactly %q for production", cfg.Env, "prod")
 	}
-	if cfg.Broker.Driver != "kafka" && cfg.Broker.Driver != "rabbitmq" && cfg.Broker.Driver != "inmem" {
+	knownBuiltinDriver := cfg.Broker.Driver == "kafka" || cfg.Broker.Driver == "rabbitmq" || cfg.Broker.Driver == "inmem"
+	customDriverMatched := drv != nil && cfg.Broker.Driver != "" && cfg.Broker.Driver == driverName && !knownBuiltinDriver
+	if !knownBuiltinDriver && !customDriverMatched {
 		return fmt.Errorf("brokerkit: broker.driver %q is unsupported", cfg.Broker.Driver)
 	}
 	// The namespace is the driver this configuration declares, which is the
@@ -475,7 +482,11 @@ func validateConfig(cfg Config, driverName string) error {
 	// rather than reading back into the configuration. The check sits above the
 	// rest of the driver checks so that a bad key still fails as early as the
 	// decoder used to refuse it.
-	if err := validateOptionKeys(cfg.Broker.DriverOptions, cfg.Broker.Driver); err != nil {
+	if validator, ok := drv.(driver.ConfigValidator); ok {
+		if err := validator.ValidateDriverOptions(cfg.Broker.DriverOptions); err != nil {
+			return err
+		}
+	} else if err := validateOptionKeys(cfg.Broker.DriverOptions, cfg.Broker.Driver); err != nil {
 		return err
 	}
 	if (driverName == "kafka" || driverName == "rabbitmq") && len(cfg.Broker.Endpoints) == 0 {
@@ -508,8 +519,11 @@ func validateConfig(cfg Config, driverName string) error {
 	if cfg.Env == "prod" && cfg.Broker.TLS.InsecureSkipVerify {
 		return fmt.Errorf("brokerkit: broker.tls.insecureSkipVerify must be false in prod")
 	}
-	if cfg.Env == "prod" && cfg.Topology.AutoCreate {
-		return fmt.Errorf("brokerkit: topology.autoCreate must be false in prod")
+	if cfg.Topology.Policy < TopologyDeclare || cfg.Topology.Policy > TopologyNone {
+		return fmt.Errorf("brokerkit: topology.policy %d is unsupported", cfg.Topology.Policy)
+	}
+	if cfg.Env == "prod" && cfg.Topology.Policy == TopologyDeclare {
+		return fmt.Errorf("brokerkit: topology.policy must not be declare in prod")
 	}
 	if cfg.Env == "prod" && driverName == "rabbitmq" && cfg.Broker.DriverOptions["rabbitmq.queueType"] != "quorum" {
 		return fmt.Errorf("brokerkit: broker.rabbitmq.queueType must be quorum in prod")
@@ -672,6 +686,22 @@ func durationOption(options map[string]string, key string, fallback time.Duratio
 		return 0, fmt.Errorf("brokerkit: %s %q must be a duration: %w", key, value, err)
 	}
 	return duration, nil
+}
+
+type rawTopologyPolicy TopologyPolicy
+
+func (p *rawTopologyPolicy) UnmarshalYAML(value *yaml.Node) error {
+	switch value.Value {
+	case "declare":
+		*p = rawTopologyPolicy(TopologyDeclare)
+	case "verify":
+		*p = rawTopologyPolicy(TopologyVerify)
+	case "none":
+		*p = rawTopologyPolicy(TopologyNone)
+	default:
+		return fmt.Errorf("unsupported topology policy %q", value.Value)
+	}
+	return nil
 }
 
 type rawMode Mode

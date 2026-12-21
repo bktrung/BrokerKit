@@ -17,7 +17,7 @@ import (
 func newForwarderTestConsumer() *consumer {
 	return &consumer{
 		conn: &conn{}, clock: clock.NewReal(),
-		messages: make(chan driver.InboundMessage, 1), errors: make(chan error, 1),
+		messages: make(chan driver.InboundMessage, 1), errors: newErrorBuffer(),
 		stoppedC: make(chan struct{}), forwarderStopC: make(chan struct{}),
 		settlers: make(map[*settler]struct{}),
 	}

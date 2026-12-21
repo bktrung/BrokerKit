@@ -75,19 +75,19 @@ func TestPump_DoesNotRearmZeroTimerForIneligibleDueMessage(t *testing.T) {
 	}{
 		"paused-consumer": {
 			attach: func(t *testing.T, ctx context.Context, raw driver.Conn) []driver.Consumer {
-				cs := mustConsumer(t, ctx, raw, driver.ConsumerConfig{Destinations: []string{"a"}, Prefetch: 1, Effective: testCaps()})
-				require.NoError(t, cs.Pause())
+				cs := mustConsumer(t, ctx, raw, driver.ConsumerConfig{Destinations: []string{"a"}, Prefetch: 1, Effective: testCapsPtr()})
+				require.NoError(t, cs.(driver.Pauser).Pause())
 				return []driver.Consumer{cs}
 			},
 			release: func(t *testing.T, _ context.Context, _ *armingClock, _ *conn, consumers []driver.Consumer) driver.Consumer {
-				require.NoError(t, consumers[0].Resume())
+				require.NoError(t, consumers[0].(driver.Pauser).Resume())
 				return consumers[0]
 			},
 		},
 		"departed-group": {
 			attach: func(t *testing.T, ctx context.Context, raw driver.Conn) []driver.Consumer {
-				g1 := mustConsumer(t, ctx, raw, driver.ConsumerConfig{Group: "g1", Destinations: []string{"a"}, Prefetch: 1, StartAt: driver.StartEarliest, Effective: testCaps()})
-				g2 := mustConsumer(t, ctx, raw, driver.ConsumerConfig{Group: "g2", Destinations: []string{"a"}, Prefetch: 1, StartAt: driver.StartEarliest, Effective: testCaps()})
+				g1 := mustConsumer(t, ctx, raw, driver.ConsumerConfig{Group: "g1", Destinations: []string{"a"}, Prefetch: 1, StartAt: driver.StartEarliest, Effective: testCapsPtr()})
+				g2 := mustConsumer(t, ctx, raw, driver.ConsumerConfig{Group: "g2", Destinations: []string{"a"}, Prefetch: 1, StartAt: driver.StartEarliest, Effective: testCapsPtr()})
 				require.NoError(t, g2.Stop(ctx))
 				return []driver.Consumer{g1}
 			},
@@ -97,7 +97,7 @@ func TestPump_DoesNotRearmZeroTimerForIneligibleDueMessage(t *testing.T) {
 				require.NoError(t, msg.Settle.Ack(ctx))
 				require.Empty(t, consumers[0].Messages())
 				awaitArm(t, clk, c, 9*time.Second)
-				return mustConsumer(t, ctx, c, driver.ConsumerConfig{Group: "g2", Destinations: []string{"a"}, Prefetch: 1, StartAt: driver.StartEarliest, Effective: testCaps()})
+				return mustConsumer(t, ctx, c, driver.ConsumerConfig{Group: "g2", Destinations: []string{"a"}, Prefetch: 1, StartAt: driver.StartEarliest, Effective: testCapsPtr()})
 			},
 		},
 	}
@@ -107,7 +107,7 @@ func TestPump_DoesNotRearmZeroTimerForIneligibleDueMessage(t *testing.T) {
 			ctx, c, p := openConn(t, clk,
 				driver.DestinationSpec{Name: "a", Delay: time.Second},
 				driver.DestinationSpec{Name: "b", Delay: 10 * time.Second})
-			csB := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"b"}, Prefetch: 1, Effective: testCaps()})
+			csB := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"b"}, Prefetch: 1, Effective: testCapsPtr()})
 			consumers := tc.attach(t, ctx, c)
 
 			mustPublish(t, ctx, p,
@@ -134,4 +134,124 @@ func TestPump_DoesNotRearmZeroTimerForIneligibleDueMessage(t *testing.T) {
 			closeTest(t, ctx, c, p, append(consumers, csB)...)
 		})
 	}
+}
+
+func TestPump_RetireWhileInChannelDoesNotSpinZeroTimer(t *testing.T) {
+	waitParked := func(clk *armingClock, c *conn, want time.Duration) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), pumpWatchdog)
+		defer cancel()
+		for {
+			select {
+			case d := <-clk.arms:
+				require.Equal(t, want, d, "pump armed unexpected duration before parking")
+			default:
+				if len(c.wake) == 0 {
+					clk.BlockUntil(1)
+					// Re-check arms in case pump just re-armed from a prior wake.
+					if len(c.wake) == 0 {
+						// Drain any arm already buffered from the timer we just parked on.
+						for len(clk.arms) > 0 {
+							require.Equal(t, want, <-clk.arms)
+						}
+						return
+					}
+				}
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for pump to park on %s timer", want)
+			default:
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}
+
+	clk := &armingClock{Fake: clock.NewFake(time.Unix(0, 0)), arms: make(chan time.Duration, 16), stop: make(chan struct{})}
+	ctx, c, p := openConn(t, clk, driver.DestinationSpec{Name: "a"})
+	cs, err := c.newConsumer(ctx, driver.ConsumerConfig{Destinations: []string{"a"}, Prefetch: 1, Effective: testCapsPtr()}, time.Second)
+	require.NoError(t, err)
+
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "a", Body: []byte("m1")})
+	// Wait until pump has parked on the ackDeadline (1s) timer with no pending wake.
+	waitParked(clk, c, time.Second)
+
+	// Advance past ackDeadline without reading cs.Messages().
+	// Before the fix, retireLocked drops outstanding/unsettled to 0 while the
+	// retired m1 stays in cs.messages, causing pump() to spin on 0ns timers.
+	clk.Advance(time.Second)
+	d := <-clk.arms
+	require.NotZero(t, d, "pump armed a zero-duration timer after retire-while-in-channel")
+	require.Equal(t, time.Second, d)
+
+	// Caller reads from Messages() and should get the live redelivery (count 1)
+	// without stalling or hitting ErrAlreadySettled.
+	msg := receivePumped(t, clk, c, cs, "redelivered m1 after retire-while-in-channel")
+	require.Equal(t, []byte("m1"), msg.Body)
+	require.Equal(t, 1, msg.DeliveryCount)
+	require.NoError(t, msg.Settle.Ack(ctx))
+
+	// Fault-driven retire while unread in channel also must not spin on 0ns timers.
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "a", Body: []byte("m2")})
+	waitParked(clk, c, time.Second)
+	c.mu.Lock()
+	c.dropInFlightLocked("delivery")
+	c.mu.Unlock()
+	d = <-clk.arms
+	require.NotZero(t, d, "pump armed a zero-duration timer after fault retire-while-in-channel")
+	require.Equal(t, time.Second, d)
+	msg = receivePumped(t, clk, c, cs, "redelivered m2 after fault retire-while-in-channel")
+	require.Equal(t, []byte("m2"), msg.Body)
+	require.Equal(t, 1, msg.DeliveryCount)
+	require.NoError(t, msg.Settle.Ack(ctx))
+
+	close(clk.stop)
+	closeTest(t, ctx, c, p, cs)
+}
+
+func TestPump_PrefetchZeroMultiDestDoesNotSpinAndWakesOnRead(t *testing.T) {
+	clk := &armingClock{Fake: clock.NewFake(time.Unix(0, 0)), arms: make(chan time.Duration, 16), stop: make(chan struct{})}
+	ctx, c, p := openConn(t, clk,
+		driver.DestinationSpec{Name: "a"},
+		driver.DestinationSpec{Name: "b"},
+	)
+	cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"a", "b"}, Prefetch: 0, Effective: testCapsPtr()})
+
+	mustPublish(t, ctx, p,
+		driver.OutboundMessage{Destination: "a", Body: []byte("a1")},
+		driver.OutboundMessage{Destination: "b", Body: []byte("b1")},
+	)
+
+	// Wait briefly to let the pump run if it were going to spin on 0ns timers.
+	// With fake clock, any 0ns timer fires immediately and pushes to clk.arms.
+	select {
+	case d := <-clk.arms:
+		if d == 0 {
+			t.Fatalf("pump armed a zero-duration timer for full Prefetch:0 multi-dest channel")
+		}
+		t.Fatalf("unexpected timer arm: %s", d)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	// Reading a1 WITHOUT acking must promptly deliver b1 without ReleaseDue().
+	ctxWait, cancel := context.WithTimeout(context.Background(), pumpWatchdog)
+	defer cancel()
+	var a1, b1 driver.InboundMessage
+	select {
+	case a1 = <-cs.Messages():
+	case <-ctxWait.Done():
+		t.Fatal("timed out waiting for a1")
+	}
+	select {
+	case b1 = <-cs.Messages():
+	case <-ctxWait.Done():
+		t.Fatal("timed out waiting for b1 after reading a1 without ack")
+	}
+	bodies := []string{string(a1.Body), string(b1.Body)}
+	require.ElementsMatch(t, []string{"a1", "b1"}, bodies)
+	require.NoError(t, a1.Settle.Ack(ctx))
+	require.NoError(t, b1.Settle.Ack(ctx))
+
+	close(clk.stop)
+	closeTest(t, ctx, c, p, cs)
 }

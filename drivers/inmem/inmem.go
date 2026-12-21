@@ -1,6 +1,7 @@
 package inmem
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -121,21 +122,77 @@ func (d Driver) Open(ctx context.Context, _ driver.Config) (driver.Conn, error) 
 
 type sharedConn struct {
 	driver.Conn
-	broker *sharedBroker
-	mu     sync.RWMutex
-	closed bool
+	broker    *sharedBroker
+	mu        sync.RWMutex
+	closed    bool
+	producers int
+	consumers int
+}
+
+type sharedProducer struct {
+	*producer
+	handle   *sharedConn
+	released bool
+}
+
+func (p *sharedProducer) Close(ctx context.Context) error {
+	p.handle.mu.Lock()
+	defer p.handle.mu.Unlock()
+	if err := p.producer.Close(ctx); err != nil {
+		return err
+	}
+	if !p.released {
+		p.released = true
+		p.handle.producers--
+	}
+	return nil
+}
+
+type sharedConsumer struct {
+	*consumer
+	handle   *sharedConn
+	released bool
+}
+
+func (c *sharedConsumer) Stop(ctx context.Context) error {
+	c.handle.mu.Lock()
+	defer c.handle.mu.Unlock()
+	if err := c.consumer.Stop(ctx); err != nil {
+		return err
+	}
+	if !c.released {
+		c.released = true
+		c.handle.consumers--
+	}
+	return nil
+}
+
+func (c *sharedConsumer) Release(ctx context.Context) error {
+	c.handle.mu.Lock()
+	defer c.handle.mu.Unlock()
+	if err := c.consumer.Release(ctx); err != nil {
+		return err
+	}
+	if !c.released {
+		c.released = true
+		c.handle.consumers--
+	}
+	return nil
 }
 
 // Close releases this handle to a shared broker. The underlying connection
 // closes when the last handle closes and its producers and consumers are closed.
 func (c *sharedConn) Close(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
-		return err
+		return classify("close", driver.KindTransient, err)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return nil
+	}
+	if c.producers != 0 || c.consumers != 0 {
+		return classify("close", driver.KindFatal, driver.ErrResourcesOutstanding)
 	}
 	c.broker.mu.Lock()
 	defer c.broker.mu.Unlock()
@@ -170,12 +227,17 @@ func (c *sharedConn) Producer(ctx context.Context, cfg driver.ProducerConfig) (d
 	if err := ctx.Err(); err != nil {
 		return nil, classify("producer", driver.KindTransient, err)
 	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.closed {
 		return nil, classify("producer", driver.KindFatal, driver.ErrResourcesOutstanding)
 	}
-	return c.Conn.Producer(ctx, cfg)
+	p, err := c.Conn.Producer(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	c.producers++
+	return &sharedProducer{producer: p.(*producer), handle: c}, nil
 }
 
 // Consumer refuses on a closed handle with the error a closed connection returns.
@@ -183,12 +245,17 @@ func (c *sharedConn) Consumer(ctx context.Context, cfg driver.ConsumerConfig) (d
 	if err := ctx.Err(); err != nil {
 		return nil, classify("consumer", driver.KindTransient, err)
 	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.closed {
 		return nil, classify("consumer", driver.KindFatal, driver.ErrResourcesOutstanding)
 	}
-	return c.Conn.Consumer(ctx, cfg)
+	cs, err := c.Conn.Consumer(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	c.consumers++
+	return &sharedConsumer{consumer: cs.(*consumer), handle: c}, nil
 }
 
 // Ping reports a closed handle as a closed connection, even while the shared
@@ -216,6 +283,7 @@ type conn struct {
 	consumers        map[*consumer]struct{}
 	groups           map[string]*groupState
 	producers        int
+	activeOffers     int
 	closed           bool
 	closing          bool
 	failPublish      bool
@@ -368,7 +436,7 @@ func (c *conn) newConsumer(ctx context.Context, cfg driver.ConsumerConfig, ackDe
 	}
 	destinations := dedupStrings(cfg.Destinations)
 	cfg.Destinations = append([]string(nil), destinations...)
-	c.mu.Lock()
+	c.lock()
 	defer c.mu.Unlock()
 	if c.closed || c.closing {
 		return nil, classify("consumer", driver.KindFatal, driver.ErrResourcesOutstanding)
@@ -380,35 +448,35 @@ func (c *conn) newConsumer(ctx context.Context, cfg driver.ConsumerConfig, ackDe
 	}
 	for _, name := range destinations {
 		for existing := range c.destinations[name].consumers {
-			if cfg.Exclusive || existing.cfg.Exclusive {
+			if existing.cfg.Group == cfg.Group && (cfg.Exclusive || existing.cfg.Exclusive) {
 				return nil, classify("consumer", driver.KindFatal, errors.New("exclusive consumer already attached"))
 			}
 		}
 	}
-	var group *groupState
-	createdGroup := false
 	startAfter := make(map[string]uint64, len(destinations))
 	if cfg.Group != "" {
-		group = c.groups[cfg.Group]
+		group := c.groups[cfg.Group]
 		if group == nil {
-			createdGroup = true
 			group = &groupState{
 				positions: make(map[string]uint64, len(destinations)),
 				members:   make(map[string]bool, len(destinations)),
 			}
 			c.groups[cfg.Group] = group
-			if cfg.StartAt == driver.StartLatest {
-				for _, name := range destinations {
+		}
+		var newlyJoined []string
+		for _, name := range destinations {
+			if !group.members[name] {
+				group.members[name] = true
+				if cfg.StartAt == driver.StartLatest {
 					group.positions[name] = c.nextMessage.Load()
+				} else {
+					newlyJoined = append(newlyJoined, name)
 				}
 			}
-		}
-		for _, name := range destinations {
 			startAfter[name] = group.positions[name]
-			group.members[name] = true
 		}
-		if createdGroup && cfg.StartAt != driver.StartLatest {
-			c.replayHistoryLocked(cfg.Group, destinations, startAfter)
+		if len(newlyJoined) > 0 {
+			c.replayHistoryLocked(cfg.Group, newlyJoined, startAfter)
 		}
 	} else if cfg.StartAt == driver.StartLatest {
 		for _, name := range destinations {
@@ -534,6 +602,11 @@ func (c *conn) Close(ctx context.Context) error {
 	return nil
 }
 
+func (c *conn) lock() {
+	c.mu.Lock()
+	c.cancelAllOffersLocked()
+}
+
 func (c *conn) signalWake() {
 	select {
 	case c.wake <- struct{}{}:
@@ -546,7 +619,7 @@ func (c *conn) ReleaseDue() {
 	if c == nil {
 		return
 	}
-	c.mu.Lock()
+	c.lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return
@@ -558,14 +631,15 @@ func (c *conn) ReleaseDue() {
 func (c *conn) pump() {
 	defer close(c.pumpDone)
 	for {
-		c.mu.Lock()
+		c.lock()
 		if c.closed {
 			c.mu.Unlock()
 			return
 		}
-		c.expireDeadlinesLocked()
-		c.dispatchLocked()
-		next, ok := c.nextDueLocked()
+		now := c.clock.Now()
+		c.expireDeadlinesAtLocked(now)
+		c.dispatchAtLocked(now)
+		next, ok := c.nextDueAtLocked(now)
 		c.mu.Unlock()
 		if !ok {
 			select {
@@ -575,7 +649,7 @@ func (c *conn) pump() {
 			}
 			continue
 		}
-		d := max(next.Sub(c.clock.Now()), 0)
+		d := max(next.Sub(now), 0)
 		t := c.clock.Timer(d)
 		select {
 		case <-t.C:
@@ -588,19 +662,15 @@ func (c *conn) pump() {
 	}
 }
 
-// nextDueLocked returns the earliest timer wake time for deferred messages and ack deadlines.
-// Past-due messages with no eligible consumer are skipped so the pump does not spin.
-func (c *conn) nextDueLocked() (time.Time, bool) {
-	now := c.clock.Now()
+// nextDueAtLocked returns the earliest future timer wake time for deferred
+// messages, retry backoffs, and ack deadlines. Past-due messages are skipped
+// because dispatchAtLocked(now) just attempted every eligible non-full consumer.
+func (c *conn) nextDueAtLocked(now time.Time) (time.Time, bool) {
 	var next time.Time
 	for _, dest := range c.destinations {
 		for _, message := range dest.messages {
-			if !message.due.IsZero() {
-				if now.Before(message.due) {
-					next = minTime(next, message.due)
-				} else if _, holder, members := dest.takingGroup(message, now); holder != nil || members > 0 {
-					next = minTime(next, message.due)
-				}
+			if !message.due.IsZero() && now.Before(message.due) {
+				next = minTime(next, message.due)
 			}
 			for target, att := range message.attempts {
 				if att.due.IsZero() || message.deliveredGroups[target.group] {
@@ -610,8 +680,6 @@ func (c *conn) nextDueLocked() (time.Time, bool) {
 					continue
 				}
 				if now.Before(att.due) {
-					next = minTime(next, att.due)
-				} else if _, holder, members := dest.takingGroup(message, now); holder != nil || members > 0 {
 					next = minTime(next, att.due)
 				}
 			}
@@ -639,22 +707,40 @@ func minTime(current, candidate time.Time) time.Time {
 	return current
 }
 
+func sortedInflight(inflight map[*settler]struct{}, filter func(*settler) bool) []*settler {
+	out := make([]*settler, 0, len(inflight))
+	for delivery := range inflight {
+		if filter == nil || filter(delivery) {
+			out = append(out, delivery)
+		}
+	}
+	slices.SortFunc(out, func(a, b *settler) int {
+		return cmp.Compare(a.message.sequence, b.message.sequence)
+	})
+	return out
+}
+
 func (c *conn) expireDeadlinesLocked() {
-	now := c.clock.Now()
+	c.expireDeadlinesAtLocked(c.clock.Now())
+}
+
+func (c *conn) expireDeadlinesAtLocked(now time.Time) {
+	c.cancelAllOffersLocked()
 	for consumer := range c.consumers {
 		if consumer.ackDeadline <= 0 {
 			continue
 		}
-		for delivery := range consumer.inflight {
-			if now.Before(delivery.deliveredAt.Add(consumer.ackDeadline)) {
-				continue
-			}
+		deliveries := sortedInflight(consumer.inflight, func(d *settler) bool {
+			return !now.Before(d.deliveredAt.Add(consumer.ackDeadline))
+		})
+		for _, delivery := range deliveries {
 			c.requeueDeliveryLocked(delivery, now)
 		}
 	}
 }
 
 func (c *conn) requeueDeliveryLocked(delivery *settler, now time.Time) {
+	delivery.consumer.cancelOfferLocked()
 	delivery.mu.Lock()
 	if delivery.settled {
 		delivery.mu.Unlock()
@@ -662,6 +748,7 @@ func (c *conn) requeueDeliveryLocked(delivery *settler, now time.Time) {
 	}
 	delivery.retireLocked()
 	delivery.mu.Unlock()
+	delivery.consumer.drainRetiredLocked()
 	consumer := delivery.consumer
 	name := delivery.message.message.Destination
 	delivery.message.recordRequeue(consumer, now)
@@ -670,24 +757,68 @@ func (c *conn) requeueDeliveryLocked(delivery *settler, now time.Time) {
 	}
 }
 
-// requeueLocked prepends message unless it is already present in the destination queue.
+// drainRetiredLocked removes already-retired deliveries sitting unread in
+// cs.messages while preserving the FIFO order of live deliveries.
+// Caller must hold c.mu and have cancelled any pending offer for cs.
+func (cs *consumer) drainRetiredLocked() {
+	if cs.stopped {
+		return
+	}
+	n := len(cs.messages)
+	if n == 0 {
+		return
+	}
+	var kept []driver.InboundMessage
+	for range n {
+		select {
+		case msg, ok := <-cs.messages:
+			if !ok {
+				return
+			}
+			if s, ok := msg.Settle.(*settler); ok && s.settled {
+				continue
+			}
+			kept = append(kept, msg)
+		default:
+			goto restore
+		}
+	}
+restore:
+	for _, msg := range kept {
+		select {
+		case cs.messages <- msg:
+		default:
+		}
+	}
+}
+
+// requeueLocked inserts message at its ascending sequence position unless it is
+// already present in the destination queue.
 func (d *destination) requeueLocked(message *queuedMessage) {
 	if slices.Contains(d.messages, message) {
 		return
 	}
-	d.messages = append([]*queuedMessage{message}, d.messages...)
+	idx := len(d.messages)
+	for i, existing := range d.messages {
+		if message.sequence < existing.sequence {
+			idx = i
+			break
+		}
+	}
+	d.messages = slices.Insert(d.messages, idx, message)
 	d.dispatchCursor = 0
 	d.dispatchPrepends++
 }
 
 func (c *conn) dropInFlightLocked(op string) {
+	c.cancelAllOffersLocked()
 	now := c.clock.Now()
 	for consumer := range c.consumers {
 		select {
 		case consumer.errs <- classify(op, driver.KindTransient, errors.New("injected connection fault")):
 		default:
 		}
-		for delivery := range consumer.inflight {
+		for _, delivery := range sortedInflight(consumer.inflight, nil) {
 			c.requeueDeliveryLocked(delivery, now)
 		}
 	}
@@ -783,8 +914,78 @@ func (d *destination) consumerState(consumer *consumer) dispatchConsumerState {
 	}
 }
 
+type feedOffer struct {
+	dest     *destination
+	msg      *queuedMessage
+	inbound  driver.InboundMessage
+	delivery *settler
+}
+
+func (c *conn) cancelAllOffersLocked() {
+	if c.activeOffers == 0 {
+		return
+	}
+	for cs := range c.consumers {
+		cs.cancelOfferLocked()
+	}
+}
+
+func (c *conn) commitOfferLocked(cs *consumer, offer feedOffer) {
+	offer.delivery.deliveredAt = c.clock.Now()
+	idx := slices.Index(offer.dest.messages, offer.msg)
+	c.recordDeliveryLocked(offer.dest, cs, offer.msg, offer.delivery, idx)
+}
+
+func (c *conn) recordDeliveryLocked(dest *destination, cs *consumer, msg *queuedMessage, delivery *settler, idx int) {
+	cs.outstanding++
+	cs.unsettled[dest.spec.Name]++
+	cs.inflight[delivery] = struct{}{}
+	if msg.deliveredGroups == nil {
+		msg.deliveredGroups = make(map[string]bool)
+	}
+	msg.deliveredGroups[cs.cfg.Group] = true
+	key := msg.key
+	if key != "" {
+		dest.affinity[affinityKey{group: cs.cfg.Group, key: key}] = cs
+		cs.unsettledKey[deliveryKey{destination: dest.spec.Name, key: key}]++
+	}
+	if idx >= 0 && c.messageComplete(dest, msg) {
+		dest.messages = append(dest.messages[:idx], dest.messages[idx+1:]...)
+		dest.dispatchKnownLen = len(dest.messages)
+	}
+}
+
 func (c *conn) dispatchLocked() {
-	now := c.clock.Now()
+	c.dispatchAtLocked(c.clock.Now())
+}
+
+func (c *conn) offerFullDestLocked(dest *destination, now time.Time) {
+	hasFull := false
+	for _, cs := range dest.order {
+		if !cs.stopped && !cs.draining && !cs.paused[dest.spec.Name] && !cs.offering &&
+			cs.canReceive(dest.spec.Name) && len(cs.messages) >= cap(cs.messages) {
+			hasFull = true
+			break
+		}
+	}
+	if !hasFull {
+		return
+	}
+	for _, msg := range dest.messages {
+		if msg.attempts == nil && !msg.due.IsZero() && now.Before(msg.due) {
+			continue
+		}
+		cs, _, _, _, _, _, _ := dest.selectConsumer(msg, now, nil, true)
+		if cs == nil || cs.offering || len(cs.messages) < cap(cs.messages) {
+			continue
+		}
+		cs.offerLocked(dest, msg, now)
+		return
+	}
+}
+
+func (c *conn) dispatchAtLocked(now time.Time) {
+	c.cancelAllOffersLocked()
 	for _, name := range c.destinationNamesLocked() {
 		dest := c.destinations[name]
 		dest.prepareDispatch(now)
@@ -796,6 +997,7 @@ func (c *conn) dispatchLocked() {
 			}
 		}
 		if !dest.hasEligibleConsumer() {
+			c.offerFullDestLocked(dest, now)
 			dest.rememberDispatchState()
 			continue
 		}
@@ -825,25 +1027,10 @@ func (c *conn) dispatchLocked() {
 			if cs == nil {
 				continue
 			}
-			inbound, delivery := c.inboundLocked(cs, dest.spec.Name, msg)
+			inbound, delivery := c.inboundAtLocked(cs, dest.spec.Name, msg, now)
 			select {
 			case cs.messages <- inbound:
-				cs.outstanding++
-				cs.unsettled[dest.spec.Name]++
-				cs.inflight[delivery] = struct{}{}
-				if msg.deliveredGroups == nil {
-					msg.deliveredGroups = make(map[string]bool)
-				}
-				msg.deliveredGroups[cs.cfg.Group] = true
-				key := msg.key
-				if key != "" {
-					dest.affinity[affinityKey{group: cs.cfg.Group, key: key}] = cs
-					cs.unsettledKey[deliveryKey{destination: dest.spec.Name, key: key}]++
-				}
-				if c.messageComplete(dest, msg) {
-					dest.messages = append(dest.messages[:i], dest.messages[i+1:]...)
-					dest.dispatchKnownLen = len(dest.messages)
-				}
+				c.recordDeliveryLocked(dest, cs, msg, delivery, i)
 				dest.dispatchCursor = i
 				if !dest.hasEligibleConsumer() {
 					break dispatchLoop
@@ -859,6 +1046,7 @@ func (c *conn) dispatchLocked() {
 					fullConsumers = make(map[*consumer]bool)
 				}
 				fullConsumers[cs] = true
+				cs.offerLocked(dest, msg, now)
 				dest.dispatchCursor = i
 			}
 		}
@@ -1080,16 +1268,16 @@ func (c *consumer) eligibleFor(message *queuedMessage, destination string) bool 
 		c.canReceive(destination) && c.visible(message, destination)
 }
 
-func (c *conn) inboundLocked(cs *consumer, destination string, msg *queuedMessage) (driver.InboundMessage, *settler) {
+func (c *conn) inboundAtLocked(cs *consumer, destination string, msg *queuedMessage, now time.Time) (driver.InboundMessage, *settler) {
 	c.nextRef.Add(1)
-	delivery := &settler{conn: c, consumer: cs, message: msg, deliveredAt: c.clock.Now()}
+	delivery := &settler{conn: c, consumer: cs, message: msg, deliveredAt: now}
 	return driver.InboundMessage{
 		Destination:      destination,
 		Key:              cloneBytes(msg.message.Key),
 		Headers:          cloneHeaders(msg.message.Headers),
 		Body:             cloneBytes(msg.message.Body),
-		DeliveryCount:    deliveryCount(cs.cfg.Effective, msg.effectiveDeliveryCount(cs)),
-		ReceivedAt:       c.clock.Now(),
+		DeliveryCount:    deliveryCount(cs.effectiveCapabilities(), msg.effectiveDeliveryCount(cs)),
+		ReceivedAt:       now,
 		EnqueuedAt:       msg.enqueuedAt,
 		EnqueuedAtSource: driver.EnqueueSourceBroker,
 		Ref:              driver.BrokerRef{Tag: c.nextRef.Load(), Raw: destination},
@@ -1102,10 +1290,10 @@ func (c *consumer) Backlog(ctx context.Context) (map[string]driver.BacklogSample
 	if err := ctx.Err(); err != nil {
 		return nil, classify("backlog", driver.KindTransient, err)
 	}
-	if !c.cfg.Effective.LagQueryable {
+	if !c.effectiveCapabilities().LagQueryable {
 		return nil, classify("backlog", driver.KindFatal, driver.ErrUnsupported)
 	}
-	c.conn.mu.Lock()
+	c.conn.lock()
 	defer c.conn.mu.Unlock()
 	c.conn.dispatchLocked()
 	out := make(map[string]driver.BacklogSample, len(c.destinations))

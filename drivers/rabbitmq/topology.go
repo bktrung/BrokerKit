@@ -11,7 +11,7 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/bktrung/brokerkit/driver"
-	"github.com/bktrung/brokerkit/internal/driverutil"
+	"github.com/bktrung/brokerkit/internal/util"
 )
 
 type bindingKey struct {
@@ -41,6 +41,40 @@ func (c *conn) recordDelays(destinations []driver.DestinationSpec) {
 	}
 }
 
+func (c *conn) applySingleActive(updates map[string]bool) {
+	if len(updates) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.singleActive == nil {
+		c.singleActive = make(map[string]struct{}, len(updates))
+	}
+	for name, active := range updates {
+		if active {
+			c.singleActive[name] = struct{}{}
+		} else {
+			delete(c.singleActive, name)
+		}
+	}
+}
+
+func (c *conn) isSingleActiveConsumer(destination string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	_, ok := c.singleActive[destination]
+	return ok
+}
+
+func hasDriftedArgument(drifted []driver.ArgumentDrift, name string) bool {
+	for _, d := range drifted {
+		if d.Argument == name {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *admin) ensureTopology(ctx context.Context, spec driver.TopologySpec) (driver.TopologyDiff, error) {
 	for _, destination := range spec.Destinations {
 		if destination.Delay > 0 && !parkDelayFits(destination.Delay) {
@@ -50,6 +84,16 @@ func (a *admin) ensureTopology(ctx context.Context, spec driver.TopologySpec) (d
 	}
 	if spec.Policy == driver.TopologyNone {
 		a.conn.recordDelays(spec.Destinations)
+		// Never mark destinations as single-active under TopologyNone: the broker
+		// queue arguments were neither declared nor verified, so consumeExclusive
+		// must fall back to exclusive=true.
+		sac := make(map[string]bool, len(spec.Destinations))
+		for _, destination := range spec.Destinations {
+			if destination.Name != "" {
+				sac[destination.Name] = false
+			}
+		}
+		a.conn.applySingleActive(sac)
 		return driver.TopologyDiff{}, nil
 	}
 	return a.applyTopology(ctx, spec, spec.Policy == driver.TopologyVerify)
@@ -97,6 +141,7 @@ func (a *admin) applyTopology(ctx context.Context, spec driver.TopologySpec, ver
 	}
 
 	seenDestinations := make(map[string]struct{}, len(spec.Destinations))
+	sacUpdates := make(map[string]bool, len(spec.Destinations))
 	for _, destination := range spec.Destinations {
 		if err := ctx.Err(); err != nil {
 			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindTransient, err)
@@ -109,13 +154,30 @@ func (a *admin) applyTopology(ctx context.Context, spec driver.TopologySpec, ver
 		}
 		seenDestinations[destination.Name] = struct{}{}
 		args := queueArguments(destination, a.conn.queueKind, a.conn.consumerTimeout)
-		if err := a.applyQueue(ctx, &ch, &diff, "destination", destination.Name, destination.Durable, args, verifyOnly); err != nil {
+		created, drifted, err := a.applyQueue(ctx, &ch, &diff, "destination", destination.Name, destination.Durable, args, verifyOnly)
+		if err != nil {
 			return driver.TopologyDiff{}, err
+		}
+		switch {
+		case !destination.SingleActiveConsumer:
+			sacUpdates[destination.Name] = false
+		case created:
+			sacUpdates[destination.Name] = true
+		case verifyOnly:
+			sacUpdates[destination.Name] = !hasDriftedArgument(drifted, "x-single-active-consumer")
+		case a.conn.management != nil:
+			if queue, qErr := a.conn.management.getQueue(ctx, destination.Name); qErr == nil {
+				sacUpdates[destination.Name] = argumentValuesEqual(true, queue.Arguments["x-single-active-consumer"])
+			} else {
+				sacUpdates[destination.Name] = false
+			}
+		default:
+			sacUpdates[destination.Name] = false
 		}
 		if destination.Delay > 0 {
 			parkName := parkQueueName(destination.Name)
 			parkArgs := parkArguments(destination.Name, a.conn.queueKind)
-			if err := a.applyQueue(ctx, &ch, &diff, "parking destination", parkName, true, parkArgs, verifyOnly); err != nil {
+			if _, _, err := a.applyQueue(ctx, &ch, &diff, "parking destination", parkName, true, parkArgs, verifyOnly); err != nil {
 				return driver.TopologyDiff{}, err
 			}
 		}
@@ -157,36 +219,37 @@ func (a *admin) applyTopology(ctx context.Context, spec driver.TopologySpec, ver
 	if !verifyOnly {
 		a.conn.recordDelays(spec.Destinations)
 	}
+	a.conn.applySingleActive(sacUpdates)
 	a.scanOrphansOn(ctx, &ch, spec, &diff)
 	return diff, nil
 }
 
-func (a *admin) applyQueue(ctx context.Context, ch *adminChannel, diff *driver.TopologyDiff, label, name string, durable bool, args amqp.Table, verifyOnly bool) error {
+func (a *admin) applyQueue(ctx context.Context, ch *adminChannel, diff *driver.TopologyDiff, label, name string, durable bool, args amqp.Table, verifyOnly bool) (bool, []driver.ArgumentDrift, error) {
 	exists, err := a.queueExistsOn(ctx, ch, name, durable, args)
 	if err != nil {
-		return err
+		return false, nil, err
 	}
 	if !exists {
 		if verifyOnly {
-			return classify("ensure_topology", driver.KindNotFound, fmt.Errorf("%s %q is missing: %w", label, name, driver.ErrDestinationMissing))
+			return false, nil, classify("ensure_topology", driver.KindNotFound, fmt.Errorf("%s %q is missing: %w", label, name, driver.ErrDestinationMissing))
 		}
 		if err := a.declareQueueOn(ctx, ch, name, durable, args); err != nil {
-			return err
+			return false, nil, err
 		}
 		diff.CreatedDestinations = append(diff.CreatedDestinations, name)
-		return nil
+		return true, nil, nil
 	}
 	diff.ExistingDestinations = append(diff.ExistingDestinations, name)
 	if !verifyOnly {
-		return nil
+		return false, nil, nil
 	}
 	drifted, err := a.argumentDrift(ctx, name, args)
 	if err != nil {
 		purpose := fmt.Sprintf("argument drift verification for %s %q", label, name)
-		return classifyManagement("ensure_topology", a.managementUnavailable(purpose, err))
+		return false, nil, classifyManagement("ensure_topology", a.managementUnavailable(purpose, err))
 	}
 	diff.Drifted = append(diff.Drifted, drifted...)
-	return nil
+	return false, drifted, nil
 }
 
 func (a *admin) currentBindings(ctx context.Context) (map[bindingKey]struct{}, error) {
@@ -318,7 +381,7 @@ func (a *admin) scanOrphansOn(ctx context.Context, ch *adminChannel, spec driver
 		orphans[name] += messages
 	}
 	for _, queue := range queues {
-		if !driverutil.MatchesScope(queue.Name, spec.Scope) {
+		if !util.MatchesScope(queue.Name, spec.Scope) {
 			continue
 		}
 		if _, exists := known[queue.Name]; exists {
@@ -333,7 +396,7 @@ func (a *admin) scanOrphansOn(ctx context.Context, ch *adminChannel, spec driver
 			}
 			if _, parentExists := byName[parent]; parentExists {
 				if _, parentKnown := known[parent]; !parentKnown {
-					if driverutil.MatchesScope(parent, spec.Scope) {
+					if util.MatchesScope(parent, spec.Scope) {
 						add(parent, queue.totalMessages())
 					} else {
 						add(queue.Name, queue.totalMessages())
@@ -356,7 +419,7 @@ func (a *admin) freshQueueListOn(ctx context.Context, ch *adminChannel, scopes [
 	}
 	for index := range queues {
 		queue := &queues[index]
-		if !driverutil.MatchesScope(queue.Name, scopes) || queue.totalMessages() > 0 {
+		if !util.MatchesScope(queue.Name, scopes) || queue.totalMessages() > 0 {
 			continue
 		}
 		ready, inspectErr := a.inspectQueueOn(ctx, ch, queue.Name)
@@ -402,6 +465,9 @@ func resolveConsumerTimeout(options map[string]string) (time.Duration, error) {
 // at-most-once. x-consumer-timeout is quorum-only (classic returns 406).
 func queueArguments(spec driver.DestinationSpec, kind queueKind, consumerTimeout time.Duration) amqp.Table {
 	args := amqp.Table{"x-queue-type": string(kind)}
+	if spec.SingleActiveConsumer {
+		args["x-single-active-consumer"] = true
+	}
 	if kind == queueKindQuorum && consumerTimeout > 0 {
 		args["x-consumer-timeout"] = consumerTimeout.Milliseconds()
 	}
@@ -427,13 +493,18 @@ func parkDelayFits(delay time.Duration) bool {
 	return millis >= 1 && millis <= maxParkDelayMillis
 }
 
-// parkDelayMillis rounds up to whole milliseconds so parked messages never expire early.
+// parkDelayMillis rounds up to whole milliseconds and adds 1ms to absorb
+// RabbitMQ's Erlang integer-millisecond enqueue timestamp floor truncation
+// (otherwise a message published at e.g. .769ms can expire ~1ms early).
 func parkDelayMillis(delay time.Duration) int64 {
+	if delay <= 0 {
+		return 0
+	}
 	millis := int64(delay / time.Millisecond)
 	if delay%time.Millisecond != 0 {
 		millis++
 	}
-	return millis
+	return millis + 1
 }
 
 func parkQueueName(destination string) string {

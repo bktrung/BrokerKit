@@ -199,13 +199,13 @@ func TestReconnectAttemptCleanup(t *testing.T) {
 		gate := &attemptGate{}
 		d := &attemptDriver{reconnectTestDriver: &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 1)}, gate: gate}
 		client := newAttemptTestClient(t, d, recorded)
-		client.reconnectRandom = func() float64 { return 0 }
+		client.reconnectRandom = func() float64 { return 1 }
 		entered, release := gate.armed()
 		client.mu.Lock()
 		epoch := client.current.epoch
 		client.mu.Unlock()
 		require.NoError(t, client.requestReconnect(errors.New("transient"), epoch))
-		advanceReconnect(t, recorded, 0, 1)
+		advanceReconnect(t, recorded, reconnectDriverInitialInterval, 1)
 		waitSignal(t, entered, 2*time.Second, "attempt Open")
 		closed := make(chan error, 1)
 		go func() { closed <- client.Close(context.Background()) }()
@@ -237,12 +237,12 @@ func TestReconnectAttemptCleanup(t *testing.T) {
 			},
 		}
 		client := newAttemptTestClient(t, d, recorded, WithPublishTopics("orders.created"))
-		client.reconnectRandom = func() float64 { return 0 }
+		client.reconnectRandom = func() float64 { return 1 }
 		client.mu.Lock()
 		epoch := client.current.epoch
 		client.mu.Unlock()
 		require.NoError(t, client.requestReconnect(errors.New("transient"), epoch))
-		advanceReconnect(t, recorded, 0, 1)
+		advanceReconnect(t, recorded, reconnectDriverInitialInterval, 1)
 		waitReconnectCondition(t, func() bool { return recorded.sleepCount() >= 2 })
 		require.Len(t, d.opened(), 2)
 		require.True(t, d.opened()[1].closed())
@@ -252,13 +252,13 @@ func TestReconnectAttemptCleanup(t *testing.T) {
 		gate := &attemptGate{}
 		d := &attemptDriver{reconnectTestDriver: &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 1)}, gate: gate}
 		client := newAttemptTestClient(t, d, recorded)
-		client.reconnectRandom = func() float64 { return 0 }
+		client.reconnectRandom = func() float64 { return 1 }
 		entered, release := gate.armed()
 		client.mu.Lock()
 		epoch := client.current.epoch
 		client.mu.Unlock()
 		require.NoError(t, client.requestReconnect(errors.New("transient"), epoch))
-		advanceReconnect(t, recorded, 0, 1)
+		advanceReconnect(t, recorded, reconnectDriverInitialInterval, 1)
 		waitSignal(t, entered, 2*time.Second, "attempt Open")
 		client.supervisorCancel()
 		release()

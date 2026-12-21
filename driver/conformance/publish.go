@@ -31,13 +31,13 @@ func runPublish(group *groupContext) {
 	group.Check("canceled Producer creation returns transient without a producer", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(group.ctx)
 		cancel()
-		producer, err := group.conn.Producer(ctx, driver.ProducerConfig{Effective: group.effective})
+		producer, err := group.conn.Producer(ctx, driver.ProducerConfig{Effective: &group.effective})
 		assertCancelled(t, "Producer", err)
 		if producer != nil {
 			_ = producer.Close(group.ctx)
 			t.Fatal("Producer() returned a producer after cancellation")
 		}
-		next, err := group.conn.Producer(group.ctx, driver.ProducerConfig{Effective: group.effective})
+		next, err := group.conn.Producer(group.ctx, driver.ProducerConfig{Effective: &group.effective})
 		if err != nil {
 			t.Fatalf("Producer() after cancelled construction = %v", err)
 		}

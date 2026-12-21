@@ -20,7 +20,7 @@ func runTopology(group *groupContext) {
 	runTopologyPolicyChecks(group)
 
 	group.Check("EnsureTopology creates missing destinations", func(t *testing.T) {
-		maintenance, admin := group.maintenance(t), newProfileAdmin(group, group.conn.Admin())
+		maintenance, admin := group.optionalMaintenance(), newProfileAdmin(group, group.conn.Admin())
 		name := "topology.create"
 		diff, err := admin.EnsureTopology(group.ctx, driver.TopologySpec{
 			Destinations: []driver.DestinationSpec{{Name: name}},
@@ -41,7 +41,7 @@ func runTopology(group *groupContext) {
 	})
 
 	group.Check("EnsureTopology is idempotent on a repeat call", func(t *testing.T) {
-		maintenance, admin := group.maintenance(t), newProfileAdmin(group, group.conn.Admin())
+		maintenance, admin := group.optionalMaintenance(), newProfileAdmin(group, group.conn.Admin())
 		name := "topology.idempotent"
 		spec := driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: name}}, Effective: group.effective}
 		seedDestinations(t, group, admin, maintenance, nil, name)
@@ -58,7 +58,7 @@ func runTopology(group *groupContext) {
 	})
 
 	group.Check("EnsureTopology reports created and existing destinations together in one call", func(t *testing.T) {
-		maintenance, admin := group.maintenance(t), newProfileAdmin(group, group.conn.Admin())
+		maintenance, admin := group.optionalMaintenance(), newProfileAdmin(group, group.conn.Admin())
 		existing, created := "topology.mixed.existing", "topology.mixed.created"
 		_, err := admin.EnsureTopology(group.ctx, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: existing}}, Effective: group.effective})
 		cleanupTopologyDestinations(t, admin, maintenance, group.ctx, existing)
@@ -83,7 +83,7 @@ func runTopology(group *groupContext) {
 	})
 
 	group.Check("EnsureTopology reports a destination dropped from the spec but still in scope", func(t *testing.T) {
-		maintenance, admin := group.maintenance(t), newProfileAdmin(group, group.conn.Admin())
+		maintenance, admin := group.optionalMaintenance(), newProfileAdmin(group, group.conn.Admin())
 		kept, dropped := "topology.orphan.under.high", "topology.orphan.under.low"
 		scope := []string{"topology.orphan.under."}
 		seedDestinations(t, group, admin, maintenance, scope, kept, dropped)
@@ -95,7 +95,7 @@ func runTopology(group *groupContext) {
 	})
 
 	group.Check("EnsureTopology does not report a destination outside the requested scope", func(t *testing.T) {
-		maintenance, admin := group.maintenance(t), newProfileAdmin(group, group.conn.Admin())
+		maintenance, admin := group.optionalMaintenance(), newProfileAdmin(group, group.conn.Admin())
 		inSpec, droppedInScope, sibling := "topology.orphan.over.sub1.main", "topology.orphan.over.sub1.retry", "topology.orphan.over.sub2.main"
 		seedDestinations(t, group, admin, maintenance, nil, inSpec, droppedInScope, sibling)
 		diff := mustScanOrphans(t, group, admin, inSpec, []string{"topology.orphan.over.sub1."})
@@ -109,7 +109,7 @@ func runTopology(group *groupContext) {
 	})
 
 	group.Check("EnsureTopology scope prefix matches only at a component boundary", func(t *testing.T) {
-		maintenance, admin := group.maintenance(t), newProfileAdmin(group, group.conn.Admin())
+		maintenance, admin := group.optionalMaintenance(), newProfileAdmin(group, group.conn.Admin())
 		inSpec, continuation, dropped := "topology.orphan.boundary.worker.main", "topology.orphan.boundary.worker-v2.main", "topology.orphan.boundary.worker.retry"
 		seedDestinations(t, group, admin, maintenance, nil, inSpec, continuation, dropped)
 		diff := mustScanOrphans(t, group, admin, inSpec, []string{"topology.orphan.boundary.worker."})
@@ -132,7 +132,7 @@ func runTopology(group *groupContext) {
 	})
 
 	group.Check("EnsureTopology with an empty scope disables orphan scanning", func(t *testing.T) {
-		maintenance, admin := group.maintenance(t), newProfileAdmin(group, group.conn.Admin())
+		maintenance, admin := group.optionalMaintenance(), newProfileAdmin(group, group.conn.Admin())
 		kept, dropped := "topology.orphan.noscan.kept", "topology.orphan.noscan.dropped"
 		scope := []string{"topology.orphan.noscan."}
 		seedDestinations(t, group, admin, maintenance, scope, kept, dropped)
@@ -158,7 +158,7 @@ func runTopology(group *groupContext) {
 	})
 
 	group.Check("EnsureTopology folds deferred messages into an orphaned destination's message count", func(t *testing.T) {
-		maintenance, admin := group.maintenance(t), newProfileAdmin(group, group.conn.Admin())
+		maintenance, admin := group.optionalMaintenance(), newProfileAdmin(group, group.conn.Admin())
 		kept, dropped := "topology.orphan.aux.kept", "topology.orphan.aux.dropped"
 		scope := []string{"topology.orphan.aux."}
 		seedDestinations(t, group, admin, maintenance, scope, kept, dropped)
@@ -318,6 +318,9 @@ func seedDestinations(t *testing.T, group *groupContext, admin driver.Admin, mai
 		specs[i] = driver.DestinationSpec{Name: name}
 	}
 	mustEnsureTopology(t, group, admin, driver.TopologySpec{Destinations: specs, Scope: scope, Effective: group.effective}, "EnsureTopology(seed)")
+	if maintenance == nil {
+		return
+	}
 	t.Cleanup(func() {
 		for _, name := range names {
 			if _, err := maintenance.Purge(group.ctx, name); err != nil {
@@ -355,6 +358,9 @@ func containsName(names []string, want string) bool {
 
 func cleanupTopologyDestinations(t *testing.T, admin driver.Admin, maintenance driver.Maintenance, ctx context.Context, names ...string) {
 	t.Helper()
+	if maintenance == nil {
+		return
+	}
 	t.Cleanup(func() {
 		if !pruneAllDeleted(t, maintenance, ctx, names) {
 			return
@@ -394,6 +400,9 @@ func cleanupTopologyDestinationsIfPresent(t *testing.T, admin driver.Admin, main
 
 func purgeAndCleanupTopologyDestinations(t *testing.T, maintenance driver.Maintenance, ctx context.Context, names ...string) {
 	t.Helper()
+	if maintenance == nil {
+		return
+	}
 	t.Cleanup(func() {
 		for _, name := range names {
 			if _, err := maintenance.Purge(ctx, name); err != nil && !errors.Is(err, driver.ErrDestinationMissing) {
@@ -441,7 +450,7 @@ func findPruneResult(results []driver.PruneResult, name string) driver.PruneResu
 
 func runTopologyPolicyChecks(group *groupContext) {
 	group.Check("TopologyVerify reports the first missing destination without creating", func(t *testing.T) {
-		maintenance, admin := group.maintenance(t), newProfileAdmin(group, group.conn.Admin())
+		maintenance, admin := group.optionalMaintenance(), newProfileAdmin(group, group.conn.Admin())
 		existing, missing, second := "topology.verify.existing", "topology.verify.missing", "topology.verify.second"
 		seedDestinations(t, group, admin, maintenance, nil, existing)
 		_, err := admin.EnsureTopology(group.ctx, driver.TopologySpec{
@@ -512,7 +521,7 @@ func runTopologyPolicyChecks(group *groupContext) {
 			group.Skip(t, "FanoutAtConsume ignores bindings", fmt.Sprintf("effective fanout mode %d is not FanoutAtConsume", group.effective.Fanout))
 			return
 		}
-		maintenance := group.maintenance(t)
+		maintenance := group.optionalMaintenance()
 		prefix := "topology.consume-fanout"
 		first, second := prefix+".first", prefix+".second"
 		diff, err := newProfileAdmin(group, group.conn.Admin()).EnsureTopology(group.ctx, profileTopologySpec(group, driver.TopologySpec{
@@ -527,7 +536,7 @@ func runTopologyPolicyChecks(group *groupContext) {
 		if !containsName(diff.CreatedDestinations, first) || !containsName(diff.CreatedDestinations, second) {
 			t.Fatalf("FanoutAtConsume CreatedDestinations=%v, want %q and %q", diff.CreatedDestinations, first, second)
 		}
-		producer, err := group.conn.Producer(group.ctx, driver.ProducerConfig{Effective: group.effective})
+		producer, err := group.conn.Producer(group.ctx, driver.ProducerConfig{Effective: &group.effective})
 		if err != nil {
 			t.Fatalf("FanoutAtConsume producer: %v", err)
 		}
@@ -537,7 +546,7 @@ func runTopologyPolicyChecks(group *groupContext) {
 				t.Errorf("close FanoutAtConsume producer: %v", err)
 			}
 		})
-		consumer := newConsumerFor(t, group, driver.ConsumerConfig{Destinations: []string{first}, Prefetch: 1, Effective: group.effective})
+		consumer := newConsumerFor(t, group, driver.ConsumerConfig{Destinations: []string{first}, Prefetch: 1, Effective: &group.effective})
 		mustPublish(t, group, producer, first, []byte("consume-fanout")...)
 		ackMessage(t, group, receiveBody(t, group, consumer, "consume-fanout"))
 		group.vector.add(BehaviorEvent{ID: "topology-fanout-consume", Outcome: "ignored", FinalDestination: prefix})
@@ -555,7 +564,7 @@ func runTopologyPolicyChecks(group *groupContext) {
 			len(diff.Orphaned) != 0 {
 			t.Fatalf("TopologyNone diff = %+v, want empty", diff)
 		}
-		producer, err := group.conn.Producer(group.ctx, driver.ProducerConfig{Effective: group.effective})
+		producer, err := group.conn.Producer(group.ctx, driver.ProducerConfig{Effective: &group.effective})
 		if err != nil {
 			t.Fatalf("producer: %v", err)
 		}

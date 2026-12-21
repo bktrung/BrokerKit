@@ -30,7 +30,6 @@ func TestDeadLetterSuccessorReachesTheDeclaredConsumerFamily(t *testing.T) {
 	cfg := testBrokerConfig("orders", "", 5*time.Second, time.Second, time.Second)
 	cfg.Broker.ConnectTimeout = 5 * time.Second
 	cfg.Broker.DefaultPrefetch = 8
-	cfg.Topology.VerifyOnStart = false
 	cfg.Lifecycle.RebalanceDrainTimeout = time.Second
 	client, err := brokerkit.New(ctx, cfg, brokerkit.WithDriver(broker), brokerkit.WithPublishTopics("orders.created"))
 	if err != nil {

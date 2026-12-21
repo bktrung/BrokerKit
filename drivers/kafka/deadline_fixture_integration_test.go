@@ -145,7 +145,11 @@ func (c *deadlineConsumer) Pause(destinations ...string) error {
 	if closed || err != nil {
 		return err
 	}
-	return cur.Pause(destinations...)
+	pauser, ok := cur.(driver.Pauser)
+	if !ok {
+		return driver.ErrUnsupported
+	}
+	return pauser.Pause(destinations...)
 }
 
 func (c *deadlineConsumer) Resume(destinations ...string) error {
@@ -155,7 +159,11 @@ func (c *deadlineConsumer) Resume(destinations ...string) error {
 	if closed || err != nil {
 		return err
 	}
-	return cur.Resume(destinations...)
+	pauser, ok := cur.(driver.Pauser)
+	if !ok {
+		return driver.ErrUnsupported
+	}
+	return pauser.Resume(destinations...)
 }
 
 func (c *deadlineConsumer) Drain(ctx context.Context) error {

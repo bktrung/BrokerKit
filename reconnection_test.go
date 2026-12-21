@@ -768,12 +768,12 @@ func TestRunReturnsFailedPreRunReconnectOwner(t *testing.T) {
 	recorded := &recordingClock{Fake: clock.NewFake(time.Unix(350, 0)), sleepStarted: make(chan chan struct{}, 8)}
 	d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 8)}
 	client := newReconnectTestClient(t, d, recorded, 1)
-	client.reconnectRandom = func() float64 { return 0 }
+	client.reconnectRandom = func() float64 { return 1 }
 	runner := subscribeOrders(t, client)
 	d.setFailOpens(1)
 	require.NoError(t, client.requestReconnect(errors.New("pre-run reconnect"), 0))
 	waitSignal(t, waitCh(t, recorded.sleepStarted, 2*time.Second, "sleep token"), 2*time.Second, "sleep reg")
-	recorded.Advance(0)
+	recorded.Advance(reconnectDriverInitialInterval)
 	wantErr := client.awaitRebuild(context.Background(), nil, 0, nil)
 	require.Error(t, wantErr)
 	done := make(chan error, 1)
@@ -853,12 +853,35 @@ func TestConsumerErrorsAndSevereReader(t *testing.T) {
 		go func() { done <- runner.Run(ctx) }()
 		c := waitCh(t, d.created, 2*time.Second, "consumer")
 		waitReconnectCondition(t, func() bool { return runnerState(runner) == lifecycle.Ready })
-		c.sendError(&driver.Error{Driver: d.Name(), Op: "consumer", K: driver.KindNotFound, Err: errors.New("queue missing")})
+		c.sendError(&driver.Error{Driver: d.Name(), Op: "consumer", K: driver.KindTooLarge, Err: errors.New("message too large")})
 		rec.waitForCall(t, time.Second)
 		require.Equal(t, lifecycle.Ready, runnerState(runner))
 		c.sendError(&driver.Error{Driver: d.Name(), Op: "consumer", K: driver.KindFatal, Err: errors.New("permission denied")})
 		require.Error(t, waitCh(t, done, 2*time.Second, "severe then fatal"))
 		require.Equal(t, lifecycle.Failed, runnerState(runner))
+	})
+	t.Run("not found and permission fail runner", func(t *testing.T) {
+		for _, kind := range []driver.Kind{driver.KindNotFound, driver.KindPermission} {
+			t.Run(kind.String(), func(t *testing.T) {
+				d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 1)}
+				rec := newErrorHandlerRecorder()
+				client := newReconnectTestClient(t, d, nil, 0, WithErrorHandler(rec.handle))
+				runner := reconnectSub(t, client, "fatal-kind", "orders.created", nil)
+				ctx, cancel := context.WithCancel(context.Background())
+				t.Cleanup(cancel)
+				done := make(chan error, 1)
+				go func() { done <- runner.Run(ctx) }()
+				c := waitCh(t, d.created, 2*time.Second, "consumer")
+				waitReconnectCondition(t, func() bool { return runnerState(runner) == lifecycle.Ready })
+				reported := &driver.Error{Driver: d.Name(), Op: "consumer", K: kind, Err: errors.New("consumer fatal")}
+				c.sendError(reported)
+				rec.waitForCall(t, time.Second)
+				require.ErrorIs(t, waitCh(t, done, 2*time.Second, "not found/permission fatal"), reported)
+				require.Equal(t, lifecycle.Failed, runnerState(runner))
+				require.ErrorIs(t, client.Health(context.Background()), reported)
+				require.ErrorIs(t, client.Ready(context.Background()), reported)
+			})
+		}
 	})
 }
 
@@ -876,12 +899,7 @@ func newRetirementTestClientWithCloseTimeout(t *testing.T, closeTimeout time.Dur
 	d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 8)}
 	client := newReconnectTestClient(t, d, recorded, 0)
 	client.config.Lifecycle.CloseTimeout = closeTimeout
-	client.reconnectRandom = func() float64 {
-		if closeTimeout == time.Minute {
-			return 1
-		}
-		return 0
-	}
+	client.reconnectRandom = func() float64 { return 1 }
 	publishRetirementMessage(t, client)
 	return client, d, recorded
 }
@@ -937,7 +955,7 @@ func beginRetirementReconnect(t *testing.T, client *Client, recorded *recordingC
 	for len(recorded.timerStarted) > 0 {
 		<-recorded.timerStarted
 	}
-	recorded.Advance(0)
+	recorded.Advance(reconnectDriverInitialInterval)
 }
 
 func expireRetirementWait(t *testing.T, client *Client, recorded *recordingClock) {
@@ -1315,7 +1333,7 @@ func TestRunnerRepairsAndPreservesOwner(t *testing.T) {
 		recorded := &recordingClock{Fake: fake, sleepStarted: make(chan chan struct{}, 8)}
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 16)}
 		client := newReconnectTestClient(t, d, recorded, 0)
-		client.reconnectRandom = func() float64 { return 0 }
+		client.reconnectRandom = func() float64 { return 1 }
 		var causingHandled, victimHandled atomic.Int32
 		causing := namedRunner(t, client, "causing", &causingHandled)
 		victim := namedRunner(t, client, "victim", &victimHandled)
@@ -1335,7 +1353,7 @@ func TestRunnerRepairsAndPreservesOwner(t *testing.T) {
 			reconnDone <- client.awaitRebuild(context.Background(), errors.New("causing reconnect"), 0, nil)
 		}()
 		waitSignal(t, waitCh(t, recorded.sleepStarted, 2*time.Second, "sleep token"), 2*time.Second, "sleep reg")
-		fake.Advance(0)
+		fake.Advance(reconnectDriverInitialInterval)
 		require.NoError(t, waitCh(t, reconnDone, 2*time.Second, "awaitRebuild"))
 		svcCtx, stopSvc := context.WithCancel(context.Background())
 		svcDone := make(chan struct{})
@@ -1353,7 +1371,7 @@ func TestRunnerRepairsAndPreservesOwner(t *testing.T) {
 					}
 				case tok := <-recorded.sleepStarted:
 					<-tok
-					fake.Advance(0)
+					fake.Advance(reconnectDriverMaxInterval)
 				}
 			}
 		}()
@@ -1378,7 +1396,7 @@ func TestConsumerOpenAndSwapContainment(t *testing.T) {
 		recorded := &recordingClock{Fake: fake, sleepStarted: make(chan chan struct{}, 4)}
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 4)}
 		client := newReconnectTestClient(t, d, recorded, 0)
-		client.reconnectRandom = func() float64 { return 0 }
+		client.reconnectRandom = func() float64 { return 1 }
 		require.NoError(t, client.requestReconnect(errors.New("supervisor reconnect"), 0))
 		waitSignal(t, waitCh(t, recorded.sleepStarted, 2*time.Second, "sleep token"), 2*time.Second, "sleep reg")
 		runner := subscribeOrders(t, client)
@@ -1387,7 +1405,7 @@ func TestConsumerOpenAndSwapContainment(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- runner.Run(ctx) }()
 		waitReconnectCondition(t, func() bool { runner.mu.Lock(); defer runner.mu.Unlock(); return runner.started })
-		fake.Advance(0)
+		fake.Advance(reconnectDriverInitialInterval)
 		waitReconnectCondition(t, func() bool { return !client.isReconnecting() })
 		require.Equal(t, 2, d.connCount())
 		c := waitCh(t, d.created, 2*time.Second, "consumer")
@@ -1400,7 +1418,7 @@ func TestConsumerOpenAndSwapContainment(t *testing.T) {
 		recorded := &recordingClock{Fake: fake, sleepStarted: make(chan chan struct{}, 4)}
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 4)}
 		client := newReconnectTestClient(t, d, recorded, 0)
-		client.reconnectRandom = func() float64 { return 0 }
+		client.reconnectRandom = func() float64 { return 1 }
 		runner := subscribeOrders(t, client)
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
@@ -1439,7 +1457,7 @@ func TestConsumerOpenAndSwapContainment(t *testing.T) {
 			defer runner.mu.Unlock()
 			return runner.consumer == repl
 		})
-		fake.Advance(0)
+		fake.Advance(reconnectDriverInitialInterval)
 		waitReconnectCondition(t, func() bool { return !client.isReconnecting() })
 		require.Zero(t, retiring.openAtClose.Load())
 		require.Equal(t, 2, d.connCount())
@@ -1893,7 +1911,7 @@ func TestReconnectProtocolBehaviour(t *testing.T) {
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 8)}
 		var output logSink
 		client := newReconnectTestClientWithLogger(t, d, recorded, 0, slog.New(slog.NewTextHandler(&output, nil)))
-		client.reconnectRandom = func() float64 { return 0 }
+		client.reconnectRandom = func() float64 { return 1 }
 		var handled atomic.Int32
 		runner := namedRunner(t, client, "orders", &handled)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1904,8 +1922,8 @@ func TestReconnectProtocolBehaviour(t *testing.T) {
 		d.setFailConsumersWithError(1, errors.New("consumer unavailable"))
 		d.setFailOpens(1)
 		first.sendError(consumerTransient(d, "disconnected"))
-		advanceReconnect(t, recorded, 0, 1)
-		advanceReconnect(t, recorded, 0, 2)
+		advanceReconnect(t, recorded, reconnectDriverInitialInterval, 1)
+		advanceReconnect(t, recorded, 2*reconnectDriverInitialInterval, 2)
 		repl := waitCh(t, d.created, 2*time.Second, "replacement")
 		waitReconnectCondition(t, func() bool { return runnerState(runner) == lifecycle.Ready && !client.isReconnecting() })
 		require.Equal(t, 3, d.OpenCount())
@@ -1919,7 +1937,7 @@ func TestReconnectProtocolBehaviour(t *testing.T) {
 		recorded := &recordingClock{Fake: clock.NewFake(time.Unix(820, 0)), sleepStarted: make(chan chan struct{}, 4)}
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 8)}
 		client := newReconnectTestClient(t, d, recorded, 0)
-		client.reconnectRandom = func() float64 { return 0 }
+		client.reconnectRandom = func() float64 { return 1 }
 		var cH, wH atomic.Int32
 		causing, waiting := namedRunner(t, client, "causing", &cH), namedRunner(t, client, "waiting", &wH)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1946,7 +1964,7 @@ func TestReconnectProtocolBehaviour(t *testing.T) {
 		recorded := &recordingClock{Fake: clock.NewFake(time.Unix(830, 0)), sleepStarted: make(chan chan struct{}, 4)}
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 8)}
 		client := newReconnectTestClient(t, d, recorded, 0)
-		client.reconnectRandom = func() float64 { return 0 }
+		client.reconnectRandom = func() float64 { return 1 }
 		openStarted, openRelease := make(chan struct{}), make(chan struct{})
 		var releaseOnce sync.Once
 		t.Cleanup(func() { releaseOnce.Do(func() { close(openRelease) }) })
@@ -1957,7 +1975,7 @@ func TestReconnectProtocolBehaviour(t *testing.T) {
 		waitReconnectCondition(t, func() bool { return runnerState(causing) == lifecycle.Ready && runnerState(victim) == lifecycle.Ready })
 		d.setFailConsumers(1)
 		consumers["causing"].sendError(consumerTransient(d, "disconnected"))
-		advanceReconnect(t, recorded, 0, 1)
+		advanceReconnect(t, recorded, reconnectDriverInitialInterval, 1)
 		waitSignal(t, openStarted, 2*time.Second, "victim open")
 		require.Equal(t, 2, d.OpenCount())
 		require.Zero(t, d.connAt(0).openAtClose.Load())
@@ -1980,7 +1998,7 @@ func TestReconnectProtocolBehaviour(t *testing.T) {
 		recorded := &recordingClock{Fake: clock.NewFake(time.Unix(840, 0)), sleepStarted: make(chan chan struct{}, 4)}
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 8)}
 		client := newReconnectTestClient(t, d, recorded, 0)
-		client.reconnectRandom = func() float64 { return 0 }
+		client.reconnectRandom = func() float64 { return 1 }
 		var cH, vH atomic.Int32
 		causing, victim := namedRunner(t, client, "causing", &cH), namedRunner(t, client, "victim", &vH)
 		consumers, done := startRunners(t, d, map[string]*Runner{"causing": causing, "victim": victim})
@@ -1999,7 +2017,7 @@ func TestReconnectProtocolBehaviour(t *testing.T) {
 		recorded := &recordingClock{Fake: clock.NewFake(time.Unix(850, 0)), sleepStarted: make(chan chan struct{}, 4)}
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 8)}
 		client := newReconnectTestClient(t, d, recorded, 1)
-		client.reconnectRandom = func() float64 { return 0 }
+		client.reconnectRandom = func() float64 { return 1 }
 		var handled atomic.Int32
 		runner := namedRunner(t, client, "orders", &handled)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -2011,7 +2029,7 @@ func TestReconnectProtocolBehaviour(t *testing.T) {
 		d.setFailConsumers(1)
 		d.setFailOpens(1)
 		first.sendError(consumerTransient(d, "disconnected"))
-		advanceReconnect(t, recorded, 0, 1)
+		advanceReconnect(t, recorded, reconnectDriverInitialInterval, 1)
 		runErr := waitCh(t, done, 2*time.Second, "Run")
 		k, ok := driver.Classify(runErr)
 		require.True(t, ok && k == driver.KindFatal)
@@ -2039,7 +2057,7 @@ func TestReconnectProtocolBehaviour(t *testing.T) {
 				recorded := &recordingClock{Fake: clock.NewFake(time.Unix(860, 0)), sleepStarted: make(chan chan struct{}, 4)}
 				d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 8)}
 				client := newReconnectTestClient(t, d, recorded, 0)
-				client.reconnectRandom = func() float64 { return 0 }
+				client.reconnectRandom = func() float64 { return 1 }
 				var cH, vH atomic.Int32
 				causing, victim := namedRunner(t, client, "causing", &cH), namedRunner(t, client, "victim", &vH)
 				consumers, _ := startRunners(t, d, map[string]*Runner{"causing": causing, "victim": victim})
@@ -2062,7 +2080,7 @@ func TestReconnectProtocolBehaviour(t *testing.T) {
 					require.Equal(t, int32(1), retiring.openConsumers.Load())
 					release()
 				}
-				advanceReconnect(t, recorded, 0, 1)
+				advanceReconnect(t, recorded, reconnectDriverInitialInterval, 1)
 				waitReconnectCondition(t, func() bool { return !client.isReconnecting() })
 				require.True(t, retiring.closed.Load())
 				require.Zero(t, retiring.openAtClose.Load())
@@ -2078,7 +2096,7 @@ func TestTopologyReplayAndDeclaredDestinations(t *testing.T) {
 		recorded := &recordingClock{Fake: clock.NewFake(time.Unix(510, 0)), sleepStarted: make(chan chan struct{}, 4)}
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 4)}
 		client := newReconnectTestClient(t, d, recorded, 0)
-		client.reconnectRandom = func() float64 { return 0 }
+		client.reconnectRandom = func() float64 { return 1 }
 		runner := reconnectSub(t, client, "orders", "orders.created", nil, func(s *Subscription) {
 			s.Retry = RetryConfig{MaxAttempts: 2, InitialInterval: 250 * time.Millisecond}
 		})
@@ -2094,7 +2112,7 @@ func TestTopologyReplayAndDeclaredDestinations(t *testing.T) {
 		require.NotEmpty(t, delayed)
 		require.NoError(t, client.requestReconnect(errors.New("transient"), 0))
 		waitSignal(t, waitCh(t, recorded.sleepStarted, 2*time.Second, "sleep token"), 2*time.Second, "sleep reg")
-		recorded.Advance(0)
+		recorded.Advance(reconnectDriverInitialInterval)
 		waitReconnectCondition(t, func() bool { return !client.isReconnecting() })
 		ensured := d.connAt(1).admin.ensuredDestinations()
 		for _, name := range delayed {
@@ -2107,7 +2125,7 @@ func TestTopologyReplayAndDeclaredDestinations(t *testing.T) {
 		recorded := &recordingClock{Fake: clock.NewFake(time.Unix(530, 0)), sleepStarted: make(chan chan struct{}, 4)}
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 4)}
 		client := newReconnectTestClient(t, d, recorded, 0)
-		client.reconnectRandom = func() float64 { return 0 }
+		client.reconnectRandom = func() float64 { return 1 }
 		gate := make(chan struct{})
 		entered := make(chan struct{}, subs)
 		var conc, peak atomic.Int32
@@ -2128,7 +2146,7 @@ func TestTopologyReplayAndDeclaredDestinations(t *testing.T) {
 			reconnectSub(t, client, name, "orders.created", nil)
 		}
 		require.NoError(t, client.requestReconnect(errors.New("lost"), 0))
-		advanceReconnect(t, recorded, 0, 1)
+		advanceReconnect(t, recorded, reconnectDriverInitialInterval, 1)
 		for range topologyReplayConcurrency {
 			waitSignal(t, entered, 2*time.Second, "concurrent replay")
 		}
@@ -2144,7 +2162,7 @@ func TestTopologyReplayAndDeclaredDestinations(t *testing.T) {
 		recorded := &recordingClock{Fake: clock.NewFake(time.Unix(520, 0)), sleepStarted: make(chan chan struct{}, 4)}
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 4)}
 		client := newReconnectTestClient(t, d, recorded, 0)
-		client.reconnectRandom = func() float64 { return 0 }
+		client.reconnectRandom = func() float64 { return 1 }
 		orders := reconnectSub(t, client, "orders", "orders.created", nil, func(s *Subscription) {
 			s.Retry = RetryConfig{MaxAttempts: 2, InitialInterval: 250 * time.Millisecond}
 		})
@@ -2162,7 +2180,7 @@ func TestTopologyReplayAndDeclaredDestinations(t *testing.T) {
 		}
 		require.NoError(t, client.requestReconnect(errors.New("transient"), 0))
 		waitSignal(t, waitCh(t, recorded.sleepStarted, 2*time.Second, "sleep token"), 2*time.Second, "sleep reg")
-		recorded.Advance(0)
+		recorded.Advance(reconnectDriverInitialInterval)
 		waitReconnectCondition(t, func() bool { return !client.isReconnecting() })
 		client.mu.Lock()
 		installed, epoch := client.current.conn == driver.Conn(d.connAt(1)), client.current.epoch
@@ -2257,6 +2275,7 @@ func TestRetirementCeilingAndRetryLoop(t *testing.T) {
 		closeDiscardedProducer(client, p, 1, context.Background())
 		require.Equal(t, 1, heldRetirementCount(client))
 		require.Equal(t, int32(1), old.producerCloseCalls.Load())
+		waitReconnectCondition(t, func() bool { return recorded.NumWaiters() == 1 })
 		recorded.Advance(100 * time.Millisecond)
 		waitHeldRetirements(t, client, 0)
 		require.Equal(t, int32(2), old.producerCloseCalls.Load())

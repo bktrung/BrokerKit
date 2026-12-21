@@ -313,9 +313,21 @@ type recordingConsumer struct {
 
 func (c *recordingConsumer) Messages() <-chan driver.InboundMessage { return c.messages }
 func (c *recordingConsumer) Errors() <-chan error                   { return c.errs }
-func (c *recordingConsumer) Pause(dest ...string) error             { return c.inner.Pause(dest...) }
+func (c *recordingConsumer) Pause(dest ...string) error {
+	pauser, ok := c.inner.(driver.Pauser)
+	if !ok {
+		return driver.ErrUnsupported
+	}
+	return pauser.Pause(dest...)
+}
 
-func (c *recordingConsumer) Resume(dest ...string) error { return c.inner.Resume(dest...) }
+func (c *recordingConsumer) Resume(dest ...string) error {
+	pauser, ok := c.inner.(driver.Pauser)
+	if !ok {
+		return driver.ErrUnsupported
+	}
+	return pauser.Resume(dest...)
+}
 
 func (c *recordingConsumer) Lag(ctx context.Context) (map[string]int64, error) {
 	return c.inner.Lag(ctx)
@@ -445,7 +457,7 @@ func recordingClientConfig() brokerkit.Config {
 	return brokerkit.Config{
 		Env: "test", Service: "orders", InstanceID: "recording-order-tests",
 		Broker:    brokerkit.BrokerConfig{Driver: "inmem", ConnectTimeout: 5 * time.Second, DefaultPrefetch: 8},
-		Topology:  brokerkit.TopologyConfig{AutoCreate: true, Priorities: []brokerkit.Priority{brokerkit.PriorityMedium}},
+		Topology:  brokerkit.TopologyConfig{Policy: brokerkit.TopologyDeclare, Priorities: []brokerkit.Priority{brokerkit.PriorityMedium}},
 		Codec:     brokerkit.CodecConfig{Default: "json", MaxHeaderBytes: brokerkit.CoreMaxHeaderBytes, MaxBodyBytes: 1 << 20},
 		Lifecycle: brokerkit.LifecycleConfig{DrainTimeout: 10 * time.Second, HandlerGrace: time.Second, CloseTimeout: 5 * time.Second},
 	}

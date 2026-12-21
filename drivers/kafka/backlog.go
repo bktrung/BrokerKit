@@ -71,10 +71,14 @@ func (s kafkaOffsetSnapshot) lagAndProbes(operation string) (map[string]int64, m
 		if !ok {
 			return nil, nil, classify(operation, driver.KindNotFound, fmt.Errorf("destination %q is missing: %w", destination, driver.ErrDestinationMissing))
 		}
+		startPartitions := s.starts[destination]
 		var total int64
 		for partition, end := range partitions {
 			start, ok := s.starts.Lookup(destination, partition)
 			if !ok {
+				if len(startPartitions) > 0 {
+					return nil, nil, classify(operation, driver.KindTransient, fmt.Errorf("destination %q partition %d: %w", destination, partition, errOffsetSnapshotMismatch))
+				}
 				return nil, nil, classify(operation, driver.KindNotFound, fmt.Errorf("destination %q partition %d has no start offset", destination, partition))
 			}
 			committedOffset := start.Offset
@@ -259,25 +263,57 @@ type kafkaBacklogFetcher interface {
 	PollFetches(context.Context) kgo.Fetches
 }
 
+type kafkaBacklogPartitionRemover interface {
+	RemoveConsumePartitions(map[string][]int32)
+}
+
 func pollKafkaBacklog(ctx context.Context, client kafkaBacklogFetcher, wanted map[partitionKey]struct{}) kgo.Fetches {
 	var fetches kgo.Fetches
 	seen := make(map[partitionKey]struct{}, len(wanted))
+	remover, canRemove := client.(kafkaBacklogPartitionRemover)
 	for len(seen) < len(wanted) && ctx.Err() == nil {
 		batch := client.PollFetches(ctx)
-		fetches = append(fetches, batch...)
 		if len(batch) == 0 {
 			break
 		}
 		prevSeen := len(seen)
-		for _, fetch := range batch {
-			for _, topic := range fetch.Topics {
-				for _, partition := range topic.Partitions {
-					key := partitionKey{destination: topic.Topic, partition: partition.Partition}
-					if _, ok := wanted[key]; ok {
-						seen[key] = struct{}{}
+		var toRemove map[string][]int32
+		for i := range batch {
+			var keptTopics []kgo.FetchTopic
+			for j := range batch[i].Topics {
+				topic := &batch[i].Topics[j]
+				var keptPartitions []kgo.FetchPartition
+				for k := range topic.Partitions {
+					fp := topic.Partitions[k]
+					key := partitionKey{destination: topic.Topic, partition: fp.Partition}
+					if _, ok := wanted[key]; !ok {
+						continue
+					}
+					if _, alreadySeen := seen[key]; alreadySeen {
+						continue
+					}
+					seen[key] = struct{}{}
+					keptPartitions = append(keptPartitions, fp)
+					if canRemove {
+						if toRemove == nil {
+							toRemove = make(map[string][]int32)
+						}
+						toRemove[topic.Topic] = append(toRemove[topic.Topic], fp.Partition)
 					}
 				}
+				if len(keptPartitions) > 0 {
+					keptTopics = append(keptTopics, kgo.FetchTopic{
+						Topic:      topic.Topic,
+						Partitions: keptPartitions,
+					})
+				}
 			}
+			if len(keptTopics) > 0 {
+				fetches = append(fetches, kgo.Fetch{Topics: keptTopics})
+			}
+		}
+		if canRemove && len(toRemove) > 0 {
+			remover.RemoveConsumePartitions(toRemove)
 		}
 		hasUnscopedError := false
 		for _, fetchErr := range batch.Errors() {

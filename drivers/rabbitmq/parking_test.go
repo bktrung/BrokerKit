@@ -52,12 +52,12 @@ func TestParkingOfNamesOneQueuePerDelayedDestination(t *testing.T) {
 }
 
 // TestProducerTargetRoutesByDestinationDelay proves a parked message carries
-// its destination's delay as its expiration, rounded up to whole milliseconds,
-// since the parking queue has no TTL of its own.
+// its destination's delay as its expiration, rounded up to whole milliseconds
+// plus 1ms padding to absorb RabbitMQ's integer-ms enqueue floor truncation.
 func TestProducerTargetRoutesByDestinationDelay(t *testing.T) {
 	p := &producer{conn: &conn{deferred: map[string]time.Duration{"d": 1500 * time.Microsecond}}}
-	if exchange, routingKey, expiration := p.target(driver.OutboundMessage{Destination: "d"}); exchange != "" || routingKey != "d.park" || expiration != "2" {
-		t.Fatalf("target(delayed) = (%q, %q, %q), want the default exchange, the parking queue and expiration 2", exchange, routingKey, expiration)
+	if exchange, routingKey, expiration := p.target(driver.OutboundMessage{Destination: "d"}); exchange != "" || routingKey != "d.park" || expiration != "3" {
+		t.Fatalf("target(delayed) = (%q, %q, %q), want the default exchange, the parking queue and expiration 3", exchange, routingKey, expiration)
 	}
 	if exchange, routingKey, expiration := p.target(driver.OutboundMessage{Destination: "plain"}); exchange != "" || routingKey != "plain" || expiration != "" {
 		t.Fatalf("target(plain) = (%q, %q, %q), want the destination queue and no expiration", exchange, routingKey, expiration)
@@ -78,8 +78,8 @@ func TestTopologyNoneRoutesDelayedMessagesToTheParkingQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := &producer{conn: c}
-	if _, routingKey, expiration := p.target(driver.OutboundMessage{Destination: "d"}); routingKey != "d.park" || expiration != "5000" {
-		t.Fatalf("target() = (%q, %q), want the parking queue the operator provisions for this spec and expiration 5000", routingKey, expiration)
+	if _, routingKey, expiration := p.target(driver.OutboundMessage{Destination: "d"}); routingKey != "d.park" || expiration != "5001" {
+		t.Fatalf("target() = (%q, %q), want the parking queue the operator provisions for this spec and expiration 5001", routingKey, expiration)
 	}
 }
 
@@ -87,9 +87,12 @@ func TestTopologyNoneRoutesDelayedMessagesToTheParkingQueue(t *testing.T) {
 // message expiration can carry is refused under every policy, before any
 // routing state is recorded, rather than parked and released early.
 func TestEnsureTopologyRefusesDelayAboveTheLongestExpiration(t *testing.T) {
-	longest := time.Duration(maxParkDelayMillis) * time.Millisecond
+	longest := time.Duration(maxParkDelayMillis-1) * time.Millisecond
 	if !parkDelayFits(longest) || parkDelayFits(longest+time.Nanosecond) {
 		t.Fatalf("parkDelayFits must accept %s and refuse anything longer, which rounds up past the limit", longest)
+	}
+	if parkDelayFits(0) || parkDelayFits(-time.Millisecond) {
+		t.Fatal("parkDelayFits must refuse zero and negative delays")
 	}
 	tooLong := longest + time.Millisecond
 	for _, policy := range []driver.TopologyPolicy{driver.TopologyDeclare, driver.TopologyVerify, driver.TopologyNone} {

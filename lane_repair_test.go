@@ -327,7 +327,7 @@ func TestSourceFailureTakesPrecedenceOverConsumerReport(t *testing.T) {
 		waitSignal(t, done, 2*time.Second, "runner stop")
 	})
 	waitOwnerReady(t, runner)
-	report := &driver.Error{Driver: "owner-probe", Op: "consumer", K: driver.KindNotFound, Err: errors.New("destination missing")}
+	report := &driver.Error{Driver: "owner-probe", Op: "consumer", K: driver.KindTooLarge, Err: errors.New("message exceeds broker limit")}
 	consumer.errors <- report
 	rec.waitForCall(t, time.Second)
 	once.Do(func() { close(release) })
@@ -340,42 +340,65 @@ func TestSourceFailureTakesPrecedenceOverConsumerReport(t *testing.T) {
 }
 
 func TestConsumerReportBelongsToGeneration(t *testing.T) {
-	for _, kind := range []driver.Kind{driver.KindNotFound, driver.KindTooLarge, driver.KindPermission} {
-		for _, ending := range []string{"live", "repaired-drain", "repaired-close"} {
-			t.Run(kind.String()+"/"+ending, func(t *testing.T) {
-				repaired := ending != "live"
-				d := &laneRepairDriver{created: make(chan *laneRepairConsumer, 8)}
-				rec := newErrorHandlerRecorder()
-				client, err := New(context.Background(), testClientConfig(t), WithDriver(d), withClock(clock.NewFake(time.Unix(940, 0))), WithErrorHandler(rec.handle))
-				require.NoError(t, err)
-				t.Cleanup(func() { _ = client.Close(context.Background()) })
-				var handled atomic.Int32
-				runner, _ := startLaneRunner(t, client, laneRepairSubscription("orders", &handled))
-				consumer := waitLaneConsumer(t, d, "orders")
-				report := &driver.Error{Driver: d.Name(), Op: "consumer", K: kind, Err: errors.New("consumer report")}
-				consumer.sendError(report)
-				rec.waitForCall(t, time.Second)
-				rec.mu.Lock()
-				got := rec.calls[0].err
-				rec.mu.Unlock()
-				require.ErrorIs(t, got, report)
-				if repaired {
-					consumer.sendError(transientLaneError(d))
-					waitLaneConsumer(t, d, "orders").send(laneRepairMessage(t, "after", "orders.created"))
-					waitAtomicCount(t, &handled, 1)
-				}
-				if ending == "repaired-close" {
-					require.NoError(t, client.Close(context.Background()))
-				}
-				err = runner.Drain(context.Background())
-				if repaired {
-					require.NoError(t, err)
-				} else {
-					require.ErrorIs(t, err, report)
-				}
+	for _, ending := range []string{"live", "repaired-drain", "repaired-close"} {
+		t.Run(driver.KindTooLarge.String()+"/"+ending, func(t *testing.T) {
+			repaired := ending != "live"
+			d := &laneRepairDriver{created: make(chan *laneRepairConsumer, 8)}
+			rec := newErrorHandlerRecorder()
+			client, err := New(context.Background(), testClientConfig(t), WithDriver(d), withClock(clock.NewFake(time.Unix(940, 0))), WithErrorHandler(rec.handle))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = client.Close(context.Background()) })
+			var handled atomic.Int32
+			runner, _ := startLaneRunner(t, client, laneRepairSubscription("orders", &handled))
+			consumer := waitLaneConsumer(t, d, "orders")
+			report := &driver.Error{Driver: d.Name(), Op: "consumer", K: driver.KindTooLarge, Err: errors.New("consumer report")}
+			consumer.sendError(report)
+			rec.waitForCall(t, time.Second)
+			rec.mu.Lock()
+			got := rec.calls[0].err
+			rec.mu.Unlock()
+			require.ErrorIs(t, got, report)
+			if repaired {
+				consumer.sendError(transientLaneError(d))
+				waitLaneConsumer(t, d, "orders").send(laneRepairMessage(t, "after", "orders.created"))
+				waitAtomicCount(t, &handled, 1)
+			}
+			if ending == "repaired-close" {
 				require.NoError(t, client.Close(context.Background()))
-			})
-		}
+			}
+			err = runner.Drain(context.Background())
+			if repaired {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, report)
+			}
+			require.NoError(t, client.Close(context.Background()))
+		})
+	}
+	for _, kind := range []driver.Kind{driver.KindNotFound, driver.KindPermission} {
+		t.Run(kind.String()+"/fails-runner-and-health", func(t *testing.T) {
+			d := &laneRepairDriver{created: make(chan *laneRepairConsumer, 8)}
+			rec := newErrorHandlerRecorder()
+			client, err := New(context.Background(), testClientConfig(t), WithDriver(d), withClock(clock.NewFake(time.Unix(940, 0))), WithErrorHandler(rec.handle))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = client.Close(context.Background()) })
+			var handled atomic.Int32
+			runner, err := client.Subscribe(context.Background(), laneRepairSubscription("orders", &handled))
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			done := make(chan error, 1)
+			go func() { done <- runner.Run(ctx) }()
+			consumer := waitLaneConsumer(t, d, "orders")
+			report := &driver.Error{Driver: d.Name(), Op: "consumer", K: kind, Err: errors.New("fatal consumer error")}
+			consumer.sendError(report)
+			rec.waitForCall(t, time.Second)
+			runErr := waitCh(t, done, 2*time.Second, "runner exit")
+			require.ErrorIs(t, runErr, report)
+			require.Equal(t, lifecycle.Failed, runnerState(runner))
+			require.ErrorIs(t, client.Health(context.Background()), report)
+			require.ErrorIs(t, client.Ready(context.Background()), report)
+		})
 	}
 }
 
@@ -466,4 +489,129 @@ func TestLaneRepairLifecycle(t *testing.T) {
 		waitReconnectCondition(t, func() bool { return runnerState(runner) == lifecycle.Closed })
 		require.Equal(t, 1, d.openCount())
 	})
+}
+
+func TestRepairAbandonedUncooperativeHandlerTripsLeftoverBudget(t *testing.T) {
+	started, release := make(chan struct{}, 1), make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	sub := pipelineTestSubscription(func(context.Context, *Event) error {
+		started <- struct{}{}
+		<-release
+		return nil
+	})
+	sub.Concurrency, sub.Prefetch, sub.HandlerTimeout = 1, 1, 10*time.Millisecond
+	f := newLeftoverRunnerFixture(t, sub)
+
+	requeued := make(chan struct{})
+	f.consumer.send(leftoverMessage(t, "stuck-across-repair", &dispatchSettler{onSettle: func() { close(requeued) }}))
+	waitSignal(t, started, time.Second, "handler start")
+
+	waitUntil(t, time.Second, func() bool { return f.clock.NumWaiters() >= 1 })
+	f.consumer.sendError(transientLaneError(f.driver))
+	waitUntil(t, time.Second, func() bool { return f.clock.NumWaiters() >= 2 })
+	f.clock.Advance(10 * time.Millisecond)
+	waitSignal(t, requeued, time.Second, "requeue after grace")
+	waitLaneConsumer(t, f.driver, sub.Name)
+	require.NoError(t, f.client.Health(context.Background()))
+
+	waitUntil(t, time.Second, func() bool { return f.clock.NumWaiters() >= 1 })
+	f.clock.Advance(30 * time.Millisecond)
+	assertLeftoverFailure(t, f)
+}
+
+func TestRepairAbandonedCooperativeHandlerDoesNotOverlapOrCountLeftover(t *testing.T) {
+	var active, maxActive atomic.Int32
+	gen1Started, gen1Cancelled, gen2Handled := make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
+	gen1Release := make(chan struct{})
+	sub := pipelineTestSubscription(func(ctx context.Context, ev *Event) error {
+		cur := active.Add(1)
+		for prev := maxActive.Load(); cur > prev && !maxActive.CompareAndSwap(prev, cur); prev = maxActive.Load() {
+		}
+		defer active.Add(-1)
+		if ev.ID() == "gen1" {
+			gen1Started <- struct{}{}
+			<-ctx.Done()
+			gen1Cancelled <- struct{}{}
+			<-gen1Release
+			return ctx.Err()
+		}
+		gen2Handled <- struct{}{}
+		return nil
+	})
+	sub.Mode, sub.Concurrency, sub.Prefetch, sub.HandlerTimeout = OrderedByKey, 1, 1, 200*time.Millisecond
+
+	d := &laneRepairDriver{created: make(chan *laneRepairConsumer, 4)}
+	client := newLaneRepairClient(t, d)
+	client.mu.Lock()
+	client.effective.OrderedByKey = true
+	client.mu.Unlock()
+	runner, err := client.Subscribe(context.Background(), sub)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	runDone := make(chan error, 1)
+	go func() { runDone <- runner.Run(ctx) }()
+
+	gen1 := waitLaneConsumer(t, d, sub.Name)
+	gen1Settled := make(chan struct{})
+	gen1Msg := laneRepairMessage(t, "gen1", "orders.created")
+	gen1Settler := &dispatchSettler{onSettle: func() { close(gen1Settled) }}
+	gen1Msg.Settle = gen1Settler
+	gen1.send(gen1Msg)
+	waitSignal(t, gen1Started, time.Second, "gen1 handler started")
+
+	gen1.sendError(transientLaneError(d))
+	waitSignal(t, gen1Cancelled, time.Second, "gen1 cancelled by repair")
+
+	select {
+	case c := <-d.created:
+		t.Fatalf("gen2 consumer opened while gen1 handler was still running: %p", c)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(gen1Release)
+	waitSignal(t, gen1Settled, time.Second, "gen1 requeued")
+	gen1Settler.mu.Lock()
+	require.True(t, gen1Settler.nacked && !gen1Settler.acked)
+	gen1Settler.mu.Unlock()
+
+	gen2 := waitLaneConsumer(t, d, sub.Name)
+	gen2.send(laneRepairMessage(t, "gen2", "orders.created"))
+	waitSignal(t, gen2Handled, time.Second, "gen2 handled")
+
+	require.Equal(t, int32(1), maxActive.Load(), "gen1 and gen2 handlers overlapped under OrderedByKey/Concurrency=1")
+	require.NoError(t, client.Health(context.Background()))
+	require.NoError(t, runner.Drain(context.Background()))
+	require.NoError(t, waitCh(t, runDone, time.Second, "runner exit"))
+}
+
+func TestReconnectOrderedByKeyLossFailsRunnerAndHealth(t *testing.T) {
+	d := &laneRepairDriver{created: make(chan *laneRepairConsumer, 4)}
+	client := newLaneRepairClient(t, d)
+	client.mu.Lock()
+	client.effective.OrderedByKey = true
+	client.mu.Unlock()
+
+	sub := laneRepairSubscription("orders", new(atomic.Int32))
+	sub.Mode = OrderedByKey
+	runner, err := client.Subscribe(context.Background(), sub)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	runDone := make(chan error, 1)
+	go func() { runDone <- runner.Run(ctx) }()
+	gen1 := waitLaneConsumer(t, d, "orders")
+	waitOwnerReady(t, runner)
+
+	client.mu.Lock()
+	client.effective.OrderedByKey = false
+	client.mu.Unlock()
+	gen1.sendError(transientLaneError(d))
+
+	runErr := waitCh(t, runDone, 2*time.Second, "runner stop after OrderedByKey loss")
+	kind, classified := driver.Classify(runErr)
+	require.True(t, classified)
+	require.Equal(t, driver.KindFatal, kind)
+	require.ErrorContains(t, runErr, "ordered_by_key")
+	require.ErrorContains(t, client.Health(context.Background()), "ordered_by_key")
 }

@@ -83,7 +83,7 @@ func (p *producer) Publish(ctx context.Context, msgs ...driver.OutboundMessage) 
 	records := make([]*kgo.Record, 0, len(msgs))
 	recordIndexes := make([]int, 0, len(msgs))
 	for i, msg := range msgs {
-		if p.cfg.Effective.MaxMessageBytes > 0 && len(msg.Body) > p.cfg.Effective.MaxMessageBytes {
+		if p.cfg.Effective != nil && p.cfg.Effective.MaxMessageBytes > 0 && len(msg.Body) > p.cfg.Effective.MaxMessageBytes {
 			failed[i] = classify("publish", driver.KindTooLarge, fmt.Errorf("message body exceeds MaxMessageBytes (%d)", p.cfg.Effective.MaxMessageBytes))
 			continue
 		}

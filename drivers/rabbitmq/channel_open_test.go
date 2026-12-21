@@ -33,6 +33,7 @@ func newChannelOpenPeer(t *testing.T, wrap ...func(net.Conn) net.Conn) (*conn, *
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = ln.Close() })
 	peer := &channelOpenPeer{frames: make(chan amqpFrame, 32), done: make(chan struct{})}
 	accepted := make(chan error, 1)
 	go func() {
@@ -91,9 +92,9 @@ func newChannelOpenPeer(t *testing.T, wrap ...func(net.Conn) net.Conn) (*conn, *
 			return sock, nil
 		},
 	})
+	_ = ln.Close()
 	acceptErr := <-accepted
 	t.Cleanup(func() {
-		_ = ln.Close()
 		if acceptErr == nil {
 			_ = peer.socket.Close()
 		}

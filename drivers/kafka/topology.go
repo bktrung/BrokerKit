@@ -15,7 +15,7 @@ import (
 
 	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/clock"
-	"github.com/bktrung/brokerkit/internal/driverutil"
+	"github.com/bktrung/brokerkit/internal/util"
 )
 
 type kafkaTopicSpec struct {
@@ -402,16 +402,27 @@ func evaluateCleanupPolicies(names []string, configs kadm.ResourceConfigs) error
 	return nil
 }
 
+// errOffsetSnapshotMismatch reports that a topic's partition set changed
+// between start and end offset snapshots.
+var errOffsetSnapshotMismatch = errors.New("kafka: topic partition set changed between offset snapshots")
+
 // describeTopology reports retained records (end - start) per topic.
 func (a *admin) describeTopology(ctx context.Context, names []string) (driver.TopologyState, error) {
 	if len(names) == 0 {
 		return driver.TopologyState{Depth: make(map[string]int64)}, nil
 	}
-	starts, ends, err := a.listTopicOffsets(ctx, "describe_topology", names...)
-	if err != nil {
-		return driver.TopologyState{}, err
+	for attempt := range 2 {
+		starts, ends, err := a.listTopicOffsets(ctx, "describe_topology", names...)
+		if err != nil {
+			return driver.TopologyState{}, err
+		}
+		state, err := evaluateTopicDepths(names, starts, ends)
+		if attempt == 0 && errors.Is(err, errOffsetSnapshotMismatch) {
+			continue
+		}
+		return state, err
 	}
-	return evaluateTopicDepths(names, starts, ends)
+	return driver.TopologyState{}, nil
 }
 
 func evaluateTopicDepths(names []string, starts, ends kadm.ListedOffsets) (driver.TopologyState, error) {
@@ -453,25 +464,40 @@ func topicDepth(name string, starts, ends kadm.ListedOffsets) (int64, bool, erro
 	if !ok || len(startPartitions) == 0 {
 		return 0, false, nil
 	}
-	var depth int64
+	var (
+		depth           int64
+		sawUnknown      bool
+		sawValid        bool
+		sawMissingStart bool
+	)
 	for partition, end := range endPartitions {
 		if end.Err != nil {
 			if errors.Is(end.Err, kerr.UnknownTopicOrPartition) || errors.Is(end.Err, kerr.UnknownTopicID) {
-				return 0, false, nil
+				sawUnknown = true
+				continue
 			}
 			return 0, false, end.Err
 		}
 		start, ok := startPartitions[partition]
 		if !ok {
-			return 0, false, nil
+			sawMissingStart = true
+			continue
 		}
 		if start.Err != nil {
 			if errors.Is(start.Err, kerr.UnknownTopicOrPartition) || errors.Is(start.Err, kerr.UnknownTopicID) {
-				return 0, false, nil
+				sawUnknown = true
+				continue
 			}
 			return 0, false, start.Err
 		}
+		sawValid = true
 		depth += end.Offset - start.Offset
+	}
+	if sawMissingStart || (sawUnknown && sawValid) {
+		return 0, false, fmt.Errorf("destination %q: %w", name, errOffsetSnapshotMismatch)
+	}
+	if sawUnknown {
+		return 0, false, nil
 	}
 	return depth, true, nil
 }
@@ -492,7 +518,7 @@ func (a *admin) scanOrphans(ctx context.Context, spec driver.TopologySpec, diff 
 	}
 	orphanNames := make([]string, 0)
 	for name := range topics {
-		if _, wanted := known[name]; wanted || !driverutil.MatchesScope(name, spec.Scope) {
+		if _, wanted := known[name]; wanted || !util.MatchesScope(name, spec.Scope) {
 			continue
 		}
 		if detail := topics[name]; detail.Err != nil {
@@ -505,19 +531,38 @@ func (a *admin) scanOrphans(ctx context.Context, spec driver.TopologySpec, diff 
 	if len(orphanNames) == 0 {
 		return
 	}
-	starts, ends, err := a.listTopicOffsets(ctx, "ensure_topology", orphanNames...)
-	if err != nil {
-		diff.OrphanScanError = err.Error()
-		return
-	}
-	for _, name := range orphanNames {
-		depth, present, depthErr := topicDepth(name, starts, ends)
-		if depthErr != nil {
-			diff.OrphanScanError = depthErr.Error()
+	for attempt := range 2 {
+		starts, ends, err := a.listTopicOffsets(ctx, "ensure_topology", orphanNames...)
+		if err != nil {
+			diff.OrphanScanError = err.Error()
 			return
 		}
-		if present {
-			diff.Orphaned = append(diff.Orphaned, driver.OrphanedDestination{Name: name, Messages: depth})
+		var (
+			orphaned    []driver.OrphanedDestination
+			mismatchErr error
+		)
+		for _, name := range orphanNames {
+			depth, present, depthErr := topicDepth(name, starts, ends)
+			if depthErr != nil {
+				if errors.Is(depthErr, errOffsetSnapshotMismatch) {
+					mismatchErr = depthErr
+					break
+				}
+				diff.OrphanScanError = depthErr.Error()
+				return
+			}
+			if present {
+				orphaned = append(orphaned, driver.OrphanedDestination{Name: name, Messages: depth})
+			}
 		}
+		if mismatchErr != nil {
+			if attempt == 0 {
+				continue
+			}
+			diff.OrphanScanError = mismatchErr.Error()
+			return
+		}
+		diff.Orphaned = append(diff.Orphaned, orphaned...)
+		return
 	}
 }

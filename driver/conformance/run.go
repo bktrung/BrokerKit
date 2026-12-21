@@ -224,7 +224,7 @@ func runProfile(
 		t.Fatalf("ensure topology: %v", err)
 	}
 	producer, err = conn.Producer(ctx, driver.ProducerConfig{
-		Effective: effective,
+		Effective: &effective,
 	})
 	if err != nil {
 		t.Fatalf("create producer: %v", err)
@@ -255,7 +255,7 @@ func runProfile(
 	consumer, err = conn.Consumer(ctx, driver.ConsumerConfig{
 		Destinations: []string{destination},
 		Prefetch:     n,
-		Effective:    effective,
+		Effective:    &effective,
 	})
 	if err != nil {
 		t.Fatalf("create consumer: %v", err)
@@ -317,13 +317,8 @@ func runProfile(
 		}
 		tracked.beginGroup()
 		var groupResult *groupContext
-		groupSkipped := false
 		groupOK := t.runSubtest(entry.name, func(groupTest testReporter) {
 			rawT := groupTest.testingT()
-			if entry.name == "failure" && inject == nil {
-				groupSkipped = true
-				rawT.Skip("conformance failure fixture is not configured")
-			}
 			groupResult = &groupContext{
 				t: rawT, ctx: ctx, conn: tracked, inspect: inspect,
 				profile: profile, effective: effective, factoryCapabilities: factoryCapabilities, inject: inject, report: report,
@@ -342,10 +337,6 @@ func runProfile(
 				profileFailed = true
 				t.Errorf("conformance group %s cleanup: %v", entry.name, cleanupErr)
 			}
-		}
-		if groupSkipped {
-			result.Groups = append(result.Groups, GroupResult{Name: entry.name, Declared: entry.declared, Status: "skipped"})
-			continue
 		}
 		if groupResult == nil {
 			if groupFailed {

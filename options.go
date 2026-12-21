@@ -23,8 +23,7 @@ type TopologyPolicy = driver.TopologyPolicy
 
 const (
 	// TopologyDeclare creates missing topology. Effective policy selection gives
-	// an explicit WithTopology override priority, then uses topology.autoCreate;
-	// topology.verifyOnStart selects verification, otherwise TopologyNone applies.
+	// an explicit WithTopology override priority, otherwise uses topology.policy.
 	TopologyDeclare = driver.TopologyDeclare
 	// TopologyVerify checks that topology exists and creates nothing.
 	TopologyVerify = driver.TopologyVerify
@@ -210,9 +209,8 @@ func WithPublishTopics(topics ...string) Option {
 }
 
 // WithTopology selects how the SDK handles required broker topology and
-// overrides configured policy. Without it, autoCreate selects declare,
-// verifyOnStart selects verify, and neither setting selects none. An unsupported
-// policy returns an error when New applies this option.
+// overrides configured topology.policy. An unsupported policy returns an error
+// when New applies this option.
 func WithTopology(p TopologyPolicy) Option {
 	return func(options *clientOptions) error {
 		if p < TopologyDeclare || p > TopologyNone {

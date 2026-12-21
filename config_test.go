@@ -110,7 +110,7 @@ brokerkit:
 		require.Equal(t, 4*time.Second, cfg.Broker.ConnectTimeout)
 		require.Zero(t, cfg.Lifecycle.ConsumerDrainTimeout)
 		require.Equal(t, []string{"kafka://broker:9092"}, cfg.Broker.Endpoints)
-		require.True(t, cfg.Topology.VerifyOnStart)
+		require.Equal(t, TopologyVerify, cfg.Topology.Policy)
 		require.Equal(t, 1024*1024, cfg.Codec.MaxBodyBytes)
 	})
 	t.Run("bare kafka uses compatible rebalance drain default", func(t *testing.T) {
@@ -562,12 +562,12 @@ func TestNormalizeConfig(t *testing.T) {
 
 	cfg = normalizeConfig(Config{
 		Broker:        BrokerConfig{DefaultPrefetch: 128},
-		Topology:      TopologyConfig{VerifyOnStart: false},
+		Topology:      TopologyConfig{Policy: TopologyNone},
 		Codec:         CodecConfig{Default: "proto", MaxHeaderBytes: 4096, MaxBodyBytes: 2048},
 		Lifecycle:     LifecycleConfig{DrainTimeout: 7 * time.Second, HandlerGrace: 3 * time.Second, CloseTimeout: 9 * time.Second, RebalanceDrainTimeout: 11 * time.Second},
 		Subscriptions: map[string]SubscriptionConfig{"orders": {Concurrency: 3, Retry: RetryConfig{MaxAttempts: 2}, HandlerTimeout: 13 * time.Second}},
 	})
-	require.False(t, cfg.Topology.VerifyOnStart)
+	require.Equal(t, TopologyNone, cfg.Topology.Policy)
 	require.Equal(t, 128, cfg.Subscriptions["orders"].Prefetch)
 	require.Equal(t, CodecConfig{Default: "proto", MaxHeaderBytes: 4096, MaxBodyBytes: 2048}, cfg.Codec)
 	require.Equal(t, 3, cfg.Subscriptions["orders"].Concurrency)

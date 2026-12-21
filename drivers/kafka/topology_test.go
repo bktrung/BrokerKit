@@ -511,3 +511,128 @@ func TestEnsureTopologyBatchesCreateTopicsAndFloorChecks(t *testing.T) {
 		t.Fatalf("batched 4-topic floor metadata checks = %d (calls=%d, names=%v), want >= 2", batched, metadataCalls, floorMetaNames)
 	}
 }
+
+func TestTopicDepthPartitionGrowthAndSnapshotMismatch(t *testing.T) {
+	t.Run("missing start partition when topic exists in start snapshot", func(t *testing.T) {
+		starts := kadm.ListedOffsets{"orders": {0: {Offset: 10}}}
+		ends := kadm.ListedOffsets{"orders": {0: {Offset: 15}, 1: {Offset: 4}}}
+		_, present, err := topicDepth("orders", starts, ends)
+		if present || !errors.Is(err, errOffsetSnapshotMismatch) {
+			t.Fatalf("topicDepth = (present=%t, err=%v), want (false, errOffsetSnapshotMismatch)", present, err)
+		}
+		_, evalErr := evaluateTopicDepths([]string{"orders"}, starts, ends)
+		if kind, ok := driver.Classify(evalErr); !ok || kind != driver.KindTransient {
+			t.Fatalf("evaluateTopicDepths = %v (kind=%v ok=%t), want transient", evalErr, kind, ok)
+		}
+	})
+
+	t.Run("mixed valid and UnknownTopicOrPartition is snapshot mismatch", func(t *testing.T) {
+		starts := kadm.ListedOffsets{"orders": {0: {Offset: 1}, 1: {Offset: 0}}}
+		ends := kadm.ListedOffsets{"orders": {0: {Offset: 6}, 1: {Err: kerr.UnknownTopicOrPartition}}}
+		_, present, err := topicDepth("orders", starts, ends)
+		if present || !errors.Is(err, errOffsetSnapshotMismatch) {
+			t.Fatalf("topicDepth = (present=%t, err=%v), want (false, errOffsetSnapshotMismatch)", present, err)
+		}
+	})
+
+	t.Run("all partitions UnknownTopicOrPartition remains missing", func(t *testing.T) {
+		starts := kadm.ListedOffsets{"orders": {0: {Offset: 1}}}
+		ends := kadm.ListedOffsets{"orders": {0: {Err: kerr.UnknownTopicOrPartition}}}
+		depth, present, err := topicDepth("orders", starts, ends)
+		if depth != 0 || present || err != nil {
+			t.Fatalf("topicDepth = (%d, %t, %v), want (0, false, nil)", depth, present, err)
+		}
+	})
+
+	t.Run("describeTopology retries once on snapshot mismatch", func(t *testing.T) {
+		for _, recoverOnRetry := range []bool{true, false} {
+			name := "recovers"
+			if !recoverOnRetry {
+				name = "surfaces_transient"
+			}
+			t.Run(name, func(t *testing.T) {
+				var listOffsetsCalls atomic.Int32
+				versions := kversion.FromString("2.0.0")
+				versions.SetMaxKeyVersion(18, -1)
+				versions.SetMaxKeyVersion(3, 4)
+				versions.SetMaxKeyVersion(2, 2)
+				client := newWireKafkaClient(t, "snapshot-wire:9092", versions, nil, func(key uint16, version int16, payload []byte) ([]byte, bool) {
+					switch key {
+					case 3:
+						req := kmsg.NewPtrMetadataRequest()
+						req.SetVersion(version)
+						if err := req.ReadFrom(payload); err != nil {
+							t.Errorf("reading MetadataRequest: %v", err)
+							return nil, false
+						}
+						topic := "orders"
+						resp := kmsg.NewPtrMetadataResponse()
+						resp.Version = version
+						resp.ControllerID = 1
+						resp.Brokers = []kmsg.MetadataResponseBroker{{NodeID: 1, Host: "snapshot-wire", Port: 9092}}
+						resp.Topics = []kmsg.MetadataResponseTopic{{
+							Topic: &topic,
+							Partitions: []kmsg.MetadataResponseTopicPartition{
+								{Partition: 0, Leader: 1, Replicas: []int32{1}, ISR: []int32{1}},
+								{Partition: 1, Leader: 1, Replicas: []int32{1}, ISR: []int32{1}},
+							},
+						}}
+						return resp.AppendTo(nil), true
+					case 2:
+						call := listOffsetsCalls.Add(1)
+						req := kmsg.NewPtrListOffsetsRequest()
+						req.SetVersion(version)
+						if err := req.ReadFrom(payload); err != nil {
+							t.Errorf("reading ListOffsetsRequest: %v", err)
+							return nil, false
+						}
+						resp := kmsg.NewPtrListOffsetsResponse()
+						resp.Version = version
+						for _, topic := range req.Topics {
+							rt := kmsg.ListOffsetsResponseTopic{Topic: topic.Topic}
+							for _, part := range topic.Partitions {
+								offset := int64(0)
+								if part.Timestamp == -1 { // end offset
+									offset = 5
+								}
+								// First attempt: start snapshot (call 1) omits partition 1; end snapshot (call 2) includes it.
+								// If !recoverOnRetry, repeat mismatch on attempt 2 (calls 3 & 4).
+								if (call == 1 || (!recoverOnRetry && call == 3)) && part.Partition == 1 {
+									rt.Partitions = append(rt.Partitions, kmsg.ListOffsetsResponseTopicPartition{
+										Partition: part.Partition, ErrorCode: kerr.UnknownTopicOrPartition.Code,
+									})
+									continue
+								}
+								rt.Partitions = append(rt.Partitions, kmsg.ListOffsetsResponseTopicPartition{
+									Partition: part.Partition, Offset: offset,
+								})
+							}
+							resp.Topics = append(resp.Topics, rt)
+						}
+						return resp.AppendTo(nil), true
+					default:
+						t.Errorf("unexpected API key %d", key)
+						return nil, false
+					}
+				})
+				a := &admin{client: kadm.NewClient(client)}
+				state, err := a.describeTopology(context.Background(), []string{"orders"})
+				if recoverOnRetry {
+					if err != nil {
+						t.Fatalf("describeTopology = %v, want nil after retry", err)
+					}
+					if state.Depth["orders"] != 10 {
+						t.Fatalf("depth = %d, want 10", state.Depth["orders"])
+					}
+				} else {
+					if kind, ok := driver.Classify(err); !ok || kind != driver.KindTransient || !errors.Is(err, errOffsetSnapshotMismatch) {
+						t.Fatalf("describeTopology = %v (kind=%v ok=%t), want transient snapshot mismatch", err, kind, ok)
+					}
+				}
+				if got := listOffsetsCalls.Load(); got != 4 {
+					t.Fatalf("ListOffsets calls = %d, want 4 (two start/end attempts)", got)
+				}
+			})
+		}
+	})
+}

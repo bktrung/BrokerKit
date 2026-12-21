@@ -2,6 +2,7 @@ package brokerkit
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"time"
@@ -23,8 +24,10 @@ type backlogTarget struct {
 // The destination table is the consume destinations this generation's
 // consumer was opened on, read once from the runner's destination metadata,
 // so capabilities that moved since the open cannot rename them and destination
-// strings are never parsed. A retry-tier destination in the result is skipped, a driver error skips the
-// tick silently, and an optional head timestamp is converted to client-clock
+// strings are never parsed. A retry-tier destination in the result is skipped,
+// a driver error skips the tick (logging failing and recovery transitions via
+// the client logger when configured, except for ErrUnsupported and context
+// cancellation), and an optional head timestamp is converted to client-clock
 // age without reporting a negative duration.
 //
 // The start site in Run checks the observer and the interval once, so this
@@ -45,6 +48,7 @@ func pollBacklog(r *Runner, ctx context.Context, consumer driver.Consumer) {
 	backlogReader, hasBacklog := consumer.(driver.BacklogReader)
 	ticker := clk.Ticker(interval)
 	defer ticker.Stop()
+	failing := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -77,7 +81,22 @@ func pollBacklog(r *Runner, ctx context.Context, consumer driver.Consumer) {
 		}
 		cancel()
 		if err != nil {
+			if !errors.Is(err, driver.ErrUnsupported) && ctx.Err() == nil && !failing {
+				failing = true
+				if logger := configuredClientLogger(client); logger != nil {
+					logger.Warn("brokerkit backlog poll failed",
+						"subscription", r.subscription.Name,
+						"error", err)
+				}
+			}
 			continue
+		}
+		if failing {
+			failing = false
+			if logger := configuredClientLogger(client); logger != nil {
+				logger.Info("brokerkit backlog poll recovered",
+					"subscription", r.subscription.Name)
+			}
 		}
 		if len(backlog) == 0 {
 			continue

@@ -17,7 +17,7 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/bktrung/brokerkit/driver"
-	"github.com/bktrung/brokerkit/internal/driverutil"
+	"github.com/bktrung/brokerkit/internal/util"
 )
 
 func TestDetachedWorkAfterShutdownRunsInline(t *testing.T) {
@@ -298,7 +298,7 @@ func TestSizeRefusalLimit(t *testing.T) {
 		{"without limit", &amqp.Error{Code: 406, Server: true, Reason: "PRECONDITION_FAILED - message size 16777217 is larger than max size"}, 0, false},
 		{"zero limit", &amqp.Error{Code: 406, Server: true, Reason: "PRECONDITION_FAILED - message size 16 is larger than configured max size 0"}, 0, false},
 		{"negative limit", &amqp.Error{Code: 406, Server: true, Reason: "PRECONDITION_FAILED - message size 16 is larger than configured max size -5"}, 0, false},
-		{"wrong code", &amqp.Error{Code: 404, Server: true, Reason: "NOT_FOUND - message size 16777217 is larger than configured max size 16777216"}, 0, false},
+		{"wrong code", &amqp.Error{Code: 500, Server: true, Reason: "INTERNAL_ERROR - message size 16777217 is larger than configured max size 16777216"}, 0, false},
 		{"client closed", amqp.ErrClosed, 0, false},
 		{"connection forced", &amqp.Error{Code: 320, Server: true, Reason: "CONNECTION_FORCED - broker forced connection closure with reason 'shutdown'"}, 0, false},
 		{"frame error", &amqp.Error{Code: 501, Server: true, Reason: "FRAME_ERROR - type 2, all octets = <<>>: {frame_too_large,200027,131064}"}, 0, false},
@@ -327,10 +327,17 @@ func TestCloseBlame(t *testing.T) {
 	missingClose := func(ex string) error {
 		return classifyPublishClose(&amqp.Error{Code: 404, Server: true, Reason: "NOT_FOUND - no exchange '" + ex + "' in vhost '/'"})
 	}
+	refusedExClose := func(ex string) error {
+		return classifyPublishClose(&amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - access to exchange '" + ex + "' in vhost '/' refused for user 'app'"})
+	}
+	refusedQClose := func(q string) error {
+		return classifyPublishClose(&amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - access to queue '" + q + "' in vhost '/' refused for user 'app'"})
+	}
 	body := func(n int) outboundMessage {
 		return outboundMessage{routingKey: "queue", publishing: amqp.Publishing{Body: make([]byte, n)}}
 	}
 	to := func(ex string) outboundMessage { return outboundMessage{exchange: ex} }
+	toQ := func(q string) outboundMessage { return outboundMessage{routingKey: q} }
 	for _, tc := range []struct {
 		name  string
 		close error
@@ -343,6 +350,9 @@ func TestCloseBlame(t *testing.T) {
 		{"size: exact limit", sizeClose, []outboundMessage{body(limit)}, []bool{false}, true},
 		{"missing exchange", missingClose("orders"), []outboundMessage{to("orders"), to("orders.v2"), to("order"), to("")}, []bool{true, false, false, false}, true},
 		{"missing exchange with quotes", missingClose("it's 'quoted'"), []outboundMessage{to("it's 'quoted'"), to("it")}, []bool{true, false}, true},
+		{"refused exchange", refusedExClose("orders"), []outboundMessage{to("orders"), to("orders.v2"), toQ("orders")}, []bool{true, false, false}, true},
+		{"refused queue", refusedQClose("orders.q"), []outboundMessage{toQ("orders.q"), toQ("orders.q2"), to("orders.q")}, []bool{true, false, false}, true},
+		{"unnamed 403", classifyPublishClose(&amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - denied"}), []outboundMessage{to("orders")}, nil, false},
 		{"unnamed close", classifyPublishClose(&amqp.Error{Code: 320, Server: true, Reason: "CONNECTION_FORCED - broker forced connection closure"}), []outboundMessage{to("orders")}, nil, false},
 		{"no reason", classify("publish", driver.KindTransient, amqp.ErrClosed), []outboundMessage{body(limit + 1)}, nil, false},
 	} {
@@ -393,6 +403,8 @@ func TestClassifyPublishClose(t *testing.T) {
 	}{
 		{"size refusal", &amqp.Error{Code: 406, Server: true, Reason: "PRECONDITION_FAILED - message size 16777217 is larger than configured max size 16777216"}, driver.KindTooLarge, "message size 16777217 is larger than configured max size 16777216"},
 		{"other precondition", &amqp.Error{Code: 406, Server: true, Reason: "PRECONDITION_FAILED - invalid expiration 'tomorrow'"}, driver.KindTransient, ""},
+		{"not found", &amqp.Error{Code: 404, Server: true, Reason: "NOT_FOUND - no exchange 'orders' in vhost '/'"}, driver.KindNotFound, "no exchange 'orders'"},
+		{"access refused", &amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - access to exchange 'orders' in vhost '/' refused"}, driver.KindPermission, "access to exchange 'orders'"},
 		{"client closed", amqp.ErrClosed, driver.KindTransient, ""},
 		{"connection forced", &amqp.Error{Code: 320, Server: true, Reason: "CONNECTION_FORCED - broker forced connection closure with reason 'shutdown'"}, driver.KindTransient, ""},
 		{"frame error", &amqp.Error{Code: 501, Server: true, Reason: "FRAME_ERROR - type 2, all octets = <<>>: {frame_too_large,200027,131064}"}, driver.KindTransient, "frame_too_large,200027,131064"},
@@ -401,6 +413,9 @@ func TestClassifyPublishClose(t *testing.T) {
 			err := classifyPublishClose(tc.err)
 			if kind, ok := driver.Classify(err); !ok || kind != tc.want || (tc.wantReason != "" && !strings.Contains(err.Error(), tc.wantReason)) {
 				t.Fatalf("classifyPublishClose() = %v (kind=%v, ok=%t), want %v (%q)", err, kind, ok, tc.want, tc.wantReason)
+			}
+			if tc.want == driver.KindNotFound && !errors.Is(err, driver.ErrDestinationMissing) {
+				t.Fatalf("classifyPublishClose(404) = %v, want ErrDestinationMissing", err)
 			}
 		})
 	}
@@ -624,7 +639,7 @@ func TestInsecureTLSEndpointGate(t *testing.T) {
 		})
 	}
 	for _, serverName := range []string{"broker.alias.example", ""} {
-		cfg, err := driverutil.BuildTLSConfig(&driver.TLSConfig{ServerName: serverName}, "rabbitmq")
+		cfg, err := util.BuildTLSConfig(&driver.TLSConfig{ServerName: serverName}, "rabbitmq")
 		if err != nil || cfg.ServerName != serverName {
 			t.Fatalf("BuildTLSConfig(%q) = (%v, %v)", serverName, cfg, err)
 		}

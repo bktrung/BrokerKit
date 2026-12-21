@@ -27,13 +27,18 @@ func runSettle(group *groupContext) {
 		mustPublish(t, group, producer, dest)
 		first := receiveMessage(t, group, consumer)
 		// Pause before Nack so synchronous redelivery doesn't race the inspector.
-		if err := consumer.Pause(dest); err != nil {
-			t.Fatalf("Pause() error = %v", err)
+		pauser, hasPause := consumer.(driver.Pauser)
+		if hasPause {
+			if err := pauser.Pause(dest); err != nil {
+				t.Fatalf("Pause() error = %v", err)
+			}
 		}
 		mustNack(t, group, first, driver.NackOptions{Requeue: true})
 		waitForView(t, group, "requeue nack to return the message", dest, func(v BrokerView) bool { return v.Ready+v.Unsettled == 1 })
-		if err := consumer.Resume(dest); err != nil {
-			t.Fatalf("Resume() error = %v", err)
+		if hasPause {
+			if err := pauser.Resume(dest); err != nil {
+				t.Fatalf("Resume() error = %v", err)
+			}
 		}
 		second := receiveMessage(t, group, consumer)
 		if group.effective.NativeDeliveryCount && second.DeliveryCount < 1 {
@@ -125,7 +130,7 @@ func runSettle(group *groupContext) {
 
 	group.Check("out-of-order settlement accounts for every message", func(t *testing.T) {
 		const dest = "settle.out-of-order"
-		producer := newPlacedProducer(t, group, dest, driver.ProducerConfig{Effective: group.effective})
+		producer := newPlacedProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 		consumer := openConsumer(t, group, dest, 3)
 		publishPlacedCount(t, group, producer, dest, 3)
 		messages := []driver.InboundMessage{receiveMessage(t, group, consumer), receiveMessage(t, group, consumer), receiveMessage(t, group, consumer)}
@@ -138,19 +143,24 @@ func runSettle(group *groupContext) {
 
 	group.Check("out-of-order requeue and ack lose nothing", func(t *testing.T) {
 		const dest = "settle.mixed-order"
-		producer := newPlacedProducer(t, group, dest, driver.ProducerConfig{Effective: group.effective})
+		producer := newPlacedProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 		consumer := openConsumer(t, group, dest, 3)
 		publishPlacedCount(t, group, producer, dest, 3)
 		messages := []driver.InboundMessage{receiveMessage(t, group, consumer), receiveMessage(t, group, consumer), receiveMessage(t, group, consumer)}
-		if err := consumer.Pause(dest); err != nil {
-			t.Fatalf("Pause() error = %v", err)
+		pauser, hasPause := consumer.(driver.Pauser)
+		if hasPause {
+			if err := pauser.Pause(dest); err != nil {
+				t.Fatalf("Pause() error = %v", err)
+			}
 		}
 		mustNack(t, group, messages[1], driver.NackOptions{Requeue: true})
 		ackMessage(t, group, messages[0])
 		mustNack(t, group, messages[2], driver.NackOptions{})
 		waitForView(t, group, "mixed settlements to expose one requeue", dest, func(v BrokerView) bool { return v.Ready+v.Unsettled == 1 })
-		if err := consumer.Resume(dest); err != nil {
-			t.Fatalf("Resume() error = %v", err)
+		if hasPause {
+			if err := pauser.Resume(dest); err != nil {
+				t.Fatalf("Resume() error = %v", err)
+			}
 		}
 		ackMessage(t, group, receiveMessage(t, group, consumer))
 		waitForDrained(t, group, dest)
@@ -174,7 +184,7 @@ func runSettle(group *groupContext) {
 
 	group.Check("distinct messages settle concurrently", func(t *testing.T) {
 		const dest = "settle.concurrent"
-		producer := newPlacedProducer(t, group, dest, driver.ProducerConfig{Effective: group.effective})
+		producer := newPlacedProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 		consumer := openConsumer(t, group, dest, 4)
 		publishPlacedCount(t, group, producer, dest, 4)
 		messages := make([]driver.InboundMessage, 4)

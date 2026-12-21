@@ -60,7 +60,7 @@ func TestKafkaInboundTimestampSources(t *testing.T) {
 
 			sub, err := c.Consumer(ctx, driver.ConsumerConfig{
 				Group: group, Destinations: []string{topic}, Prefetch: 1,
-				StartAt: driver.StartEarliest, Effective: c.Capabilities(),
+				StartAt: driver.StartEarliest, Effective: capsPtr(c.Capabilities()),
 			})
 			if err != nil {
 				t.Fatalf("Consumer: %v", err)
@@ -78,13 +78,13 @@ func TestKafkaInboundTimestampSources(t *testing.T) {
 				t.Fatalf("EnqueuedAt = %v, want within [%v, %v]", msg.EnqueuedAt, before, after)
 			}
 			if tc.requeue {
-				if err := sub.Pause(topic); err != nil {
+				if err := sub.(driver.Pauser).Pause(topic); err != nil {
 					t.Fatalf("Pause: %v", err)
 				}
 				if err := msg.Settle.Nack(ctx, driver.NackOptions{Requeue: true}); err != nil {
 					t.Fatalf("Nack(requeue): %v", err)
 				}
-				if err := sub.Resume(topic); err != nil {
+				if err := sub.(driver.Pauser).Resume(topic); err != nil {
 					t.Fatalf("Resume: %v", err)
 				}
 				again := receiveKafkaMessage(t, sub)

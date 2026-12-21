@@ -66,6 +66,7 @@ type fakeConn struct {
 	queues          map[string][]fakeMessage
 	unsettled       map[string]int
 	specs           map[string]driver.DestinationSpec
+	consumers       map[string][]*fakeConsumer
 	created         []string
 	events          []string
 	adminEvents     []string
@@ -81,6 +82,7 @@ func newFakeConn(opts fakeOptions) *fakeConn {
 		queues:    make(map[string][]fakeMessage),
 		unsettled: make(map[string]int),
 		specs:     make(map[string]driver.DestinationSpec),
+		consumers: make(map[string][]*fakeConsumer),
 	}
 }
 
@@ -98,23 +100,34 @@ func (c *fakeConn) Admin() driver.Admin {
 }
 
 func (c *fakeConn) Producer(context.Context, driver.ProducerConfig) (driver.Producer, error) {
-	return &fakeProducer{conn: c}, nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	deferred := make(map[string]bool, len(c.specs))
+	for name, spec := range c.specs {
+		if spec.Delay > 0 {
+			deferred[name] = true
+		}
+	}
+	return &fakeProducer{conn: c, deferred: deferred}, nil
 }
 
 func (c *fakeConn) Consumer(_ context.Context, cfg driver.ConsumerConfig) (driver.Consumer, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.opts.recordConsumerCfgs {
-		c.mu.Lock()
 		c.consumerConfigs = append(c.consumerConfigs, cfg)
-		c.mu.Unlock()
 	}
 	capacity := max(cfg.Prefetch, 1)
 	consumer := &fakeConsumer{
-		conn:     c,
-		messages: make(chan driver.InboundMessage, capacity),
-		errs:     make(chan error, 1),
-		settlers: make(map[*fakeSettler]struct{}),
+		conn:         c,
+		messages:     make(chan driver.InboundMessage, capacity),
+		errs:         make(chan error, 1),
+		settlers:     make(map[*fakeSettler]struct{}),
+		destinations: append([]string(nil), cfg.Destinations...),
+		capacity:     capacity,
 	}
 	for _, destination := range cfg.Destinations {
+		c.consumers[destination] = append(c.consumers[destination], consumer)
 		queued := c.queues[destination]
 		for len(queued) > 0 && consumer.outstanding < capacity {
 			message := queued[0].message
@@ -163,16 +176,44 @@ func fakeInspect(conn *fakeConn) Inspect {
 type fakeProducer struct {
 	conn         *fakeConn
 	recordEvents bool
+	deferred     map[string]bool
 }
 
 func (p *fakeProducer) Publish(_ context.Context, messages ...driver.OutboundMessage) error {
+	p.conn.mu.Lock()
+	defer p.conn.mu.Unlock()
 	for _, message := range messages {
 		if _, exists := p.conn.queues[message.Destination]; !exists {
 			return &driver.Error{Driver: "fake-conformance", Op: "publish", K: driver.KindNotFound, Err: driver.ErrDestinationMissing}
 		}
 	}
 	for _, message := range messages {
-		deferred := p.conn.specs[message.Destination].Delay > 0
+		deferred := p.deferred[message.Destination]
+		if !deferred && p.deferred == nil {
+			deferred = p.conn.specs[message.Destination].Delay > 0
+		}
+		if !deferred {
+			delivered := false
+			for _, consumer := range p.conn.consumers[message.Destination] {
+				if consumer.stopped || consumer.outstanding >= consumer.capacity {
+					continue
+				}
+				settler := &fakeSettler{conn: p.conn, consumer: consumer, destination: message.Destination, message: message}
+				consumer.settlers[settler] = struct{}{}
+				consumer.messages <- driver.InboundMessage{
+					Destination: message.Destination,
+					Body:        message.Body,
+					Settle:      settler,
+				}
+				consumer.outstanding++
+				p.conn.unsettled[message.Destination]++
+				delivered = true
+				break
+			}
+			if delivered {
+				continue
+			}
+		}
 		p.conn.queues[message.Destination] = append(p.conn.queues[message.Destination], fakeMessage{message: message, deferred: deferred})
 	}
 	return nil
@@ -186,13 +227,15 @@ func (p *fakeProducer) Close(context.Context) error {
 }
 
 type fakeConsumer struct {
-	conn        *fakeConn
-	messages    chan driver.InboundMessage
-	errs        chan error
-	outstanding int
-	stopped     bool
-	settlers    map[*fakeSettler]struct{}
-	refuseStop  string // destination to re-enqueue on Release when non-empty
+	conn         *fakeConn
+	messages     chan driver.InboundMessage
+	errs         chan error
+	destinations []string
+	capacity     int
+	outstanding  int
+	stopped      bool
+	settlers     map[*fakeSettler]struct{}
+	refuseStop   string // destination to re-enqueue on Release when non-empty
 }
 
 func (c *fakeConsumer) Messages() <-chan driver.InboundMessage { return c.messages }
@@ -279,7 +322,7 @@ func (a fakeBaseAdmin) EnsureTopology(_ context.Context, spec driver.TopologySpe
 		for _, name := range slices.Sorted(maps.Keys(a.conn.queues)) {
 			for _, scope := range spec.Scope {
 				if strings.HasPrefix(name, scope) {
-					diff.Orphaned = append(diff.Orphaned, driver.OrphanedDestination{Name: name})
+					diff.Orphaned = append(diff.Orphaned, driver.OrphanedDestination{Name: name, Messages: int64(len(a.conn.queues[name]))})
 					break
 				}
 			}
@@ -293,7 +336,10 @@ func (a fakeBaseAdmin) EnsureTopology(_ context.Context, spec driver.TopologySpe
 		for _, destination := range spec.Destinations {
 			declared, exists := a.conn.specs[destination.Name]
 			if !exists {
-				return diff, fmt.Errorf("%s: %w", destination.Name, driver.ErrDestinationMissing)
+				return diff, &driver.Error{
+					Driver: "fake-conformance", Op: "ensure_topology", K: driver.KindNotFound,
+					Err: fmt.Errorf("%s: %w", destination.Name, driver.ErrDestinationMissing),
+				}
 			}
 			diff.ExistingDestinations = append(diff.ExistingDestinations, destination.Name)
 			if declared.DeliveryLimit != destination.DeliveryLimit {
@@ -305,7 +351,9 @@ func (a fakeBaseAdmin) EnsureTopology(_ context.Context, spec driver.TopologySpe
 		}
 		return diff, nil
 	}
+	inSpec := make(map[string]bool, len(spec.Destinations))
 	for _, destination := range spec.Destinations {
+		inSpec[destination.Name] = true
 		if _, exists := a.conn.queues[destination.Name]; exists {
 			a.conn.specs[destination.Name] = destination
 			diff.ExistingDestinations = append(diff.ExistingDestinations, destination.Name)
@@ -314,6 +362,23 @@ func (a fakeBaseAdmin) EnsureTopology(_ context.Context, spec driver.TopologySpe
 		a.conn.queues[destination.Name] = nil
 		a.conn.specs[destination.Name] = destination
 		diff.CreatedDestinations = append(diff.CreatedDestinations, destination.Name)
+	}
+	if a.conn.opts.scanOrphans {
+		if len(spec.Scope) == 0 {
+			diff.OrphanScanError = "orphan scanning disabled: empty scope"
+		} else {
+			for _, name := range slices.Sorted(maps.Keys(a.conn.queues)) {
+				if inSpec[name] {
+					continue
+				}
+				for _, scope := range spec.Scope {
+					if strings.HasPrefix(name, scope) {
+						diff.Orphaned = append(diff.Orphaned, driver.OrphanedDestination{Name: name, Messages: int64(len(a.conn.queues[name]))})
+						break
+					}
+				}
+			}
+		}
 	}
 	a.conn.created = append(a.conn.created, diff.CreatedDestinations...)
 	return diff, nil

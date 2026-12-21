@@ -60,7 +60,7 @@ func newFaultInjector(raw driver.Conn) (conformance.FaultInjector, error) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		c.mu.Lock()
+		c.lock()
 		defer c.mu.Unlock()
 		switch kind {
 		case conformance.FaultPublishFailure:
@@ -99,10 +99,11 @@ func (c *conn) dropLaneLocked(op string) {
 		return
 	}
 	now := c.clock.Now()
-	for delivery := range target.inflight {
-		if delivery.message.message.Destination == destination {
-			c.requeueDeliveryLocked(delivery, now)
-		}
+	deliveries := sortedInflight(target.inflight, func(d *settler) bool {
+		return d.message.message.Destination == destination
+	})
+	for _, delivery := range deliveries {
+		c.requeueDeliveryLocked(delivery, now)
 	}
 	if dest, ok := c.destinations[destination]; ok {
 		delete(dest.consumers, target)
@@ -111,9 +112,6 @@ func (c *conn) dropLaneLocked(op string) {
 				dest.order = append(dest.order[:i], dest.order[i+1:]...)
 				break
 			}
-		}
-		if len(dest.consumers) == 0 {
-			c.history[destination] = nil
 		}
 	}
 	select {
@@ -149,7 +147,7 @@ func (f *deadlineFixture) Now() time.Time { return f.fake.Now() }
 
 func (f *deadlineFixture) Advance(duration time.Duration) {
 	f.fake.Advance(duration)
-	f.conn.mu.Lock()
+	f.conn.lock()
 	f.conn.expireDeadlinesLocked()
 	f.conn.dispatchLocked()
 	f.conn.signalWake()

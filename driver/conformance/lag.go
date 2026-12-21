@@ -12,7 +12,7 @@ func runLag(group *groupContext) {
 	group.Check("lag covers each subscribed destination and no others", func(t *testing.T) {
 		const first, second = "lag.coverage.first", "lag.coverage.second"
 		firstProducer, secondProducer := openProducer(t, group, first), openProducer(t, group, second)
-		consumer := newConsumerFor(t, group, driver.ConsumerConfig{Destinations: []string{first, second}, Prefetch: 1, Effective: group.effective})
+		consumer := newConsumerFor(t, group, driver.ConsumerConfig{Destinations: []string{first, second}, Prefetch: 1, Effective: &group.effective})
 		if err := consumer.Drain(group.ctx); err != nil {
 			t.Fatal(err)
 		}

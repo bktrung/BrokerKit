@@ -25,7 +25,7 @@ func (c *countingClock) Timer(d time.Duration) clock.Timer {
 func TestDelayedDelivery_WaitsWithoutBurningCPU(t *testing.T) {
 	clk := &countingClock{Clock: clock.NewReal()}
 	ctx, c, p := openTest(t, clk, driver.DestinationSpec{Name: "delayed", Delay: 50 * time.Millisecond})
-	cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"delayed"}, Effective: testCaps()})
+	cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"delayed"}, Effective: testCapsPtr()})
 	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "delayed", Body: []byte("later")})
 	msg := receiveTest(t, cs)
 	require.Equal(t, []byte("later"), msg.Body)
@@ -37,8 +37,8 @@ func TestDelayedDelivery_WaitsWithoutBurningCPU(t *testing.T) {
 func TestDispatch_BackedUpDestinationDoesNotStarveAnother(t *testing.T) {
 	ctx, c, p := openTest(t, clock.NewFake(time.Unix(0, 0)),
 		driver.DestinationSpec{Name: "a"}, driver.DestinationSpec{Name: "b"})
-	csA := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"a"}, Prefetch: 1, Effective: testCaps()})
-	csB := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"b"}, Prefetch: 1, Effective: testCaps()})
+	csA := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"a"}, Prefetch: 1, Effective: testCapsPtr()})
+	csB := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"b"}, Prefetch: 1, Effective: testCapsPtr()})
 
 	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "a", Body: []byte("holds the slot")})
 	first := receiveTest(t, csA)
@@ -58,7 +58,7 @@ func TestDispatch_BackedUpDestinationDoesNotStarveAnother(t *testing.T) {
 
 func TestNackRequeueIncrementsDeliveryCount(t *testing.T) {
 	ctx, c, p := openTest(t, clock.NewFake(time.Unix(0, 0)), driver.DestinationSpec{Name: "orders"})
-	cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Effective: testCaps()})
+	cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Effective: testCapsPtr()})
 	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("retry")})
 	first := receiveTest(t, cs)
 	require.Equal(t, 0, first.DeliveryCount)
@@ -71,14 +71,14 @@ func TestNackRequeueIncrementsDeliveryCount(t *testing.T) {
 
 func TestLagPauseAndResume(t *testing.T) {
 	ctx, impl, p := openConn(t, clock.NewFake(time.Unix(0, 0)), driver.DestinationSpec{Name: "orders"})
-	cs := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Destinations: []string{"orders"}, Effective: testCaps()})
-	require.NoError(t, cs.Pause("orders"))
+	cs := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Destinations: []string{"orders"}, Effective: testCapsPtr()})
+	require.NoError(t, cs.(driver.Pauser).Pause("orders"))
 	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("paused")})
 	lag, err := cs.Lag(ctx)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), lag["orders"])
 	requireNoDelivery(t, impl, cs)
-	require.NoError(t, cs.Resume("orders"))
+	require.NoError(t, cs.(driver.Pauser).Resume("orders"))
 	require.NoError(t, receiveTest(t, cs).Settle.Ack(ctx))
 	closeTest(t, ctx, impl, p, cs)
 }
@@ -86,29 +86,29 @@ func TestLagPauseAndResume(t *testing.T) {
 func TestPauseResumeRejectsMixedDestinationsAtomically(t *testing.T) {
 	ctx, impl, p := openConn(t, clock.NewFake(time.Unix(0, 0)),
 		driver.DestinationSpec{Name: "orders"}, driver.DestinationSpec{Name: "refunds"})
-	cs := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Destinations: []string{"orders", "refunds"}, Effective: testCaps()})
+	cs := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Destinations: []string{"orders", "refunds"}, Effective: testCapsPtr()})
 
-	require.ErrorIs(t, cs.Pause("orders", "missing"), driver.ErrDestinationMissing)
+	require.ErrorIs(t, cs.(driver.Pauser).Pause("orders", "missing"), driver.ErrDestinationMissing)
 	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders"})
 	require.NoError(t, receiveTest(t, cs).Settle.Ack(ctx))
 
-	require.NoError(t, cs.Pause("orders"))
+	require.NoError(t, cs.(driver.Pauser).Pause("orders"))
 	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders"})
-	require.ErrorIs(t, cs.Resume("orders", "missing"), driver.ErrDestinationMissing)
+	require.ErrorIs(t, cs.(driver.Pauser).Resume("orders", "missing"), driver.ErrDestinationMissing)
 	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "refunds"})
 	msg := receiveTest(t, cs)
 	require.Equal(t, "refunds", msg.Destination)
 	require.NoError(t, msg.Settle.Ack(ctx))
 	requireNoDelivery(t, impl, cs)
 
-	require.NoError(t, cs.Resume("orders"))
+	require.NoError(t, cs.(driver.Pauser).Resume("orders"))
 	require.NoError(t, receiveTest(t, cs).Settle.Ack(ctx))
 	closeTest(t, ctx, impl, p, cs)
 }
 
 func TestStopRejectsOutstandingUntilSettled(t *testing.T) {
 	ctx, c, p := openTest(t, clock.NewFake(time.Unix(0, 0)), driver.DestinationSpec{Name: "orders"})
-	cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Effective: testCaps()})
+	cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Effective: testCapsPtr()})
 	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("outstanding")})
 	msg := receiveTest(t, cs)
 	err := cs.Stop(ctx)
@@ -155,7 +155,7 @@ func TestPruneGuards(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "holds 1 message", res[0].Reason)
 
-	cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"attached"}, Effective: testCaps()})
+	cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"attached"}, Effective: testCapsPtr()})
 	res, err = maint.Prune(ctx, []string{"attached"})
 	require.NoError(t, err)
 	require.Equal(t, "consumer attached", res[0].Reason)
@@ -164,7 +164,7 @@ func TestPruneGuards(t *testing.T) {
 	res, err = maint.Prune(ctx, []string{"empty"})
 	require.NoError(t, err)
 	require.True(t, res[0].Deleted)
-	_, err = c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{"empty"}, Effective: testCaps()})
+	_, err = c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{"empty"}, Effective: testCapsPtr()})
 	require.ErrorIs(t, err, driver.ErrDestinationMissing)
 	closeTest(t, ctx, c, p)
 }
@@ -188,8 +188,8 @@ func TestOrphanScanWithAndWithoutScope(t *testing.T) {
 
 func TestKeyAffinityAcrossTwoConsumers(t *testing.T) {
 	ctx, c, p := openTest(t, clock.NewFake(time.Unix(0, 0)), driver.DestinationSpec{Name: "orders"})
-	csA := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 2, Effective: testCaps()})
-	csB := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 2, Effective: testCaps()})
+	csA := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 2, Effective: testCapsPtr()})
+	csB := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 2, Effective: testCapsPtr()})
 	mustPublish(t, ctx, p,
 		driver.OutboundMessage{Destination: "orders", Key: []byte("same"), Body: []byte("one")},
 		driver.OutboundMessage{Destination: "orders", Key: []byte("same"), Body: []byte("two")},
@@ -217,8 +217,8 @@ func TestKeyAffinityAcrossTwoConsumers(t *testing.T) {
 func TestExclusiveConsumerRejectsSecondAttachment(t *testing.T) {
 	ctx, c, p := openTest(t, clock.NewFake(time.Unix(0, 0)), driver.DestinationSpec{Name: "orders"})
 	for _, secondExclusive := range []bool{true, false} {
-		cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Exclusive: true, Effective: testCaps()})
-		_, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{"orders"}, Exclusive: secondExclusive, Effective: testCaps()})
+		cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Exclusive: true, Effective: testCapsPtr()})
+		_, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{"orders"}, Exclusive: secondExclusive, Effective: testCapsPtr()})
 		require.Error(t, err)
 		kind, classified := driver.Classify(err)
 		require.True(t, classified)
@@ -226,4 +226,34 @@ func TestExclusiveConsumerRejectsSecondAttachment(t *testing.T) {
 		require.NoError(t, cs.Stop(ctx))
 	}
 	closeTest(t, ctx, c, p)
+}
+
+func TestExclusiveConsumerScopedToGroup(t *testing.T) {
+	ctx, impl, p := openConn(t, clock.NewFake(time.Unix(0, 0)), driver.DestinationSpec{Name: "orders"})
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Key: []byte("k1"), Body: []byte("fanout")})
+
+	g1 := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "g1", Destinations: []string{"orders"}, Exclusive: true, Prefetch: 1, StartAt: driver.StartEarliest, Effective: testCapsPtr()})
+	g2 := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "g2", Destinations: []string{"orders"}, Exclusive: true, Prefetch: 1, StartAt: driver.StartEarliest, Effective: testCapsPtr()})
+	g3 := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "g3", Destinations: []string{"orders"}, Exclusive: false, Prefetch: 1, StartAt: driver.StartEarliest, Effective: testCapsPtr()})
+
+	// Same-group second consumer must still be rejected when either is Exclusive.
+	_, err := impl.Consumer(ctx, driver.ConsumerConfig{Group: "g1", Destinations: []string{"orders"}, Exclusive: false, Prefetch: 1, Effective: testCapsPtr()})
+	require.Error(t, err)
+	kind, classified := driver.Classify(err)
+	require.True(t, classified)
+	require.Equal(t, driver.KindFatal, kind)
+
+	_, err = impl.Consumer(ctx, driver.ConsumerConfig{Group: "g3", Destinations: []string{"orders"}, Exclusive: true, Prefetch: 1, Effective: testCapsPtr()})
+	require.Error(t, err)
+	kind, classified = driver.Classify(err)
+	require.True(t, classified)
+	require.Equal(t, driver.KindFatal, kind)
+
+	// Each independent group receives the message.
+	for _, cs := range []driver.Consumer{g1, g2, g3} {
+		msg := receiveNow(t, impl, cs)
+		require.Equal(t, "fanout", string(msg.Body))
+		require.NoError(t, msg.Settle.Ack(ctx))
+	}
+	closeTest(t, ctx, impl, p, g1, g2, g3)
 }

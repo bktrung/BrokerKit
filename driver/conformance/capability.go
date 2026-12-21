@@ -37,7 +37,7 @@ func runCapability(group *groupContext) {
 
 	group.Check("per-message settlement leaves sibling deliveries unsettled", func(t *testing.T) {
 		const name = "capability.ack.independent"
-		producer := newPlacedProducer(t, group, name, driver.ProducerConfig{Effective: group.effective})
+		producer := newPlacedProducer(t, group, name, driver.ProducerConfig{Effective: &group.effective})
 		consumer := openConsumer(t, group, name, 2)
 		mustPublishMsgs(t, group, producer,
 			driver.OutboundMessage{Destination: name, Key: []byte(placementKey(0)), Body: []byte("one")},
@@ -237,7 +237,7 @@ func runCapability(group *groupContext) {
 	group.Check("competing exclusive consumer is refused", func(t *testing.T) {
 		name := profileDestination(group, "capability.exclusive")
 		warmTopology(t, group, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: name}}, Effective: group.effective})
-		first, err := group.conn.Consumer(group.ctx, driver.ConsumerConfig{Destinations: []string{name}, Prefetch: 1, Exclusive: true, Effective: group.effective})
+		first, err := group.conn.Consumer(group.ctx, driver.ConsumerConfig{Destinations: []string{name}, Prefetch: 1, Exclusive: true, Effective: &group.effective})
 		if err != nil {
 			t.Fatalf("first exclusive consumer: %v", err)
 		}
@@ -249,7 +249,7 @@ func runCapability(group *groupContext) {
 				t.Errorf("purge exclusive destination: %v", err)
 			}
 		})
-		_, err = group.conn.Consumer(group.ctx, driver.ConsumerConfig{Destinations: []string{name}, Prefetch: 1, Exclusive: true, Effective: group.effective})
+		_, err = group.conn.Consumer(group.ctx, driver.ConsumerConfig{Destinations: []string{name}, Prefetch: 1, Exclusive: true, Effective: &group.effective})
 		assertClassification(t, "competing exclusive consumer", err, driver.KindFatal)
 		if !strings.Contains(strings.ToLower(err.Error()), "exclusive") {
 			t.Fatalf("competing exclusive consumer error=%v, want exclusive in message", err)
@@ -332,7 +332,7 @@ func checkFanoutDeclaration(group *groupContext) {
 			Bindings:     []driver.BindingSpec{{Source: exchange, Destination: firstDest}, {Source: exchange, Destination: secondDest}},
 			Effective:    group.effective,
 		})
-		rawProducer, err := group.conn.Producer(group.ctx, driver.ProducerConfig{Effective: group.effective})
+		rawProducer, err := group.conn.Producer(group.ctx, driver.ProducerConfig{Effective: &group.effective})
 		if err != nil {
 			t.Fatalf("Producer fanout probe: %v", err)
 		}

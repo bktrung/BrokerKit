@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/bktrung/brokerkit/driver"
 )
 
@@ -225,4 +227,23 @@ func exchangeNames(exchanges []driver.ExchangeSpec) []string {
 	}
 	sort.Strings(result)
 	return result
+}
+
+func TestSubscriptionTopologySpecsSetsSingleActiveConsumerForOrderedByKey(t *testing.T) {
+	caps := driver.Capabilities{Fanout: driver.FanoutAtPublish, NativeDLQ: true}
+	sub := Subscription{
+		Name:       "orders",
+		Topics:     []string{"orders.created"},
+		Mode:       OrderedByKey,
+		Priorities: []Priority{PriorityHigh},
+		Retry:      RetryConfig{MaxAttempts: 3, Tiers: []time.Duration{time.Second}},
+	}
+	for _, d := range subscriptionTopologySpecs(caps, "/test/svc", sub).Destinations {
+		want := d.Kind == driver.DestMain || d.Kind == driver.DestRetry
+		require.Equal(t, want, d.SingleActiveConsumer, "SingleActiveConsumer mismatch on %s", d.Name)
+	}
+	sub.Mode = Unordered
+	for _, d := range subscriptionTopologySpecs(caps, "/test/svc", sub).Destinations {
+		require.False(t, d.SingleActiveConsumer, "expected SingleActiveConsumer=false on %s", d.Name)
+	}
 }

@@ -2,6 +2,7 @@ package brokerkit
 
 import (
 	"context"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -10,9 +11,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/bktrung/brokerkit/driver"
 )
 
 var documentedOptionKey = regexp.MustCompile(`^broker\.(kafka|rabbitmq)\.([A-Za-z]+)$`)
@@ -147,4 +152,159 @@ func TestNewDriverOptionsValidation(t *testing.T) {
 			require.NoError(t, client.Close(context.Background()))
 		})
 	}
+}
+
+type stubExtDriver struct {
+	name             string
+	opened           bool
+	validatedOptions map[string]string
+	mu               sync.Mutex
+	gotProducerCfg   *driver.ProducerConfig
+	gotConsumerCfg   *driver.ConsumerConfig
+}
+
+var (
+	_ driver.Driver          = (*stubExtDriver)(nil)
+	_ driver.ConfigValidator = (*stubExtDriver)(nil)
+)
+
+func (d *stubExtDriver) Name() string { return d.name }
+
+func (d *stubExtDriver) Capabilities() driver.Capabilities {
+	// Strict() clears NativeDeliveryCount and LagQueryable, yielding all-zero.
+	return driver.Capabilities{NativeDeliveryCount: true, LagQueryable: true}
+}
+
+func (d *stubExtDriver) ValidateDriverOptions(opts map[string]string) error {
+	d.validatedOptions = opts
+	for k := range opts {
+		if k != "custom.region" {
+			return fmt.Errorf("custom driver: unknown option %q", k)
+		}
+	}
+	return nil
+}
+
+func (d *stubExtDriver) Open(_ context.Context, _ driver.Config) (driver.Conn, error) {
+	d.opened = true
+	return &stubExtConn{drv: d}, nil
+}
+
+type stubExtConn struct {
+	driver.Conn
+	drv *stubExtDriver
+}
+
+func (c *stubExtConn) Capabilities() driver.Capabilities { return c.drv.Capabilities() }
+func (c *stubExtConn) BrokerInfo() driver.BrokerInfo     { return driver.BrokerInfo{Kind: c.drv.name} }
+func (c *stubExtConn) Admin() driver.Admin               { return &topologyRecordingAdmin{} }
+func (c *stubExtConn) Ping(context.Context) error        { return nil }
+func (c *stubExtConn) Close(context.Context) error       { return nil }
+
+func (c *stubExtConn) Producer(_ context.Context, cfg driver.ProducerConfig) (driver.Producer, error) {
+	cp := cfg
+	c.drv.mu.Lock()
+	c.drv.gotProducerCfg = &cp
+	c.drv.mu.Unlock()
+	return &stubExtProducer{}, nil
+}
+
+func (c *stubExtConn) Consumer(_ context.Context, cfg driver.ConsumerConfig) (driver.Consumer, error) {
+	cp := cfg
+	c.drv.mu.Lock()
+	c.drv.gotConsumerCfg = &cp
+	c.drv.mu.Unlock()
+	return &stubExtConsumer{msgs: make(chan driver.InboundMessage), errs: make(chan error)}, nil
+}
+
+type stubExtProducer struct{}
+
+func (*stubExtProducer) Publish(context.Context, ...driver.OutboundMessage) error { return nil }
+func (*stubExtProducer) Close(context.Context) error                              { return nil }
+
+// stubExtConsumer intentionally does NOT implement driver.Pauser.
+type stubExtConsumer struct {
+	msgs chan driver.InboundMessage
+	errs chan error
+}
+
+func (c *stubExtConsumer) Messages() <-chan driver.InboundMessage { return c.msgs }
+func (c *stubExtConsumer) Errors() <-chan error                   { return c.errs }
+func (c *stubExtConsumer) Drain(context.Context) error            { return nil }
+func (c *stubExtConsumer) Stop(context.Context) error             { close(c.msgs); return nil }
+func (c *stubExtConsumer) Release(context.Context) error          { return nil }
+func (c *stubExtConsumer) Lag(context.Context) (map[string]int64, error) {
+	return nil, driver.ErrUnsupported
+}
+
+func TestCustomFourthDriverExtensionTrace(t *testing.T) {
+	t.Parallel()
+	require.NotImplements(t, (*driver.Pauser)(nil), &stubExtConsumer{})
+
+	// Without WithDriver, LoadConfig still rejects unknown driver names.
+	_, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: custom\n"))
+	require.ErrorContains(t, err, `broker.driver "custom" is unsupported`)
+
+	// Invalid custom DriverOptions fail via ConfigValidator before Open.
+	badDrv := &stubExtDriver{name: "custom"}
+	badCfg := Config{
+		Env:    "test",
+		Service: "orders",
+		Broker: BrokerConfig{
+			Driver:        "custom",
+			DriverOptions: map[string]string{"custom.bogus": "x"},
+		},
+		Codec:     CodecConfig{Default: "json", MaxHeaderBytes: CoreMaxHeaderBytes, MaxBodyBytes: 4096},
+		Lifecycle: LifecycleConfig{DrainTimeout: time.Second},
+	}
+	_, err = New(context.Background(), badCfg, WithDriver(badDrv))
+	require.ErrorContains(t, err, `unknown option "custom.bogus"`)
+	require.False(t, badDrv.opened)
+
+	// Valid custom driver + options + WithStrictPortability works with zero core allowlist edits.
+	drv := &stubExtDriver{name: "custom"}
+	cfg := Config{
+		Env:     "test",
+		Service: "orders",
+		Broker: BrokerConfig{
+			Driver:        "custom",
+			DriverOptions: map[string]string{"custom.region": "us-east-1"},
+		},
+		Topology:  TopologyConfig{Policy: TopologyDeclare, Priorities: []Priority{PriorityMedium}},
+		Codec:     CodecConfig{Default: "json", MaxHeaderBytes: CoreMaxHeaderBytes, MaxBodyBytes: 4096},
+		Lifecycle: LifecycleConfig{DrainTimeout: 5 * time.Second, HandlerGrace: time.Second, CloseTimeout: time.Second},
+	}
+	client, err := New(context.Background(), cfg, WithDriver(drv), WithStrictPortability())
+	require.NoError(t, err)
+	require.True(t, drv.opened)
+	require.Equal(t, map[string]string{"custom.region": "us-east-1"}, drv.validatedOptions)
+	require.Equal(t, driver.Capabilities{}, client.effective)
+
+	runner, err := client.Subscribe(context.Background(), Subscription{
+		Name:           "custom-worker",
+		Topics:         []string{"orders.created"},
+		Concurrency:    1,
+		Prefetch:       1,
+		Priorities:     []Priority{PriorityMedium},
+		Retry:          RetryConfig{MaxAttempts: 1},
+		HandlerTimeout: time.Second,
+		Handlers:       map[string]Handler{"orders.created": HandlerFunc(func(context.Context, *Event) error { return nil })},
+	})
+	require.NoError(t, err)
+	runCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- runner.Run(runCtx) }()
+	require.Eventually(t, func() bool {
+		drv.mu.Lock()
+		defer drv.mu.Unlock()
+		return drv.gotConsumerCfg != nil
+	}, 5*time.Second, 10*time.Millisecond)
+	cancel()
+	require.NoError(t, <-done)
+	drv.mu.Lock()
+	gotConsumer := drv.gotConsumerCfg
+	drv.mu.Unlock()
+	require.NotNil(t, gotConsumer.Effective)
+	require.Equal(t, driver.Capabilities{}, *gotConsumer.Effective)
+	require.NoError(t, client.Close(context.Background()))
 }

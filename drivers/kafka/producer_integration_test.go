@@ -35,7 +35,7 @@ func assertKafkaTopicDepth(t *testing.T, admin *kadm.Client, ctx context.Context
 
 func openTestProducer(t *testing.T, ctx context.Context, c *conn, caps driver.Capabilities) driver.Producer {
 	t.Helper()
-	p, err := c.Producer(ctx, driver.ProducerConfig{Effective: caps})
+	p, err := c.Producer(ctx, driver.ProducerConfig{Effective: &caps})
 	if err != nil {
 		t.Fatalf("Producer: %v", err)
 	}
