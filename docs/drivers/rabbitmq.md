@@ -14,8 +14,8 @@ The provider-specific ownership is split across these files in
   and the feature list;
 - `producer.go` for publishing, confirms,
   returns, and delayed messages;
-- `consumer.go` for delivery lanes,
-  pause/resume, drain, and lag;
+- `consumer.go` for pause/resume and lag, `consumer_lane.go` for delivery lanes,
+  and `consumer_shutdown.go` for drain;
 - `settlement.go` for ack/nack
   serialization;
 - `topology.go` for exchanges, queues,
@@ -226,7 +226,7 @@ handler invocations, and the number of business side effects. A delivery held
 by broker prefetch can contribute to that history when the consumer is
 released even if no handler ran.
 
-[`consumer.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/consumer.go),
+[`inbound.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/inbound.go),
 at `deliveryCount`, owns the mapping from broker metadata, including the
 priority of `x-acquired-count` over `x-delivery-count` and the unavailable-count
 sentinel. The

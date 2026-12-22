@@ -56,11 +56,11 @@ The main owners are:
 
 - [`Client.Subscribe`](https://github.com/bktrung/brokerkit/blob/main/subscription.go) for configuration resolution,
   validation, middleware wrapping, and runner registration;
-- [`Runner.Run`](https://github.com/bktrung/brokerkit/blob/main/worker.go) for generation lifecycle, consumer startup,
+- [`Runner.Run`](https://github.com/bktrung/brokerkit/blob/main/runner.go) for generation lifecycle, consumer startup,
   fetch, dispatch, and reconnect decisions;
-- [`openRunnerConsumerWith`](https://github.com/bktrung/brokerkit/blob/main/worker.go) for destinations, topology, and
+- [`openRunnerConsumerWith`](https://github.com/bktrung/brokerkit/blob/main/runner_consumer.go) for destinations, topology, and
   `driver.Consumer` construction;
-- [`runDispatchPipeline`](https://github.com/bktrung/brokerkit/blob/main/worker.go) for the scheduler and the handler
+- [`runDispatchPipeline`](https://github.com/bktrung/brokerkit/blob/main/dispatch.go) for the scheduler and the handler
   workers, and [`orderedDispatch`](https://github.com/bktrung/brokerkit/blob/main/ordered_dispatch.go) for per-key order;
 - [`processDelivery`](https://github.com/bktrung/brokerkit/blob/main/worker.go) and [`dispatchMessage`](https://github.com/bktrung/brokerkit/blob/main/worker.go)
   for handler outcomes and settlement;
@@ -145,7 +145,7 @@ The runner then creates one `driver.Consumer` with:
 - the effective capability profile; and
 - the current core-selected starting position for a new group (`StartEarliest`).
 
-The executable owner is [`openRunnerConsumerWith`](https://github.com/bktrung/brokerkit/blob/main/worker.go). It returns the
+The executable owner is [`openRunnerConsumerWith`](https://github.com/bktrung/brokerkit/blob/main/runner_consumer.go). It returns the
 epoch it read along with the consumer, so the caller admits what it built
 against the incarnation it was built on. The shared
 consumer and topology contracts are [`driver.Consumer`](https://github.com/bktrung/brokerkit/blob/main/driver/driver.go),
@@ -213,7 +213,7 @@ boundaries:
 Observer methods run synchronously on these paths, without a client or runner
 lock held. The adapter must therefore be concurrent-safe and non-blocking.
 
-`worker.go:invokeHandlerMessage` calls `worker.go:Runner.startStage` for `process`, passes its returned context to the handler, and finishes with the handler's outcome or through guard abandonment. `worker.go:startSettle` starts Ack or Nack observation, and `worker.go:publishObservedSuccessor` starts retry and DLQ sends. Both complete through `observer_call.go:observerFinishGuard.finishErr`. `worker.go:retryAndSettle` and `worker.go:deadLetter` call `observer_call.go:Client.injectTrace` before sending.
+`handler_call.go:invokeHandlerMessage` calls `worker.go:Runner.startStage` for `process`, passes its returned context to the handler, and finishes with the handler's outcome or through guard abandonment. `settlement.go:startSettle` starts Ack or Nack observation, and `successor.go:publishObservedSuccessor` starts retry and DLQ sends. Both complete through `observer_call.go:observerFinishGuard.finishErr`. `successor.go:retryAndSettle` and `successor.go:deadLetter` call `observer_call.go:Client.injectTrace` before sending.
 
 ## Dispatch lanes and scheduler
 
@@ -223,7 +223,7 @@ retry tier. Retry tiers share a retry group so retry pressure can be weighted
 below fresh traffic without losing per-tier visibility.
 
 - bounded lane capacity owned by `newConsumePlan` in
-  [`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go); automatic and explicit totals share those destination windows;
+  [`dispatch.go`](https://github.com/bktrung/brokerkit/blob/main/dispatch.go); automatic and explicit totals share those destination windows;
 - smooth weighted round-robin selection across groups; every weighted pick scans all slots to accrue weights and choose the highest deficit; and
 - optional deadline promotion when a lane exceeds its configured budget.
 
@@ -239,7 +239,7 @@ opportunities, not a maximum-wait guarantee.
 
 The scheduler implementation is in
 [`internal/sched/scheduler.go`](https://github.com/bktrung/brokerkit/blob/main/internal/sched/scheduler.go) and the
-runner's lane construction is in [`newRunnerScheduler`](https://github.com/bktrung/brokerkit/blob/main/worker.go).
+runner's lane construction is in [`newRunnerScheduler`](https://github.com/bktrung/brokerkit/blob/main/dispatch.go).
 
 For the design and trade-offs behind these lanes, see [how BrokerKit schedules deliveries](/deep-dives/scheduler).
 
@@ -297,7 +297,7 @@ For each accepted delivery, `dispatchMessage`:
 6. creates the read-only `Event` view over the copied body and headers; and
 7. invokes the wrapped handler with its configured timeout.
 
-`invokeHandler` recovers panics, observes cancellation and shutdown, and
+`invokeHandlerMessage` recovers panics, observes cancellation and shutdown, and
 recognizes a non-cooperative handler as stuck after its bounded thresholds. A
 stuck handler is not allowed to hold the runner indefinitely; the surrounding
 `processDelivery` cleanup decides how the unsettled delivery is returned.
@@ -402,9 +402,9 @@ stops between confirmation and the source ack, the source can be redelivered
 while the confirmed copy also exists. This deliberately prefers duplicates to
 loss; handler effects must be idempotent.
 
-The implementation is in [`retryAndSettle`](https://github.com/bktrung/brokerkit/blob/main/worker.go),
-[`deadLetterAndSettle`](https://github.com/bktrung/brokerkit/blob/main/worker.go), and
-[`publishSuccessor`](https://github.com/bktrung/brokerkit/blob/main/worker.go). The settlement port is
+The implementation is in [`retryAndSettle`](https://github.com/bktrung/brokerkit/blob/main/successor.go),
+[`deadLetterAndSettle`](https://github.com/bktrung/brokerkit/blob/main/successor.go), and
+[`publishSuccessor`](https://github.com/bktrung/brokerkit/blob/main/successor.go). The settlement port is
 [`driver.Settler`](https://github.com/bktrung/brokerkit/blob/main/driver/message.go), whose `Ack` and `Nack` operations
 must not be applied more than once by a driver.
 
@@ -512,7 +512,7 @@ release that succeeds drops the consumer from the client.
 waits up to `Lifecycle.CloseTimeout` for a reconnect in progress to stop, and
 only then closes the shared producer/connection resources. The lifecycle
 package holds the state machine only, with runner integration in
-[`Runner.Drain`](https://github.com/bktrung/brokerkit/blob/main/worker.go),
+[`Runner.Drain`](https://github.com/bktrung/brokerkit/blob/main/runner.go),
 [`drainAfterRun`](https://github.com/bktrung/brokerkit/blob/main/reconnect.go), and [`Client.Close`](https://github.com/bktrung/brokerkit/blob/main/client.go).
 User-visible shutdown behavior is documented in
 [Lifecycle and shutdown](/advanced-topics/lifecycle-and-shutdown).
@@ -581,15 +581,18 @@ When changing consume behavior, follow this order:
 
 1. Subscription resolution and middleware wrapping in
    [`subscription.go`](https://github.com/bktrung/brokerkit/blob/main/subscription.go).
-2. Runner generation, topology, fetching, and lifecycle transitions in
-   [`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go).
+2. Runner generation and lifecycle transitions in
+   [`runner.go`](https://github.com/bktrung/brokerkit/blob/main/runner.go), the driver consumer in
+   [`runner_consumer.go`](https://github.com/bktrung/brokerkit/blob/main/runner_consumer.go), and fetching in
+   [`dispatch.go`](https://github.com/bktrung/brokerkit/blob/main/dispatch.go).
 3. Ordered dispatch and in-flight registry behavior in
    [`ordered_dispatch.go`](https://github.com/bktrung/brokerkit/blob/main/ordered_dispatch.go) and
    [`internal/dispatch/registry.go`](https://github.com/bktrung/brokerkit/blob/main/internal/dispatch/registry.go).
 4. Fairness, retry-lane weighting, and deadline promotion in
    [`internal/sched/scheduler.go`](https://github.com/bktrung/brokerkit/blob/main/internal/sched/scheduler.go).
-5. Retry classification and destination construction in
-   [`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go) and
+5. Retry classification in [`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go),
+   destination construction in
+   [`subscription_topology.go`](https://github.com/bktrung/brokerkit/blob/main/subscription_topology.go), and delays in
    [`internal/retry/ladder.go`](https://github.com/bktrung/brokerkit/blob/main/internal/retry/ladder.go).
 6. Driver delivery and settlement semantics in
    [`driver/driver.go`](https://github.com/bktrung/brokerkit/blob/main/driver/driver.go) and

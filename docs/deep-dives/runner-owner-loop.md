@@ -64,7 +64,7 @@ that fail before finishing a message also escalate to connection replacement.
 The distinction is about the failed transport, not the handler's retry policy.
 
 The executable decisions are in
-[`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go);
+[`runner.go`](https://github.com/bktrung/brokerkit/blob/main/runner.go);
 [Consume flow](/development/consume-flow) maps the error reader and owner loop.
 
 Handling an event records a fact and, at most, starts work: canceling the context the runner's goroutines run on, or a helper goroutine that reports back with another event. The owner never waits inside an event.

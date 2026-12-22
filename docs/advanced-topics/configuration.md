@@ -210,7 +210,7 @@ The executable owners are `normalizeConfig` and subscription validation in
 `resolveSubscription` in
 [`subscription.go`](https://github.com/bktrung/brokerkit/blob/main/subscription.go),
 and `newConsumePlan` / `runnerConsumerPrefetch` in
-[`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go).
+[`dispatch.go`](https://github.com/bktrung/brokerkit/blob/main/dispatch.go).
 Resolved automatic sizing remains subject to prefetch and ordered-buffer
 validation. This admission contract does not change acknowledgement timing or
 ordered-key behavior.

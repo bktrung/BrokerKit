@@ -139,8 +139,9 @@ for why offset order wins over timestamp order.
 Kafka fetch buffering is separate from the [SDK admission total and destination
 windows](/advanced-topics/configuration#prefetch-resolution); poll results are not
 evidence of admitted unsettled work. For buffer bounds, partition pauses, and
-admission accounting, read the consumer in
-[`drivers/kafka/consumer.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/consumer.go).
+admission accounting, read
+[`drivers/kafka/consumer_poll.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/consumer_poll.go) and
+[`drivers/kafka/deferral.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/deferral.go).
 
 Memory planning must include client fetch buffers and driver read-ahead as well
 as work already delivered to BrokerKit. Large records and many held partition heads

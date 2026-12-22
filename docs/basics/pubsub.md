@@ -17,8 +17,8 @@ surface is split into a client, a publisher, a subscription, and a runner:
 | Connect to the selected transport | [`brokerkit.New`](https://github.com/bktrung/brokerkit/blob/main/client.go) with `brokerkit.WithDriver` | Driver connection and client resources |
 | Publish events | `Client.Publisher` | Encoding, envelope construction, and durable publish acknowledgement |
 | Declare consumption | [`Client.Subscribe`](https://github.com/bktrung/brokerkit/blob/main/subscription.go) | Subscription validation, topics, handlers, and delivery policy |
-| Run consumption | [`Runner.Run`](https://github.com/bktrung/brokerkit/blob/main/worker.go) | Fetching, dispatch, retries, [the final ack or nack](/learn/glossary#settlement), and reconnect behavior |
-| Stop consumption | [`Runner.Drain`](https://github.com/bktrung/brokerkit/blob/main/worker.go) or [`Client.Close`](https://github.com/bktrung/brokerkit/blob/main/client.go) | Stop fetching, finish in-flight work, and release resources |
+| Run consumption | [`Runner.Run`](https://github.com/bktrung/brokerkit/blob/main/runner.go) | Fetching, dispatch, retries, [the final ack or nack](/learn/glossary#settlement), and reconnect behavior |
+| Stop consumption | [`Runner.Drain`](https://github.com/bktrung/brokerkit/blob/main/runner.go) or [`Client.Close`](https://github.com/bktrung/brokerkit/blob/main/client.go) | Stop fetching, finish in-flight work, and release resources |
 
 The application-facing code stays on the BrokerKit side of this boundary. A concrete
 driver is selected in composition code and passed through `WithDriver`; handler

@@ -158,7 +158,7 @@ own the details.
 
 | Package | Responsibility | Start here |
 | --- | --- | --- |
-| `.` (`package brokerkit`) | Public API, configuration, client lifecycle, publishing, subscriptions, runners, event/envelope types, observer events, trace injection, routing, errors, and capability limits | [`client.go`](https://github.com/bktrung/brokerkit/blob/main/client.go), [`publisher.go`](https://github.com/bktrung/brokerkit/blob/main/publisher.go), [`observer.go`](https://github.com/bktrung/brokerkit/blob/main/observer.go), [`subscription.go`](https://github.com/bktrung/brokerkit/blob/main/subscription.go), [`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go) |
+| `.` (`package brokerkit`) | Public API, configuration, client lifecycle, publishing, subscriptions, runners, event/envelope types, observer events, trace injection, routing, errors, and capability limits | [`client.go`](https://github.com/bktrung/brokerkit/blob/main/client.go), [`publisher.go`](https://github.com/bktrung/brokerkit/blob/main/publisher.go), [`observer.go`](https://github.com/bktrung/brokerkit/blob/main/observer.go), [`subscription.go`](https://github.com/bktrung/brokerkit/blob/main/subscription.go), [`runner.go`](https://github.com/bktrung/brokerkit/blob/main/runner.go), [`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go) |
 | `codec/` | Broker-independent payload codec interface and JSON implementation | [`codec/codec.go`](https://github.com/bktrung/brokerkit/blob/main/codec/codec.go) |
 | `driver/` | Broker port: connection, producer, consumer, settlement, administration, topology, capabilities, enqueue time, backlog, messages, and driver errors | [`driver/driver.go`](https://github.com/bktrung/brokerkit/blob/main/driver/driver.go), [`driver/enqueue.go`](https://github.com/bktrung/brokerkit/blob/main/driver/enqueue.go), [`driver/capability.go`](https://github.com/bktrung/brokerkit/blob/main/driver/capability.go), [`driver/topology.go`](https://github.com/bktrung/brokerkit/blob/main/driver/topology.go) |
 | `driver/conformance/` | Broker-independent contract suite that exercises a candidate driver through the port | [`driver/conformance/run.go`](https://github.com/bktrung/brokerkit/blob/main/driver/conformance/run.go), [`driver/conformance/manifest.go`](https://github.com/bktrung/brokerkit/blob/main/driver/conformance/manifest.go) |
@@ -205,17 +205,19 @@ primary owner:
   `driver.Producer`. See [Message](/basics/message) for the public
   envelope model and [Pub/sub](/basics/pubsub) for application-level use.
 - **Consuming:** `subscription.go` resolves and validates subscription policy;
-  `worker.go` owns runner generations, fetching, dispatch, handler decisions,
-  successor publication, and settlement. The driver owns transport delivery
+  `runner.go` owns runner generations and drain, `runner_consumer.go` the driver
+  consumer, `dispatch.go` fetching and scheduling, `worker.go` and
+  `handler_call.go` handler decisions, `successor.go` successor publication, and
+  `settlement.go` settlement. The driver owns transport delivery
   and the per-message settler.
 - **Scheduling and ordering:** `internal/sched` selects work from bounded
-  lanes; `internal/dispatch` owns worker execution, ordered-key routing, and
-  in-flight accounting. User-visible behavior is described in
+  lanes; `dispatch.go` runs the handler workers, `ordered_dispatch.go` keeps per-key
+  order, and `internal/dispatch` counts in-flight deliveries. User-visible behavior is described in
   [Ordering and scheduling](/advanced-topics/ordering-and-scheduling).
 - **Settlement and failure routing:** `worker.go` classifies handler errors and
   `internal/retry` resolves tiers and delays;
-  `worker.go` publishes retry or dead-letter successors and settles the source
-  delivery. The [Failure handling](/advanced-topics/failure-handling)
+  `successor.go` publishes retry or dead-letter successors and `settlement.go`
+  settles the source delivery. The [Failure handling](/advanced-topics/failure-handling)
   guide describes the application-facing policy.
 - **Topology:** the core resolves logical BrokerKit topics, retry lanes, dead-letter
   lanes, and subscription destinations into `driver.TopologySpec`. The driver
@@ -282,8 +284,8 @@ This prevents the source from being lost when the replacement was not durably
 accepted, while still allowing duplicates if acknowledgement or connection
 state is uncertain.
 
-The implementation path is in [`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go), especially the
-successor publication and settlement helpers. The ordering is protected by
+The implementation path is in [`successor.go`](https://github.com/bktrung/brokerkit/blob/main/successor.go) and
+[`settlement.go`](https://github.com/bktrung/brokerkit/blob/main/settlement.go). The ordering is protected by
 [`worker_settlement_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_settlement_test.go) and the retry
 bridge tests in [`worker_retry_bridge_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_retry_bridge_test.go).
 

@@ -31,7 +31,7 @@ A handler may outlive the wait. If another member owns the partition, the late a
 
 ## Revoke is not lost ownership
 
-A revoke offers time to finish work before ownership transfer. A lost assignment means that opportunity has already ended, so waiting would not preserve the old member's right to commit. BrokerKit drops lost ownership without a wait or a final commit. The [consumer ownership source](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/consumer.go) owns both paths, including the separate handling of a consumer already shutting down.
+A revoke offers time to finish work before ownership transfer. A lost assignment means that opportunity has already ended, so waiting would not preserve the old member's right to commit. BrokerKit drops lost ownership without a wait or a final commit. The [consumer ownership source](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/rebalance.go) owns both paths, including the separate handling of a consumer already shutting down.
 
 The revoke wait must leave room for the final commit and rejoin in both the session and rebalance windows. Fitting only the rebalance window is insufficient. The [Kafka timeout rule](https://github.com/bktrung/brokerkit/blob/main/internal/kafka/drain.go) is the executable constraint; [driver configuration](/drivers/kafka#kafka-rebalancing) points to the operator settings.
 

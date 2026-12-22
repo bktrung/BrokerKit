@@ -2,7 +2,7 @@
 
 Read BrokerKit's public vocabulary and driver ports before the orchestration that uses
 them. The route then follows construction, runtime primitives, consumption,
-concrete drivers, and verification. Do not begin in `worker.go`: the worker
+concrete drivers, and verification. Do not begin in `runner.go`: the runner
 coordinates contracts defined elsewhere.
 
 The links below are navigation, not a second source of implementation detail.
@@ -111,8 +111,8 @@ Read the small, portable mechanisms before the worker that composes them:
    resolution.
 3. [`internal/sched/`](https://github.com/bktrung/brokerkit/tree/main/internal/sched) - bounded weighted lanes,
    priority, deadline promotion, and fairness.
-4. [`internal/dispatch/`](https://github.com/bktrung/brokerkit/tree/main/internal/dispatch) - worker pool,
-   ordered-key routing, and in-flight registry behavior.
+4. [`internal/dispatch/`](https://github.com/bktrung/brokerkit/tree/main/internal/dispatch) - the count of
+   in-flight deliveries that drain waits on.
 5. [`internal/lifecycle/`](https://github.com/bktrung/brokerkit/tree/main/internal/lifecycle) - runner state and
    drain transitions.
 
@@ -126,17 +126,20 @@ Only after the contracts and primitives are clear, read the orchestration:
 
 1. [`subscription.go`](https://github.com/bktrung/brokerkit/blob/main/subscription.go) - subscription resolution,
    handler registration, topology inputs, and runner construction.
-2. [`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go) - runner generations, fetch, dispatch,
-   handler invocation, retry/dead-letter routing, settlement, and drain.
+2. [`runner.go`](https://github.com/bktrung/brokerkit/blob/main/runner.go) - runner generations and drain;
+   [`runner_consumer.go`](https://github.com/bktrung/brokerkit/blob/main/runner_consumer.go) - opening, watching, and tearing down the driver consumer;
+   [`dispatch.go`](https://github.com/bktrung/brokerkit/blob/main/dispatch.go) - fetch, lanes, and dispatch;
+   [`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go) and [`handler_call.go`](https://github.com/bktrung/brokerkit/blob/main/handler_call.go) - delivery processing and handler invocation;
+   [`successor.go`](https://github.com/bktrung/brokerkit/blob/main/successor.go) - retry and dead-letter routing;
+   [`settlement.go`](https://github.com/bktrung/brokerkit/blob/main/settlement.go) - ack and nack.
 3. [`reconnect.go`](https://github.com/bktrung/brokerkit/blob/main/reconnect.go) - connection replacement and runner
    re-entry after transient driver failure.
 4. [`observer_call.go`](https://github.com/bktrung/brokerkit/blob/main/observer_call.go) - synchronous observer calls, panic containment, finish guards, and trace injection.
 5. [`backlog_poll.go`](https://github.com/bktrung/brokerkit/blob/main/backlog_poll.go) - backlog sampling and observer backlog point events.
 
 Use the function map in [Consume flow](/development/consume-flow) while reading
-`worker.go`. Start at `Runner.Run`, then jump to the fetch, dispatch,
-processing, handler, and settlement functions instead of reading the file
-linearly.
+them. Start at `Runner.Run`, then follow a delivery through fetch, dispatch,
+processing, handler, and settlement.
 
 The goal is to preserve the ownership boundaries: the driver owns delivery and
 settlement, the core owns logical routing and handler policy, and the internal
@@ -240,7 +243,7 @@ Runner.Run
   -> runDispatchPipeline
   -> processDelivery
   -> dispatchMessage
-  -> invokeHandler
+  -> invokeHandlerMessage
   -> retryAndSettle / deadLetterAndSettle / ackDelivery
 ```
 
@@ -249,19 +252,20 @@ Runner.Run
 generation's consumer on it. `fetchRunner` receives from that consumer and
 admits deliveries. `runDispatchPipeline` selects lanes and
 submits work to the dispatch pool. `processDelivery` owns per-delivery cleanup;
-`dispatchMessage` decodes and classifies the event; `invokeHandler` runs the
+`dispatchMessage` decodes and classifies the event; `invokeHandlerMessage` runs the
 handler under its lifecycle context. The final branch publishes a retry or
 dead-letter successor before settling the original, or acknowledges/discards
 it directly.
 
-The named owners are in [`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go):
+The named owners are:
 
-- `Runner.Run` near the public runner API;
-- `fetchRunner` and `fetchRunnerAfterCancel` in intake and cancellation;
-- `runDispatchPipeline` in dispatch and scheduling;
-- `processDelivery`, `dispatchMessage`, and `invokeHandler` in handler
-  processing; and
-- `retryAndSettle`, `deadLetterAndSettle`, and `ackDelivery` in settlement.
+- `Runner.Run` in [`runner.go`](https://github.com/bktrung/brokerkit/blob/main/runner.go);
+- `fetchRunner`, `fetchRunnerAfterCancel`, and `runDispatchPipeline` in
+  [`dispatch.go`](https://github.com/bktrung/brokerkit/blob/main/dispatch.go);
+- `processDelivery` and `dispatchMessage` in [`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go);
+- `invokeHandlerMessage` in [`handler_call.go`](https://github.com/bktrung/brokerkit/blob/main/handler_call.go);
+- `retryAndSettle` and `deadLetterAndSettle` in [`successor.go`](https://github.com/bktrung/brokerkit/blob/main/successor.go); and
+- `ackDelivery` in [`settlement.go`](https://github.com/bktrung/brokerkit/blob/main/settlement.go).
 
 Use [Consume flow](/development/consume-flow) for the full lifecycle, including ordered
 keys, priorities, delays, concurrency, drain, shutdown, and reconnect.
@@ -304,28 +308,28 @@ one lives in the code.
   `Runner.abandonForReconnect`); `client.go` (the `Client` fields and their
   comments, `requestReconnectOnTransient`, `sharedProducer`, `beginPublish`,
   `endPublish`); `admission.go` (`admit`, `connStateLocked`, `staleClaimLocked`);
-  `publisher.go` (`Publisher.PublishBatch` and its captured epoch); `worker.go`
-  (generation opening, consumer admission, repair after a connection error).
-- **One owner per runner**: `worker.go` (`runnerEvent` and its kinds,
+  `publisher.go` (`Publisher.PublishBatch` and its captured epoch); `runner.go` and
+  `runner_consumer.go` (generation opening, consumer admission, repair after a connection error).
+- **One owner per runner**: `runner.go` (`runnerEvent` and its kinds,
   `runnerOwner`, `await`, `handle`, `awaitRebuild`, `requestDrain`,
   `Runner.Run`, `Runner.Drain`, the source goroutines' deferred reports, and the
   one consumer teardown:
-  `consumerTeardown`, `teardownRunnerConsumer`, `joinConsumerTeardown`,
+  `consumerTeardown`, `teardownRunnerConsumer`,
   `stopRunnerConsumer`, `releaseRunnerConsumer`); `reconnect.go` (the
   supervisor's abandon); `runner_owner_test.go`.
 - **Retries and dead letters**: `worker.go` (`dispatchMessage`,
-  `classifyRetryError`, `retryAndSettle`, `deadLetterAndSettle`, `deadLetter`,
+  `classifyRetryError`); `successor.go` (`retryAndSettle`, `deadLetterAndSettle`, `deadLetter`,
   `publishObservedSuccessor`); `internal/retry/ladder.go` (`DelayFor`,
   `ResolveTier`); `internal/retry/sanity.go`
   (`CounterRunaway`); `deathreason.go`.
 - **Scheduling**: `internal/sched/scheduler.go` (`Next`, `mostOverdue`);
   `internal/sched/doc_trace_test.go` checks the committed interactive trace;
-  `prefetch.go` and `worker.go` share lane sizing and dispatch admission.
+  `prefetch.go` and `dispatch.go` share lane sizing and dispatch admission.
 - **Kafka ack tracker**: `drivers/kafka/acktracker.go` (`Ack`, `AckOwn`,
   `Drop`, `CommitPoint`); `drivers/kafka/committer.go` batches confirmed
-  settlement points; `drivers/kafka/consumer.go` routes late settlements.
+  settlement points; `drivers/kafka/settler.go` routes late settlements.
 - **Kafka rebalance ownership**: `drivers/kafka/balancer.go` selects the
-  protocol; `drivers/kafka/consumer.go` (`assignmentWarningsLocked`,
+  protocol; `drivers/kafka/rebalance.go` (`assignmentWarningsLocked`,
   `revokeTrackers`, `commitSettledPrefix`) handles assignment and teardown.
 - **RabbitMQ retry parking**: `drivers/rabbitmq/topology.go`
   (`parkArguments`, `parkDelayMillis`); `drivers/rabbitmq/producer.go`
@@ -333,19 +337,19 @@ one lives in the code.
 - **Kafka retry delays**: `drivers/kafka/deferral.go` (`dueTime`,
   `admissionLocked`, `setHeadHoldLocked`, `syncHeadTimerLocked`,
   `armHeadTimerLocked`, `rearmHeadTimerLocked`, `headHoldLoop`);
-  `drivers/kafka/consumer.go` (the poll loop's head admission,
-  `completeSettlement`); `driver/driver.go` (`ConsumerConfig.Delays`).
+  `drivers/kafka/consumer_poll.go` (the poll loop's head admission);
+  `drivers/kafka/settler.go` (`completeSettlement`); `driver/driver.go` (`ConsumerConfig.Delays`).
 - **RabbitMQ publish channels**: `drivers/rabbitmq/producer.go`
   (`publishChannelCount`, `publishSegment`, `reserve`, `channelIn`, `write`,
-  `decide`, `sizeRefusalKinds`, `Close`); `drivers/rabbitmq/publish_watcher.go`
+  `decide`, `Close`); `drivers/rabbitmq/publish_watcher.go`
   (`publishWatcher`, `answer`, `registerIDs`).
 - **Header size cap**: `envelope.go` (`CoreMaxHeaderBytes`, `EncodeHeaders`,
-  `shrinkDeathError`); `config.go` (`effectiveHeaderLimit`); `worker.go`
+  `shrinkDeathError`); `config.go` (`effectiveHeaderLimit`); `successor.go`
   (`deadLetter`, `truncateError`, `successorNeverPublishable`, the retry copy's
   encode fallback); `errors.go` (`WithDetails`).
-- **Consumer repair**: `worker.go` (`Runner.Run`'s repair decision,
-  `failedRepairCycles`, `repairCycleActive`, `runnerEventHandledDelivery`,
-  `ackDeliveryAs`, `consumeRunnerErrors`).
+- **Consumer repair**: `runner.go` (`Runner.Run`'s repair decision,
+  `runnerOwner.repairs`); `settlement.go` (`ackDeliveryAs`);
+  `runner_consumer.go` (`consumeRunnerErrors`).
 
 ## Keep the route current
 

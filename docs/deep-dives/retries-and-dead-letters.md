@@ -92,8 +92,11 @@ an intrinsically unpublishable copy needs visible containment instead of an
 endless redelivery loop. A corrupted attempt counter is also a poison case,
 not an ordinary handler that has exhausted its attempts.
 
-Destination derivation, poison detection, and the copy/drop decisions are in
-[`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go).
+Destination derivation is in
+[`subscription_topology.go`](https://github.com/bktrung/brokerkit/blob/main/subscription_topology.go);
+poison detection and the copy/drop decisions are in
+[`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go) and
+[`successor.go`](https://github.com/bktrung/brokerkit/blob/main/successor.go).
 Use [Failure handling](/advanced-topics/failure-handling) for public policy
 and death reasons, and [Consume flow](/development/consume-flow) for the source
 map rather than a second destination or reason inventory here.

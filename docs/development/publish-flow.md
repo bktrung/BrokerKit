@@ -57,7 +57,7 @@ result. A slow observer still delays the publish, and if the context its
 `Start` returns has already expired, building the outbound message fails with
 that context's error.
 
-`publisher.go:Publisher.PublishBatch` calls `observer_call.go:Client.observeStart` for the publish stage, and `observer_call.go:observerFinishGuard.finishWith` invokes `Observer.Finish` after the producer result. `publisher.go:Client.buildOutbound` starts the message-built stage, calls `observer_call.go:Client.injectTrace` with the returned context, and finishes after the headers are encoded; successor sends use `worker.go:publishObservedSuccessor` and inject in `worker.go:retryAndSettle` or `worker.go:deadLetter`.
+`publisher.go:Publisher.PublishBatch` calls `observer_call.go:Client.observeStart` for the publish stage, and `observer_call.go:observerFinishGuard.finishWith` invokes `Observer.Finish` after the producer result. `publisher.go:Client.buildOutbound` starts the message-built stage, calls `observer_call.go:Client.injectTrace` with the returned context, and finishes after the headers are encoded; successor sends use `successor.go:publishObservedSuccessor` and inject in `successor.go:retryAndSettle` or `successor.go:deadLetter`.
 
 ## Public entry points
 
