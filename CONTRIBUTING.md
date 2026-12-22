@@ -2,7 +2,7 @@
 
 ## Start here
 
-BrokerKit is a broker-agnostic event-driven messaging SDK. Read [README.md](README.md), then [ARCHITECTURE.md](ARCHITECTURE.md), then [the source-reading guide](docs/development/source-reading-guide.md), and finally [AGENTS.md](AGENTS.md).
+BrokerKit is a broker-agnostic event-driven messaging SDK. Read [README.md](README.md), then [ARCHITECTURE.md](ARCHITECTURE.md), and finally [the source-reading guide](docs/development/source-reading-guide.md).
 
 ## Before you open a pull request
 
@@ -38,4 +38,4 @@ User-visible changes add a bullet under an `## [Unreleased]` section at the top 
 
 ## Commits
 
-Follow the [commit style in AGENTS.md](AGENTS.md#commit-style).
+Make one logical change per commit. Write the subject in [Conventional Commits](https://www.conventionalcommits.org/) form, `<type>(<scope>): <what changed>`, in lowercase and without a trailing period. Add `!` after the scope for a breaking API change.

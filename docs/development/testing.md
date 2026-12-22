@@ -16,11 +16,10 @@ The practical default is:
 
 ## Formatting
 
-Use `make format` to format Go source with the repository-pinned `gofumpt`
-`v0.9.2`, and `make format-check` to verify that the tree is clean. The
-repository pins `golangci-lint` `v2.12.2`; its bundled `gofumpt` is also
-`v0.9.2`, so the standalone formatter target and `make lint` apply the same
-formatting rules. A `gofumpt` installed on `PATH` is not the repository's
+Use `make format` to format Go source with the repository-pinned `gofumpt`, and
+`make format-check` to verify that the tree is clean. The Makefile pins
+`gofumpt` and `golangci-lint` together, so the standalone formatter target and
+`make lint` apply the same formatting rules. A `gofumpt` installed on `PATH` is not the repository's
 formatter. Running a newer `gofumpt` from `PATH` once is not always
 idempotent: on some inputs it leaves the tree in a state that neither
 formatter accepts until a second pass. `make format` avoids this by using the
@@ -98,12 +97,12 @@ Useful entry points include:
 - [`worker_retry_bridge_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_retry_bridge_test.go) and
   [`worker_successor_family_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_successor_family_test.go)
   for retry and dead-letter successor boundaries;
-- [`settlement_state_test.go`](https://github.com/bktrung/brokerkit/blob/main/settlement_state_test.go) and
+- [`settle_order_test.go`](https://github.com/bktrung/brokerkit/blob/main/settle_order_test.go) and
   [`worker_settlement_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_settlement_test.go) for
   settlement and settle-last ordering; and
 - [`topology_test.go`](https://github.com/bktrung/brokerkit/blob/main/topology_test.go),
   [`topology_policy_test.go`](https://github.com/bktrung/brokerkit/blob/main/topology_policy_test.go), and
-  [`worker_ordering_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_ordering_test.go) for topology and
+  [`worker_scheduling_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_scheduling_test.go) for topology and
   ordered delivery behavior.
 
 Root tests may use the in-memory driver as a transport, but the assertion should
@@ -497,7 +496,7 @@ Core lifecycle coverage starts with:
 - [`client_close_sequencing_test.go`](https://github.com/bktrung/brokerkit/blob/main/client_close_sequencing_test.go)
 - [`client_drain_budget_test.go`](https://github.com/bktrung/brokerkit/blob/main/client_drain_budget_test.go)
 - [`client_producer_admission_test.go`](https://github.com/bktrung/brokerkit/blob/main/client_producer_admission_test.go)
-- [`publish_close_barrier_test.go`](https://github.com/bktrung/brokerkit/blob/main/publish_close_barrier_test.go)
+- [`client_publish_quiescence_test.go`](https://github.com/bktrung/brokerkit/blob/main/client_publish_quiescence_test.go)
 - [`worker_abort_teardown_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_abort_teardown_test.go)
 
 plus the settlement tests linked in the root-package section. Driver-level
@@ -591,20 +590,6 @@ make those tests meaningful:
 These are repository contract checks, not substitutes for a handler or broker
 test. Run them when changing exported symbols, package boundaries, driver
 interfaces, or maintainer documentation.
-
-## Test deletion probe
-
-The test deletion probe asks whether one test fails when a covered production
-function or method is replaced by a zero-value body. Run the repeatable sample
-with `make probe-tests`; use `PROBE_SAMPLE=path/to/sample.txt make probe-tests`
-for another package-and-test list.
-
-Read `red` as evidence that the test defends the mutated subject. A `green`
-row means the test still passes, so it does not defend that subject. A
-`nosubject` means no covered production function or method matched the test
-name under the probe's word rule; review that name and its assertion together.
-Other rows identify `nocompile`, `timeout`, `skip`, or a baseline `notgreen`.
-TSV rows go to stdout; summaries and cap counts go to stderr.
 
 ## Choosing a test before changing code
 

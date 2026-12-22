@@ -31,8 +31,7 @@ gotcha.
 
 ### ASCII only
 
-The rule in `AGENTS.md` covers docs too. No em or en dash: use
-a comma, a colon, parentheses, or a new sentence. Straight quotes only. Write
+No em or en dash: use a comma, a colon, parentheses, or a new sentence. Straight quotes only. Write
 an arrow as `->`.
 
 ### Open with the subject
@@ -192,7 +191,7 @@ Internals for what the feature does, and spends its length on how and why.
 - State uncertainty plainly: "I have not measured this under load."
 - Prefer the concrete case: real numbers, a real sequence of events. A race is
   explained by its interleaving, which goroutine is where and what the other one
-  does in between, as `AGENTS.md` asks of code comments.
+  does in between.
 - Pages explain the mechanism and the reasoning as it stands today, in present
   tense. Do not write a design-history narrative or an account of what an
   earlier version did.

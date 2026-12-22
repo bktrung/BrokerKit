@@ -272,12 +272,12 @@ After tracing a flow, read the tests that guard its boundary rather than every
 test in the repository. Good first stops are:
 
 - [`publish_test.go`](https://github.com/bktrung/brokerkit/blob/main/publish_test.go),
-  [`publish_close_barrier_test.go`](https://github.com/bktrung/brokerkit/blob/main/publish_close_barrier_test.go), and
+  [`client_publish_quiescence_test.go`](https://github.com/bktrung/brokerkit/blob/main/client_publish_quiescence_test.go), and
   [`worker_retry_bridge_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_retry_bridge_test.go) for
   publication and successor ordering;
 - [`dispatch_test.go`](https://github.com/bktrung/brokerkit/blob/main/dispatch_test.go),
-  [`worker_ordering_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_ordering_test.go), and
-  [`settlement_state_test.go`](https://github.com/bktrung/brokerkit/blob/main/settlement_state_test.go) for dispatch,
+  [`worker_scheduling_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_scheduling_test.go), and
+  [`settle_order_test.go`](https://github.com/bktrung/brokerkit/blob/main/settle_order_test.go) for dispatch,
   ordering, and settlement;
 - [`client_close_sequencing_test.go`](https://github.com/bktrung/brokerkit/blob/main/client_close_sequencing_test.go),
   [`client_drain_budget_test.go`](https://github.com/bktrung/brokerkit/blob/main/client_drain_budget_test.go), and

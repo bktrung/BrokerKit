@@ -272,7 +272,7 @@ dispatch so the handler-side ordering invariant is visible in the core.
 The pool implementation is in
 [`internal/dispatch/pool.go`](https://github.com/bktrung/brokerkit/blob/main/internal/dispatch/pool.go). Behavioral
 coverage includes [`testkit/ordered_test.go`](https://github.com/bktrung/brokerkit/blob/main/testkit/ordered_test.go),
-[`worker_ordering_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_ordering_test.go), and the scheduler
+[`worker_scheduling_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_scheduling_test.go), and the scheduler
 tests in [`internal/sched/scheduler_test.go`](https://github.com/bktrung/brokerkit/blob/main/internal/sched/scheduler_test.go).
 
 ## Middleware and handler execution
@@ -433,7 +433,7 @@ When a driver call returns an error the broker-side settlement is unknown, so
 the entry stays in the registry while bounded cleanup retries it. Cleanup can
 end without a confirmed settlement. The registry is in
 [`internal/dispatch/registry.go`](https://github.com/bktrung/brokerkit/blob/main/internal/dispatch/registry.go).
-Settlement behavior is covered by [`settlement_state_test.go`](https://github.com/bktrung/brokerkit/blob/main/settlement_state_test.go),
+Settlement behavior is covered by [`settle_order_test.go`](https://github.com/bktrung/brokerkit/blob/main/settle_order_test.go),
 [`worker_settlement_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_settlement_test.go), and the driver
 settlement suites.
 

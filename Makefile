@@ -176,22 +176,25 @@ check-fixture:
 	go test -count=1 ./...
 	$(MAKE) check-api-surface check-api-surface-codec check-api-surface-driver check-api-surface-testkit check-api-surface-otelkit check-api-diff check-doc-source-links check-observer-events
 
-## check-doc-source-links: reject source line references in published docs and simulators.
+## check-doc-source-links: reject source line references and links to missing repository files in published docs.
 check-doc-source-links:
-	@set -o pipefail; \
-	pattern='([[:alnum:]_-]+\.go:[0-9]+|#L[0-9]+)'; \
-	docs_matches=$$(git grep --no-index -nIE "$$pattern" -- 'docs' ':!docs/.vitepress/**'); \
-	docs_status=$$?; \
-	simulator_matches=$$(git grep --no-index -nIE "$$pattern" -- 'plans/agy-work/*.html'); \
-	simulator_status=$$?; \
-	if [ "$$docs_status" -gt 1 ] || [ "$$simulator_status" -gt 1 ]; then \
-		exit 1; \
-	fi; \
-	if [ "$$docs_status" -eq 0 ] || [ "$$simulator_status" -eq 0 ]; then \
-		printf '%s\n' "$$docs_matches" "$$simulator_matches"; \
+	@pattern='([[:alnum:]_-]+\.go:[0-9]+|#L[0-9]+)'; \
+	matches=$$(git grep --no-index -nIE "$$pattern" -- docs ':!docs/.vitepress/**'); \
+	if [ $$? -gt 1 ]; then exit 1; fi; \
+	if [ -n "$$matches" ]; then \
+		printf '%s\n' "$$matches"; \
 		echo "check-doc-source-links: source line reference above is not stable"; \
 		exit 1; \
 	fi; \
+	missing=0; \
+	for path in $$(git grep --no-index -hoIE 'brokerkit/(blob|tree)/main/[[:alnum:]_./-]+' -- docs ':!docs/.vitepress/**' README.md CONTRIBUTING.md \
+		| sed -E 's#^brokerkit/(blob|tree)/main/##' | sort -u); do \
+		if [ ! -e "$$path" ]; then \
+			echo "check-doc-source-links: docs link to missing file $$path"; \
+			missing=1; \
+		fi; \
+	done; \
+	if [ "$$missing" -ne 0 ]; then exit 1; fi; \
 	echo "check-doc-source-links: 0 issues."
 
 ## check-observer-events: fail when the generated observer reference differs from observer.go.
