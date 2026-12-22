@@ -38,24 +38,8 @@ func destinationDelays(spec driver.TopologySpec) map[string]time.Duration {
 	return delays
 }
 
-func destinationScope(source string, sub Subscription) []string {
-	env := sourceEnvironment(source)
-	set := make(map[string]struct{})
-	for _, topic := range sub.Topics {
-		logical := topicFor(topic)
-		set[fmt.Sprintf("brokerkit.%s.%s.%s.", env, logical, sub.Name)] = struct{}{}
-		set[fmt.Sprintf("brokerkit.%s.%s.dlq.%s.", env, logical, sub.Name)] = struct{}{}
-	}
-	result := make([]string, 0, len(set))
-	for scope := range set {
-		result = append(result, scope)
-	}
-	slices.Sort(result)
-	return result
-}
-
 func subscriptionTopologySpecs(effective driver.Capabilities, source string, sub Subscription) driver.TopologySpec {
-	result := driver.TopologySpec{Effective: effective, Scope: destinationScope(source, sub)}
+	result := driver.TopologySpec{Effective: effective}
 	seen := make(map[string]struct{})
 	exchanges := make(map[string]struct{})
 	add := func(spec driver.DestinationSpec) {

@@ -1880,7 +1880,9 @@ func (a *countingAdmin) EnsureTopology(ctx context.Context, spec driver.Topology
 	if a.onSpec != nil {
 		a.onSpec(spec)
 	}
-	if a.ready != nil && len(spec.Scope) > 0 {
+	// Only a subscription declares a dead-letter destination; the publisher's
+	// spec arrives first and must not signal readiness.
+	if a.ready != nil && slices.ContainsFunc(spec.Destinations, func(d driver.DestinationSpec) bool { return d.Kind == driver.DestDLQ }) {
 		a.readyOnce.Do(func() { close(a.ready) })
 	}
 	return diff, nil

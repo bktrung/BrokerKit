@@ -389,6 +389,29 @@ func newCleanupHarness(t *testing.T, refuse map[string]bool) (*Harness, *cleanup
 	return harness, admin
 }
 
+func TestReadySignalWaitsForSubscriptionTopology(t *testing.T) {
+	_, admin := newCleanupHarness(t, nil)
+	ready := make(chan struct{})
+	wrapped := &countingAdmin{Admin: admin, ready: ready, readyOnce: new(sync.Once)}
+	declare := func(kind driver.DestKind) bool {
+		if _, err := wrapped.EnsureTopology(context.Background(), driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: "brokerkit.bench.queue", Kind: kind}}}); err != nil {
+			t.Fatalf("EnsureTopology: %v", err)
+		}
+		select {
+		case <-ready:
+			return true
+		default:
+			return false
+		}
+	}
+	if declare(driver.DestMain) {
+		t.Fatal("the publisher's own topology signalled readiness")
+	}
+	if !declare(driver.DestDLQ) {
+		t.Fatal("the subscription's topology did not signal readiness")
+	}
+}
+
 // TestHarnessCloseRoutesDeclaredNames proves exchanges bypass Purge, destinations
 // are purged before Prune, names outside the benchmark namespace are ignored,
 // and an undeletable exchange is reported without failing Close while an

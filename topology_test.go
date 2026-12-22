@@ -140,12 +140,9 @@ func TestSubscriptionTopologyMatchesFanoutModes(t *testing.T) {
 				t.Fatalf("consume topology has exchanges=%v bindings=%v", spec.Exchanges, spec.Bindings)
 			}
 
-			wantScope := []string{
-				"brokerkit.prod.order.created.dlq.order-worker.",
-				"brokerkit.prod.order.created.order-worker.",
-			}
-			if !reflect.DeepEqual(spec.Scope, wantScope) {
-				t.Fatalf("scope = %v, want %v", spec.Scope, wantScope)
+			// An orphan scan costs broker calls and the core reads no result.
+			if len(spec.Scope) != 0 {
+				t.Fatalf("scope = %v, want none", spec.Scope)
 			}
 		})
 	}

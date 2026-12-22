@@ -45,6 +45,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   subscription reopens its consumer on the same connection up to two times before the client
   replaces the connection. It used to replace the connection at once, which interrupted every
   other subscription. The built-in drivers classify their errors, so this affects custom drivers.
+- The core no longer asks drivers to scan for orphaned destinations when it opens a consumer or
+  replays topology, because it never used the result. `driver.TopologySpec.Scope` is empty in those
+  calls; drivers still scan when a caller sets it.
 - Removed `conformance.Report.Pending`, which was always empty, and the "Pending groups" section of
   the Markdown report.
 - The conformance capability group runs 13 checks instead of 23. One check covers what ten separate
