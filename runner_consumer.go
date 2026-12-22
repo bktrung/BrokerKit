@@ -111,7 +111,8 @@ func openRunnerConsumerWith(r *Runner, waitCtx, genCtx context.Context, prefetch
 	return consumer, epoch, nil
 }
 
-func isFatalConsumerKind(kind driver.Kind) bool {
+func isFatalConsumerError(err error) bool {
+	kind, _ := driver.Classify(err)
 	return kind == driver.KindFatal || kind == driver.KindNotFound || kind == driver.KindPermission
 }
 
@@ -126,25 +127,40 @@ func consumeRunnerErrors(r *Runner, ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			// A fatal report that raced the cancellation still fails the
-			// subscription; anything else ended with the generation.
-			select {
-			case err := <-consumer.Errors():
-				if kind, classified := driver.Classify(err); classified && isFatalConsumerKind(kind) {
-					recordFatalConsumerError(r, err)
-					runnerNotifyError(r, context.WithoutCancel(ctx), nil, err)
-				}
-			default:
-			}
+			failOnQueuedFatal(r, ctx, consumer)
 			return nil
 		case err, ok := <-consumer.Errors():
 			if !ok {
 				return nil
 			}
 			if err != nil && handleConsumerError(r, ctx, err) {
+				if !isFatalConsumerError(err) {
+					failOnQueuedFatal(r, ctx, consumer)
+				}
 				r.cancelGeneration()
 				return nil
 			}
+		}
+	}
+}
+
+// failOnQueuedFatal reads the reports still queued when a generation ends. A
+// fatal one still fails the subscription, so a repair never hides it; anything
+// else ended with the generation.
+func failOnQueuedFatal(r *Runner, ctx context.Context, consumer driver.Consumer) {
+	for {
+		select {
+		case err, ok := <-consumer.Errors():
+			if !ok {
+				return
+			}
+			if isFatalConsumerError(err) {
+				recordFatalConsumerError(r, err)
+				runnerNotifyError(r, context.WithoutCancel(ctx), nil, err)
+				return
+			}
+		default:
+			return
 		}
 	}
 }
@@ -164,7 +180,7 @@ func handleConsumerError(r *Runner, ctx context.Context, err error) (ends bool) 
 	case !classified || kind == driver.KindTransient:
 		r.report(runnerEvent{kind: runnerEventConsumerError, err: err})
 		ends = true
-	case isFatalConsumerKind(kind):
+	case isFatalConsumerError(err):
 		recordFatalConsumerError(r, err)
 		ends = true
 	default:

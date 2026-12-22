@@ -18,23 +18,6 @@ func newTestErrorConsumer(t *testing.T) *consumer {
 	return c
 }
 
-func readNErrors(t *testing.T, c *consumer, n int) []error {
-	t.Helper()
-	got := make([]error, 0, n)
-	for range n {
-		select {
-		case err, ok := <-c.Errors():
-			if !ok {
-				t.Fatalf("Errors closed early after %d of %d errors: %v", len(got), n, got)
-			}
-			got = append(got, err)
-		case <-time.After(time.Second):
-			t.Fatalf("timed out after %d of %d errors: %v", len(got), n, got)
-		}
-	}
-	return got
-}
-
 func drainErrorBuffer(t *testing.T, c *consumer) []error {
 	t.Helper()
 	c.errors.close()
@@ -61,124 +44,51 @@ func containsError(errs []error, target error) bool {
 	return false
 }
 
-func TestNotificationsNeverCrowdOutSevereOrRecoveryOrFatal(t *testing.T) {
+func TestErrorBufferKeepsArrivalOrder(t *testing.T) {
 	c := newTestErrorConsumer(t)
-	// First notification occupies the single fast-path out slot.
-	c.sendError(classify("consumer", driver.KindNotification, errors.New("initial cancel")))
-	for range 16 {
-		c.sendError(classify("consumer", driver.KindNotification, errors.New("broker cancelled")))
+	sent := []error{
+		classify("consumer", driver.KindNotification, errors.New("cancelled")),
+		classify("consumer", driver.KindTransient, errors.New("channel closed")),
+		classify("consumer", driver.KindTooLarge, errors.New("too large")),
+		classify("consumer", driver.KindFatal, errors.New("frame error")),
 	}
-	severe := classify("consumer", driver.KindNotFound, errors.New("re-establishing destination"))
-	recovery := classify("consumer", driver.KindTransient, errors.New("channel closed"))
-	fatal := classify("consumer", driver.KindFatal, errors.New("fatal frame error"))
-	c.sendError(severe)
-	c.sendError(recovery)
-	c.sendError(fatal)
-
-	// Drain via channel without closing first so relay delivers all tiers in priority order.
-	var got []error
-	for range 5 {
-		select {
-		case err := <-c.Errors():
-			got = append(got, err)
-		case <-time.After(time.Second):
-			t.Fatalf("timed out after %d errors: %v", len(got), got)
+	for _, err := range sent {
+		c.sendError(err)
+	}
+	got := drainErrorBuffer(t, c)
+	if len(got) != len(sent) {
+		t.Fatalf("got %v, want %v", got, sent)
+	}
+	for i := range sent {
+		if !errors.Is(got[i], sent[i]) {
+			t.Fatalf("got %v, want %v", got, sent)
 		}
-	}
-	if !containsError(got, fatal) || !containsError(got, severe) || !containsError(got, recovery) {
-		t.Fatalf("got %v, want fatal, severe, and recovery preserved", got)
-	}
-	// After the initial fast-path item, pending tiers arrive fatal -> severe -> recovery -> note.
-	if !errors.Is(got[1], fatal) || !errors.Is(got[2], severe) || !errors.Is(got[3], recovery) {
-		t.Fatalf("tier order = %v, want [initial, fatal, severe, recovery, note]", got)
 	}
 }
 
-func TestLateTransientDroppedBehindQueuedRecoveryOrFatal(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		kind driver.Kind
-	}{
-		{name: "transient", kind: driver.KindTransient},
-		{name: "fatal", kind: driver.KindFatal},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+func TestReportsNeverCrowdOutRecoveryOrEndingErrors(t *testing.T) {
+	for _, kind := range []driver.Kind{driver.KindFatal, driver.KindNotFound, driver.KindPermission} {
+		t.Run(kind.String(), func(t *testing.T) {
 			c := newTestErrorConsumer(t)
-			// Hold out full so queued tiers are exercised directly.
-			notice := classify("consumer", driver.KindNotification, errors.New("cancel"))
-			queued := classify("consumer", tc.kind, errors.New("queued signal"))
-			late := classify("consumer", driver.KindTransient, errors.New("late transient"))
-			c.sendError(notice)
-			c.sendError(queued)
-			c.sendError(late)
-
-			got := append(readNErrors(t, c, 2), drainErrorBuffer(t, c)...)
-			if containsError(got, late) {
-				t.Fatalf("late transient displaced queued %s signal: %v", tc.name, got)
+			flood := func(kind driver.Kind) {
+				for range 2 * errorBufferSize {
+					c.sendError(classify("consumer", kind, errors.New("flood")))
+				}
 			}
-			if !containsError(got, queued) {
-				t.Fatalf("queued %s signal missing from %v", tc.name, got)
+			recovery := classify("consumer", driver.KindTransient, errors.New("channel closed"))
+			ending := classify("consumer", kind, errors.New("ending"))
+			flood(driver.KindNotification)
+			flood(driver.KindTooLarge)
+			c.sendError(recovery)
+			flood(driver.KindTransient)
+			c.sendError(ending)
+			got := drainErrorBuffer(t, c)
+			if !containsError(got, recovery) || !containsError(got, ending) {
+				t.Fatalf("got %v, want the recovery and ending errors kept", got)
 			}
 		})
 	}
 }
-
-func TestSevereErrorNeverDisplacesFatalOrSoleRecovery(t *testing.T) {
-	t.Run("preserves fatal", func(t *testing.T) {
-		c := newTestErrorConsumer(t)
-		fatal := classify("consumer", driver.KindFatal, errors.New("fatal"))
-		severe := classify("consumer", driver.KindNotFound, errors.New("missing"))
-		c.sendError(fatal)
-		c.sendError(severe)
-		c.sendError(classify("consumer", driver.KindTransient, errors.New("late transient")))
-
-		got := append(readNErrors(t, c, 2), drainErrorBuffer(t, c)...)
-		if !errors.Is(got[0], fatal) || !containsError(got, severe) {
-			t.Fatalf("got %v, want fatal first and severe preserved", got)
-		}
-		if len(got) != 2 {
-			t.Fatalf("got %d errors (%v), want fatal and severe only", len(got), got)
-		}
-	})
-
-	t.Run("preserves sole transient under severe and notification flood", func(t *testing.T) {
-		c := newTestErrorConsumer(t)
-		c.sendError(classify("consumer", driver.KindNotification, errors.New("occupy out")))
-		sole := classify("consumer", driver.KindTransient, errors.New("channel closed"))
-		c.sendError(sole)
-		for range maxSevereErrors + 2 {
-			c.sendError(classify("consumer", driver.KindPermission, errors.New("access refused")))
-			c.sendError(classify("consumer", driver.KindNotification, errors.New("cancel")))
-		}
-		var got []error
-		for range maxSevereErrors + 3 {
-			select {
-			case err := <-c.Errors():
-				got = append(got, err)
-			case <-time.After(time.Second):
-				t.Fatalf("timed out after %d errors: %v", len(got), got)
-			}
-		}
-		if !containsError(got, sole) {
-			t.Fatalf("sole transient recovery signal lost: %v", got)
-		}
-	})
-
-	t.Run("uncomparable error types do not panic", func(t *testing.T) {
-		c := newTestErrorConsumer(t)
-		e := func(s string) error {
-			return classify("consumer", driver.KindNotFound, uncomparableErr{parts: []string{s}})
-		}
-		c.sendError(classify("consumer", driver.KindNotification, errors.New("occupy out")))
-		c.sendError(e("a"))
-		c.sendError(e("b"))
-		_ = readNErrors(t, c, 3)
-	})
-}
-
-type uncomparableErr struct{ parts []string }
-
-func (e uncomparableErr) Error() string { return e.parts[0] }
 
 func TestErrorBufferConcurrentSendAndClose(t *testing.T) {
 	c := newTestErrorConsumer(t)

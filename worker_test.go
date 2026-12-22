@@ -191,6 +191,32 @@ func recordsWithMessage(records []slog.Record, msg string) []slog.Record {
 	return out
 }
 
+func TestFatalConsumerErrorQueuedBehindOthersFailsSubscription(t *testing.T) {
+	queued := func(kind driver.Kind, text string) error {
+		return &driver.Error{Driver: "inmem", Op: "consumer", K: kind, Err: errors.New(text)}
+	}
+	for name, cancelled := range map[string]bool{"after a recovery signal": false, "after cancellation": true} {
+		t.Run(name, func(t *testing.T) {
+			client, runner, consumer := newLoggerConsumerRunner(t, slog.New(newLevelRecorder()), nil)
+			t.Cleanup(func() { _ = client.Close(context.Background()) })
+			consumer.errs = make(chan error, 3)
+			fatal := queued(driver.KindFatal, "frame error")
+			consumer.errs <- queued(driver.KindTransient, "connection lost")
+			consumer.errs <- queued(driver.KindNotification, "cancelled")
+			consumer.errs <- fatal
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if cancelled {
+				cancel()
+			}
+			require.NoError(t, consumeRunnerErrors(runner, ctx))
+			client.mu.Lock()
+			defer client.mu.Unlock()
+			require.ErrorIs(t, client.failedSubscriptions["orders"].err, fatal)
+		})
+	}
+}
+
 func TestConsumerNotificationAndErrorLogLevels(t *testing.T) {
 	t.Run("notification_logs_at_info", func(t *testing.T) {
 		rec := newLevelRecorder()

@@ -48,6 +48,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The core no longer asks drivers to scan for orphaned destinations when it opens a consumer or
   replays topology, because it never used the result. `driver.TopologySpec.Scope` is empty in those
   calls; drivers still scan when a caller sets it.
+- RabbitMQ consumer errors arrive in the order they happened instead of most serious first.
 - Removed `conformance.Report.Pending`, which was always empty, and the "Pending groups" section of
   the Markdown report.
 - The conformance capability group runs 13 checks instead of 23. One check covers what ten separate
