@@ -11,7 +11,6 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 	//nolint:depguard // consume observer tests exercise the runner through the in-memory driver.
 	"github.com/bktrung/brokerkit/drivers/inmem"
-	"github.com/bktrung/brokerkit/internal/dispatch"
 )
 
 func newConsumeObserverClient(t *testing.T, rec Observer) *Client {
@@ -153,10 +152,10 @@ func TestObserverDeliveryReceivedIDs(t *testing.T) {
 	t.Run("missing headers", func(t *testing.T) {
 		rec := &stubObserver{}
 		_, runner, _ := successorObserverRunner(t, nil, rec, nil)
-		runner.inflight = dispatch.NewRegistry()
 		ch := make(chan delivery, 1)
 		require.True(t, enqueueDelivery(runner, context.Background(), ch, driver.InboundMessage{}))
-		runner.inflight.Remove((<-ch).id)
+		<-ch
+		runner.inflight.Done()
 		records := rec.pointsOf(ObserverDeliveryReceived)
 		require.Len(t, records, 1)
 		require.Empty(t, records[0].MessageID)

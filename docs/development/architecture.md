@@ -303,7 +303,7 @@ Handlers must tolerate the same event more than once because BrokerKit does not 
 application's effect store or deduplication policy.
 
 See [Failure handling](/advanced-topics/failure-handling) and
-[Ordering and scheduling](/advanced-topics/ordering-and-scheduling#hash-collisions-and-abandoned-handlers)
+[Ordering and scheduling](/advanced-topics/ordering-and-scheduling#hot-keys-and-abandoned-handlers)
 for equal-key execution limits.
 
 ### Capabilities may be reduced at runtime

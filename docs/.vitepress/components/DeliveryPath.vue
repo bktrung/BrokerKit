@@ -159,7 +159,7 @@ const scenarios: { id: string; label: string; outcome: string; steps: Step[] }[]
       { station: 'intake', caption: 'BrokerKit records the delivery in flight before it goes on the channel.' },
       { station: 'channel', caption: 'The dispatch channel holds as many messages as the subscription has workers.' },
       { station: 'lanes', caption: 'The scheduler places the delivery in a lane for its topic, priority and retry step.' },
-      { station: 'pool', caption: 'Unordered work uses a shared queue. Ordered work hashes keys to worker queues, so unequal keys can collide; a stuck handler can outlive the work its queue tracks.' },
+      { station: 'pool', caption: 'A free worker takes the delivery the scheduler picks. In ordered mode a key has one delivery at a time and later ones wait behind it; a stuck handler can outlive the delivery its worker tracks.' },
       { station: 'handler', caption: 'The handler runs on its own goroutine with a context bounded by the handler timeout.' },
       { station: 'settle', caption: 'The handler returns nil, so BrokerKit acks the original and the broker is told it is finished.', edge: 'ack', tone: 'ok' },
     ],

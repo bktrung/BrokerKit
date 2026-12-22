@@ -149,7 +149,7 @@ type Runner struct {
 	runErr                error
 	// recordedFailure is guarded by client.mu; a runner records at most once.
 	recordedFailure bool
-	inflight        *dispatch.Registry
+	inflight        dispatch.Registry
 	// handled records that this generation settled at least one handled delivery.
 	handled   atomic.Bool
 	plan      atomic.Pointer[consumePlan]

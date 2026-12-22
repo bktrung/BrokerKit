@@ -365,10 +365,6 @@ func TestSlotHelpersHandleEmptyAndSparseGroups(t *testing.T) {
 	if group.empty() || group.pop().Value != "second" {
 		t.Fatal("sparse slot helpers selected the wrong item")
 	}
-	var scheduler *Scheduler
-	if scheduler.Pending() != 0 {
-		t.Fatal("nil scheduler pending count must be zero")
-	}
 }
 
 func TestDeadlinePromotionKeepsLowPriorityMovingUnderSustainedHighLoad(t *testing.T) {

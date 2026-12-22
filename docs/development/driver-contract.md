@@ -446,9 +446,9 @@ being mistaken for success, but drivers should classify known errors at the
 boundary and preserve the broker cause through `Unwrap`.
 
 `PublishError` aggregates per-message causes. Its `Kind` is the most severe
-classification among the failed indexes, not counting notifications, and
-`Retryable` is true only when all failed messages are transient. When every
-cause is a notification, `Kind` is `KindNotification` and `Retryable` is false.
+classification among the failed indexes, not counting notifications, so it is
+`KindTransient` only when every other failure is transient. When every cause is
+a notification, `Kind` is `KindNotification`.
 
 The rules are exercised by [`driver/errors_test.go`](https://github.com/bktrung/brokerkit/blob/main/driver/errors_test.go)
 and the provider error tests.

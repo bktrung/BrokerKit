@@ -10,7 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/bktrung/brokerkit/driver"
-	"github.com/bktrung/brokerkit/internal/dispatch"
 	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
@@ -46,7 +45,7 @@ func (p *flightCountingProducer) Close(context.Context) error {
 
 func parkedRunner(t *testing.T, client *Client) *Runner {
 	t.Helper()
-	runner := &Runner{client: client, subscription: Subscription{Name: "orders"}, inflight: dispatch.NewRegistry(), started: true, done: make(chan struct{})}
+	runner := &Runner{client: client, subscription: Subscription{Name: "orders"}, started: true, done: make(chan struct{})}
 	client.mu.Lock()
 	client.runners[runner] = struct{}{}
 	client.mu.Unlock()

@@ -15,7 +15,6 @@ import (
 
 	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/clock"
-	"github.com/bktrung/brokerkit/internal/dispatch"
 	"github.com/bktrung/brokerkit/internal/lifecycle"
 	"github.com/bktrung/brokerkit/internal/sched"
 )
@@ -79,11 +78,10 @@ func TestUnknownLaneRoutesToTheFallbackLane(t *testing.T) {
 	runner.subscription.Concurrency = 1
 	runner.subscription.Prefetch = 1
 	runner.subscription.Handlers = map[string]Handler{"orders.created": HandlerFunc(func(context.Context, *Event) error { return nil })}
-	runner.inflight = dispatch.NewRegistry()
 	settler := &dispatchSettler{}
 	msg := retryBridgeMessage(t, Envelope{SpecVersion: "1.0", ID: "evt-fallback-lane", Source: "/test/orders", Type: "orders.created", Priority: PriorityMedium, Attempt: 1}, settler)
 	deliveries := make(chan delivery, 1)
-	deliveries <- delivery{id: runner.inflight.Add(), message: msg}
+	deliveries <- acceptDelivery(runner, msg)
 	close(deliveries)
 
 	done := make(chan error, 1)

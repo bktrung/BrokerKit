@@ -83,6 +83,7 @@ type observerFinishGuard struct {
 	client   *Client
 	kind     ObserverKind
 	token    Token
+	base     FinishEvent // identity a consume-side Finish repeats from its Start
 	finished bool
 }
 
@@ -102,6 +103,16 @@ func (g *observerFinishGuard) finishWith(event FinishEvent) {
 	event.Kind = g.kind
 	event.At = g.client.options.clock.Now()
 	g.client.observeFinish(g.token, event)
+}
+
+// finishErr finishes with the stage's identity and the outcome err implies.
+func (g *observerFinishGuard) finishErr(err error) {
+	event := g.base
+	event.Outcome = ObserverOutcomeOK
+	if err != nil {
+		event.Outcome, event.ErrorClass = ObserverOutcomeError, errorClassOf(err)
+	}
+	g.finishWith(event)
 }
 
 // abandon emits an abandoned Finish unless finish already ran.

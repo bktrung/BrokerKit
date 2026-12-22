@@ -20,7 +20,7 @@ func (Real) Since(t time.Time) time.Duration { return time.Since(t) }
 // Timer returns a timer that fires once after d.
 func (Real) Timer(d time.Duration) Timer {
 	rt := time.NewTimer(d)
-	return Timer{C: rt.C, stop: rt.Stop}
+	return Timer{C: rt.C, impl: rt}
 }
 
 // Ticker returns a ticker that fires every d.

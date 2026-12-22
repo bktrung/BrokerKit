@@ -253,7 +253,7 @@ func TestLateSettlementAfterTheDrainDeadlineIsRefused(t *testing.T) {
 	headers, err := env.EncodeHeaders(CoreMaxHeaderBytes)
 	require.NoError(t, err)
 	msg := driver.InboundMessage{Destination: "brokerkit.test.orders.created.medium", Headers: headerSlice(headers), Body: []byte(`{"id":"owner-probe-1"}`), Settle: settler}
-	processDelivery(run.runner, cancelled, delivery{id: run.runner.inflight.Add(), message: msg})
+	processDelivery(run.runner, cancelled, acceptDelivery(run.runner, msg))
 	require.ErrorIs(t, ctxErr, context.DeadlineExceeded)
 	require.False(t, settled)
 }

@@ -205,11 +205,11 @@ its full lane window, but every adapter must enforce both that window and the
 total. A positive total above the lane-capacity sum is effectively lower; it
 does not enlarge lanes or let a hot lane borrow another lane's capacity.
 
-The executable owners are `resolvePrefetch` and subscription validation in
+The executable owners are `normalizeConfig` and subscription validation in
 [`config.go`](https://github.com/bktrung/brokerkit/blob/main/config.go),
 `resolveSubscription` in
 [`subscription.go`](https://github.com/bktrung/brokerkit/blob/main/subscription.go),
-and `runnerLanePlan` / `runnerConsumerPrefetch` in
+and `newConsumePlan` / `runnerConsumerPrefetch` in
 [`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go).
 Resolved automatic sizing remains subject to prefetch and ordered-buffer
 validation. This admission contract does not change acknowledgement timing or

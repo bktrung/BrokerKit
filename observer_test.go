@@ -16,7 +16,6 @@ import (
 
 	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/clock"
-	"github.com/bktrung/brokerkit/internal/dispatch"
 	"github.com/bktrung/brokerkit/internal/testhook"
 )
 
@@ -678,10 +677,10 @@ func TestObserverEnqueueFields(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				rec := &stubObserver{}
 				_, runner, _ := successorObserverRunner(t, &dispatchProducer{}, rec, nil)
-				runner.inflight = dispatch.NewRegistry()
 				ch := make(chan delivery, 1)
 				require.True(t, enqueueDelivery(runner, context.Background(), ch, driver.InboundMessage{EnqueuedAt: tc.enqueuedAt, EnqueuedAtSource: tc.source}))
-				runner.inflight.Remove((<-ch).id)
+				<-ch
+				runner.inflight.Done()
 				recv := rec.pointsOf(ObserverDeliveryReceived)
 				require.Len(t, recv, 1)
 				require.True(t, recv[0].EnqueuedAt.Equal(tc.wantAt))

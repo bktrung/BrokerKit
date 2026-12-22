@@ -8,7 +8,6 @@ import (
 
 	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/clock"
-	"github.com/bktrung/brokerkit/internal/dispatch"
 )
 
 // panicTimerClock panics on one selected timer construction while preserving
@@ -75,7 +74,6 @@ func TestProcessDeliveryRecoversDispatchPanic(t *testing.T) {
 				}),
 			},
 		},
-		inflight: dispatch.NewRegistry(),
 	}
 	envelope := Envelope{SpecVersion: "1.0", ID: "panic-dispatch", Source: "/test/orders", Type: "orders.created", Attempt: 1}
 	headers, err := envelope.EncodeHeaders(CoreMaxHeaderBytes)
@@ -89,9 +87,9 @@ func TestProcessDeliveryRecoversDispatchPanic(t *testing.T) {
 		Body:        []byte(`{}`),
 		Settle:      settler,
 	}
-	id := runner.inflight.Add()
+	runner.inflight.Add()
 	panicClock.panicNext.Store(true)
-	processDelivery(runner, context.Background(), delivery{id: id, message: message})
+	processDelivery(runner, context.Background(), delivery{message: message})
 	releaseHandler()
 	select {
 	case <-handlerDone:
@@ -177,7 +175,6 @@ func TestProcessDeliveryKeepsPhaseTwoDrainUntilStuck(t *testing.T) {
 			},
 		},
 		settleCtx: context.Background(),
-		inflight:  dispatch.NewRegistry(),
 	}
 	envelope := Envelope{SpecVersion: "1.0", ID: "stuck-drain", Source: "/test/orders", Type: "orders.created", Attempt: 1}
 	headers, err := envelope.EncodeHeaders(CoreMaxHeaderBytes)
@@ -190,12 +187,12 @@ func TestProcessDeliveryKeepsPhaseTwoDrainUntilStuck(t *testing.T) {
 		Body:        []byte(`{}`),
 		Settle:      settler,
 	}
-	id := runner.inflight.Add()
+	runner.inflight.Add()
 	parent, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
-		processDelivery(runner, parent, delivery{id: id, message: message})
+		processDelivery(runner, parent, delivery{message: message})
 		close(done)
 	}()
 

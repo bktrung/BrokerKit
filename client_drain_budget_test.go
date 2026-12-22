@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/bktrung/brokerkit/internal/clock"
-	"github.com/bktrung/brokerkit/internal/dispatch"
 	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
@@ -25,7 +24,7 @@ func newBudgetTestClient(t *testing.T) (*Client, *Runner, *clock.Fake, func()) {
 	t.Cleanup(func() { _ = client.Close(context.Background()) })
 	runner := &Runner{
 		client: client, subscription: Subscription{Name: "orders", Topics: []string{"orders.created"}, Priorities: []Priority{PriorityHigh}},
-		inflight: dispatch.NewRegistry(), started: true, done: make(chan struct{}),
+		started: true, done: make(chan struct{}),
 	}
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(runner.done) }) }
@@ -115,7 +114,7 @@ func TestDrainRunnersWaitsForEveryRunner(t *testing.T) {
 		client, first, _, releaseFirst := newBudgetTestClient(t)
 		second := &Runner{
 			client: client, subscription: Subscription{Name: "payments", Topics: []string{"payments.created"}, Priorities: []Priority{PriorityHigh}},
-			inflight: dispatch.NewRegistry(), started: true, done: make(chan struct{}),
+			started: true, done: make(chan struct{}),
 		}
 		var once sync.Once
 		releaseSecond := func() { once.Do(func() { close(second.done) }) }

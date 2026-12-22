@@ -770,3 +770,9 @@ func setPlanLanes(r *Runner, lanes map[string]runnerLane) {
 	plan.lanes = newConsumePlan(r, r.client.effective, r.client.source).lanes
 	r.plan.Store(plan)
 }
+
+// acceptDelivery registers message as in flight, the way the fetch loop does.
+func acceptDelivery(r *Runner, message driver.InboundMessage) delivery {
+	r.inflight.Add()
+	return delivery{message: message}
+}

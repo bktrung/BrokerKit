@@ -17,7 +17,6 @@ import (
 
 	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/clock"
-	"github.com/bktrung/brokerkit/internal/dispatch"
 	"github.com/bktrung/brokerkit/internal/lifecycle"
 	"github.com/bktrung/brokerkit/internal/retry"
 	"github.com/bktrung/brokerkit/internal/sched"
@@ -35,12 +34,12 @@ const (
 	deathErrorCap                 = 4 << 10
 	topologyDeliveryLimitHeadroom = 5
 	maxLoggedDeathDetailKeys      = 8
+	maxConsumerRepairs            = 2
 )
 
 // --- Types and settlement contracts ---
 
 type delivery struct {
-	id         uint64
 	message    driver.InboundMessage
 	enqueuedAt time.Time // stamped when leaving fetch channel for deadline promotion
 	lane       string    // scheduler lane, resolved when leaving the fetch channel
@@ -68,13 +67,6 @@ type deliveryState struct {
 	headers        map[string]string
 }
 
-func stateHeaders(state *deliveryState) map[string]string {
-	if state == nil {
-		return nil
-	}
-	return state.headers
-}
-
 type poisonDropReport struct {
 	envelope    Envelope
 	headers     map[string]string
@@ -89,25 +81,17 @@ type poisonDropReport struct {
 // --- Public runner API and generation lifecycle ---
 
 type runnerEvent struct {
-	kind      runnerEventKind
-	err       error
-	transient bool
-	consumer  driver.Consumer
-	epoch     uint64
+	kind runnerEventKind
+	err  error
 }
 
 type runnerEventKind uint8
 
 const (
-	runnerEventSourceDone runnerEventKind = iota
-	runnerEventConsumerError
+	runnerEventConsumerError runnerEventKind = iota
 	runnerEventConsumerReport
-	runnerEventConsumerOpened
-	runnerEventRebuilt
 	runnerEventAbandon
 	runnerEventDrain
-	runnerEventReleased
-	runnerEventDrainDone
 	runnerEventError
 	runnerEventGenError
 )
@@ -124,65 +108,55 @@ func (r *Runner) report(event runnerEvent) {
 
 // runnerOwner holds state exclusively mutated by the Run goroutine.
 type runnerOwner struct {
-	runner             *Runner
-	events             chan runnerEvent
-	leftoverLimit      <-chan struct{}
-	leftoverErr        error
-	outstanding        int
-	sourceErr          error
-	consumerReport     error
-	consumerError      bool
-	failureCause       error
-	abandoned          bool
-	genErr             error
-	runErr             error
-	repairCycleActive  bool
-	failedRepairCycles int
-	base               context.Context
-	cancel             context.CancelFunc
-	openPending        bool
-	opened             bool
-	openConsumer       driver.Consumer
-	openEpoch          uint64
-	openErr            error
-	rebuilt            bool
-	rebuiltErr         error
-	released           bool
-	releaseErr         error
-	draining           bool
-	drained            bool
-	drainDone          bool
-	drainErr           error
+	runner         *Runner
+	events         chan runnerEvent
+	leftoverLimit  <-chan struct{}
+	leftoverErr    error
+	consumerReport error
+	failureCause   error
+	abandoned      bool
+	genErr         error
+	runErr         error
+	repairs        int // same-connection repairs since a delivery was last handled
+	base           context.Context
+	cancel         context.CancelFunc
+	draining       bool
 }
 
-func (o *runnerOwner) beginGeneration() {
-	o.outstanding = 0
-	o.sourceErr = nil
-	o.runner.handled.Store(false)
-	o.consumerError = false
-	o.failureCause = nil
-	o.abandoned = false
-	o.genErr = nil
+func (o *runnerOwner) beginGeneration(base context.Context, cancel context.CancelFunc) {
+	o.base, o.cancel = base, cancel
+	o.failureCause, o.genErr, o.abandoned = nil, nil, false
+	r := o.runner
+	r.handled.Store(false)
+	r.mu.Lock()
+	r.cancel = cancel
+	r.mu.Unlock()
 }
 
-func (o *runnerOwner) pumpUntil(ready func() bool) {
-	for {
-		// Consume a sticky leftover signal before accepting ready() so a
-		// racing final source report cannot mask threshold exhaustion.
-		select {
-		case <-o.leftoverLimit:
-			o.failLeftoverBudget()
-		default:
-		}
-		if ready() {
-			return
-		}
+// await runs one blocking step on a helper goroutine and keeps handling events
+// until it returns, so the owner never waits on the broker itself.
+func (o *runnerOwner) await(step func()) {
+	done := make(chan struct{})
+	o.runner.asyncGroup.Go(func() {
+		defer close(done)
+		step()
+	})
+	for waiting := true; waiting; {
 		select {
 		case event := <-o.events:
 			o.handle(event)
+		case <-done:
+			waiting = false
 		case <-o.leftoverLimit:
 			o.failLeftoverBudget()
 		}
+	}
+	// The leftover signal is sticky: a step that ends at the same moment must
+	// not mask threshold exhaustion.
+	select {
+	case <-o.leftoverLimit:
+		o.failLeftoverBudget()
+	default:
 	}
 }
 
@@ -219,15 +193,7 @@ func (o *runnerOwner) failLeftoverBudget() {
 // handle applies one report to the owner's state.
 func (o *runnerOwner) handle(event runnerEvent) {
 	switch event.kind {
-	case runnerEventSourceDone:
-		o.outstanding--
-		if event.err != nil && o.sourceErr == nil {
-			o.sourceErr = event.err
-		}
 	case runnerEventConsumerError:
-		if event.transient {
-			o.consumerError = true
-		}
 		if o.failureCause == nil {
 			o.failureCause = event.err
 		}
@@ -245,97 +211,28 @@ func (o *runnerOwner) handle(event runnerEvent) {
 		}
 	case runnerEventAbandon:
 		o.abandoned = true
-	case runnerEventConsumerOpened:
-		o.openPending = false
-		o.opened = true
-		o.openConsumer, o.openEpoch, o.openErr = event.consumer, event.epoch, event.err
-	case runnerEventRebuilt:
-		o.rebuilt = true
-		o.rebuiltErr = event.err
-	case runnerEventReleased:
-		o.released = true
-		o.releaseErr = event.err
 	case runnerEventDrain:
 		o.requestDrain()
-	case runnerEventDrainDone:
-		o.drainDone = true
-		o.drainErr = event.err
 	}
-}
-
-func (o *runnerOwner) startOpen(waitCtx context.Context, prefetch int) {
-	o.openPending = true
-	o.opened = false
-	o.openConsumer, o.openEpoch, o.openErr = nil, 0, nil
-	runCtx := o.base
-	o.runner.asyncGroup.Go(func() {
-		consumer, epoch, err := openRunnerConsumerWith(o.runner, waitCtx, runCtx, prefetch)
-		o.events <- runnerEvent{kind: runnerEventConsumerOpened, consumer: consumer, epoch: epoch, err: err}
-	})
 }
 
 func (o *runnerOwner) awaitRebuild(ctx context.Context, cause error, epoch uint64) (draining bool, err error) {
-	o.rebuilt = false
-	o.rebuiltErr = nil
-	o.runner.asyncGroup.Go(func() {
-		err := o.runner.client.awaitRebuild(ctx, cause, epoch, o.runner.drainStarted)
-		o.events <- runnerEvent{kind: runnerEventRebuilt, err: err}
-	})
-	o.pumpUntil(func() bool { return o.rebuilt })
-	return errors.Is(o.rebuiltErr, errRunnerDraining), o.rebuiltErr
-}
-
-func (o *runnerOwner) releaseConsumer(ctx context.Context) error {
-	o.released = false
-	o.releaseErr = nil
-	o.runner.asyncGroup.Go(func() {
-		o.events <- runnerEvent{kind: runnerEventReleased, err: releaseRunnerConsumer(o.runner, ctx)}
-	})
-	o.pumpUntil(func() bool { return o.released })
-	return o.releaseErr
+	o.await(func() { err = o.runner.client.awaitRebuild(ctx, cause, epoch, o.runner.drainStarted) })
+	return errors.Is(err, errRunnerDraining), err
 }
 
 // requestDrain installs the settlement window before cancelling the generation
-// so cancellation-triggered settlements already observe the drain deadline.
+// so cancellation-triggered settlements already observe the drain deadline. The
+// teardown itself runs once, on Run's way out.
 func (o *runnerOwner) requestDrain() {
-	if !o.draining {
-		o.draining = true
-		o.runner.beginSettlementWindow(o.base)
-		if o.cancel != nil {
-			o.cancel()
-		}
-	}
-	if o.generationEnded() {
-		o.startDrain(o.base)
-	}
-}
-
-func (o *runnerOwner) generationEnded() bool {
-	return o.outstanding == 0 && !o.openPending
-}
-
-func (o *runnerOwner) startDrain(base context.Context) {
-	if o.drained {
+	if o.draining {
 		return
 	}
-	o.drained = true
-	// Capture base before async start in case a rebuild report overwrites o.base.
-	o.runner.asyncGroup.Go(func() {
-		o.events <- runnerEvent{kind: runnerEventDrainDone, err: o.runner.drainAfterRun(base)}
-	})
-}
-
-func (o *runnerOwner) drain(base context.Context) error {
-	o.base = base
-	o.requestDrain()
-	o.startDrain(base)
-	o.pumpUntil(func() bool { return o.drainDone })
-	return o.drainErr
-}
-
-func (o *runnerOwner) waitSources() error {
-	o.pumpUntil(func() bool { return o.outstanding == 0 })
-	return o.sourceErr
+	o.draining = true
+	o.runner.beginSettlementWindow(o.base)
+	if o.cancel != nil {
+		o.cancel()
+	}
 }
 
 // Run starts the consumer and returns when it stops, ctx is canceled, a
@@ -367,7 +264,6 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	r.started = true
 	r.done = make(chan struct{})
 	r.drainStarted = make(chan struct{})
-	r.inflight = dispatch.NewRegistry()
 	r.lifecycle = lifecycle.New()
 	handlerCtx, handlerCancel := context.WithCancel(ctx)
 	r.handlerCtx, r.handlerCancel = handlerCtx, handlerCancel
@@ -409,22 +305,6 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		if owner.cancel != nil {
 			owner.cancel()
 		}
-		// Drain can start teardown while a failed open waits for Rebuilt.
-		// If Rebuilt arrives before DrainDone, that wait returns and Run exits
-		// while teardown still owns an unbuffered send. Join it before publishing
-		// the errors and closing done, or Drain misses its failure and the sender
-		// has no reader left.
-		if owner.drained {
-			owner.pumpUntil(func() bool { return owner.drainDone })
-			if owner.drainErr != nil {
-				if runErr == nil {
-					runErr = owner.drainErr
-				} else {
-					runErr = errors.Join(runErr, owner.drainErr)
-				}
-				owner.runErr = errors.Join(owner.runErr, owner.drainErr)
-			}
-		}
 	}()
 	var runCtx context.Context
 	var cancel context.CancelFunc
@@ -438,17 +318,13 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 			break
 		}
 		runCtx, cancel = context.WithCancel(ctx)
-		owner.base = runCtx
-		owner.cancel = cancel
-		r.mu.Lock()
-		r.cancel = cancel
-		r.mu.Unlock()
-		owner.beginGeneration()
+		owner.beginGeneration(runCtx, cancel)
 
 		prefetch := runnerConsumerPrefetch(r, r.subscription.Prefetch, r.currentPlan().lanes)
-		owner.startOpen(ctx, prefetch)
-		owner.pumpUntil(func() bool { return owner.opened })
-		consumer, openedEpoch, err := owner.openConsumer, owner.openEpoch, owner.openErr
+		var consumer driver.Consumer
+		var openedEpoch uint64
+		var err error
+		owner.await(func() { consumer, openedEpoch, err = openRunnerConsumerWith(r, ctx, runCtx, prefetch) })
 		if owner.leftoverErr != nil {
 			if consumer != nil {
 				owner.runErr = errors.Join(owner.runErr, releaseConsumerWithBudget(r, context.WithoutCancel(runCtx), consumer, openedEpoch, "consumer release"))
@@ -467,7 +343,6 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		if err != nil {
 			repairCause = nil
 			if errors.Is(err, errRunnerDraining) {
-				// No consumer was admitted; the exit defer joins any drain already started.
 				return nil
 			}
 			if owner.abandoned {
@@ -476,8 +351,10 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 				// attempt and opens again on what it leaves behind.
 				draining, reconnectErr := owner.awaitRebuild(ctx, nil, 0)
 				if draining {
-					// Drain may have started while this wait pumped events; the exit defer joins it.
-					return nil
+					if generation == 0 {
+						return nil
+					}
+					break
 				}
 				if reconnectErr != nil {
 					runErr = reconnectErr
@@ -499,8 +376,7 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 			r.transitionToReconnecting()
 			draining, reconnectErr := owner.awaitRebuild(ctx, err, 0)
 			if draining {
-				// Drain may have started while this wait pumped events; the exit defer joins it.
-				return nil
+				break
 			}
 			if reconnectErr != nil {
 				runErr = reconnectErr
@@ -555,8 +431,7 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		state := r.lifecycle.State()
 		switch state {
 		case lifecycle.Starting, lifecycle.Reconnecting:
-			owner.repairCycleActive = false
-			owner.failedRepairCycles = 0
+			owner.repairs = 0
 			if err := r.lifecycle.Transition(lifecycle.Ready); err != nil {
 				runErr = err
 			} else if state == lifecycle.Starting {
@@ -574,32 +449,27 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		}
 
 		deliveries := make(chan delivery, r.subscription.Concurrency)
-		// Each source reports its own end from a deferred function, which runs
-		// on the way out of a panic too. The report is what the owner waits
-		// for, so a source that dies abnormally still ends the generation
-		// instead of stranding the owner on an event that never arrives.
+		// The sources hand each other the channels they read, so one that fails
+		// or panics cancels the generation: the others would otherwise wait for
+		// a close that is never coming.
+		var sources sync.WaitGroup
+		failures := make(chan error, 3)
 		startSource := func(run func() error) {
-			owner.outstanding++
-			go func() {
+			sources.Go(func() {
 				var err error
 				defer func() {
 					if recovered := recover(); recovered != nil {
-						// The generation is shared: the sources hand each other
-						// the channels they read, so the one that panicked is
-						// the one that would have closed what the others are
-						// waiting on. Cancel the generation the way an error
-						// return does, or the surviving sources wait for a
-						// close that is never coming and the report below ends
-						// only this goroutine.
-						cancel()
-						err = errors.Join(err, sourcePanicError(recovered))
+						err = sourcePanicError(recovered)
 					}
-					r.report(runnerEvent{kind: runnerEventSourceDone, err: err})
+					if err != nil {
+						// Recorded first: the errors this cancellation causes in
+						// the other sources must not be reported as the reason.
+						failures <- err
+						cancel()
+					}
 				}()
-				if err = run(); err != nil {
-					cancel()
-				}
-			}()
+				err = run()
+			})
 		}
 		startSource(func() error { return fetchRunner(r, runCtx, deliveries) })
 		startSource(func() error { return runDispatchPipeline(r, runCtx, deliveries, prefetch) })
@@ -631,17 +501,15 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 			}()
 		}
 
-		generationErr := owner.waitSources()
+		owner.await(sources.Wait)
 		pollCancel()
 		if pollDone != nil {
 			<-pollDone
 		}
-		if generationErr == nil {
-			if owner.runErr != nil {
-				generationErr = owner.runErr
-			} else {
-				generationErr = owner.genErr
-			}
+		generationErr := cmp.Or(owner.runErr, owner.genErr)
+		select {
+		case generationErr = <-failures:
+		default:
 		}
 		// The lifecycle is the one piece of the generation result that lives
 		// outside the owner: a fatal consumer error transitions it from the
@@ -676,22 +544,19 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 			runErr = generationErr
 			break
 		}
-		if owner.consumerError && !clientReconnecting {
+		if cause != nil && !clientReconnecting {
 			if r.handled.Load() {
-				owner.failedRepairCycles = 0
-				owner.repairCycleActive = false
+				owner.repairs = 0
 			}
-			if owner.repairCycleActive {
-				owner.failedRepairCycles++
-			}
-			owner.repairCycleActive = true
-			if owner.failedRepairCycles < 2 {
-				if releaseErr := owner.releaseConsumer(context.WithoutCancel(runCtx)); releaseErr == nil {
+			owner.repairs++
+			if owner.repairs <= maxConsumerRepairs {
+				var releaseErr error
+				owner.await(func() { releaseErr = releaseRunnerConsumer(r, context.WithoutCancel(runCtx)) })
+				if releaseErr == nil {
 					repairCause = cause
 					continue
-				} else {
-					cause = errors.Join(cause, releaseErr)
 				}
+				cause = errors.Join(cause, releaseErr)
 			}
 		}
 		r.transitionToReconnecting()
@@ -705,7 +570,12 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		}
 	}
 
-	_ = owner.drain(runCtx)
+	owner.base = runCtx
+	owner.requestDrain()
+	var drainErr error
+	owner.await(func() { drainErr = r.drainAfterRun(runCtx) })
+	runErr = joinNonNil(runErr, drainErr)
+	owner.runErr = joinNonNil(owner.runErr, drainErr)
 	// A leftover-budget failure is this runner's own, not a source error the
 	// generation happened to report first, so it is joined here where every
 	// exit path passes: the latent return is what recordRunExit reads, and a
@@ -778,7 +648,7 @@ func runDispatchPipeline(r *Runner, ctx context.Context, deliveries <-chan deliv
 	maxPipeline := max(prefetch, concurrency)
 
 	var limiter *promotionLimiter
-	if r.client != nil && r.client.observer != nil {
+	if r.observed() {
 		limiter = newPromotionLimiter(r)
 	}
 
@@ -1069,7 +939,7 @@ func (r *Runner) Drain(ctx context.Context) error { //nolint:contextcheck // the
 	}
 	events := r.events
 	r.mu.Unlock()
-	drainObserved := r.client != nil && r.client.observer != nil
+	drainObserved := r.observed()
 	drainInflight := 0
 	var drainTimeoutObserved time.Duration
 	var drainGuard observerFinishGuard
@@ -1226,56 +1096,23 @@ func reportGenerationError(r *Runner, err error) {
 	r.report(runnerEvent{kind: runnerEventGenError, err: err})
 }
 
-//nolint:contextcheck // helper derives the phase context from the caller.
+// runWithClockTimeout runs fn and waits for it within timeout on clk; zero
+// leaves parent as the only bound. fn's context ends when the wait does.
 func runWithClockTimeout(parent context.Context, clk clock.Clock, timeout time.Duration, phase string, fn func(context.Context) error) error {
-	if fn == nil {
-		return nil
-	}
-	if parent == nil {
-		parent = context.Background()
-	}
 	if timeout < 0 {
 		return fmt.Errorf("brokerkit: shutdown %s phase timeout must not be negative", phase)
 	}
 	if timeout == 0 {
 		return fn(parent)
 	}
-	if clk == nil {
-		clk = clock.NewReal()
-	}
 	phaseCtx, cancel := context.WithCancel(parent)
 	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- fn(phaseCtx) }()
-	timer := clk.Timer(timeout)
-	defer timer.Stop()
-	select {
-	case err := <-done:
-		return err
-	case <-timer.C:
-		select {
-		case err := <-done:
-			return err
-		default:
-			return fmt.Errorf("brokerkit: shutdown %s phase timed out: %w", phase, context.DeadlineExceeded)
-		}
-	case <-parent.Done():
-		select {
-		case err := <-done:
-			return err
-		default:
-			return parent.Err()
-		}
-	}
+	err, _ := joinPhase(parent, clk, timeout, phase, startPhase(phaseCtx, fn))
+	return err
 }
 
 // startPhase launches fn on ctx and returns a channel with its single result.
-//
-//nolint:contextcheck // helper derives the phase context from the caller.
 func startPhase(ctx context.Context, fn func(context.Context) error) <-chan error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	done := make(chan error, 1)
 	go func() { done <- fn(ctx) }()
 	return done
@@ -1286,35 +1123,27 @@ func startPhase(ctx context.Context, fn func(context.Context) error) <-chan erro
 // wait ended by timeout or by parent's cancellation rather than the phase
 // itself finishing; done is still live in that case, and the caller must
 // keep it and rejoin later rather than starting the phase again.
-//
-//nolint:contextcheck // helper derives the phase context from the caller.
 func joinPhase(parent context.Context, clk clock.Clock, timeout time.Duration, phase string, done <-chan error) (err error, resolved bool) {
-	if parent == nil {
-		parent = context.Background()
+	var expired <-chan time.Time
+	if timeout > 0 {
+		timer := clk.Timer(timeout)
+		defer timer.Stop()
+		expired = timer.C
 	}
-	if timeout < 0 {
-		return fmt.Errorf("brokerkit: shutdown %s phase timeout must not be negative", phase), false
-	}
-	if timeout == 0 {
-		select {
-		case err = <-done:
-			return err, true
-		case <-parent.Done():
-			return parent.Err(), false
-		}
-	}
-	if clk == nil {
-		clk = clock.NewReal()
-	}
-	timer := clk.Timer(timeout)
-	defer timer.Stop()
 	select {
 	case err = <-done:
 		return err, true
-	case <-timer.C:
-		return fmt.Errorf("brokerkit: shutdown %s phase timed out: %w", phase, context.DeadlineExceeded), false
+	case <-expired:
+		err = fmt.Errorf("brokerkit: shutdown %s phase timed out: %w", phase, context.DeadlineExceeded)
 	case <-parent.Done():
-		return parent.Err(), false
+		err = parent.Err()
+	}
+	// A result that arrived together with the bound wins.
+	select {
+	case err = <-done:
+		return err, true
+	default:
+		return err, false
 	}
 }
 
@@ -1480,14 +1309,13 @@ func consumeRunnerErrors(r *Runner, ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			// A fatal report that raced the cancellation still fails the
+			// subscription; anything else ended with the generation.
 			select {
-			case err, ok := <-consumer.Errors():
-				if ok && err != nil {
-					kind, classified := driver.Classify(err)
-					if classified && isFatalConsumerKind(kind) {
-						recordFatalConsumerError(r, err)
-						runnerNotifyError(r, context.WithoutCancel(ctx), nil, err)
-					}
+			case err := <-consumer.Errors():
+				if kind, classified := driver.Classify(err); classified && isFatalConsumerKind(kind) {
+					recordFatalConsumerError(r, err)
+					runnerNotifyError(r, context.WithoutCancel(ctx), nil, err)
 				}
 			default:
 			}
@@ -1496,60 +1324,53 @@ func consumeRunnerErrors(r *Runner, ctx context.Context) error {
 			if !ok {
 				return nil
 			}
-			if err == nil {
-				continue
+			if err != nil && handleConsumerError(r, ctx, err) {
+				r.cancelGeneration()
+				return nil
 			}
-			// Classify before logging: a notification is routine lifecycle
-			// traffic, not a failure, and must not reach the error stream. A
-			// Kafka group join reports every partition assignment this way,
-			// and a driver's consumer-cancel notification fires once per
-			// timeout interval for a slow handler.
-			kind, classified := driver.Classify(err)
-			if classified && kind == driver.KindNotification {
-				if r.client.options.errorHandler == nil {
-					lastResortRunnerLogger(r).Info("brokerkit consumer notification", "subscription", r.subscription.Name, "error", err)
-				}
-				runnerNotifyError(r, context.WithoutCancel(ctx), nil, err)
-				continue
-			}
-			if r.client.options.errorHandler == nil {
-				lastResortRunnerLogger(r).Error("brokerkit consumer error", "subscription", r.subscription.Name, "error", err)
-			}
-			var cancel context.CancelFunc
-			switch {
-			case !classified || kind == driver.KindTransient:
-				r.report(runnerEvent{
-					kind:      runnerEventConsumerError,
-					err:       err,
-					transient: kind == driver.KindTransient,
-				})
-				r.mu.Lock()
-				cancel = r.cancel
-				r.mu.Unlock()
-			case isFatalConsumerKind(kind):
-				recordFatalConsumerError(r, err)
-				r.mu.Lock()
-				cancel = r.cancel
-				r.mu.Unlock()
-			default:
-				r.report(runnerEvent{kind: runnerEventConsumerReport, err: err})
-			}
-			// r.cancel below is about to cancel ctx, so the notification gets its
-			// own detached context: the handler's terminalNotificationTimeout
-			// budget must not collapse to zero just because the same error that
-			// is being reported is also what triggers shutdown.
-			runnerNotifyError(r, context.WithoutCancel(ctx), nil, err)
-			if classified && kind != driver.KindTransient && !isFatalConsumerKind(kind) {
-				// A too-large error is reported without ending the generation,
-				// so keep reading: a later fatal error must still fail the
-				// subscription.
-				continue
-			}
-			if cancel != nil {
-				cancel()
-			}
-			return nil
 		}
+	}
+}
+
+// handleConsumerError records one consumer report and tells whether it ends the
+// generation.
+func handleConsumerError(r *Runner, ctx context.Context, err error) (ends bool) {
+	// Classify before logging: a notification is routine lifecycle traffic, not
+	// a failure, and must not reach the error stream. A Kafka group join reports
+	// every partition assignment this way, and a driver's consumer-cancel
+	// notification fires once per timeout interval for a slow handler.
+	kind, classified := driver.Classify(err)
+	level, message := slog.LevelError, "brokerkit consumer error"
+	switch {
+	case kind == driver.KindNotification:
+		level, message = slog.LevelInfo, "brokerkit consumer notification"
+	case !classified || kind == driver.KindTransient:
+		r.report(runnerEvent{kind: runnerEventConsumerError, err: err})
+		ends = true
+	case isFatalConsumerKind(kind):
+		recordFatalConsumerError(r, err)
+		ends = true
+	default:
+		// A too-large error is reported without ending the generation, so a
+		// later fatal error must still be read.
+		r.report(runnerEvent{kind: runnerEventConsumerReport, err: err})
+	}
+	if r.client.options.errorHandler == nil {
+		lastResortRunnerLogger(r).Log(ctx, level, message, "subscription", r.subscription.Name, "error", err)
+	}
+	// The error being reported may also end the generation, so the handler's
+	// own time budget must not hang on the generation's context.
+	runnerNotifyError(r, context.WithoutCancel(ctx), nil, err)
+	return ends
+}
+
+// cancelGeneration ends the current generation's sources.
+func (r *Runner) cancelGeneration() {
+	r.mu.Lock()
+	cancel := r.cancel
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -1579,11 +1400,7 @@ func fetchRunner(r *Runner, ctx context.Context, dispatch chan<- delivery) error
 			return fetchRunnerAfterCancel(r, ctx, messages, dispatch)
 		case message, ok := <-messages:
 			if !ok {
-				// The generation barrier owns cancellation; fetchRunner reads the
-				// generation's r.cancel instead of closing it from the consumer path.
-				if r.cancel != nil {
-					r.cancel()
-				}
+				r.cancelGeneration()
 				return nil
 			}
 			if !enqueueDelivery(r, ctx, dispatch, message) {
@@ -1627,9 +1444,9 @@ func fetchRunnerAfterCancel(r *Runner, parent context.Context, messages <-chan d
 }
 
 func enqueueDelivery(r *Runner, ctx context.Context, dispatch chan<- delivery, message driver.InboundMessage) bool {
-	id := r.inflight.Add()
-	item := delivery{id: id, message: message}
-	if r.client != nil && r.client.observer != nil {
+	r.inflight.Add()
+	item := delivery{message: message}
+	if r.observed() {
 		var messageID, correlationID string
 		for _, header := range message.Headers {
 			switch header.Key {
@@ -1669,7 +1486,7 @@ func enqueueDelivery(r *Runner, ctx context.Context, dispatch chan<- delivery, m
 		state := &deliveryState{}
 		_ = nackDelivery(r, runnerSettlementContext(r, ctx), message, driver.NackOptions{Requeue: true}, state)
 		retryDeliverySettlement(r, ctx, message, state)
-		r.inflight.Remove(id)
+		r.inflight.Done()
 		return false
 	}
 }
@@ -1709,7 +1526,7 @@ func processDelivery(r *Runner, ctx context.Context, item delivery) {
 		retryDeliverySettlement(r, ctx, item.message, state)
 		// Remove from inflight only after settlement finishes so Drain never
 		// observes zero while the broker still owns the delivery.
-		r.inflight.Remove(item.id)
+		r.inflight.Done()
 	}()
 	dispatchMessage(r, ctx, item.message, &envelope, &abandoned, state)
 }
@@ -1863,18 +1680,6 @@ func processOutcome(result handlerResult, event *Event) (ObserverOutcome, ErrorC
 	return ObserverOutcomeError, ErrorClassRetryable, false
 }
 
-// finishProcessResult emits the process finish for a handler result that is
-// not stuck. A stuck result returns without finishing, so the deferred
-// abandon on the guard emits it instead.
-func finishProcessResult(guard *observerFinishGuard, base FinishEvent, result handlerResult, event *Event) {
-	outcome, class, terminal := processOutcome(result, event)
-	finish := base
-	finish.Outcome = outcome
-	finish.ErrorClass = class
-	finish.Terminal = terminal
-	guard.finishWith(finish)
-}
-
 // deathReasonClass maps a death reason to the bounded error class carried on
 // poison rejected events. Anything outside the known reasons is _OTHER.
 func deathReasonClass(reason DeathReason) ErrorClass {
@@ -1916,101 +1721,49 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 	base := r.handlerCtx //nolint:contextcheck // handlerCtx is derived from the Run context and survives the drain grace window.
 	shutdownCtx := r.handlerShutdownCtx
 	draining := r.draining
+	r.mu.Unlock()
 	if base == nil {
 		base = parent
 	}
 	if !draining && parent.Err() != nil {
-		r.mu.Unlock()
 		return handlerResult{stuck: true}
 	}
-	r.mu.Unlock()
 	// Admit before starting ObserverProcess so a latched leftover threshold
 	// never emits a phantom Start+Abandoned pair.
 	invocation := r.admitUserInvocation()
 	if invocation == nil {
 		return handlerResult{stuck: true}
 	}
-	observerCtx := base
-	eventID := ""
-	if event != nil {
-		eventID = event.envelope.ID
-	}
-	topic := ""
-	topicResolved := false
-	resolveTopic := func() string {
-		if topicResolved {
-			return topic
-		}
-		topicResolved = true
-		if event == nil {
-			return topic
-		}
-		// The topic is the family the delivery came from, not the event
-		// type: a publish with a topic override lands on another family's
-		// destination while keeping its event type. Fall back to the
-		// historical derivation outside every declared family.
-		topic = topicFor(event.envelope.Type)
-		if lane, ok := r.currentPlan().byDestination[message.Destination]; ok {
-			topic = lane.topic
-		}
-		return topic
-	}
-	var processGuard observerFinishGuard
-	var processBase FinishEvent
-	observed := false
-	if r.client != nil && r.client.observer != nil && event != nil && base != nil {
-		eventType := event.envelope.Type
+	var guard observerFinishGuard
+	var processCtx context.Context //nolint:contextcheck // derived from the handler context, which outlives the generation during a drain.
+	if r.observed() {
+		envelope := event.envelope
 		enqueuedAt, enqueuedAtSource := observerEnqueueFields(message)
-		priority := event.envelope.Priority
-		attempt := event.envelope.Attempt
-		messageID := event.envelope.ID
-		correlationID := event.envelope.CorrelationID
-		if correlationID == "" {
-			correlationID = messageID
-		}
-		resolvedTopic := resolveTopic()
-		start := StartEvent{
+		processCtx, guard = r.startStage(base, StartEvent{
 			Kind:          ObserverProcess,
-			At:            r.client.options.clock.Now(),
-			Topic:         resolvedTopic,
+			Topic:         resolveDeliveryTopic(r, envelope, message),
 			Subscription:  r.subscription.Name,
 			ConsumerGroup: r.subscription.Name,
-			EventType:     eventType,
-			Priority:      priority,
-			Attempt:       attempt,
+			EventType:     envelope.Type,
+			Priority:      envelope.Priority,
+			Attempt:       envelope.Attempt,
 			Destination:   message.Destination,
 
-			MessageID:        messageID,
-			CorrelationID:    correlationID,
+			MessageID:        envelope.ID,
+			CorrelationID:    successorCorrelationID(envelope),
 			DeliveryCount:    message.DeliveryCount,
 			EnqueuedAt:       enqueuedAt,
 			EnqueuedAtSource: enqueuedAtSource,
 
-			TraceParent: event.envelope.TraceParent,
-			TraceState:  event.envelope.TraceState,
-		}
-		nextCtx, token := r.client.observeStart(base, start)
-		observerCtx = nextCtx
-		processBase = FinishEvent{
-			Topic:         resolvedTopic,
-			Subscription:  r.subscription.Name,
-			ConsumerGroup: r.subscription.Name,
-			EventType:     eventType,
-			Priority:      priority,
-			PriorityKnown: true,
-			Attempt:       attempt,
-			Destination:   message.Destination,
-
-			MessageID:     messageID,
-			CorrelationID: correlationID,
-		}
-		processGuard = r.client.newObserverGuard(ObserverProcess, token)
-		observed = true
-		defer processGuard.abandon()
+			TraceParent: envelope.TraceParent,
+			TraceState:  envelope.TraceState,
+		})
+		defer guard.abandon()
+		base = processCtx
 	}
-	handlerCtx, cancel := context.WithTimeout(observerCtx, timeout)
+	handlerCtx, cancel := context.WithTimeout(base, timeout)
 	defer cancel()
-	done := make(chan handlerResult, 1)
+	call := &handlerCall{r: r, ctx: handlerCtx, invocation: invocation, event: event, message: message, timeout: timeout, done: make(chan handlerResult, 1)}
 	r.launchUserInvocation(invocation, func(inv *userInvocation) {
 		result := handlerResult{}
 		func() {
@@ -2026,129 +1779,128 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 			result.err = nil
 		}
 		r.completeUserInvocation(inv)
-		done <- result
+		call.done <- result
 	})
-	clk := r.client.options.clock
-	abortAt := clk.Now().Add(timeout * stuckAbortMultiplier)
-	stuck := clk.Timer(timeout * stuckPhaseMultiplier)
-	defer stuck.Stop()
-	parentDone := parent.Done()
-	if draining {
-		parentDone = nil
+	call.abortAt = r.client.options.clock.Now().Add(timeout * stuckAbortMultiplier)
+	if !draining {
+		call.parentDone = parent.Done()
 	}
-	var shutdownDone <-chan struct{}
 	if shutdownCtx != nil {
-		shutdownDone = shutdownCtx.Done()
+		call.shutdown = shutdownCtx.Done()
 	}
-	// finish records the process finish for a result that is not stuck; a
-	// stuck result keeps the deferred abandon on the guard.
-	finish := func(result handlerResult) handlerResult {
-		if observed && !result.stuck {
-			finishProcessResult(&processGuard, processBase, result, event)
-			result.processCtx = observerCtx
-		}
-		return result
+	result := call.wait(cancel)
+	if !result.stuck {
+		// A stuck result keeps the deferred abandon on the guard.
+		result.processCtx = processCtx
+		finish := guard.base
+		finish.Outcome, finish.ErrorClass, finish.Terminal = processOutcome(result, event)
+		guard.finishWith(finish)
 	}
-	handlePhaseEnd := func(result handlerResult, reason handlerPhaseEnd) (handlerResult, bool) {
-		switch reason {
-		case handlerPhaseDone:
-			return finish(result), true
-		case handlerPhaseShutdown:
-			return handlerResult{stuck: true}, true
-		case handlerPhaseAbandoned:
-			// Cancel immediately and grant a bounded cooperative grace before
-			// returning so cooperative handlers finish before generation 2 opens.
-			// Never mark leftover synchronously on parent cancellation: attach a
-			// watcher for the remaining 4x HandlerTimeout budget instead.
+	return result
+}
+
+// handlerCall is one handler invocation the pool worker is waiting on.
+type handlerCall struct {
+	r          *Runner
+	ctx        context.Context
+	invocation *userInvocation
+	event      *Event
+	message    driver.InboundMessage
+	timeout    time.Duration
+	abortAt    time.Time
+	done       chan handlerResult
+	parentDone <-chan struct{} // cleared once a drain owns the wait
+	shutdown   <-chan struct{}
+}
+
+// wait returns the handler's result, or a stuck result when the worker gives up
+// on it. The first 2x HandlerTimeout phase warns; only after it completes does
+// the second begin, making the terminal threshold cumulative 4x.
+func (c *handlerCall) wait(cancel context.CancelFunc) handlerResult {
+	for warned := false; ; warned = true {
+		timer := c.r.client.options.clock.Timer(c.timeout * stuckPhaseMultiplier)
+		defer timer.Stop() // at most two phases
+		result, end := awaitHandlerPhase(c.r, c.done, &c.parentDone, c.shutdown, timer.C)
+		switch {
+		case end == handlerPhaseDone:
+			return result
+		case end == handlerPhaseShutdown:
+			return handlerResult{stuck: true}
+		case end == handlerPhaseAbandoned:
 			cancel()
-			remaining := max(abortAt.Sub(clk.Now()), 0)
-			grace := min(timeout, remaining)
-			if rebalance := r.client.config.Lifecycle.RebalanceDrainTimeout; rebalance > 0 && rebalance < grace {
-				grace = rebalance
-			}
-			r.mu.Lock()
-			settleCtx := r.settleCtx
-			r.mu.Unlock()
-			if settleCtx != nil {
-				if deadline, ok := settleCtx.Deadline(); ok {
-					if left := max(deadline.Sub(clk.Now()), 0); left < grace {
-						grace = left
-					}
-				}
-			}
-			if grace > 0 {
-				graceTimer := clk.Timer(grace)
-				select {
-				case res := <-done:
-					graceTimer.Stop()
-					if res.err != nil && res.panic == nil && errors.Is(res.err, context.Canceled) {
-						return handlerResult{stuck: true}, true
-					}
-					return finish(res), true
-				case <-shutdownDone:
-					graceTimer.Stop()
-					return handlerResult{stuck: true}, true
-				case <-graceTimer.C:
-				}
-			}
-			remainingAfterGrace := max(abortAt.Sub(clk.Now()), 0)
-			logCtx := context.WithoutCancel(handlerCtx)
-			if remainingAfterGrace == 0 {
-				r.markUserLeftover(invocation)
-				lastResortRunnerLogger(r).LogAttrs(logCtx, slog.LevelError, "brokerkit worker exceeded stuck threshold",
-					slog.String("subscription", r.subscription.Name),
-					slog.Duration("threshold", stuckAbortMultiplier*timeout),
-					slog.String("event_id", eventID),
-					slog.String("topic", resolveTopic()))
-				return handlerResult{stuck: true}, true
-			}
-			remainingTimer := clk.Timer(remainingAfterGrace)
-			r.asyncGroup.Go(func() {
-				defer remainingTimer.Stop()
-				select {
-				case <-done:
-					return
-				case <-remainingTimer.C:
-					select {
-					case <-done:
-						return
-					default:
-					}
-					r.markUserLeftover(invocation)
-					lastResortRunnerLogger(r).LogAttrs(logCtx, slog.LevelError, "brokerkit worker exceeded stuck threshold",
-						slog.String("subscription", r.subscription.Name),
-						slog.Duration("threshold", stuckAbortMultiplier*timeout),
-						slog.String("event_id", eventID),
-						slog.String("topic", resolveTopic()))
-				}
-			})
-			return handlerResult{stuck: true}, true
-		default:
-			return handlerResult{}, false
+			return c.abandon()
+		case warned:
+			c.markLeftover(c.ctx)
+			return handlerResult{stuck: true}
+		}
+		c.log(c.ctx, slog.LevelWarn, "brokerkit stuck worker", stuckPhaseMultiplier*c.timeout)
+	}
+}
+
+// abandon gives a handler whose generation was cancelled a bounded cooperative
+// grace, so cooperative handlers finish before the next generation opens. One
+// that is still running is watched for the rest of its 4x HandlerTimeout budget
+// and never counted as leftover for the cancellation itself.
+func (c *handlerCall) abandon() handlerResult {
+	r, clk := c.r, c.r.client.options.clock
+	grace := min(c.timeout, max(c.abortAt.Sub(clk.Now()), 0))
+	if rebalance := r.client.config.Lifecycle.RebalanceDrainTimeout; rebalance > 0 {
+		grace = min(grace, rebalance)
+	}
+	r.mu.Lock()
+	settleCtx := r.settleCtx
+	r.mu.Unlock()
+	if settleCtx != nil {
+		if deadline, ok := settleCtx.Deadline(); ok {
+			grace = min(grace, max(deadline.Sub(clk.Now()), 0))
 		}
 	}
-	// The first explicit 2x phase warns; only after it completes does the
-	// second explicit 2x phase begin, making the terminal threshold cumulative 4x.
-	if result, ended := handlePhaseEnd(awaitHandlerPhase(r, done, &parentDone, shutdownDone, stuck.C)); ended {
+	timer := clk.Timer(grace)
+	defer timer.Stop()
+	select {
+	case result := <-c.done:
+		if result.panic == nil && errors.Is(result.err, context.Canceled) {
+			return handlerResult{stuck: true}
+		}
 		return result
+	case <-c.shutdown:
+		return handlerResult{stuck: true}
+	case <-timer.C:
 	}
-	lastResortRunnerLogger(r).LogAttrs(handlerCtx, slog.LevelWarn, "brokerkit stuck worker",
-		slog.String("subscription", r.subscription.Name),
-		slog.Duration("threshold", stuckPhaseMultiplier*timeout),
-		slog.String("event_id", eventID),
-		slog.String("topic", resolveTopic()))
-	stackTimer := clk.Timer(timeout * stuckPhaseMultiplier)
-	defer stackTimer.Stop()
-	if result, ended := handlePhaseEnd(awaitHandlerPhase(r, done, &parentDone, shutdownDone, stackTimer.C)); ended {
-		return result
+	logCtx := context.WithoutCancel(c.ctx)
+	left := max(c.abortAt.Sub(clk.Now()), 0)
+	if left == 0 {
+		c.markLeftover(logCtx)
+		return handlerResult{stuck: true}
 	}
-	r.markUserLeftover(invocation)
-	lastResortRunnerLogger(r).LogAttrs(handlerCtx, slog.LevelError, "brokerkit worker exceeded stuck threshold",
-		slog.String("subscription", r.subscription.Name),
-		slog.Duration("threshold", stuckAbortMultiplier*timeout),
-		slog.String("event_id", eventID),
-		slog.String("topic", resolveTopic()))
+	remaining := clk.Timer(left)
+	r.asyncGroup.Go(func() {
+		defer remaining.Stop()
+		select {
+		case <-c.done:
+			return
+		case <-remaining.C:
+		}
+		select {
+		case <-c.done: // The handler returned as the budget ran out.
+		default:
+			c.markLeftover(logCtx)
+		}
+	})
 	return handlerResult{stuck: true}
+}
+
+func (c *handlerCall) markLeftover(ctx context.Context) {
+	c.r.markUserLeftover(c.invocation)
+	c.log(ctx, slog.LevelError, "brokerkit worker exceeded stuck threshold", stuckAbortMultiplier*c.timeout)
+}
+
+func (c *handlerCall) log(ctx context.Context, level slog.Level, message string, threshold time.Duration) {
+	lastResortRunnerLogger(c.r).LogAttrs(ctx, level, message,
+		slog.String("subscription", c.r.subscription.Name),
+		slog.Duration("threshold", threshold),
+		slog.String("event_id", c.event.ID()),
+		slog.String("topic", resolveDeliveryTopic(c.r, c.event.envelope, c.message)))
 }
 
 type handlerPhaseEnd uint8
@@ -2202,46 +1954,37 @@ func ackDelivery(r *Runner, ctx context.Context, message driver.InboundMessage, 
 	return ackDeliveryAs(r, ctx, message, true, state)
 }
 
-// startSettleObservation starts an ObserverSettle pair when an observer is set.
-func startSettleObservation(r *Runner, ctx context.Context, message driver.InboundMessage, op SettleOperation) (observerFinishGuard, FinishEvent, bool) {
-	if r == nil || r.client == nil || r.client.observer == nil {
-		return observerFinishGuard{}, FinishEvent{}, false
-	}
-	lane := r.currentPlan().byDestination[message.Destination]
-	topic, priority := lane.topic, lane.priority
-	start := StartEvent{
-		Kind:          ObserverSettle,
-		At:            r.client.options.clock.Now(),
-		Topic:         topic,
-		Subscription:  r.subscription.Name,
-		ConsumerGroup: r.subscription.Name,
-		Priority:      priority,
-		Destination:   message.Destination,
-		Operation:     op,
-	}
-	_, token := r.client.observeStart(ctx, start)
-	guard := r.client.newObserverGuard(ObserverSettle, token)
-	base := FinishEvent{
-		Topic:         topic,
-		Subscription:  r.subscription.Name,
-		ConsumerGroup: r.subscription.Name,
-		Priority:      priority,
-		PriorityKnown: true,
-		Destination:   message.Destination,
-	}
-	return guard, base, true
+func (r *Runner) observed() bool {
+	return r != nil && r.client != nil && r.client.observer != nil
 }
 
-// finishObservationFromError completes the guard with the operation's outcome.
-func finishObservationFromError(guard *observerFinishGuard, base FinishEvent, err error) {
-	finish := base
-	if err == nil {
-		finish.Outcome = ObserverOutcomeOK
-	} else {
-		finish.Outcome = ObserverOutcomeError
-		finish.ErrorClass = errorClassOf(err)
+// startStage starts an observed stage whose Finish carries the Start's
+// identity. Callers check observed before building the event; the zero guard
+// is a no-op.
+func (r *Runner) startStage(ctx context.Context, start StartEvent) (context.Context, observerFinishGuard) {
+	start.At = r.client.options.clock.Now()
+	next, token := r.client.observeStart(ctx, start)
+	guard := r.client.newObserverGuard(start.Kind, token)
+	guard.base = FinishEvent{
+		Topic: start.Topic, Subscription: start.Subscription, ConsumerGroup: start.ConsumerGroup,
+		EventType: start.EventType, Priority: start.Priority, PriorityKnown: true,
+		Attempt: start.Attempt, Destination: start.Destination,
+		MessageID: start.MessageID, CorrelationID: start.CorrelationID,
 	}
-	guard.finishWith(finish)
+	return next, guard
+}
+
+func startSettle(r *Runner, ctx context.Context, message driver.InboundMessage, op SettleOperation) observerFinishGuard {
+	if !r.observed() {
+		return observerFinishGuard{}
+	}
+	lane := r.currentPlan().byDestination[message.Destination]
+	_, guard := r.startStage(ctx, StartEvent{
+		Kind: ObserverSettle, Topic: lane.topic, Subscription: r.subscription.Name,
+		ConsumerGroup: r.subscription.Name, Priority: lane.priority,
+		Destination: message.Destination, Operation: op,
+	})
+	return guard
 }
 
 // ackDeliveryAs acknowledges the delivery; handled=true counts toward resetting
@@ -2252,16 +1995,12 @@ func ackDeliveryAs(r *Runner, ctx context.Context, message driver.InboundMessage
 	}
 	state.operation = settlementOperationAck
 	state.handled = handled
-	settleGuard, settleBase, observed := startSettleObservation(r, ctx, message, SettleAck)
-	if observed {
-		defer settleGuard.abandon()
-	}
+	guard := startSettle(r, ctx, message, SettleAck)
+	defer guard.abandon()
 	err := message.Settle.Ack(ctx)
 	state.attempted = true
 	state.settled = err == nil
-	if observed {
-		finishObservationFromError(&settleGuard, settleBase, err)
-	}
+	guard.finishErr(err)
 	if state.settled && handled && !r.handled.Load() {
 		r.handled.Store(true)
 	}
@@ -2277,16 +2016,12 @@ func nackDelivery(r *Runner, ctx context.Context, message driver.InboundMessage,
 	}
 	state.operation = settlementOperationNack
 	state.nackOptions = options
-	settleGuard, settleBase, observed := startSettleObservation(r, ctx, message, SettleNack)
-	if observed {
-		defer settleGuard.abandon()
-	}
+	guard := startSettle(r, ctx, message, SettleNack)
+	defer guard.abandon()
 	err := message.Settle.Nack(ctx, options)
 	state.attempted = true
 	state.settled = err == nil
-	if observed {
-		finishObservationFromError(&settleGuard, settleBase, err)
-	}
+	guard.finishErr(err)
 	if state.settled {
 		state.poisonDrop = nil
 		state.discard = Discarded{}
@@ -2321,27 +2056,14 @@ func deadLetterAndSettle(r *Runner, ctx context.Context, message driver.InboundM
 	// decided and failed events, the dead-letter destination and the copy the
 	// dead-letter publish names.
 	topic := resolveDeliveryTopic(r, envelope, message)
-	if r.client != nil && r.client.observer != nil {
-		destination := deadLetterDestination(r, topic)
-		event := successorPoint(r, ObserverDeadLetterDecided, message, envelope, topic)
-		event.Reason = reason
-		event.DeadLetterDestination = destination
-		r.client.observeRecord(event)
-	}
+	observeDeadLetter(r, ObserverDeadLetterDecided, message, envelope, reason, topic, nil)
 	if err := deadLetter(r, ctx, message, envelope, reason, lastErr, topic, state); err != nil {
-		if r.client != nil && r.client.observer != nil {
-			destination := deadLetterDestination(r, topic)
-			event := successorPoint(r, ObserverDeadLetterFailed, message, envelope, topic)
-			event.ErrorClass = errorClassOf(err)
-			event.Reason = reason
-			event.DeadLetterDestination = destination
-			r.client.observeRecord(event)
-		}
+		observeDeadLetter(r, ObserverDeadLetterFailed, message, envelope, reason, topic, err)
 		switch {
 		case reason == ReasonPoison && isMissingDeadLetterRoute(err):
 			state.poisonDrop = &poisonDropReport{
 				envelope:    envelope,
-				headers:     stateHeaders(state),
+				headers:     state.headers,
 				topic:       topic,
 				reason:      reason,
 				headline:    "poison message dropped",
@@ -2353,7 +2075,7 @@ func deadLetterAndSettle(r *Runner, ctx context.Context, message driver.InboundM
 			dropped := successorDropDescription(reason, err)
 			state.poisonDrop = &poisonDropReport{
 				envelope:    envelope,
-				headers:     stateHeaders(state),
+				headers:     state.headers,
 				topic:       topic,
 				reason:      reason,
 				headline:    "message dropped",
@@ -2362,7 +2084,7 @@ func deadLetterAndSettle(r *Runner, ctx context.Context, message driver.InboundM
 				cause:       err,
 			}
 		default:
-			failSuccessorHandoff(r, runnerSettlementContext(r, ctx), "dead_letter", eventFromDelivery(r, message, envelope, stateHeaders(state)), err)
+			failSuccessorHandoff(r, runnerSettlementContext(r, ctx), "dead_letter", eventFromDelivery(r, message, envelope, state.headers), err)
 			return false
 		}
 		return ackDeliveryAs(r, runnerSettlementContext(r, ctx), message, true, state)
@@ -2403,7 +2125,7 @@ func successorDropDescription(reason DeathReason, err error) string {
 }
 
 func reportPoisonDrop(r *Runner, ctx context.Context, message driver.InboundMessage, report poisonDropReport) {
-	if r.client != nil && r.client.observer != nil {
+	if r.observed() {
 		event := successorPoint(r, ObserverPoisonRejected, message, report.envelope, report.topic)
 		event.ErrorClass = deathReasonClass(report.reason)
 		event.Reason = report.reason
@@ -2452,52 +2174,49 @@ type successorPublishSpec struct {
 	eventType   string
 	priority    Priority
 	attempt     int
-	injectTrace bool
 	encode      func(injectCtx context.Context) (*headerList, error)
 }
 
-func publishObservedSuccessor(r *Runner, ctx context.Context, message driver.InboundMessage, state *deliveryState, spec successorPublishSpec) (bool, error) {
-	injectCtx, guard, base, observed := startSuccessorPublish( //nolint:contextcheck // startSuccessorPublish inherits state.processCtx for trace injection.
-		r, ctx, spec.route, spec.topic, spec.destination, spec.messageID, spec.corrID, spec.eventType, spec.priority, spec.attempt, state,
-	)
-	if observed {
+func publishObservedSuccessor(r *Runner, ctx context.Context, message driver.InboundMessage, state *deliveryState, spec successorPublishSpec) error {
+	var injectCtx context.Context
+	var guard observerFinishGuard
+	if r.observed() {
+		observeCtx := cmp.Or(state.processCtx, ctx)
+		injectCtx, guard = r.startStage(observeCtx, StartEvent{
+			Kind: ObserverPublish, Topic: spec.topic, EventType: spec.eventType,
+			Priority: spec.priority, Attempt: spec.attempt, Destination: spec.destination,
+			MessageID: spec.messageID, CorrelationID: spec.corrID, Route: spec.route, BatchSize: 1,
+		})
 		defer guard.abandon()
 	}
-	if !spec.injectTrace || !observed {
-		injectCtx = nil
-	}
-	headers, err := spec.encode(injectCtx)
+	headers, err := spec.encode(injectCtx) //nolint:contextcheck // the handler's process context parents the successor publish.
 	if err != nil {
-		if observed {
-			finishObservationFromError(&guard, base, err)
-		}
-		return observed, fmt.Errorf("%w: %w", errSuccessorCopyUnencodable, err)
+		err = fmt.Errorf("%w: %w", errSuccessorCopyUnencodable, err)
+	} else {
+		err = publishSuccessor(r, runnerSettlementContext(r, ctx), driver.OutboundMessage{
+			Destination: spec.destination,
+			Key:         append([]byte(nil), message.Key...),
+			Headers:     headers.driverHeaders(),
+			Body:        append([]byte(nil), message.Body...),
+		})
 	}
-	out := driver.OutboundMessage{
-		Destination: spec.destination,
-		Key:         append([]byte(nil), message.Key...),
-		Headers:     headers.driverHeaders(),
-		Body:        append([]byte(nil), message.Body...),
+	guard.finishErr(err)
+	return err
+}
+
+// injectTrace replaces the copy's trace context with the successor publish's.
+func (r *Runner) injectTrace(ctx context.Context, envelope *Envelope) {
+	if ctx == nil {
+		return
 	}
-	if err := publishSuccessor(r, runnerSettlementContext(r, ctx), out); err != nil {
-		if observed {
-			finishObservationFromError(&guard, base, err)
-		}
-		return observed, err
+	if traceParent, traceState := r.client.injectTrace(ctx); traceParent != "" {
+		envelope.TraceParent, envelope.TraceState = traceParent, traceState
 	}
-	if observed {
-		finishObservationFromError(&guard, base, nil)
-	}
-	return observed, nil
 }
 
 // deadLetter republishes message to its dead-letter destination without
 // applying codec.maxBodyBytes (the broker already accepted this payload).
 func deadLetter(r *Runner, ctx context.Context, message driver.InboundMessage, envelope Envelope, reason DeathReason, lastErr error, topic string, state *deliveryState) error {
-	headerMaxBytes := 0
-	if state != nil {
-		headerMaxBytes = state.headerMaxBytes
-	}
 	destination := deadLetterDestination(r, topic)
 	inboundAttempt := successorAttempt(envelope)
 	now := r.client.options.clock.Now().UTC()
@@ -2518,7 +2237,7 @@ func deadLetter(r *Runner, ctx context.Context, message driver.InboundMessage, e
 		// Preserve raw headers when the envelope itself failed to decode.
 		spec.encode = func(context.Context) (*headerList, error) {
 			var headers map[string]string
-			if state != nil && state.headers != nil {
+			if state.headers != nil {
 				headers = maps.Clone(state.headers)
 			} else {
 				headers = inboundHeaders(message.Headers)
@@ -2529,7 +2248,7 @@ func deadLetter(r *Runner, ctx context.Context, message driver.InboundMessage, e
 				}
 			}
 			setDeathHeaders(headers, reason, lastErr, now, message.Destination)
-			return capMalformedDeathHeaders(headerListOf(headers), headerMaxBytes)
+			return capMalformedDeathHeaders(headerListOf(headers), state.headerMaxBytes)
 		}
 	} else {
 		death = envelope
@@ -2561,25 +2280,16 @@ func deadLetter(r *Runner, ctx context.Context, message driver.InboundMessage, e
 		}
 		death.DeathTime = &now
 		notifyAttempt = death.Attempt
-		spec.injectTrace = true
 		spec.encode = func(injectCtx context.Context) (*headerList, error) {
-			if injectCtx != nil && r.client != nil && r.client.traceInjector != nil {
-				if traceParent, traceState := r.client.injectTrace(injectCtx); traceParent != "" {
-					death.TraceParent = traceParent
-					death.TraceState = traceState
-				}
-			}
-			return death.encode(headerMaxBytes)
+			r.injectTrace(injectCtx, &death)
+			return death.encode(state.headerMaxBytes)
 		}
 	}
 
-	observed, err := publishObservedSuccessor(r, ctx, message, state, spec)
-	if err != nil {
+	if err := publishObservedSuccessor(r, ctx, message, state, spec); err != nil {
 		return err
 	}
-	if observed {
-		observeDeadLetterPublished(r, message, envelope, reason, destination, topic)
-	}
+	observeDeadLetter(r, ObserverDeadLetterPublished, message, envelope, reason, topic, nil)
 	runnerNotifyDeadLetter(r, runnerSettlementContext(r, ctx), DeadLettered{
 		Envelope:    death,
 		Body:        append([]byte(nil), message.Body...),
@@ -2603,16 +2313,15 @@ func capMalformedDeathHeaders(h *headerList, maxHeaderBytes int) (*headerList, e
 	return h, nil
 }
 
-// observeDeadLetterPublished emits dead letter published on a confirmed
-// successor publish. topic is the delivery's resolved successor topic. Callers
-// check for nil before building the event.
-func observeDeadLetterPublished(r *Runner, message driver.InboundMessage, envelope Envelope, reason DeathReason, destination, topic string) {
-	if r == nil || r.client == nil || r.client.observer == nil {
+// observeDeadLetter records one step of a dead-letter hand-off.
+func observeDeadLetter(r *Runner, kind ObserverKind, message driver.InboundMessage, envelope Envelope, reason DeathReason, topic string, err error) {
+	if !r.observed() {
 		return
 	}
-	event := successorPoint(r, ObserverDeadLetterPublished, message, envelope, topic)
+	event := successorPoint(r, kind, message, envelope, topic)
 	event.Reason = reason
-	event.DeadLetterDestination = destination
+	event.DeadLetterDestination = deadLetterDestination(r, topic)
+	event.ErrorClass = errorClassOf(err)
 	r.client.observeRecord(event)
 }
 
@@ -2696,12 +2405,7 @@ func failSuccessorHandoff(r *Runner, ctx context.Context, op string, event *Even
 		// generation is ended here instead: the runner stops with the hand-off
 		// failure it would have stopped with, and the client keeps the consumer
 		// to release again.
-		r.mu.Lock()
-		cancel := r.cancel
-		r.mu.Unlock()
-		if cancel != nil {
-			cancel()
-		}
+		r.cancelGeneration()
 		return
 	}
 	if r.client.options.errorHandler == nil {
@@ -2746,45 +2450,6 @@ func successorAttempt(envelope Envelope) int {
 	return envelope.Attempt
 }
 
-// startSuccessorPublish starts one publish pair for a successor handoff. It
-// returns the injector context, the guard for its finish, the finish identity
-// and whether observation is on. A nil observer starts nothing.
-func startSuccessorPublish(r *Runner, ctx context.Context, route PublishRoute, topic, destination, messageID, correlationID, eventType string, priority Priority, attempt int, state *deliveryState) (context.Context, observerFinishGuard, FinishEvent, bool) {
-	if r == nil || r.client == nil || r.client.observer == nil {
-		return ctx, observerFinishGuard{}, FinishEvent{}, false
-	}
-	start := StartEvent{
-		Kind:          ObserverPublish,
-		At:            r.client.options.clock.Now(),
-		Topic:         topic,
-		EventType:     eventType,
-		Priority:      priority,
-		Attempt:       attempt,
-		Destination:   destination,
-		MessageID:     messageID,
-		CorrelationID: correlationID,
-		Route:         route,
-		BatchSize:     1,
-	}
-	observeCtx := ctx
-	if state != nil && state.processCtx != nil {
-		observeCtx = state.processCtx
-	}
-	nextCtx, token := r.client.observeStart(observeCtx, start)
-	guard := r.client.newObserverGuard(ObserverPublish, token)
-	base := FinishEvent{
-		Topic:         topic,
-		EventType:     eventType,
-		Priority:      priority,
-		PriorityKnown: true,
-		Attempt:       attempt,
-		Destination:   destination,
-		MessageID:     messageID,
-		CorrelationID: correlationID,
-	}
-	return nextCtx, guard, base, true
-}
-
 // retryAndSettle republishes message to its retry destination without applying
 // codec.maxBodyBytes. Unencodable or oversized copies fall back to dead-letter.
 func retryAndSettle(r *Runner, ctx context.Context, message driver.InboundMessage, envelope Envelope, lastErr error, state *deliveryState) bool {
@@ -2809,7 +2474,7 @@ func retryAndSettle(r *Runner, ctx context.Context, message driver.InboundMessag
 	topic := resolveDeliveryTopic(r, envelope, message)
 	priority := resolveDeliveryPriority(r, copyEnvelope, message)
 	copyEnvelope.Priority = priority
-	observed, err := publishObservedSuccessor(r, ctx, message, state, successorPublishSpec{
+	err := publishObservedSuccessor(r, ctx, message, state, successorPublishSpec{
 		route:       PublishRouteRetry,
 		topic:       topic,
 		destination: retryDestination(r, topic, priority, tier),
@@ -2818,14 +2483,8 @@ func retryAndSettle(r *Runner, ctx context.Context, message driver.InboundMessag
 		eventType:   copyEnvelope.Type,
 		priority:    priority,
 		attempt:     successorAttempt(envelope),
-		injectTrace: true,
 		encode: func(injectCtx context.Context) (*headerList, error) {
-			if injectCtx != nil && r.client != nil && r.client.traceInjector != nil {
-				if traceParent, traceState := r.client.injectTrace(injectCtx); traceParent != "" {
-					copyEnvelope.TraceParent = traceParent
-					copyEnvelope.TraceState = traceState
-				}
-			}
+			r.injectTrace(injectCtx, &copyEnvelope)
 			return copyEnvelope.encode(state.headerMaxBytes)
 		},
 	})
@@ -2838,10 +2497,10 @@ func retryAndSettle(r *Runner, ctx context.Context, message driver.InboundMessag
 			return deadLetterAndSettle(r, ctx, message, envelope, ReasonTerminal,
 				errors.Join(lastErr, fmt.Errorf("brokerkit: retry copy cannot be published: %w", err)), state)
 		}
-		failSuccessorHandoff(r, runnerSettlementContext(r, ctx), "retry", eventFromDelivery(r, message, envelope, stateHeaders(state)), err)
+		failSuccessorHandoff(r, runnerSettlementContext(r, ctx), "retry", eventFromDelivery(r, message, envelope, state.headers), err)
 		return false
 	}
-	if observed {
+	if r.observed() {
 		event := successorPoint(r, ObserverRetryScheduled, message, envelope, topic)
 		event.Priority = priority
 		event.ErrorClass = ErrorClassRetryable

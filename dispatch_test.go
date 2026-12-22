@@ -18,7 +18,6 @@ import (
 
 	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/clock"
-	"github.com/bktrung/brokerkit/internal/dispatch"
 	"github.com/bktrung/brokerkit/internal/sched"
 )
 
@@ -34,7 +33,6 @@ func TestPendingDeliveryKeepsItsChannelEnqueueStamp(t *testing.T) {
 	runner.subscription.Concurrency, runner.subscription.Prefetch, runner.subscription.HandlerTimeout = 1, 1, time.Hour
 	runner.subscription.Retry = RetryConfig{MaxAttempts: 1}
 	runner.subscription.Fairness = FairnessConfig{Weights: map[Priority]int{PriorityHigh: 1}, Budgets: map[Priority]time.Duration{PriorityHigh: time.Second}, PrefetchFactor: 1}
-	runner.inflight = dispatch.NewRegistry()
 	held := make(chan struct{})
 	var first atomic.Bool
 	handler := HandlerFunc(func(ctx context.Context, _ *Event) error {
@@ -58,7 +56,7 @@ func TestPendingDeliveryKeepsItsChannelEnqueueStamp(t *testing.T) {
 	ch := make(chan delivery)
 	go func() {
 		for _, m := range msgs {
-			ch <- delivery{id: runner.inflight.Add(), message: m}
+			ch <- acceptDelivery(runner, m)
 		}
 		close(ch)
 	}()
@@ -282,9 +280,9 @@ func TestDispatchRunnerAndAttemptCap(t *testing.T) {
 				client, err := New(context.Background(), testClientConfig(t), WithDriver(&dispatchDriver{conn: &dispatchConn{producer: p}}))
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = client.Close(context.Background()) })
-				runner := &Runner{client: client, inflight: dispatch.NewRegistry(), subscription: Subscription{Name: "orders", Topics: []string{"orders.created"}, Priorities: []Priority{PriorityHigh}, Retry: RetryConfig{MaxAttempts: 2, InitialInterval: time.Second}, HandlerTimeout: time.Second, Handlers: map[string]Handler{"orders.created.v1": tc.handler}}}
+				runner := &Runner{client: client, subscription: Subscription{Name: "orders", Topics: []string{"orders.created"}, Priorities: []Priority{PriorityHigh}, Retry: RetryConfig{MaxAttempts: 2, InitialInterval: time.Second}, HandlerTimeout: time.Second, Handlers: map[string]Handler{"orders.created.v1": tc.handler}}}
 				s := &dispatchSettler{}
-				processDelivery(runner, context.Background(), delivery{id: runner.inflight.Add(), message: retryBridgeMessage(t, Envelope{SpecVersion: "1.0", ID: tc.name, Source: "/test/orders", Type: "orders.created.v1", Priority: PriorityHigh, Attempt: 1}, s)})
+				processDelivery(runner, context.Background(), acceptDelivery(runner, retryBridgeMessage(t, Envelope{SpecVersion: "1.0", ID: tc.name, Source: "/test/orders", Type: "orders.created.v1", Priority: PriorityHigh, Attempt: 1}, s)))
 				require.Len(t, p.messages, 1)
 				require.Contains(t, p.messages[0].Destination, tc.wantSub)
 				if tc.reason != "" {
@@ -560,8 +558,8 @@ func newOrderedTestRunner(t *testing.T, clk clock.Clock, obs Observer, concurren
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close(context.Background()) })
 	runner := &Runner{
-		client:   client,
-		inflight: dispatch.NewRegistry(),
+		client: client,
+
 		subscription: Subscription{
 			Name:           "orders",
 			Topics:         []string{"orders.created"},
@@ -603,12 +601,12 @@ func TestOrderedDispatchCollidingHighPriorityRunsImmediatelyOnIdleWorker(t *test
 	go func() {
 		done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch)
 	}()
-	deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, "k1-0", k1, PriorityLow)}
+	deliveries <- acceptDelivery(runner, orderedTestMessage(t, "k1-0", k1, PriorityLow))
 	waitSignal(t, k1Started, 2*time.Second, "k1-0 did not start")
 	for i := 1; i <= 8; i++ {
-		deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, fmt.Sprintf("k1-%d", i), k1, PriorityLow)}
+		deliveries <- acceptDelivery(runner, orderedTestMessage(t, fmt.Sprintf("k1-%d", i), k1, PriorityLow))
 	}
-	deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, "k2-high", k2, PriorityHigh)}
+	deliveries <- acceptDelivery(runner, orderedTestMessage(t, "k2-high", k2, PriorityHigh))
 	close(deliveries)
 	waitSignal(t, k2Started, 2*time.Second, "colliding PriorityHigh k2 was blocked behind PriorityLow burst on k1")
 	unblock()
@@ -654,14 +652,14 @@ func TestOrderedDispatchPriorityAndDeadlinePromotionWhenWorkersSaturated(t *test
 		done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch)
 	}()
 	for i := range 2 {
-		deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, fmt.Sprintf("sat-%d", i), fmt.Sprintf("sat-key-%d", i), PriorityHigh)}
+		deliveries <- acceptDelivery(runner, orderedTestMessage(t, fmt.Sprintf("sat-%d", i), fmt.Sprintf("sat-key-%d", i), PriorityHigh))
 	}
 	waitSignal(t, w0Started, 2*time.Second, "sat-0 did not start")
 	waitSignal(t, w1Started, 2*time.Second, "sat-1 did not start")
 	kLow, kHigh := collidingOrderedKeys(t, 2)
-	deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, "low-overdue", "low-"+kLow, PriorityLow)}
+	deliveries <- acceptDelivery(runner, orderedTestMessage(t, "low-overdue", "low-"+kLow, PriorityLow))
 	for i := 1; i <= 3; i++ {
-		deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, fmt.Sprintf("high-%d", i), fmt.Sprintf("h%d-%s", i, kHigh), PriorityHigh)}
+		deliveries <- acceptDelivery(runner, orderedTestMessage(t, fmt.Sprintf("high-%d", i), fmt.Sprintf("h%d-%s", i, kHigh), PriorityHigh))
 	}
 	close(deliveries)
 	waitUntil(t, 2*time.Second, func() bool { return len(deliveries) == 0 })
@@ -709,13 +707,13 @@ func TestOrderedDispatchPriorityHighOvertakesLowWhenWorkersSaturated(t *testing.
 		done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch)
 	}()
 	for i := range 2 {
-		deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, fmt.Sprintf("sat-%d", i), fmt.Sprintf("sat-key-%d", i), PriorityHigh)}
+		deliveries <- acceptDelivery(runner, orderedTestMessage(t, fmt.Sprintf("sat-%d", i), fmt.Sprintf("sat-key-%d", i), PriorityHigh))
 	}
 	waitSignal(t, w0Started, 2*time.Second, "sat-0 did not start")
 	waitSignal(t, w1Started, 2*time.Second, "sat-1 did not start")
-	deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, "low-1", "lk-1", PriorityLow)}
+	deliveries <- acceptDelivery(runner, orderedTestMessage(t, "low-1", "lk-1", PriorityLow))
 	for i := 1; i <= 3; i++ {
-		deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, fmt.Sprintf("high-%d", i), fmt.Sprintf("hk-%d", i), PriorityHigh)}
+		deliveries <- acceptDelivery(runner, orderedTestMessage(t, fmt.Sprintf("high-%d", i), fmt.Sprintf("hk-%d", i), PriorityHigh))
 	}
 	close(deliveries)
 	waitUntil(t, 2*time.Second, func() bool { return len(deliveries) == 0 })
@@ -758,13 +756,13 @@ func TestOrderedDispatchSameKeyStrictArrivalOrderAcrossMixedPriorities(t *testin
 	go func() {
 		done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch)
 	}()
-	deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, "k1-1", "K1", PriorityLow)}
+	deliveries <- acceptDelivery(runner, orderedTestMessage(t, "k1-1", "K1", PriorityLow))
 	waitSignal(t, firstStarted, 2*time.Second, "k1-1 did not start")
 	for _, tc := range []struct {
 		id   string
 		prio Priority
 	}{{"k1-2", PriorityLow}, {"k1-3", PriorityHigh}, {"k1-4", PriorityLow}, {"k1-5", PriorityHigh}} {
-		deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, tc.id, "K1", tc.prio)}
+		deliveries <- acceptDelivery(runner, orderedTestMessage(t, tc.id, "K1", tc.prio))
 	}
 	close(deliveries)
 	time.Sleep(20 * time.Millisecond)
@@ -797,7 +795,7 @@ func TestOrderedDispatchBlockedDeferredKeyNotOvertakenByHigherPriority(t *testin
 	go func() {
 		done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch)
 	}()
-	deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, "k1-0", "K1", PriorityHigh)}
+	deliveries <- acceptDelivery(runner, orderedTestMessage(t, "k1-0", "K1", PriorityHigh))
 	waitSignal(t, k1ZeroStarted, 2*time.Second, "k1-0 did not start")
 	for _, tc := range []struct {
 		id, key string
@@ -808,7 +806,7 @@ func TestOrderedDispatchBlockedDeferredKeyNotOvertakenByHigherPriority(t *testin
 		{"k1-low", "K1", PriorityLow},
 		{"k1-high", "K1", PriorityHigh},
 	} {
-		deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, tc.id, tc.key, tc.prio)}
+		deliveries <- acceptDelivery(runner, orderedTestMessage(t, tc.id, tc.key, tc.prio))
 	}
 	close(deliveries)
 	waitUntil(t, 2*time.Second, func() bool { return len(deliveries) == 0 })
@@ -879,7 +877,8 @@ func TestOrderedDispatchStopsReadingAtThePrefetchBudget(t *testing.T) {
 	deliveries, done := make(chan delivery), make(chan error, 1)
 	go func() { done <- runDispatchPipeline(runner, context.Background(), deliveries, budget) }()
 	next := func(i int) delivery {
-		return delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, fmt.Sprintf("hot-%d", i), "hot", PriorityLow)}
+		runner.inflight.Add()
+		return delivery{message: orderedTestMessage(t, fmt.Sprintf("hot-%d", i), "hot", PriorityLow)}
 	}
 	for i := range budget {
 		select {

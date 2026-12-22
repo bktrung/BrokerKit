@@ -44,7 +44,7 @@ func (f *Fake) Timer(d time.Duration) Timer {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	w := f.registerLocked(d, 0)
-	return Timer{C: w.c, stop: func() bool { return f.remove(w) }}
+	return Timer{C: w.c, impl: fakeTimer{f, w}}
 }
 
 // Ticker returns a repeating ticker. It panics when d is not positive.
@@ -176,3 +176,10 @@ func earliestDue(waiters []*waiter, now time.Time) int {
 	}
 	return idx
 }
+
+type fakeTimer struct {
+	fake *Fake
+	w    *waiter
+}
+
+func (t fakeTimer) Stop() bool { return t.fake.remove(t.w) }

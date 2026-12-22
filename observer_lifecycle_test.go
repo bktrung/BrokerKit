@@ -11,7 +11,6 @@ import (
 
 	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/clock"
-	"github.com/bktrung/brokerkit/internal/dispatch"
 	"github.com/bktrung/brokerkit/internal/lifecycle"
 	"github.com/bktrung/brokerkit/internal/version"
 )
@@ -141,7 +140,7 @@ func newLifecycleDrainRunner(t *testing.T, rec Observer, drainTimeout time.Durat
 	runner := &Runner{
 		client:       client,
 		subscription: Subscription{Name: "orders", Topics: []string{"orders.created"}, Priorities: []Priority{PriorityHigh}},
-		inflight:     dispatch.NewRegistry(),
+
 		lifecycle:    lifecycle.New(),
 		done:         make(chan struct{}),
 		drainStarted: make(chan struct{}),
@@ -157,7 +156,7 @@ func TestObserverDrain(t *testing.T) {
 		t.Parallel()
 		rec := &stubObserver{}
 		runner := newLifecycleDrainRunner(t, rec, 5*time.Second)
-		id := runner.inflight.Add()
+		runner.inflight.Add()
 		drainDone := make(chan error, 1)
 		go func() { drainDone <- runner.Drain(context.Background()) }()
 		rec.waitFor(t, 2*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
@@ -166,7 +165,7 @@ func TestObserverDrain(t *testing.T) {
 		start := rec.startsOf(ObserverDrain)[0]
 		require.Equal(t, 1, start.Drain.InFlight)
 		require.Equal(t, 5*time.Second, start.Drain.Timeout)
-		runner.inflight.Remove(id)
+		runner.inflight.Done()
 		close(runner.done)
 		require.NoError(t, waitCh(t, drainDone, 2*time.Second, "Drain"))
 		finish := rec.finishesOf(ObserverDrain)[0]

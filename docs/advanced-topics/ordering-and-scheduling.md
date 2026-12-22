@@ -50,16 +50,17 @@ _, err := client.Publisher().Publish(
 
 `WithKey` sets the routing key explicitly. `WithSubject` supplies a stable default when no explicit key is present. With neither option, BrokerKit falls back to the generated event ID, which is safe but does not create a useful per-order relationship.
 
-## Hash collisions and abandoned handlers
+## Hot keys and abandoned handlers
 
-Ordered mode hashes each key to one worker queue. Different keys run
-concurrently only when they map to different workers; a collision makes
-unrelated entities wait behind one another. More concurrency creates more
-queues, but cannot split one hot key.
+In ordered mode each key owns one delivery at a time. Later deliveries for that
+key wait behind it in arrival order, and any free worker can take the next key,
+so different keys do not hold each other up while workers are free. More
+concurrency lets more keys run at once, but cannot split one hot key.
 
-For example, if orders A and C share a worker and order B uses another, a slow
-update for A holds up C while B keeps running. The hash gives stable affinity,
-not fairness between entities.
+For example, a slow update for order A holds up later updates for A, while
+orders B and C keep running on other workers. Waiting deliveries still count
+against the subscription's prefetch, so one hot key with a long backlog can use
+up the window other keys need.
 
 This serialization depends on handlers honoring cancellation. BrokerKit eventually
 stops waiting for a stuck handler and returns its delivery for redelivery, but

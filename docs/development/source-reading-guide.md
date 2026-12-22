@@ -307,15 +307,15 @@ one lives in the code.
   `publisher.go` (`Publisher.PublishBatch` and its captured epoch); `worker.go`
   (generation opening, consumer admission, repair after a connection error).
 - **One owner per runner**: `worker.go` (`runnerEvent` and its kinds,
-  `runnerOwner`, `pumpUntil`, `handle`, `startOpen`, `awaitRebuild`,
-  `releaseConsumer`, `requestDrain`, `startDrain`, `Runner.Run`, `Runner.Drain`,
-  the source goroutines' deferred reports, and the one consumer teardown:
+  `runnerOwner`, `await`, `handle`, `awaitRebuild`, `requestDrain`,
+  `Runner.Run`, `Runner.Drain`, the source goroutines' deferred reports, and the
+  one consumer teardown:
   `consumerTeardown`, `teardownRunnerConsumer`, `joinConsumerTeardown`,
   `stopRunnerConsumer`, `releaseRunnerConsumer`); `reconnect.go` (the
   supervisor's abandon); `runner_owner_test.go`.
 - **Retries and dead letters**: `worker.go` (`dispatchMessage`,
   `classifyRetryError`, `retryAndSettle`, `deadLetterAndSettle`, `deadLetter`,
-  `startSuccessorPublish`); `internal/retry/ladder.go` (`DelayFor`,
+  `publishObservedSuccessor`); `internal/retry/ladder.go` (`DelayFor`,
   `ResolveTier`); `internal/retry/sanity.go`
   (`CounterRunaway`); `deathreason.go`.
 - **Scheduling**: `internal/sched/scheduler.go` (`Next`, `mostOverdue`);
@@ -340,7 +340,7 @@ one lives in the code.
   `decide`, `sizeRefusalKinds`, `Close`); `drivers/rabbitmq/publish_watcher.go`
   (`publishWatcher`, `answer`, `registerIDs`).
 - **Header size cap**: `envelope.go` (`CoreMaxHeaderBytes`, `EncodeHeaders`,
-  `shrinkDeathErrorTo`); `config.go` (`effectiveHeaderLimit`); `worker.go`
+  `shrinkDeathError`); `config.go` (`effectiveHeaderLimit`); `worker.go`
   (`deadLetter`, `truncateError`, `successorNeverPublishable`, the retry copy's
   encode fallback); `errors.go` (`WithDetails`).
 - **Consumer repair**: `worker.go` (`Runner.Run`'s repair decision,

@@ -213,7 +213,7 @@ boundaries:
 Observer methods run synchronously on these paths, without a client or runner
 lock held. The adapter must therefore be concurrent-safe and non-blocking.
 
-`worker.go:invokeHandlerMessage` calls `observer_call.go:Client.observeStart` for `process`, passes its returned context to the handler, and finishes through `worker.go:finishProcessResult` or guard abandonment. `worker.go:startSettleObservation` starts Ack or Nack observation, and `worker.go:startSuccessorPublish` starts retry and DLQ sends. Both complete through `worker.go:finishObservationFromError`. `worker.go:retryAndSettle` and `worker.go:deadLetter` call `observer_call.go:Client.injectTrace` before sending.
+`worker.go:invokeHandlerMessage` calls `worker.go:Runner.startStage` for `process`, passes its returned context to the handler, and finishes with the handler's outcome or through guard abandonment. `worker.go:startSettle` starts Ack or Nack observation, and `worker.go:publishObservedSuccessor` starts retry and DLQ sends. Both complete through `observer_call.go:observerFinishGuard.finishErr`. `worker.go:retryAndSettle` and `worker.go:deadLetter` call `observer_call.go:Client.injectTrace` before sending.
 
 ## Dispatch lanes and scheduler
 
@@ -222,7 +222,7 @@ execution. `newRunnerScheduler` creates a lane for each topic, priority, and
 retry tier. Retry tiers share a retry group so retry pressure can be weighted
 below fresh traffic without losing per-tier visibility.
 
-- bounded lane capacity owned by `runnerLanePlan` in
+- bounded lane capacity owned by `newConsumePlan` in
   [`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go); automatic and explicit totals share those destination windows;
 - smooth weighted round-robin selection across groups; every weighted pick scans all slots to accrue weights and choose the highest deficit; and
 - optional deadline promotion when a lane exceeds its configured budget.

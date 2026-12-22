@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/bktrung/brokerkit/driver"
-	"github.com/bktrung/brokerkit/internal/dispatch"
 	"github.com/bktrung/brokerkit/internal/wire"
 )
 
@@ -143,7 +142,7 @@ func newSettlementOrderingRunner(t *testing.T) (*Client, *Runner, *dispatchConsu
 	client, err := New(context.Background(), testClientConfig(t), WithDriver(&dispatchDriver{conn: &dispatchConn{producer: &dispatchProducer{}, consumer: consumer}}))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	runner := &Runner{client: client, subscription: Subscription{Name: "orders", Topics: []string{"orders.created"}, Priorities: []Priority{PriorityHigh}}, inflight: dispatch.NewRegistry(), consumer: consumer}
+	runner := &Runner{client: client, subscription: Subscription{Name: "orders", Topics: []string{"orders.created"}, Priorities: []Priority{PriorityHigh}}, consumer: consumer}
 	return client, runner, consumer
 }
 
@@ -224,7 +223,7 @@ func TestRetriedDeliveryDoesNotCountAsHandled(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = client.Close(context.Background()) })
 			runner := &Runner{
-				client: client, inflight: dispatch.NewRegistry(),
+				client: client,
 				subscription: Subscription{
 					Name: "orders", Topics: []string{"orders.created"}, Priorities: []Priority{PriorityHigh},
 					Retry: RetryConfig{MaxAttempts: 2, InitialInterval: time.Second}, HandlerTimeout: time.Second,
@@ -232,7 +231,7 @@ func TestRetriedDeliveryDoesNotCountAsHandled(t *testing.T) {
 				},
 			}
 			s := &dispatchSettler{}
-			processDelivery(runner, context.Background(), delivery{id: runner.inflight.Add(), message: retryBridgeMessage(t, settleEnv(tc.name), s)})
+			processDelivery(runner, context.Background(), acceptDelivery(runner, retryBridgeMessage(t, settleEnv(tc.name), s)))
 			require.Len(t, p.messages, tc.wantPub)
 			if tc.wantPub == 1 {
 				require.Contains(t, p.messages[0].Destination, "."+retryDestinationSegment+".")
@@ -322,7 +321,7 @@ func TestCleanupSettlementAccounting(t *testing.T) {
 		r.subscription.Handlers = map[string]Handler{"orders.created.v1": HandlerFunc(func(ctx context.Context, _ *Event) error { <-ctx.Done(); return ctx.Err() })}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		processDelivery(r, ctx, delivery{id: r.inflight.Add(), message: retryBridgeMessage(t, settleEnv("u"), s)})
+		processDelivery(r, ctx, acceptDelivery(r, retryBridgeMessage(t, settleEnv("u"), s)))
 		nacks, acks, out := s.state()
 		require.Zero(t, acks)
 		require.GreaterOrEqual(t, nacks, 3)
@@ -340,7 +339,7 @@ func TestCleanupSettlementAccounting(t *testing.T) {
 		r.subscription.Handlers = map[string]Handler{"orders.created.v1": HandlerFunc(func(ctx context.Context, _ *Event) error { <-ctx.Done(); return ctx.Err() })}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		processDelivery(r, ctx, delivery{id: r.inflight.Add(), message: retryBridgeMessage(t, settleEnv("b"), s)})
+		processDelivery(r, ctx, acceptDelivery(r, retryBridgeMessage(t, settleEnv("b"), s)))
 		nacks, _, out := s.state()
 		require.Equal(t, 1+settlementRetryAttempts, nacks)
 		require.True(t, out)
@@ -390,7 +389,7 @@ func TestDiscardCallbackSettlementOrdering(t *testing.T) {
 				callbacks := 0
 				r.subscription.OnDiscarded = func(context.Context, Discarded) { callbacks++ }
 				s := &discardAckSettler{failFirst: tc.failNacks, outstanding: true, failAcks: 1 + settlementRetryAttempts}
-				processDelivery(r, t.Context(), delivery{id: r.inflight.Add(), message: retryBridgeMessage(t, settleEnv("dr"), s)})
+				processDelivery(r, t.Context(), acceptDelivery(r, retryBridgeMessage(t, settleEnv("dr"), s)))
 				synctest.Wait()
 				nacks, acks, out := s.state()
 				require.Equal(t, tc.wantAcks, acks)
@@ -421,7 +420,7 @@ func TestDiscardCallbackSettlementOrdering(t *testing.T) {
 			msg := retryBridgeMessage(t, env, s)
 			go func() {
 				defer close(done)
-				processDelivery(r, t.Context(), delivery{id: r.inflight.Add(), message: msg})
+				processDelivery(r, t.Context(), acceptDelivery(r, msg))
 			}()
 			<-started
 			synctest.Wait()

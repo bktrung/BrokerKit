@@ -193,7 +193,7 @@ func TestCloseRetriesAConsumerReleaseThatFailed(t *testing.T) {
 		return runner.consumer == consumer
 	})
 	runner.mu.Lock()
-	inflight := runner.inflight
+	inflight := &runner.inflight
 	runner.mu.Unlock()
 	require.NotNil(t, inflight)
 	inflight.Add()
@@ -263,7 +263,7 @@ func TestAbortedDrainJoinsTheStopRefusalIntoTheDrainError(t *testing.T) {
 			go func() { runDone <- runner.Run(ctx) }()
 			waitSignal(t, consumer.opened, time.Second, "consumer did not open")
 			runner.mu.Lock()
-			inflight := runner.inflight
+			inflight := &runner.inflight
 			runner.mu.Unlock()
 			require.NotNil(t, inflight)
 			inflight.Add()
@@ -309,7 +309,7 @@ func TestAbortedDrainReleasesConsumerAfterStopTimeout(t *testing.T) {
 		return runner.consumer == consumer
 	})
 	runner.mu.Lock()
-	inflight := runner.inflight
+	inflight := &runner.inflight
 	runner.mu.Unlock()
 	require.NotNil(t, inflight)
 	inflight.Add()

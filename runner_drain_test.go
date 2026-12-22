@@ -12,7 +12,6 @@ import (
 
 	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/clock"
-	"github.com/bktrung/brokerkit/internal/dispatch"
 	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
@@ -93,9 +92,9 @@ func newDrainRunner(t *testing.T, consumer driver.Consumer, ready bool) (*Runner
 	runner := &Runner{
 		client:       client,
 		subscription: Subscription{Name: "orders", Topics: []string{"orders.created"}, Priorities: []Priority{PriorityHigh}},
-		inflight:     dispatch.NewRegistry(),
-		lifecycle:    lifecycle.New(),
-		consumer:     consumer,
+
+		lifecycle: lifecycle.New(),
+		consumer:  consumer,
 	}
 	if ready {
 		require.NoError(t, runner.lifecycle.Transition(lifecycle.Ready))
@@ -141,7 +140,7 @@ func TestDrainAfterRunBehaviours(t *testing.T) {
 		p := newDrainProbeConsumer()
 		r, c, _ := newDrainRunner(t, p, true)
 		c.config.Lifecycle.DrainTimeout = time.Minute
-		id := r.inflight.Add()
+		r.inflight.Add()
 		done := make(chan error, 1)
 		go func() { done <- r.drainAfterRun(context.Background()) }()
 		select {
@@ -151,7 +150,7 @@ func TestDrainAfterRunBehaviours(t *testing.T) {
 		}
 		stops, _, _ := p.probes()
 		require.Zero(t, stops)
-		r.inflight.Remove(id)
+		r.inflight.Done()
 		require.NoError(t, waitCh(t, done, 2*time.Second, "drainAfterRun"))
 		require.Equal(t, lifecycle.Closed, r.lifecycle.State())
 	})
