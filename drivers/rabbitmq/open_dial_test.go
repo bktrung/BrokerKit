@@ -408,3 +408,35 @@ func TestOpenJoinsAndPreservesRefusalOnTimeout(t *testing.T) {
 		}
 	})
 }
+
+// Bad options are the caller's mistake, so they are fatal even while the broker
+// is unreachable; reported after a failed dial they look like an outage.
+func TestOpenRefusesInvalidOptionsBeforeDialing(t *testing.T) {
+	for option, value := range map[string]string{
+		consumerTimeoutOption: "soon",
+		managementPortOption:  "70000",
+	} {
+		t.Run(option, func(t *testing.T) {
+			_, err := Driver{}.Open(context.Background(), driver.Config{
+				Endpoints:      []string{"amqp://guest:guest@127.0.0.1:1/"},
+				ConnectTimeout: 100 * time.Millisecond,
+				DriverOptions:  map[string]string{option: value},
+			})
+			if kind, _ := driver.Classify(err); kind != driver.KindFatal || !strings.Contains(err.Error(), option) {
+				t.Fatalf("Open error = %v, want a fatal error naming %s", err, option)
+			}
+		})
+	}
+}
+
+// A high AMQP port has no derived management port. That must not hide the dial
+// result, or stop Open from trying the other endpoints.
+func TestOpenDialsAnEndpointWithoutADerivedManagementPort(t *testing.T) {
+	_, err := Driver{}.Open(context.Background(), driver.Config{
+		Endpoints:      []string{"amqp://guest:guest@127.0.0.1:65535/"},
+		ConnectTimeout: 100 * time.Millisecond,
+	})
+	if kind, ok := driver.Classify(err); !ok || kind != driver.KindTransient {
+		t.Fatalf("Open error = %v, want the transient dial failure", err)
+	}
+}

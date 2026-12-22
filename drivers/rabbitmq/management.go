@@ -168,13 +168,22 @@ func managementClientForEndpoint(endpoint resolvedEndpoint, cfg driver.Config) (
 	}, nil
 }
 
+// configuredManagementPort returns the port set in options, or zero when unset.
+func configuredManagementPort(options map[string]string) (int, error) {
+	configured := strings.TrimSpace(options[managementPortOption])
+	if configured == "" {
+		return 0, nil
+	}
+	port, err := strconv.Atoi(configured)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("rabbitmq: invalid %s %q: want a port from 1 to 65535", managementPortOption, configured)
+	}
+	return port, nil
+}
+
 func resolveManagementPort(endpoint *url.URL, cfg driver.Config) (int, error) {
-	if configured := strings.TrimSpace(cfg.DriverOptions[managementPortOption]); configured != "" {
-		port, err := strconv.Atoi(configured)
-		if err != nil || port < 1 || port > 65535 {
-			return 0, fmt.Errorf("rabbitmq: invalid %s %q: want a port from 1 to 65535", managementPortOption, configured)
-		}
-		return port, nil
+	if configured, err := configuredManagementPort(cfg.DriverOptions); err != nil || configured != 0 {
+		return configured, err
 	}
 	amqpPort := endpoint.Port()
 	if amqpPort == "" {

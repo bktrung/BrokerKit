@@ -136,6 +136,13 @@ func (Driver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) 
 	if err != nil {
 		return nil, classify("open", driver.KindFatal, err)
 	}
+	consumerTimeout, err := resolveConsumerTimeout(cfg.DriverOptions)
+	if err != nil {
+		return nil, classify("open", driver.KindFatal, err)
+	}
+	if _, err := configuredManagementPort(cfg.DriverOptions); err != nil {
+		return nil, classify("open", driver.KindFatal, err)
+	}
 	if len(cfg.Endpoints) == 0 {
 		return nil, classify("open", driver.KindFatal, errMissingEndpoints)
 	}
@@ -173,12 +180,12 @@ func (Driver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) 
 			attemptConfig.SASL = endpoint.sasl
 			conn, err := dial(openCtx, endpoint.endpoint, attemptConfig, cfg.ConnectTimeout)
 			if err == nil {
-				managedConn, connErr := newConn(conn, capabilitiesForQueueKind(queueKind), endpoint, cfg, queueKind, trustBrokerTimestamp, brokerPrefetch)
-				if connErr != nil {
+				management, err := managementClientForEndpoint(endpoint, cfg)
+				if err != nil {
 					_ = conn.Close()
-					return nil, classify("open", driver.KindFatal, connErr)
+					return nil, classify("open", driver.KindFatal, err)
 				}
-				return managedConn, nil
+				return newConn(conn, management, cfg.Logger, queueKind, trustBrokerTimestamp, brokerPrefetch, consumerTimeout), nil
 			}
 			lastErr = err
 			if kind, _ := driver.Classify(classifyOpen(err)); kind == driver.KindTransient {
@@ -462,22 +469,13 @@ func (c *conn) awaitUnblocked(ctx context.Context) error {
 
 var _ driver.Conn = (*conn)(nil)
 
-func newConn(amqpConn *amqp.Connection, caps driver.Capabilities, endpoint resolvedEndpoint, cfg driver.Config, kind queueKind, trustBrokerTimestamp bool, brokerPrefetch int) (*conn, error) {
-	management, err := managementClientForEndpoint(endpoint, cfg)
-	if err != nil {
-		return nil, err
-	}
-	consumerTimeout, err := resolveConsumerTimeout(cfg.DriverOptions)
-	if err != nil {
-		return nil, err
-	}
-	logger := cfg.Logger
+func newConn(amqpConn *amqp.Connection, management *managementClient, logger *slog.Logger, kind queueKind, trustBrokerTimestamp bool, brokerPrefetch int, consumerTimeout time.Duration) *conn {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	connection := &conn{
 		amqp:                 amqpConn,
-		caps:                 caps,
+		caps:                 capabilitiesForQueueKind(kind),
 		info:                 brokerInfo(amqpConn),
 		queueKind:            kind,
 		trustBrokerTimestamp: trustBrokerTimestamp,
@@ -491,7 +489,7 @@ func newConn(amqpConn *amqp.Connection, caps driver.Capabilities, endpoint resol
 	}
 	blocked := amqpConn.NotifyBlocked(make(chan amqp.Blocking, blockedEventBuffer))
 	connection.blockWatch.Go(func() { connection.watchBlocks(blocked) })
-	return connection, nil
+	return connection
 }
 
 func (c *conn) log() *slog.Logger {
