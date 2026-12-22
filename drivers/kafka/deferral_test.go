@@ -56,7 +56,7 @@ func TestPartitionPauseReasonsReleaseIndependently(t *testing.T) {
 		t.Fatalf("clearing headHold disturbed readAhead or woke prematurely: pauses=%v wake=%t", c.partitionPauses[key], c.pollWakePending)
 	}
 	c.setPartitionPauseReasonLocked(key, partitionPauseReadAhead, false)
-	if _, held := c.partitionPauses[key]; held || !c.pollWakePending {
+	if _, held := c.partitionPauses[key]; held {
 		t.Fatalf("clearing last pause: held=%t wake=%t", held, c.pollWakePending)
 	}
 }
@@ -73,7 +73,7 @@ func TestHeldHeadRevokeDropsQueueAndTimer(t *testing.T) {
 		trackers: make(map[partitionKey]*ackTracker), settlers: make(map[*settler]struct{}),
 		messages: make(chan driver.InboundMessage, 1), errors: make(chan error, 1),
 		unsettled: make(map[string]int), outstanding: make(map[partitionKey]int),
-		settlerCh: make(chan struct{}, 1), clock: clock.NewFake(now),
+		settlerCh: make(chan struct{}, 1), commitFn: commitNothing, clock: clock.NewFake(now),
 	}
 	c.mu.Lock()
 	c.syncHeadTimerLocked()
@@ -177,7 +177,7 @@ func requeueRevokeConsumer(t *testing.T, key partitionKey, tracker *ackTracker) 
 		trackers: map[partitionKey]*ackTracker{key: tracker}, settlers: make(map[*settler]struct{}),
 		messages: make(chan driver.InboundMessage, 1), errors: make(chan error, 1),
 		unsettled: map[string]int{key.destination: 1}, admitted: 1, outstanding: map[partitionKey]int{key: 1},
-		settlerCh: make(chan struct{}, 1), clock: clock.NewFake(time.Unix(100, 0)),
+		settlerCh: make(chan struct{}, 1), commitFn: commitNothing, clock: clock.NewFake(time.Unix(100, 0)),
 	}
 	s := &settler{owner: c, record: &kgo.Record{Topic: key.destination, Partition: key.partition, Offset: 4}, tracker: tracker, key: key}
 	c.settlers[s] = struct{}{}

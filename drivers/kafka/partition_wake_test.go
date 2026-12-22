@@ -23,30 +23,6 @@ func commitNothing(_ context.Context, points map[partitionKey]int64) map[partiti
 }
 
 func TestSettlementWakeAndPartialPasses(t *testing.T) {
-	t.Run("visits only settled partition", func(t *testing.T) {
-		c, settled, other := newTwoPartitionConsumer(t, holdRuleBudget)
-		next := holdRuleRecord(settled, 1)
-		seedQueuedRecords(c, holdRuleRecord(settled, 0), next, holdRuleRecord(other, 0))
-		c.flushPending()
-		deliveries := map[partitionKey]driver.InboundMessage{}
-		for range 2 {
-			d := holdRuleDelivery(t, c)
-			deliveries[d.Settle.(*settler).key] = d
-		}
-		behind := holdRuleRecord(other, 1)
-		c.mu.Lock()
-		c.pending[other] = append(c.pending[other], behind)
-		c.owned[other] = false
-		c.mu.Unlock()
-		c.completeSettlement(deliveries[settled].Settle.(*settler), false)
-		c.flushPending()
-		if got := holdRuleDelivery(t, c).Settle.(*settler).record.Offset; got != next.Offset {
-			t.Fatalf("offset = %d, want %d", got, next.Offset)
-		}
-		if q := queuedRecords(c, other); len(q) != 1 || q[0] != behind {
-			t.Fatalf("other queue = %v, want untouched", q)
-		}
-	})
 	t.Run("destination release admits another partition", func(t *testing.T) {
 		c, first, second := newTwoPartitionConsumer(t, 1)
 		seedQueuedRecords(c, holdRuleRecord(first, 0), holdRuleRecord(second, 0))
@@ -87,10 +63,7 @@ func TestSettlementWakeAndPartialPasses(t *testing.T) {
 		}
 		seedQueuedRecords(c, recs...)
 		c.flushPending()
-		if c.visitedAll {
-			t.Fatal("expected partial pass")
-		}
-		c.syncReadAheadAfterFlush()
+		c.syncReadAheadPauses()
 		if _, held := c.partitionPauses[key][partitionPauseReadAhead]; !held {
 			t.Fatalf("read-ahead hold not set at limit %d", limit)
 		}
@@ -205,9 +178,6 @@ func TestHandOffKeepsPartitionOrderAgainstTheLoop(t *testing.T) {
 	go func() {
 		defer close(loopDone)
 		for range records * 4 {
-			c.mu.Lock()
-			c.partialScan = false
-			c.mu.Unlock()
 			if !c.flushPending() {
 				return
 			}

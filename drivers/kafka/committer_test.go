@@ -61,8 +61,11 @@ func waitRound(t *testing.T, o *offsetCommitter, ready func(map[partitionKey]int
 	for {
 		o.mu.Lock()
 		var pts map[partitionKey]int64
-		if o.round != nil {
-			pts = maps.Clone(o.round.points)
+		for _, w := range o.queue {
+			if pts == nil {
+				pts = map[partitionKey]int64{}
+			}
+			pts[w.key] = max(pts[w.key], w.point)
 		}
 		o.mu.Unlock()
 		if ready(pts) {
@@ -80,7 +83,7 @@ type commitResult struct {
 }
 
 func commitAsync(o *offsetCommitter, ctx context.Context, key partitionKey, point int64, send commitSender, out chan<- commitResult) {
-	go func() { out <- commitResult{key: key, err: o.commit(ctx, key, point, send)} }()
+	go func() { out <- commitResult{key: key, err: o.commit(ctx, key, nil, point, send)} }()
 }
 
 func TestCommitter(t *testing.T) {
@@ -136,22 +139,15 @@ func TestCommitter(t *testing.T) {
 	t.Run("sender cancellation does not fail others", func(t *testing.T) {
 		var o offsetCommitter
 		s := newGatedSender()
-		o.mu.Lock()
-		o.sending = true
-		o.mu.Unlock()
+		turn := o.turnChan()
+		turn <- struct{}{}
 		done := make(chan error, 1)
-		go func() { done <- o.commit(context.Background(), p1, 4, s.send) }()
+		go func() { done <- o.commit(context.Background(), p1, nil, 4, s.send) }()
 		waitRound(t, &o, func(p map[partitionKey]int64) bool { return len(p) == 1 })
-		o.mu.Lock()
-		round := o.round
-		o.sending = false
-		o.mu.Unlock()
-		if !o.claim(round) {
-			t.Fatal("claim failed")
-		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		o.send(ctx, round, s.send)
+		o.sendQueued(ctx, s.send)
+		<-turn
 		if err := <-done; err != nil {
 			t.Fatalf("follower = %v", err)
 		}
@@ -237,15 +233,15 @@ func TestCommitter(t *testing.T) {
 		<-s.started
 
 		go func() {
-			res <- commitResult{key: p1, err: o.commitWithTracker(context.Background(), p1, revokedT1, 99, wrapCommitSender(s.send))}
+			res <- commitResult{key: p1, err: o.commit(context.Background(), p1, revokedT1, 99, s.send)}
 		}()
 		waitRound(t, &o, func(p map[partitionKey]int64) bool { return p[p1] == 99 })
 
 		go func() {
-			res <- commitResult{key: p1, err: o.commitWithTracker(context.Background(), p1, liveT1, 5, wrapCommitSender(s.send))}
+			res <- commitResult{key: p1, err: o.commit(context.Background(), p1, liveT1, 5, s.send)}
 		}()
 		go func() {
-			res <- commitResult{key: p2, err: o.commitWithTracker(context.Background(), p2, liveT0, 7, wrapCommitSender(s.send))}
+			res <- commitResult{key: p2, err: o.commit(context.Background(), p2, liveT0, 7, s.send)}
 		}()
 		waitRound(t, &o, func(p map[partitionKey]int64) bool { return len(p) == 2 })
 
@@ -284,7 +280,7 @@ func TestCommitter(t *testing.T) {
 		<-s.started
 
 		go func() {
-			res <- commitResult{key: p1, err: o.commitWithTracker(context.Background(), p1, revoked, 42, wrapCommitSender(s.send))}
+			res <- commitResult{key: p1, err: o.commit(context.Background(), p1, revoked, 42, s.send)}
 		}()
 		waitRound(t, &o, func(p map[partitionKey]int64) bool { return p[p1] == 42 })
 

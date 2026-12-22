@@ -63,17 +63,11 @@ func (c *consumer) admissionLocked(record *kgo.Record) bool {
 	}
 	// A full destination is held here and not by pausing the topic: franz-go
 	// discards the records it has buffered for a paused topic and fetches them
-	// again on resume, which repeats on every settlement at the limit.
-	if c.unsettled[record.Topic] >= budget && !requeued {
-		return false
-	}
-	if !requeued && c.cfg.Prefetch > 0 && c.admitted >= c.cfg.Prefetch {
-		return false
-	}
-	if c.outstanding[key] > 0 && !requeued {
-		return false
-	}
-	return true
+	// again on resume, which repeats on every settlement at the limit. A requeued
+	// record kept its slot charges.
+	return requeued || (c.unsettled[record.Topic] < budget &&
+		(c.cfg.Prefetch <= 0 || c.admitted < c.cfg.Prefetch) &&
+		c.outstanding[key] == 0)
 }
 
 func (c *consumer) setHeadHoldLocked(key partitionKey, due time.Time) {
@@ -102,7 +96,6 @@ func (c *consumer) setPartitionPauseReasonLocked(key partitionKey, reason partit
 		if reasons.empty() {
 			delete(c.partitionPauses, key)
 			c.resumePartitionIfFreeLocked(key)
-			c.wakePartitionLocked(key)
 		}
 		return
 	}
@@ -138,18 +131,6 @@ func (c *consumer) syncReadAheadPauses() {
 		c.syncReadAheadPauseLocked(key)
 	}
 	for key := range c.pending {
-		c.syncReadAheadPauseLocked(key)
-	}
-}
-
-func (c *consumer) syncReadAheadAfterFlush() {
-	if c.visitedAll {
-		c.syncReadAheadPauses()
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, key := range c.visitedKeys {
 		c.syncReadAheadPauseLocked(key)
 	}
 }

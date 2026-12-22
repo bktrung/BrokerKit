@@ -60,32 +60,23 @@ type consumer struct {
 	admitted         int
 	outstanding      map[partitionKey]int
 	// partitionPauses unifies read-ahead and head-hold pauses per partition.
-	partitionPauses map[partitionKey]partitionPauseSet
-	pending         map[partitionKey][]*kgo.Record
-	heldUntil       map[partitionKey]time.Time
-	// dirty and partialScan narrow poll-loop wakes to the partition affected.
-	dirty                 map[partitionKey]struct{}
-	partialScan           bool
-	flushKeys             []partitionKey
-	visitedKeys           []partitionKey
-	visitedSet            map[partitionKey]struct{}
-	visitedAll            bool
-	lastAdmitted          partitionKey
-	settlers              map[*settler]struct{}
-	trackers              map[partitionKey]*ackTracker
-	owned                 map[partitionKey]bool
-	warned                map[string]bool
-	requeued              map[partitionKey]int
-	settlerCh             chan struct{}
-	rebalanceDrainTimeout time.Duration
-	laneFaultDestination  string
-	clock                 clock.Clock
-	headTimer             clock.Timer
-	headTimerSet          bool
-	headTimerDue          time.Time
-	headTimerChanged      chan struct{}
-	// offsetSem serializes CommitOffsetsSync (forbidden concurrently by franz-go).
-	offsetSem               chan struct{}
+	partitionPauses         map[partitionKey]partitionPauseSet
+	pending                 map[partitionKey][]*kgo.Record
+	heldUntil               map[partitionKey]time.Time
+	flushKeys               []partitionKey
+	lastAdmitted            partitionKey
+	settlers                map[*settler]struct{}
+	trackers                map[partitionKey]*ackTracker
+	owned                   map[partitionKey]bool
+	warned                  map[string]bool
+	requeued                map[partitionKey]int
+	settlerCh               chan struct{}
+	rebalanceDrainTimeout   time.Duration
+	clock                   clock.Clock
+	headTimer               clock.Timer
+	headTimerSet            bool
+	headTimerDue            time.Time
+	headTimerChanged        chan struct{}
 	committer               offsetCommitter
 	commitFn                commitSender
 	beforeRequeueCompletion func() // test seam; must not wait on c.mu while held
@@ -357,10 +348,10 @@ func newConsumer(ctx context.Context, connection *conn, cfg driver.ConsumerConfi
 		requeued:              make(map[partitionKey]int),
 		clock:                 clock.NewReal(),
 		headTimerChanged:      make(chan struct{}, 1),
-		offsetSem:             make(chan struct{}, 1),
 		backlogProbeToken:     make(chan struct{}, 1),
 	}
 	c.leaveFn = c.leaveGroup
+	c.commitFn = c.sendCommits
 	for index, destination := range cfg.Destinations {
 		c.budgets[destination] = cfg.DestinationPrefetch(index)
 	}
@@ -695,23 +686,6 @@ func (c *consumer) releasePollWake() {
 }
 
 func (c *consumer) wakePollLocked() {
-	c.partialScan = false
-	c.interruptPollLocked()
-}
-
-func (c *consumer) wakePartitionLocked(key partitionKey) {
-	c.markDirtyLocked(key)
-	c.interruptPollLocked()
-}
-
-func (c *consumer) markDirtyLocked(key partitionKey) {
-	if c.dirty == nil {
-		c.dirty = make(map[partitionKey]struct{})
-	}
-	c.dirty[key] = struct{}{}
-}
-
-func (c *consumer) interruptPollLocked() {
 	c.pollWakePending = true
 	if c.pollCancel != nil {
 		c.pollCancel()
@@ -725,7 +699,7 @@ func (c *consumer) poll(ctx context.Context) {
 		if !c.flushPending() {
 			return
 		}
-		c.syncReadAheadAfterFlush()
+		c.syncReadAheadPauses()
 
 		fetchCtx, cancelFetch := context.WithCancel(ctx)
 		if c.claimPollWake(cancelFetch) {
@@ -736,12 +710,6 @@ func (c *consumer) poll(ctx context.Context) {
 		woken := fetchCtx.Err() != nil && ctx.Err() == nil
 		cancelFetch()
 		c.releasePollWake()
-		if !woken {
-			// A broker response resets to a full pass so nothing stalls indefinitely.
-			c.mu.Lock()
-			c.partialScan = false
-			c.mu.Unlock()
-		}
 		if ctx.Err() != nil || fetches.IsClientClosed() {
 			c.client.AllowRebalance()
 			return
@@ -761,7 +729,6 @@ func (c *consumer) handleFetches(fetches kgo.Fetches, bounded bool) bool {
 	fetches.EachRecord(func(record *kgo.Record) {
 		key := partitionKey{destination: record.Topic, partition: record.Partition}
 		c.pending[key] = append(c.pending[key], record)
-		c.markDirtyLocked(key)
 	})
 	c.mu.Unlock()
 	defer c.client.AllowRebalance()
@@ -782,102 +749,39 @@ func (c *consumer) handleFetches(fetches kgo.Fetches, bounded bool) bool {
 	return true
 }
 
+// flushPending offers every queued partition head once, round-robin from after
+// lastAdmitted so contended slots stay fair. One pass is enough: a delivered
+// partition admits nothing more until it settles, and settlement hands off or
+// wakes the loop.
 func (c *consumer) flushPending() bool {
-	c.visitedKeys = c.visitedKeys[:0]
-	c.visitedAll = false
-	visitedSetReady := false
-	defer func() {
-		if visitedSetReady {
-			clear(c.visitedSet)
-		}
-	}()
-	for {
-		c.mu.Lock()
-		keys := c.flushKeys[:0]
-		full := !c.partialScan
-		if full {
-			for key := range c.pending {
-				keys = append(keys, key)
-			}
-			// Round-robin from after lastAdmitted so contended slots stay fair.
-			slices.SortFunc(keys, comparePartitionKeys)
-			start, found := slices.BinarySearchFunc(keys, c.lastAdmitted, comparePartitionKeys)
-			if found {
-				start++
-			}
-			slices.Reverse(keys[:start])
-			slices.Reverse(keys[start:])
-			slices.Reverse(keys)
-		} else {
-			for key := range c.dirty {
-				if _, queued := c.pending[key]; queued {
-					keys = append(keys, key)
-				}
-			}
-		}
-		clear(c.dirty)
-		c.partialScan = true
-		c.flushKeys = keys
-		c.mu.Unlock()
-		if full {
-			c.visitedAll = true
-		} else if !c.visitedAll && len(keys) > 0 {
-			visitedSetReady = c.recordVisitedKeys(keys, visitedSetReady)
-		}
-		if len(keys) == 0 {
-			break
-		}
-		progress := false
-		for _, key := range keys {
-			outcome := c.deliverHead(key)
-			if outcome == headStopped {
-				return false
-			}
-			if outcome == headHeld {
-				continue
-			}
-			if !full {
-				c.mu.Lock()
-				c.markDirtyLocked(key)
-				c.mu.Unlock()
-			}
-			progress = true
-		}
-		if !progress {
-			break
-		}
-		if full {
-			c.mu.Lock()
-			c.partialScan = false
-			c.mu.Unlock()
+	c.mu.Lock()
+	keys := c.flushKeys[:0]
+	for key := range c.pending {
+		keys = append(keys, key)
+	}
+	last := c.lastAdmitted
+	c.mu.Unlock()
+	c.flushKeys = keys
+	slices.SortFunc(keys, comparePartitionKeys)
+	start, found := slices.BinarySearchFunc(keys, last, comparePartitionKeys)
+	if found {
+		start++
+	}
+	for i := range keys {
+		if c.deliverNext(keys[(start+i)%len(keys)]) == headStopped {
+			return false
 		}
 	}
 	return true
 }
 
-func (c *consumer) recordVisitedKeys(keys []partitionKey, setReady bool) bool {
-	if len(c.visitedKeys) == 0 {
-		c.visitedKeys = append(c.visitedKeys, keys...)
-		return setReady
-	}
-	if !setReady {
-		if c.visitedSet == nil {
-			c.visitedSet = make(map[partitionKey]struct{}, len(c.visitedKeys)+len(keys))
-		} else {
-			clear(c.visitedSet)
-		}
-		for _, key := range c.visitedKeys {
-			c.visitedSet[key] = struct{}{}
-		}
-		setReady = true
-	}
-	for _, key := range keys {
-		if _, seen := c.visitedSet[key]; !seen {
-			c.visitedSet[key] = struct{}{}
-			c.visitedKeys = append(c.visitedKeys, key)
+// deliverNext delivers key's head, dropping records its cursor already passed.
+func (c *consumer) deliverNext(key partitionKey) headOutcome {
+	for {
+		if outcome := c.deliverHead(key); outcome != headSkipped {
+			return outcome
 		}
 	}
-	return setReady
 }
 
 func comparePartitionKeys(a, b partitionKey) int {
@@ -922,7 +826,6 @@ func (c *consumer) releasePartitionLocked(key partitionKey, slots int) {
 	}
 	if remaining := charged - slots; remaining == 0 {
 		delete(c.outstanding, key)
-		c.markDirtyLocked(key)
 	} else {
 		c.outstanding[key] = remaining
 	}
@@ -1007,11 +910,7 @@ func (c *consumer) deliverHead(key partitionKey) headOutcome {
 // Callers skip handOff when releaseSlotsLocked reported contention so the poll
 // loop arbitrates fairly across waiting partitions.
 func (c *consumer) handOff(key partitionKey) {
-	outcome := c.deliverHead(key)
-	for outcome == headSkipped {
-		outcome = c.deliverHead(key)
-	}
-	if outcome == headStopped {
+	if c.deliverNext(key) == headStopped {
 		return
 	}
 	c.mu.Lock()
@@ -1122,59 +1021,14 @@ func (c *consumer) requeueLocked(s *settler) {
 		c.pending = make(map[partitionKey][]*kgo.Record)
 	}
 	c.pending[s.key] = append([]*kgo.Record{s.record}, c.pending[s.key]...)
-	c.markDirtyLocked(s.key)
 }
 
 func (c *consumer) commitOffset(ctx context.Context, key partitionKey, tracker *ackTracker, commitPoint int64) error {
-	var send commitBatchSender
-	if c.commitFn != nil {
-		send = wrapCommitSender(c.commitFn)
-	} else {
-		send = c.sendCommitsFiltered
-	}
-	return c.committer.commitWithTracker(ctx, key, tracker, commitPoint, send)
+	return c.committer.commit(ctx, key, tracker, commitPoint, c.commitFn)
 }
 
+// sendCommits sends one OffsetCommit. A partition the response omits fails.
 func (c *consumer) sendCommits(ctx context.Context, points map[partitionKey]int64) map[partitionKey]error {
-	return c.sendCommitsFiltered(ctx, points, nil)
-}
-
-func (c *consumer) sendCommitsFiltered(ctx context.Context, points map[partitionKey]int64, filter func() map[partitionKey]int64) map[partitionKey]error {
-	results := make(map[partitionKey]error, len(points))
-	fail := func(err error) map[partitionKey]error {
-		for key := range points {
-			results[key] = err
-		}
-		return results
-	}
-	c.mu.Lock()
-	client := c.client
-	if c.offsetSem == nil {
-		c.offsetSem = make(chan struct{}, 1)
-	}
-	sem := c.offsetSem
-	c.mu.Unlock()
-	if client == nil {
-		return fail(classify("consumer", driver.KindFatal, errors.New("consumer has no client")))
-	}
-	if err := ctx.Err(); err != nil {
-		return fail(err)
-	}
-	select {
-	case sem <- struct{}{}:
-	case <-ctx.Done():
-		return fail(ctx.Err())
-	}
-	defer func() { <-sem }()
-	if err := ctx.Err(); err != nil {
-		return fail(err)
-	}
-	if filter != nil {
-		points = filter()
-		if len(points) == 0 {
-			return results
-		}
-	}
 	offsets := make(map[string]map[int32]kgo.EpochOffset, 1)
 	for key, point := range points {
 		if offsets[key.destination] == nil {
@@ -1182,21 +1036,15 @@ func (c *consumer) sendCommitsFiltered(ctx context.Context, points map[partition
 		}
 		offsets[key.destination][key.partition] = kgo.EpochOffset{Epoch: -1, Offset: point}
 	}
-	client.CommitOffsetsSync(ctx, offsets, func(_ *kgo.Client, _ *kmsg.OffsetCommitRequest, response *kmsg.OffsetCommitResponse, err error) {
+	results := failAll(points, errCommitResponseMissing)
+	c.client.CommitOffsetsSync(ctx, offsets, func(_ *kgo.Client, _ *kmsg.OffsetCommitRequest, response *kmsg.OffsetCommitResponse, err error) {
 		if err != nil {
-			fail(err)
-			return
-		}
-		fail(errCommitResponseMissing)
-		if response == nil {
+			results = failAll(points, err)
 			return
 		}
 		for _, topic := range response.Topics {
 			for _, partition := range topic.Partitions {
-				key := partitionKey{destination: topic.Topic, partition: partition.Partition}
-				if _, sent := points[key]; sent {
-					results[key] = kerr.ErrorForCode(partition.ErrorCode)
-				}
+				results[partitionKey{destination: topic.Topic, partition: partition.Partition}] = kerr.ErrorForCode(partition.ErrorCode)
 			}
 		}
 	})
@@ -1282,21 +1130,16 @@ func (c *consumer) setUserPaused(destinations []string, paused bool) error {
 	}
 	for _, destination := range destinations {
 		if paused {
-			if !c.userPaused[destination] {
-				c.userPaused[destination] = true
-				c.client.PauseFetchTopics(destination)
-			}
-			continue
-		}
-		laneFaulted := c.laneFaultDestination == destination
-		if laneFaulted {
-			c.laneFaultDestination = ""
-		}
-		if c.userPaused[destination] || laneFaulted {
+			c.userPaused[destination] = true
+			c.client.PauseFetchTopics(destination)
+		} else {
 			delete(c.userPaused, destination)
 			c.client.ResumeFetchTopics(destination)
 			c.wakePollLocked()
 		}
+	}
+	if !paused {
+		c.wakePollLocked()
 	}
 	return nil
 }
@@ -1809,16 +1652,12 @@ func (c *consumer) commitSettledPrefix(ctx context.Context, revoked []revokedAss
 		c.reportRevokeCommitExpired(points, bound)
 		return
 	}
-	send := c.commitFn
-	if send == nil {
-		send = c.sendCommits
-	}
 	commitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	timer := c.clock.Timer(bound)
 	defer timer.Stop()
 	done := make(chan map[partitionKey]error, 1)
-	go func() { done <- send(commitCtx, points) }()
+	go func() { done <- c.committer.sendDirect(commitCtx, points, c.commitFn) }()
 	select {
 	case results := <-done:
 		for key := range points {
@@ -1927,7 +1766,6 @@ func (c *consumer) onPartitionsAssigned(_ context.Context, _ *kgo.Client, partit
 	}
 	warnings := c.assignmentWarningsLocked(partitions)
 	c.syncHeadTimerLocked()
-	c.partialScan = false
 	c.mu.Unlock()
 	c.assignmentMu.Unlock()
 	c.logPartitionWarnings(warnings)
@@ -1945,7 +1783,6 @@ func (c *consumer) detachPartitions(partitions map[string][]int32) (revoked []re
 	c.mu.Unlock()
 	revoked = c.unown(partitions)
 	c.mu.Lock()
-	c.partialScan = false
 	draining = c.draining
 	requestLeave = draining && len(c.settlers) == 0 && !c.leaveRequested
 	if requestLeave {

@@ -75,7 +75,7 @@ func TestConsumerRevokeCommitIsBatchedAndBounded(t *testing.T) {
 			errors: make(chan error, 8), clock: clk, rebalanceDrainTimeout: drain,
 			trackers: map[partitionKey]*ackTracker{p0: t0, p1: t1, p2: t2},
 			owned:    map[partitionKey]bool{p0: true, p1: true, p2: true},
-			settlers: map[*settler]struct{}{s: {}}, settlerCh: make(chan struct{}, 1),
+			settlers: map[*settler]struct{}{s: {}}, settlerCh: make(chan struct{}, 1), commitFn: commitNothing,
 			userPaused: make(map[string]bool),
 		}, clk, s
 	}

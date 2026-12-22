@@ -184,7 +184,7 @@ func newRevokeTestConsumer(t *testing.T, errCap int, drainTimeout time.Duration)
 		client: cl, errors: make(chan error, errCap), rebalanceDrainTimeout: drainTimeout,
 		clock: clock.NewReal(), trackers: map[partitionKey]*ackTracker{key: tr},
 		owned: map[partitionKey]bool{key: true}, settlers: make(map[*settler]struct{}),
-		settlerCh: make(chan struct{}, 1), unsettled: map[string]int{"topic": 1},
+		settlerCh: make(chan struct{}, 1), commitFn: commitNothing, unsettled: map[string]int{"topic": 1},
 		admitted: 1, budgets: map[string]int{"topic": 1}, userPaused: make(map[string]bool),
 	}, key, tr
 }
@@ -192,7 +192,7 @@ func newRevokeTestConsumer(t *testing.T, errCap int, drainTimeout time.Duration)
 func newAdmissionTestConsumer(msgCap, budget int) *consumer {
 	return &consumer{
 		trackers: make(map[partitionKey]*ackTracker), owned: make(map[partitionKey]bool),
-		settlers: make(map[*settler]struct{}), messages: make(chan driver.InboundMessage, msgCap),
+		settlers: make(map[*settler]struct{}), messages: make(chan driver.InboundMessage, msgCap), commitFn: commitNothing,
 		budgets: map[string]int{"topic": budget}, unsettled: map[string]int{"topic": 0},
 		userPaused: make(map[string]bool), clock: clock.NewFake(time.Unix(0, 0)),
 	}
@@ -298,7 +298,7 @@ func TestWaitForSettlersTimesOutOnFakeClock(t *testing.T) {
 		t.Helper()
 		fake := clock.NewFake(time.Unix(0, 0))
 		s := &settler{key: key}
-		c := &consumer{clock: fake, settlerCh: make(chan struct{}, 1), settlers: map[*settler]struct{}{s: {}}}
+		c := &consumer{clock: fake, settlerCh: make(chan struct{}, 1), commitFn: commitNothing, settlers: map[*settler]struct{}{s: {}}}
 		done := make(chan struct{})
 		go func() {
 			c.waitForSettlers(map[partitionKey]struct{}{key: {}}, 60*time.Millisecond)
@@ -437,7 +437,7 @@ func TestConsumerNotificationsObservableAndQuietOnClose(t *testing.T) {
 	c := &consumer{
 		errors: make(chan error, 8), userPaused: make(map[string]bool),
 		trackers: make(map[partitionKey]*ackTracker), owned: make(map[partitionKey]bool),
-		settlers: make(map[*settler]struct{}), clock: clock.NewFake(time.Unix(0, 0)),
+		settlers: make(map[*settler]struct{}), clock: clock.NewFake(time.Unix(0, 0)), commitFn: commitNothing,
 	}
 	assertNote := func(want string) {
 		t.Helper()
@@ -565,13 +565,13 @@ func TestConsumerSendCommitsRespectsContextWhileWaitingOnOffsetSem(t *testing.T)
 		t.Fatalf("NewClient: %v", err)
 	}
 	defer cl.Close()
-	c := &consumer{client: cl, offsetSem: make(chan struct{}, 1)}
-	c.offsetSem <- struct{}{}
+	c := &consumer{client: cl}
+	c.committer.turnChan() <- struct{}{}
 	key := partitionKey{destination: "topic", partition: 0}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	done := make(chan map[partitionKey]error, 1)
-	go func() { done <- c.sendCommits(ctx, map[partitionKey]int64{key: 5}) }()
+	go func() { done <- c.committer.sendDirect(ctx, map[partitionKey]int64{key: 5}, c.sendCommits) }()
 	select {
 	case res := <-done:
 		if !errors.Is(res[key], context.DeadlineExceeded) {
@@ -633,31 +633,6 @@ func TestTrackerBaseLockedScansOnlyOwnPartition(t *testing.T) {
 	}
 }
 
-func TestFlushPendingVisitedKeys(t *testing.T) {
-	t.Run("partial pass deduplicates", func(t *testing.T) {
-		c, key := newHoldRuleConsumer(t, holdRuleBudget)
-		c.mu.Lock()
-		c.partialScan = true
-		c.trackers[key] = newAckTracker(10)
-		c.pending[key] = []*kgo.Record{holdRuleRecord(key, 0), holdRuleRecord(key, 1), holdRuleRecord(key, 2)}
-		c.markDirtyLocked(key)
-		c.mu.Unlock()
-		if !c.flushPending() || c.visitedAll || len(c.visitedKeys) != 1 || c.visitedKeys[0] != key || len(c.visitedSet) != 0 {
-			t.Fatalf("visitedAll=%t keys=%v set=%d", c.visitedAll, c.visitedKeys, len(c.visitedSet))
-		}
-	})
-	t.Run("full pass skips visitedKeys", func(t *testing.T) {
-		c, key := newHoldRuleConsumer(t, holdRuleBudget)
-		seedQueuedRecords(c, holdRuleRecord(key, 0))
-		c.mu.Lock()
-		c.partialScan = false
-		c.mu.Unlock()
-		if !c.flushPending() || !c.visitedAll || len(c.visitedKeys) != 0 {
-			t.Fatalf("visitedAll=%t keys=%v", c.visitedAll, c.visitedKeys)
-		}
-	})
-}
-
 func TestConsumerRevokeWhileDrainingWaitsAndPreservesRetained(t *testing.T) {
 	p0 := partitionKey{destination: "topic", partition: 0}
 	p1 := partitionKey{destination: "topic", partition: 1}
@@ -675,16 +650,16 @@ func TestConsumerRevokeWhileDrainingWaitsAndPreservesRetained(t *testing.T) {
 		trackers:              map[partitionKey]*ackTracker{p0: t0, p1: t1},
 		owned:                 map[partitionKey]bool{p0: true, p1: true},
 		settlers:              map[*settler]struct{}{s0: {}, s1: {}},
-		settlerCh:             make(chan struct{}, 1),
-		unsettled:             map[string]int{"topic": 2},
-		admitted:              2,
-		budgets:               map[string]int{"topic": 2},
-		userPaused:            make(map[string]bool),
-		draining:              true,
-		leaveRequestC:         make(chan struct{}, 1),
-		leaveStopC:            make(chan struct{}),
-		leaveFinished:         make(chan struct{}),
-		leaveLoopDone:         make(chan struct{}),
+		settlerCh:             make(chan struct{}, 1), commitFn: commitNothing,
+		unsettled:     map[string]int{"topic": 2},
+		admitted:      2,
+		budgets:       map[string]int{"topic": 2},
+		userPaused:    make(map[string]bool),
+		draining:      true,
+		leaveRequestC: make(chan struct{}, 1),
+		leaveStopC:    make(chan struct{}),
+		leaveFinished: make(chan struct{}),
+		leaveLoopDone: make(chan struct{}),
 		leaveFn: func(context.Context, leaveRequest) error {
 			leaveCalls.Add(1)
 			return nil
@@ -774,10 +749,10 @@ func TestWaitForSettlersWakesOnDetachAllTrackers(t *testing.T) {
 	s := &settler{key: key}
 	c := &consumer{
 		clock:     fake,
-		settlerCh: make(chan struct{}, 1),
-		settlers:  map[*settler]struct{}{s: {}},
-		trackers:  map[partitionKey]*ackTracker{key: newAckTracker(0)},
-		owned:     map[partitionKey]bool{key: true},
+		settlerCh: make(chan struct{}, 1), commitFn: commitNothing,
+		settlers: map[*settler]struct{}{s: {}},
+		trackers: map[partitionKey]*ackTracker{key: newAckTracker(0)},
+		owned:    map[partitionKey]bool{key: true},
 	}
 	done := make(chan struct{})
 	go func() {
@@ -907,12 +882,13 @@ func TestConsumerCommitOffsetSkipsRevokedWaiterAfterOffsetSem(t *testing.T) {
 		workers.Wait()
 	})
 	c := &consumer{
-		client:    cl,
-		group:     "g",
-		offsetSem: make(chan struct{}, 1),
+		client: cl,
+		group:  "g",
 	}
+	c.commitFn = c.sendCommits
+	turn := c.committer.turnChan()
 	// Hold offsetSem so commitOffset blocks after claiming the round.
-	c.offsetSem <- struct{}{}
+	turn <- struct{}{}
 	key := partitionKey{destination: "topic", partition: 0}
 	tr := newAckTracker(0)
 	errCh := make(chan error, 1)
@@ -923,11 +899,11 @@ func TestConsumerCommitOffsetSkipsRevokedWaiterAfterOffsetSem(t *testing.T) {
 	waitForKafkaConsumerState(t, c, "commit round claimed", func() bool {
 		c.committer.mu.Lock()
 		defer c.committer.mu.Unlock()
-		return c.committer.sending
+		return len(c.committer.queue) == 1
 	})
 	// Revoke tracker while blocked on offsetSem, then release offsetSem.
 	tr.Drop()
-	<-c.offsetSem
+	<-turn
 	if err := <-errCh; !errors.Is(err, ErrRevoked) {
 		t.Fatalf("commitOffset = %v, want ErrRevoked", err)
 	}

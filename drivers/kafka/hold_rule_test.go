@@ -130,7 +130,6 @@ func seedQueuedRecords(c *consumer, records ...*kgo.Record) {
 	for _, r := range records {
 		k := partitionKey{destination: r.Topic, partition: r.Partition}
 		c.pending[k] = append(c.pending[k], r)
-		c.markDirtyLocked(k)
 	}
 }
 
