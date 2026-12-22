@@ -109,7 +109,7 @@ func TestProbeReclaimReportsAPermanentPruneError(t *testing.T) {
 		t.Fatalf("errs=%v calls=%d", errs, conn.pruneCalls)
 	}
 	var classified *driver.Error
-	if !errors.As(errs[0], &classified) || classified.Retryable() {
+	if !errors.As(errs[0], &classified) || classified.Kind() == driver.KindTransient {
 		t.Fatalf("cleanup error = %v, want non-retryable driver error", errs[0])
 	}
 }

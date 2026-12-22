@@ -114,11 +114,6 @@ func (e *Error) Kind() Kind {
 	return e.K
 }
 
-// Retryable reports whether the error should be retried.
-func (e *Error) Retryable() bool {
-	return e.Kind() == KindTransient
-}
-
 // Classify returns err's kind and whether its error chain contains a
 // ClassifiedError. Unclassified errors, including nil, return KindTransient
 // and false. It does not log.
@@ -215,13 +210,6 @@ func (e *PublishError) Kind() Kind {
 		return KindNotification
 	}
 	return worst
-}
-
-// Retryable reports whether Failed is non-empty and its aggregate
-// classification is [KindTransient]. A nil receiver or an empty Failed map is
-// not retryable.
-func (e *PublishError) Retryable() bool {
-	return e != nil && len(e.Failed) > 0 && e.Kind() == KindTransient
 }
 
 func errorSeverity(kind Kind) int {

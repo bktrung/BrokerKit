@@ -23,7 +23,7 @@ var groupManifest = []manifestEntry{
 	{name: "rebalance", declared: 11},
 	{name: "failure", declared: 23},
 	{name: "topology", declared: 19},
-	{name: "capability", declared: 27},
+	{name: "capability", declared: 23},
 	{name: "lag", declared: 5},
 	{name: "enqueue", declared: 6},
 }

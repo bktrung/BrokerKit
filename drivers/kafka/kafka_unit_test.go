@@ -34,9 +34,6 @@ func TestCapabilityDeclarationAndBrokerLimits(t *testing.T) {
 	if !declared.LagQueryable {
 		t.Error("LagQueryable = false, want true")
 	}
-	if declared.NativePriority != driver.PriorityNone {
-		t.Errorf("NativePriority = %v, want none", declared.NativePriority)
-	}
 	if declared.NativeDelay {
 		t.Error("NativeDelay = true, want false")
 	}

@@ -187,7 +187,7 @@ func (s *settler) Ack(ctx context.Context) error {
 }
 
 // Nack either commits and discards a record or requeues it at the head of its
-// partition queue. CountAsFailure is a no-op for classic Kafka groups.
+// partition queue.
 func (s *settler) Nack(ctx context.Context, options driver.NackOptions) error {
 	if err := ctx.Err(); err != nil {
 		return classify("nack", driver.KindTransient, err)

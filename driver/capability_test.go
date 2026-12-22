@@ -9,18 +9,16 @@ func TestStrict_ZeroesEveryNegotiableCapability(t *testing.T) {
 	t.Parallel()
 
 	got := (Capabilities{
-		PerMessageAck:        true,
-		OrderedByKey:         true,
-		Fanout:               FanoutAtPublish,
-		NativePriority:       PriorityStrict,
-		NativePriorityLevels: 32,
-		NativeDelay:          true,
-		NativeDeliveryCount:  true,
-		NativeDLQ:            true,
-		ConsumerScaling:      ScalingFree,
-		MaxMessageBytes:      100,
-		MaxHeaderBytes:       20,
-		LagQueryable:         true,
+		PerMessageAck:       true,
+		OrderedByKey:        true,
+		Fanout:              FanoutAtPublish,
+		NativeDelay:         true,
+		NativeDeliveryCount: true,
+		NativeDLQ:           true,
+		ConsumerScaling:     ScalingFree,
+		MaxMessageBytes:     100,
+		MaxHeaderBytes:      20,
+		LagQueryable:        true,
 	}).Strict()
 
 	value := reflect.ValueOf(got)
@@ -65,21 +63,6 @@ func TestStrict_PreservesOrderedByKey(t *testing.T) {
 
 	if got := (Capabilities{OrderedByKey: true}).Strict(); !got.OrderedByKey {
 		t.Error("Strict() removed OrderedByKey")
-	}
-}
-
-func TestPriorityMode_String(t *testing.T) {
-	t.Parallel()
-
-	tests := map[PriorityMode]string{
-		PriorityNone:     "none",
-		PriorityRelative: "relative",
-		PriorityStrict:   "strict",
-	}
-	for input, want := range tests {
-		if got := input.String(); got != want {
-			t.Errorf("PriorityMode(%d).String() = %q, want %q", input, got, want)
-		}
 	}
 }
 

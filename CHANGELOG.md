@@ -33,9 +33,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   `declare` is refused in `prod`, default is `verify`).
 - `driver.Consumer` no longer requires `Pause` and `Resume`; those methods moved to the optional
   `driver.Pauser` interface (implemented by `kafka`, `rabbitmq`, and `inmem`).
-- Added optional `driver.ConfigValidator` (`ValidateDriverOptions(opts map[string]string) error`).
-  `brokerkit.New` now accepts custom `Broker.Driver` names when matched by `WithDriver` and
-  delegates `DriverOptions` validation to `ConfigValidator` when implemented.
+- `brokerkit.New` now accepts custom `Broker.Driver` names when matched by `WithDriver`. The core
+  checks that each `DriverOptions` key starts with the driver's name, and the driver validates the
+  rest in `Open`.
+- Removed driver-port items that no built-in driver used: `driver.NackOptions.CountAsFailure`,
+  `driver.OutboundMessage.Priority`, `driver.PriorityMode` with its constants,
+  `driver.Capabilities.NativePriority` and `NativePriorityLevels`, and the `Retryable` methods on
+  `driver.Error` and `driver.PublishError`. Compare `Kind()` with `driver.KindTransient` instead of
+  calling `Retryable`.
 - `make check-api-diff` and `make record-api-diff-baseline` now cover `testkit` via
   `testdata/api-diff/testkit.export`.
 

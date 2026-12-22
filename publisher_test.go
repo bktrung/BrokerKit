@@ -92,13 +92,12 @@ func TestPublishPriorityReachesDriver(t *testing.T) {
 	producer := &recordingProducer{}
 	client := newPublishClient(t, producer)
 	for _, tc := range []struct {
-		name      string
-		priority  Priority
-		wireLevel uint8
+		name     string
+		priority Priority
 	}{
-		{"high", PriorityHigh, 1},
-		{"medium", PriorityMedium, 0},
-		{"low", PriorityLow, 2},
+		{"high", PriorityHigh},
+		{"medium", PriorityMedium},
+		{"low", PriorityLow},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := client.Publisher().Publish(context.Background(), "orders.created", "payload", WithPriority(tc.priority))
@@ -107,7 +106,7 @@ func TestPublishPriorityReachesDriver(t *testing.T) {
 			msgs := append([]driver.OutboundMessage(nil), producer.messages...)
 			producer.mu.Unlock()
 			require.Len(t, msgs, 1)
-			require.Equal(t, tc.wireLevel, msgs[0].Priority)
+			require.True(t, strings.HasSuffix(msgs[0].Destination, ".orders.created."+tc.name), msgs[0].Destination)
 		})
 	}
 }

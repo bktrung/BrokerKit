@@ -25,13 +25,6 @@ type Driver interface {
 	Open(ctx context.Context, cfg Config) (Conn, error)
 }
 
-// ConfigValidator is an optional Driver interface for validating
-// driver-specific configuration options before Open is called.
-type ConfigValidator interface {
-	// ValidateDriverOptions validates cfg.DriverOptions for this driver.
-	ValidateDriverOptions(opts map[string]string) error
-}
-
 // Conn is a live broker connection and the factory for driver resources.
 // Implementations must be safe for concurrent use.
 type Conn interface {

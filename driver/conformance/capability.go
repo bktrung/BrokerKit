@@ -69,27 +69,6 @@ func runCapability(group *groupContext) {
 		recordBoolCapability(group, "OrderedByKey/receipt", true, "three adjacent publishes with one non-nil key arrived in order")
 	})
 
-	group.Check("priority hints remain deliverable without scheduling delegation", func(t *testing.T) {
-		const name = "capability.priority"
-		producer, consumer := openPair(t, group, name, 2)
-		mustPublishMsgs(t, group, producer, driver.OutboundMessage{Destination: name, Priority: 1, Body: []byte("low")})
-		mustPublishMsgs(t, group, producer, driver.OutboundMessage{Destination: name, Priority: 200, Body: []byte("high")})
-		seen := make(map[string]bool, 2)
-		for range 2 {
-			msg := receiveMessage(t, group, consumer)
-			seen[string(msg.Body)] = true
-			ackMessage(t, group, msg)
-		}
-		if !seen["low"] || !seen["high"] {
-			t.Fatalf("priority messages delivered=%v, want both bodies", seen)
-		}
-		status := "claimed"
-		if group.effective.NativePriority == driver.PriorityNone {
-			status = "denied"
-		}
-		group.capability("NativePriority/delivery", group.effective.NativePriority.String(), status, "priority hints were delivered without asserting broker scheduling")
-	})
-
 	group.Check("delayed delivery works with native and portable paths", func(t *testing.T) {
 		const name = "capability.delay"
 		producer := newDeferredProducer(t, group, profileDestination(group, name), deferredDelay)
@@ -216,24 +195,6 @@ func runCapability(group *groupContext) {
 		group.capability("MaxHeaderBytes/probe", strconv.Itoa(limit), "verified", fmt.Sprintf("header key+value total %d accepted and %d classified too large", limit, limit+1))
 	})
 
-	group.Check("priority level declaration is self-consistent", func(t *testing.T) {
-		levels, mode := group.effective.NativePriorityLevels, group.effective.NativePriority
-		if levels < 0 || levels > 256 {
-			t.Fatalf("NativePriorityLevels=%d, want uint8-compatible range", levels)
-		}
-		if mode == driver.PriorityNone && levels != 0 {
-			t.Fatalf("NativePriority=%s with NativePriorityLevels=%d, want zero levels", mode, levels)
-		}
-		if mode != driver.PriorityNone && levels == 0 {
-			t.Fatalf("NativePriority=%s with NativePriorityLevels=0, want positive levels", mode)
-		}
-		status := "denied"
-		if mode != driver.PriorityNone {
-			status = "claimed"
-		}
-		group.capability("NativePriorityLevels/probe", strconv.Itoa(levels), status, fmt.Sprintf("mode=%s; levels are declaration-only", mode))
-	})
-
 	group.Check("competing exclusive consumer is refused", func(t *testing.T) {
 		name := profileDestination(group, "capability.exclusive")
 		warmTopology(t, group, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: name}}, Effective: group.effective})
@@ -259,16 +220,16 @@ func runCapability(group *groupContext) {
 
 	group.Check("capability report includes every declared field", func(t *testing.T) {
 		want := map[string]struct{}{
-			"PerMessageAck": {}, "OrderedByKey": {}, "Fanout": {}, "NativePriority": {},
-			"NativePriorityLevels": {}, "NativeDelay": {}, "NativeDeliveryCount": {},
+			"PerMessageAck": {}, "OrderedByKey": {}, "Fanout": {},
+			"NativeDelay": {}, "NativeDeliveryCount": {},
 			"NativeDLQ": {}, "ConsumerScaling": {}, "MaxMessageBytes": {},
 			"MaxHeaderBytes": {}, "LagQueryable": {},
 			"PerMessageAck/independent": {}, "OrderedByKey/receipt": {},
-			"NativePriority/delivery": {}, "NativeDelay/delivery": {}, "Fanout/delivery": {},
+			"NativeDelay/delivery": {}, "Fanout/delivery": {},
 			"NativeDeliveryCount/redelivery": {}, "NackRequeueFalse/settlement": {},
 			"ConsumerScaling/delivery": {}, "LagQueryable/query": {},
 			"MaxMessageBytes/probe": {}, "MaxHeaderBytes/probe": {},
-			"NativePriorityLevels/probe": {}, "Exclusive/competition": {},
+			"Exclusive/competition": {},
 		}
 		seen := make(map[string]struct{}, len(want))
 		for _, result := range group.report.Capabilities {
@@ -302,8 +263,6 @@ func capabilityDeclarationChecks(group *groupContext) {
 	checkCapabilityDeclaration(group, "declares per-message acknowledgement policy", "PerMessageAck", func(c driver.Capabilities) string { return strconv.FormatBool(c.PerMessageAck) })
 	checkCapabilityDeclaration(group, "declares ordered-by-key policy", "OrderedByKey", func(c driver.Capabilities) string { return strconv.FormatBool(c.OrderedByKey) })
 	checkFanoutDeclaration(group)
-	checkCapabilityDeclaration(group, "declares native priority mode", "NativePriority", func(c driver.Capabilities) string { return c.NativePriority.String() })
-	checkCapabilityDeclaration(group, "declares native priority levels", "NativePriorityLevels", func(c driver.Capabilities) string { return strconv.Itoa(c.NativePriorityLevels) })
 	checkCapabilityDeclaration(group, "declares native delay policy", "NativeDelay", func(c driver.Capabilities) string { return strconv.FormatBool(c.NativeDelay) })
 	checkCapabilityDeclaration(group, "declares native delivery count policy", "NativeDeliveryCount", func(c driver.Capabilities) string { return strconv.FormatBool(c.NativeDeliveryCount) })
 	checkCapabilityDeclaration(group, "declares native dead-letter policy", "NativeDLQ", func(c driver.Capabilities) string { return strconv.FormatBool(c.NativeDLQ) })

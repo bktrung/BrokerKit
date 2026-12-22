@@ -30,12 +30,9 @@ func TestPublishError_FatalOutranksEveryOtherKind(t *testing.T) {
 	if got := err.Kind(); got != KindFatal {
 		t.Fatalf("PublishError.Kind() = %v, want %v", got, KindFatal)
 	}
-	if err.Retryable() {
-		t.Fatal("fatal partial publish was marked retryable")
-	}
 }
 
-func TestPublishError_NotificationOnlyIsNotRetryable(t *testing.T) {
+func TestPublishError_NotificationOnlyKeepsItsKind(t *testing.T) {
 	t.Parallel()
 
 	notification := func() error {
@@ -45,9 +42,6 @@ func TestPublishError_NotificationOnlyIsNotRetryable(t *testing.T) {
 	if got := err.Kind(); got != KindNotification {
 		t.Fatalf("notification-only PublishError.Kind() = %v, want %v", got, KindNotification)
 	}
-	if err.Retryable() {
-		t.Fatal("notification-only PublishError was marked retryable")
-	}
 
 	mixed := &PublishError{Failed: map[int]error{
 		0: notification(),
@@ -56,16 +50,10 @@ func TestPublishError_NotificationOnlyIsNotRetryable(t *testing.T) {
 	if got := mixed.Kind(); got != KindTransient {
 		t.Fatalf("PublishError.Kind() with one transient cause = %v, want %v", got, KindTransient)
 	}
-	if !mixed.Retryable() {
-		t.Fatal("PublishError with one transient cause was not retryable")
-	}
 
 	nilCause := &PublishError{Failed: map[int]error{0: nil}}
 	if got := nilCause.Kind(); got != KindTransient {
 		t.Fatalf("PublishError.Kind() with a nil cause = %v, want %v", got, KindTransient)
-	}
-	if !nilCause.Retryable() {
-		t.Fatal("PublishError with a nil cause was not retryable")
 	}
 }
 
@@ -75,9 +63,6 @@ func TestPublishError_EmptyFailedIsRejected(t *testing.T) {
 	err := &PublishError{}
 	if got := err.Kind(); got != KindFatal {
 		t.Fatalf("empty PublishError.Kind() = %v, want %v", got, KindFatal)
-	}
-	if err.Retryable() {
-		t.Fatal("empty PublishError was marked retryable")
 	}
 	if got := err.Error(); got != "brokerkit/driver: publish error has no failed messages" {
 		t.Fatalf("empty PublishError.Error() = %q", got)
@@ -189,14 +174,14 @@ func TestError_FormatsUnwrapsAndClassifies(t *testing.T) {
 	if !errors.Is(err, cause) {
 		t.Fatal("Error did not unwrap the broker cause")
 	}
-	if err.Kind() != KindTransient || !err.Retryable() {
-		t.Fatal("transient Error was not classified as retryable")
+	if err.Kind() != KindTransient {
+		t.Fatal("transient Error did not keep its kind")
 	}
 
 	for _, kind := range []Kind{KindFatal, KindNotFound, KindTooLarge, KindPermission} {
 		err.K = kind
-		if err.Kind() != kind || err.Retryable() {
-			t.Errorf("Error with kind %v has Kind()=%v Retryable()=%t", kind, err.Kind(), err.Retryable())
+		if err.Kind() != kind {
+			t.Errorf("Error with kind %v has Kind()=%v", kind, err.Kind())
 		}
 	}
 }
@@ -214,7 +199,7 @@ func TestClassifyToleratesATypedNilError(t *testing.T) {
 	if errors.Is(err, ErrDestinationMissing) {
 		t.Fatal("a typed nil matched an unrelated sentinel")
 	}
-	if !typed.Retryable() || typed.Error() == "" {
-		t.Fatal("a typed nil must read as a retryable error with text")
+	if typed.Kind() != KindTransient || typed.Error() == "" {
+		t.Fatal("a typed nil must read as a transient error with text")
 	}
 }

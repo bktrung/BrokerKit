@@ -482,11 +482,7 @@ func validateConfigWithDriver(cfg Config, driverName string, drv driver.Driver) 
 	// rather than reading back into the configuration. The check sits above the
 	// rest of the driver checks so that a bad key still fails as early as the
 	// decoder used to refuse it.
-	if validator, ok := drv.(driver.ConfigValidator); ok {
-		if err := validator.ValidateDriverOptions(cfg.Broker.DriverOptions); err != nil {
-			return err
-		}
-	} else if err := validateOptionKeys(cfg.Broker.DriverOptions, cfg.Broker.Driver); err != nil {
+	if err := validateOptionKeys(cfg.Broker.DriverOptions, cfg.Broker.Driver); err != nil {
 		return err
 	}
 	if (driverName == "kafka" || driverName == "rabbitmq") && len(cfg.Broker.Endpoints) == 0 {

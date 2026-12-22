@@ -579,7 +579,6 @@ func buildOutbound(ctx, observeCtx context.Context, c *Client, options clientOpt
 		Key:         []byte(partitionKey),
 		Headers:     headerSlice(headerMap),
 		Body:        body,
-		Priority:    priorityHint(publish.priority),
 	}, id, nil
 }
 
@@ -604,17 +603,6 @@ func validatePublishTopic(options clientOptions, topic, topicInput string) error
 		return nil
 	}
 	return fmt.Errorf("topic %q derived from input %q was not listed in WithPublishTopics; listed topics: %v", topic, topicInput, options.publishTopics)
-}
-
-func priorityHint(priority Priority) uint8 {
-	switch priority {
-	case PriorityHigh:
-		return 1
-	case PriorityLow:
-		return 2
-	default:
-		return 0
-	}
 }
 
 func sourceEnvironment(source string) string {

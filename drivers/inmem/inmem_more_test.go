@@ -62,7 +62,7 @@ func TestNackRequeueIncrementsDeliveryCount(t *testing.T) {
 	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("retry")})
 	first := receiveTest(t, cs)
 	require.Equal(t, 0, first.DeliveryCount)
-	require.NoError(t, first.Settle.Nack(ctx, driver.NackOptions{Requeue: true, CountAsFailure: true}))
+	require.NoError(t, first.Settle.Nack(ctx, driver.NackOptions{Requeue: true}))
 	second := receiveTest(t, cs)
 	require.Equal(t, 1, second.DeliveryCount)
 	require.NoError(t, second.Settle.Ack(ctx))

@@ -100,7 +100,7 @@ The option values contribute to the envelope and routing inputs:
 | `WithTopic` | Replaces the value used to derive the logical topic. |
 | `WithKey` | Explicit partition/routing key. |
 | `WithSubject` | Envelope subject and fallback partition key. |
-| `WithPriority` | Selects the logical delivery lane and broker priority hint. |
+| `WithPriority` | Selects the logical delivery lane. |
 | `WithIdempotencyKey` | Application deduplication key; defaults to the event ID. |
 | `WithCorrelationID` / `WithCausedBy` | Correlation and causation context. |
 | `WithHeader` | User extension header, subject to envelope validation and limits. |
@@ -168,7 +168,7 @@ driver input deterministic.
 ## Resolve the driver message
 
 The final `driver.OutboundMessage` contains the encoded body, sorted headers,
-partition/routing key, priority hint, and a physical destination derived by
+partition/routing key, and a physical destination derived by
 the core:
 
 ```text

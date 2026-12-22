@@ -119,7 +119,8 @@ func optionSubset(options map[string]string, prefix string) map[string]string {
 }
 
 // validateOptionKeys rejects any driver option whose prefix does not match
-// driver or whose key is not recognized by that driver.
+// driver or, for a built-in driver, whose key it does not recognize. A custom
+// driver checks its own key names in Open.
 func validateOptionKeys(options map[string]string, driver string) error {
 	for key := range options {
 		name, prefixed := strings.CutPrefix(key, driver+".")
@@ -137,8 +138,10 @@ func driverReadsOption(driver, name string) bool {
 		return validKafkaOption(name)
 	case "rabbitmq":
 		return validRabbitMQOption(name)
+	case "inmem":
+		return false
 	}
-	return false
+	return name != ""
 }
 
 func validKafkaOption(key string) bool {

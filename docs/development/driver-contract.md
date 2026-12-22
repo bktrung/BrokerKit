@@ -119,10 +119,8 @@ as provided and must not parse it, rebuild BrokerKit names, or infer whether it 
 publish entry point from the name. The `EntryPoint` flag is also core-owned and
 must be honored as supplied.
 
-Drivers transport the body, headers, key, and optional priority hint. A broker
-that cannot implement a native hint must rely on the effective capability
-profile and the portable path selected by the core; it must not change the
-observable BrokerKit result silently.
+Drivers transport the body, headers, and key. Priority is already part of the
+physical destination, because the core schedules priority lanes itself.
 
 A message carries no due time of its own. A message sent to a destination that
 declares a `Delay` is owed delivery at its publish instant plus that delay, and
@@ -157,9 +155,6 @@ For Kafka's partition cursor and commit ordering, see [the Kafka ack tracker](/d
 - `Nack` asks the broker to redeliver or apply broker failure policy according
   to `NackOptions`.
 - `NackOptions.Requeue` requests redelivery.
-- `NackOptions.CountAsFailure` requests a broker failure count when the broker
-  supports that distinction; it is best effort because some brokers count all
-  rejects.
 
 The core uses these operations only after it has classified the message. A
 driver must not convert an ack into a requeue or a requeue nack into a durable
@@ -406,9 +401,9 @@ portable fallbacks. It preserves facts that are not optional optimizations:
 - consumer scaling constraints; and
 - physical message/header limits.
 
-The strict profile clears native per-message ack, native priority, native delay,
-native delivery count, native broker DLQ, and lag-query declarations. A driver
-must branch on `TopologySpec.Effective`, `ProducerConfig.Effective`, and
+The strict profile clears native per-message ack, native delay, native delivery
+count, native broker DLQ, and lag-query declarations. A driver must branch on
+`TopologySpec.Effective`, `ProducerConfig.Effective`, and
 `ConsumerConfig.Effective`, not on its own raw connection capability cache.
 
 The strict behavior is tested in

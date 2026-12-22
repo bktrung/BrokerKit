@@ -156,18 +156,15 @@ func TestNewDriverOptionsValidation(t *testing.T) {
 }
 
 type stubExtDriver struct {
-	name             string
-	opened           bool
-	validatedOptions map[string]string
-	mu               sync.Mutex
-	gotProducerCfg   *driver.ProducerConfig
-	gotConsumerCfg   *driver.ConsumerConfig
+	name           string
+	opened         bool
+	gotOptions     map[string]string
+	mu             sync.Mutex
+	gotProducerCfg *driver.ProducerConfig
+	gotConsumerCfg *driver.ConsumerConfig
 }
 
-var (
-	_ driver.Driver          = (*stubExtDriver)(nil)
-	_ driver.ConfigValidator = (*stubExtDriver)(nil)
-)
+var _ driver.Driver = (*stubExtDriver)(nil)
 
 func (d *stubExtDriver) Name() string { return d.name }
 
@@ -176,17 +173,13 @@ func (d *stubExtDriver) Capabilities() driver.Capabilities {
 	return driver.Capabilities{NativeDeliveryCount: true, LagQueryable: true}
 }
 
-func (d *stubExtDriver) ValidateDriverOptions(opts map[string]string) error {
-	d.validatedOptions = opts
-	for k := range opts {
+func (d *stubExtDriver) Open(_ context.Context, cfg driver.Config) (driver.Conn, error) {
+	d.gotOptions = cfg.DriverOptions
+	for k := range cfg.DriverOptions {
 		if k != "custom.region" {
-			return fmt.Errorf("custom driver: unknown option %q", k)
+			return nil, fmt.Errorf("custom driver: unknown option %q", k)
 		}
 	}
-	return nil
-}
-
-func (d *stubExtDriver) Open(_ context.Context, _ driver.Config) (driver.Conn, error) {
 	d.opened = true
 	return &stubExtConn{drv: d}, nil
 }
@@ -246,7 +239,7 @@ func TestCustomFourthDriverExtensionTrace(t *testing.T) {
 	_, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: custom\n"))
 	require.ErrorContains(t, err, `broker.driver "custom" is unsupported`)
 
-	// Invalid custom DriverOptions fail via ConfigValidator before Open.
+	// A custom driver refuses option names it does not know in Open.
 	badDrv := &stubExtDriver{name: "custom"}
 	badCfg := Config{
 		Env:     "test",
@@ -261,6 +254,13 @@ func TestCustomFourthDriverExtensionTrace(t *testing.T) {
 	_, err = New(context.Background(), badCfg, WithDriver(badDrv))
 	require.ErrorContains(t, err, `unknown option "custom.bogus"`)
 	require.False(t, badDrv.opened)
+
+	// The core refuses a key outside the driver's namespace without calling Open.
+	badDrv = &stubExtDriver{name: "custom"}
+	badCfg.Broker.DriverOptions = map[string]string{"kafka.balancer": "x"}
+	_, err = New(context.Background(), badCfg, WithDriver(badDrv))
+	require.ErrorContains(t, err, "unknown broker.kafka.balancer")
+	require.Nil(t, badDrv.gotOptions)
 
 	// Valid custom driver + options + WithStrictPortability works with zero core allowlist edits.
 	drv := &stubExtDriver{name: "custom"}
@@ -278,7 +278,7 @@ func TestCustomFourthDriverExtensionTrace(t *testing.T) {
 	client, err := New(context.Background(), cfg, WithDriver(drv), WithStrictPortability())
 	require.NoError(t, err)
 	require.True(t, drv.opened)
-	require.Equal(t, map[string]string{"custom.region": "us-east-1"}, drv.validatedOptions)
+	require.Equal(t, map[string]string{"custom.region": "us-east-1"}, drv.gotOptions)
 	require.Equal(t, driver.Capabilities{}, client.effective)
 
 	runner, err := client.Subscribe(context.Background(), Subscription{

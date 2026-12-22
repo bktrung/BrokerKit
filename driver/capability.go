@@ -5,18 +5,16 @@ package driver
 // Capabilities describe optimizations, not semantics. The core must produce
 // identical observable results when any capability is disabled.
 type Capabilities struct {
-	PerMessageAck        bool         // PerMessageAck reports whether individual deliveries can be settled.
-	OrderedByKey         bool         // OrderedByKey reports whether messages with the same key retain publish order.
-	Fanout               FanoutMode   // Fanout describes when a published message is copied for each subscription.
-	NativePriority       PriorityMode // NativePriority describes broker-side message priority support.
-	NativePriorityLevels int          // NativePriorityLevels is the number of broker-side priority levels.
-	NativeDelay          bool         // NativeDelay reports whether the broker supports delayed delivery.
-	NativeDeliveryCount  bool         // NativeDeliveryCount reports whether the broker supplies redelivery counts.
-	NativeDLQ            bool         // NativeDLQ reports whether the broker routes messages to a dead-letter destination at its delivery limit.
-	ConsumerScaling      Scaling      // ConsumerScaling describes how consumer count relates to broker parallelism.
-	MaxMessageBytes      int          // MaxMessageBytes is the physical broker message-size limit.
-	MaxHeaderBytes       int          // MaxHeaderBytes is the physical broker header-size limit.
-	LagQueryable         bool         // LagQueryable reports whether consumers can query broker backlog.
+	PerMessageAck       bool       // PerMessageAck reports whether individual deliveries can be settled.
+	OrderedByKey        bool       // OrderedByKey reports whether messages with the same key retain publish order.
+	Fanout              FanoutMode // Fanout describes when a published message is copied for each subscription.
+	NativeDelay         bool       // NativeDelay reports whether the broker supports delayed delivery.
+	NativeDeliveryCount bool       // NativeDeliveryCount reports whether the broker supplies redelivery counts.
+	NativeDLQ           bool       // NativeDLQ reports whether the broker routes messages to a dead-letter destination at its delivery limit.
+	ConsumerScaling     Scaling    // ConsumerScaling describes how consumer count relates to broker parallelism.
+	MaxMessageBytes     int        // MaxMessageBytes is the physical broker message-size limit.
+	MaxHeaderBytes      int        // MaxHeaderBytes is the physical broker header-size limit.
+	LagQueryable        bool       // LagQueryable reports whether consumers can query broker backlog.
 }
 
 // FanoutMode describes when a published message becomes one copy per subscription.
@@ -28,31 +26,6 @@ const (
 	// FanoutAtPublish means the broker copies messages to per-subscription destinations.
 	FanoutAtPublish
 )
-
-// PriorityMode describes broker-side priority support.
-type PriorityMode int
-
-const (
-	// PriorityNone means the broker has no priority concept.
-	PriorityNone PriorityMode = iota
-	// PriorityRelative means the broker provides relative priority.
-	PriorityRelative
-	// PriorityStrict means the broker provides strict priority ordering.
-	PriorityStrict
-)
-
-// String returns the wire name of the priority mode. Unknown values return
-// "none".
-func (p PriorityMode) String() string {
-	switch p {
-	case PriorityRelative:
-		return "relative"
-	case PriorityStrict:
-		return "strict"
-	default:
-		return "none"
-	}
-}
 
 // Scaling describes how consumer count relates to broker parallelism.
 type Scaling int
