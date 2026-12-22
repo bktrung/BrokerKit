@@ -468,6 +468,11 @@ func (c *conn) awaitUnblocked(ctx context.Context) error {
 	}
 }
 
+// deadlineError names a reported broker block as the reason ctx ended.
+func (c *conn) deadlineError(ctx context.Context) error {
+	return cmp.Or(c.awaitUnblocked(ctx), ctx.Err())
+}
+
 var _ driver.Conn = (*conn)(nil)
 
 func newConn(amqpConn *amqp.Connection, management *managementClient, logger *slog.Logger, kind queueKind, trustBrokerTimestamp bool, brokerPrefetch int, consumerTimeout time.Duration) *conn {

@@ -294,3 +294,62 @@ func TestPublishDeadlineBoundsPublishIntoUnreportedBlock(t *testing.T) {
 		assertBlockedByDeadline(t, "Publish of batch", err)
 	})
 }
+
+func TestSettlementEndsAtDeadlineWhileTheSocketIsStuck(t *testing.T) {
+	container := requireAlarmContainer(t)
+	const dest = "rabbitmq-driver-blocked-settle"
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+	openBlockedDestination(t, dest)
+	c := openIntegrationConn(t, ctx, nil)
+	producer := openBlockedProducer(t, c, ctx)
+	if err := producer.Publish(ctx, blockedMessage(dest, "settle-1")); err != nil {
+		t.Fatal(err)
+	}
+	cs, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{dest}, Prefetch: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Release(context.Background()) }()
+	message := mustReceiveMsg(t, ctx, cs)
+
+	restore := raiseMemoryAlarm(t, container)
+	guard := time.AfterFunc(alarmGuardDelay, restore)
+	defer guard.Stop()
+	// Fill the socket: the broker stops reading a connection that publishes under an alarm.
+	raw, err := c.(*conn).amqp.Channel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	filled := make(chan struct{})
+	go func() {
+		defer close(filled)
+		body := make([]byte, blockedMessageSize)
+		for range 4 * blockedBatchMessages {
+			if err := raw.PublishWithContext(ctx, "", "rabbitmq-driver-blocked-nowhere", false, false, amqp.Publishing{Body: body}); err != nil {
+				return
+			}
+		}
+	}()
+	select {
+	case <-filled:
+		t.Fatal("the broker kept reading under the alarm")
+	case <-time.After(3 * time.Second):
+	}
+
+	settleCtx, cancelSettle := context.WithTimeout(ctx, unreportedDeadline)
+	defer cancelSettle()
+	start := time.Now()
+	err = message.Settle.Ack(settleCtx)
+	if elapsed := time.Since(start); elapsed > unreportedBound || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Ack elapsed=%s err=%v, want it to end at its deadline", elapsed, err)
+	}
+	restore()
+	<-filled
+	waitRabbit(t, func() bool {
+		rc := cs.(*consumer)
+		rc.mu.Lock()
+		defer rc.mu.Unlock()
+		return len(rc.settlers) == 0
+	})
+}

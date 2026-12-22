@@ -71,6 +71,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   client discard buffered records and fetch them again, 24 to 30 times over in a test with eight
   partitions and a budget of eight. A partition can now buffer up to `max(budget, 100)` records or
   4 MiB, whichever comes first, plus one fetch while its handlers are busy.
+- A RabbitMQ publish returns at its deadline when the broker stops reading the connection, for
+  example under a memory alarm. It used to block until the broker recovered. The message being
+  written at that moment can still arrive later, so its outcome is unknown, like any publish that
+  ends before its confirm.
+- A RabbitMQ `Ack` or `Nack` also returns at its deadline when the broker stops reading the
+  connection, with a transient error. The write continues: repeating the same call returns its
+  result, and a different one returns `driver.ErrAlreadySettled` until the write fails.
 - The RabbitMQ driver validates `rabbitmq.consumerTimeout` and `rabbitmq.managementPort` before it
   dials, so a bad value is a fatal error even while the broker is unreachable.
 - The RabbitMQ consumer's `Lag` and `Backlog` use the connection's capabilities when

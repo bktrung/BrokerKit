@@ -2,7 +2,7 @@ package rabbitmq
 
 import (
 	"context"
-	"sync/atomic"
+	"sync"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
@@ -14,7 +14,9 @@ type settler struct {
 	lane         *lane
 	acknowledger amqp.Acknowledger
 	tag          uint64
-	settled      atomic.Bool
+	mu           sync.Mutex
+	settled      bool             // guarded by mu
+	write        *settlementWrite // guarded by mu; set until a caller has its outcome
 	// generation and counted are guarded by owner.mu.
 	generation uint64
 	counted    bool
@@ -24,35 +26,99 @@ var _ driver.Settler = (*settler)(nil)
 
 // Ack acknowledges the delivery.
 func (s *settler) Ack(ctx context.Context) error {
-	return s.settle(ctx, driver.NackOptions{}, false)
+	return s.settle(ctx, settleAck)
 }
 
 // Nack negatively acknowledges the delivery. When Requeue is true, RabbitMQ can redeliver the message.
 func (s *settler) Nack(ctx context.Context, options driver.NackOptions) error {
-	return s.settle(ctx, options, true)
+	if options.Requeue {
+		return s.settle(ctx, settleRequeue)
+	}
+	return s.settle(ctx, settleDiscard)
 }
 
-// settle checks ctx once before the call because amqp091-go Ack/Nack take no context
-// and cannot be undone once written; a post-call ctx check would misreport a settled delivery.
-func (s *settler) settle(ctx context.Context, options driver.NackOptions, nack bool) error {
+type settlementOp uint8
+
+const (
+	settleAck settlementOp = iota
+	settleDiscard
+	settleRequeue
+)
+
+// settlementWrite is one ack or nack on its way to the broker. amqp091 takes no
+// context for it, and it cannot be undone once written.
+type settlementWrite struct {
+	op        settlementOp
+	done      chan struct{}
+	err       error // set before done closes
+	abandoned bool  // guarded by settler.mu
+}
+
+// settle returns when ctx ends even if the socket write is stuck. The write goes on,
+// so the delivery stays settled: a retry of the same operation joins that write for
+// its outcome, and any other one is refused.
+func (s *settler) settle(ctx context.Context, op settlementOp) error {
 	if err := ctx.Err(); err != nil {
 		return classify("settle", driver.KindTransient, err)
 	}
-	if !s.settled.CompareAndSwap(false, true) {
+	s.mu.Lock()
+	if write := s.write; write != nil && write.abandoned && write.op == op {
+		write.abandoned = false
+		s.mu.Unlock()
+		return s.await(ctx, write)
+	}
+	if s.settled {
+		s.mu.Unlock()
 		return classify("settle", driver.KindFatal, driver.ErrAlreadySettled)
 	}
+	write := &settlementWrite{op: op, done: make(chan struct{})}
+	s.settled, s.write = true, write
+	s.mu.Unlock()
 
+	work := func() { s.send(write) }
+	if !s.owner.conn.startDetached(work) {
+		work()
+	}
+	return s.await(ctx, write)
+}
+
+func (s *settler) send(write *settlementWrite) {
 	var err error
-	if nack {
-		err = s.acknowledger.Nack(s.tag, false, options.Requeue)
-	} else {
+	if write.op == settleAck {
 		err = s.acknowledger.Ack(s.tag, false)
+	} else {
+		err = s.acknowledger.Nack(s.tag, false, write.op == settleRequeue)
 	}
+	if err == nil {
+		s.owner.release(s)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err != nil {
-		s.settled.Store(false)
-		return classifyAMQP("settle", driver.KindTransient, err)
+		write.err = classifyAMQP("settle", driver.KindTransient, err)
+		s.settled = false
+		if write.abandoned {
+			s.write = nil
+		}
 	}
+	close(write.done)
+}
 
-	s.owner.release(s)
-	return nil
+func (s *settler) await(ctx context.Context, write *settlementWrite) error {
+	select {
+	case <-write.done:
+	case <-ctx.Done():
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case <-write.done:
+		if s.write == write {
+			s.write = nil
+		}
+		return write.err
+	default:
+		write.abandoned = true
+		return classify("settle", driver.KindTransient, s.owner.conn.deadlineError(ctx))
+	}
 }

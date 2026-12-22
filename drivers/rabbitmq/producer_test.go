@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -61,7 +62,7 @@ func TestDecideHoldsACancelledCallsIDsUntilResolved(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	failed := make(map[int]error)
-	outcome := p.decide(ctx, ch, []outboundMessage{msg}, nil, nil, failed)
+	outcome := p.decide(ctx, ch, []outboundMessage{msg}, nil, writeResult{}, failed)
 	if !errors.Is(outcome.err, context.Canceled) || !errors.Is(failed[0], context.Canceled) {
 		t.Fatalf("decide = %v failed=%v", outcome.err, failed)
 	}
@@ -86,7 +87,7 @@ func TestDecideCloseHandling(t *testing.T) {
 		p, ch, fx := decideFixture(t, acked, lost, unwritten)
 		fx.shutDown(&amqp.Error{Code: 404, Server: true, Reason: "NOT_FOUND - no exchange 'elsewhere' in vhost '/'"})
 		failed := make(map[int]error)
-		out := p.decide(context.Background(), ch, []outboundMessage{acked, lost}, []outboundMessage{unwritten}, classify("publish", driver.KindTransient, amqp.ErrClosed), failed)
+		out := p.decide(context.Background(), ch, []outboundMessage{acked, lost}, []outboundMessage{unwritten}, writeResult{err: classify("publish", driver.KindTransient, amqp.ErrClosed)}, failed)
 		if out.err != nil || len(failed) != 0 || len(out.republish) != 2 || out.republish[0].index != 1 || out.republish[1].index != 2 {
 			t.Fatalf("decide = %+v failed=%v", out, failed)
 		}
@@ -97,7 +98,7 @@ func TestDecideCloseHandling(t *testing.T) {
 		p, ch, fx := decideFixture(t, refused, neighbour)
 		fx.shutDown(&amqp.Error{Code: 404, Server: true, Reason: "NOT_FOUND - no exchange 'missing' in vhost '/'"})
 		failed := make(map[int]error)
-		out := p.decide(context.Background(), ch, []outboundMessage{refused, neighbour}, nil, nil, failed)
+		out := p.decide(context.Background(), ch, []outboundMessage{refused, neighbour}, nil, writeResult{}, failed)
 		if len(out.republish) != 0 || out.err == nil || !isAMQPCode(failed[0], 404) || !errors.Is(failed[1], amqp.ErrClosed) {
 			t.Fatalf("decide = %+v failed=%v", out, failed)
 		}
@@ -108,7 +109,7 @@ func TestDecideCloseHandling(t *testing.T) {
 		p, ch, fx := decideFixture(t, lost, acked)
 		fx.shutDown(&amqp.Error{Code: 404, Server: true, Reason: "NOT_FOUND - no exchange 'elsewhere' in vhost '/'"})
 		failed := make(map[int]error)
-		out := p.decide(context.Background(), ch, []outboundMessage{lost, acked}, nil, nil, failed)
+		out := p.decide(context.Background(), ch, []outboundMessage{lost, acked}, nil, writeResult{}, failed)
 		if kind, ok := driver.Classify(failed[0]); len(out.republish) != 0 || !ok || kind != driver.KindTransient || failed[1] != nil {
 			t.Fatalf("decide = %+v failed=%v", out, failed)
 		}
@@ -119,7 +120,7 @@ func TestDecideCloseHandling(t *testing.T) {
 		decided := make(chan segmentOutcome, 1)
 		failed := make(map[int]error)
 		go func() {
-			decided <- p.decide(context.Background(), ch, nil, []outboundMessage{unwritten}, classify("publish", driver.KindTransient, amqp.ErrClosed), failed)
+			decided <- p.decide(context.Background(), ch, nil, []outboundMessage{unwritten}, writeResult{err: classify("publish", driver.KindTransient, amqp.ErrClosed)}, failed)
 		}()
 		select {
 		case out := <-decided:
@@ -136,7 +137,7 @@ func TestDecideCloseHandling(t *testing.T) {
 		p, ch, fx := decideFixture(t, acked)
 		fx.shutDown(&amqp.Error{Code: 320, Server: true, Reason: "CONNECTION_FORCED - broker forced connection closure"})
 		failed := make(map[int]error)
-		if out := p.decide(context.Background(), ch, []outboundMessage{acked}, nil, nil, failed); out.err != nil || len(out.republish) != 0 || len(failed) != 0 {
+		if out := p.decide(context.Background(), ch, []outboundMessage{acked}, nil, writeResult{}, failed); out.err != nil || len(out.republish) != 0 || len(failed) != 0 {
 			t.Fatalf("decide = %+v failed=%v", out, failed)
 		}
 	})
@@ -146,7 +147,7 @@ func TestDecideCloseHandling(t *testing.T) {
 		p, ch, fx := decideFixture(t, culprit, bystander)
 		fx.shutDown(&amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - access to exchange 'denied' in vhost '/' refused for user 'app'"})
 		failed := make(map[int]error)
-		out := p.decide(context.Background(), ch, []outboundMessage{culprit, bystander}, nil, nil, failed)
+		out := p.decide(context.Background(), ch, []outboundMessage{culprit, bystander}, nil, writeResult{}, failed)
 		if len(out.republish) != 0 {
 			t.Fatalf("expected no republish when culprit present, got %+v", out)
 		}
@@ -163,7 +164,7 @@ func TestDecideCloseHandling(t *testing.T) {
 		p, ch, fx := decideFixture(t, first, second)
 		fx.shutDown(&amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - denied"})
 		failed := make(map[int]error)
-		out := p.decide(context.Background(), ch, []outboundMessage{first, second}, nil, nil, failed)
+		out := p.decide(context.Background(), ch, []outboundMessage{first, second}, nil, writeResult{}, failed)
 		if out.err != nil || len(failed) != 0 || len(out.republish) != 2 {
 			t.Fatalf("decide = %+v failed=%v, want republish of 2", out, failed)
 		}
@@ -175,7 +176,7 @@ func TestDecideCloseHandling(t *testing.T) {
 		mustRegister(t, fx.watcher, other.publishing.MessageId)
 		fx.shutDown(&amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - denied"})
 		failed := make(map[int]error)
-		out := p.decide(context.Background(), ch, []outboundMessage{mine}, nil, nil, failed)
+		out := p.decide(context.Background(), ch, []outboundMessage{mine}, nil, writeResult{}, failed)
 		if out.err != nil || len(failed) != 0 || len(out.republish) != 1 {
 			t.Fatalf("decide = %+v failed=%v, want republish of 1", out, failed)
 		}
@@ -185,7 +186,7 @@ func TestDecideCloseHandling(t *testing.T) {
 		p, ch, fx := decideFixture(t, sole)
 		fx.shutDown(&amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - denied"})
 		failed := make(map[int]error)
-		out := p.decide(context.Background(), ch, []outboundMessage{sole}, nil, nil, failed)
+		out := p.decide(context.Background(), ch, []outboundMessage{sole}, nil, writeResult{}, failed)
 		if len(out.republish) != 0 {
 			t.Fatalf("unexpected republish: %+v", out)
 		}
@@ -328,5 +329,67 @@ func TestPublishSegmentBatchAllocationGrowth(t *testing.T) {
 				t.Errorf("alloc small=%d large=%d (%.2fx, %.0f B/msg)", small, large, float64(large)/float64(small), float64(large)/float64(2*tc.size))
 			}
 		})
+	}
+}
+
+func TestWriteReturnsAtTheDeadlineWhileTheSocketIsStuck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first, stuck := segmentMessage(0, "first", "", nil), segmentMessage(1, "stuck", "", nil)
+		p, ch, fx := decideFixture(t, first, stuck)
+		defer fx.shutDown(nil)
+		ch.writing = make(chan struct{}, 1)
+		unstick, late := make(chan struct{}), unresolved()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		segment := []outboundMessage{first, stuck}
+		start := time.Now()
+		result := p.writeWith(ctx, ch, segment, func(item outboundMessage) (publishConfirmation, error) {
+			if item.index == 0 {
+				return resolved(true), nil
+			}
+			<-unstick
+			return late, nil
+		})
+		if elapsed := time.Since(start); elapsed != time.Second || !result.abandoned || result.written != 1 || !errors.Is(result.err, context.DeadlineExceeded) {
+			t.Fatalf("write = %+v after %s, want one written and abandoned at the deadline", result, elapsed)
+		}
+		failed := make(map[int]error)
+		out := p.decide(ctx, ch, segment[:1], segment[1:], result, failed)
+		if !errors.Is(out.err, context.DeadlineExceeded) || failed[0] != nil || !errors.Is(failed[1], context.DeadlineExceeded) {
+			t.Fatalf("decide = %+v failed=%v, want only the stuck message failed", out, failed)
+		}
+		mustRegister(t, fx.watcher, "first")
+
+		waiting, cancelWaiting := context.WithTimeout(t.Context(), time.Second)
+		defer cancelWaiting()
+		next := p.writeWith(waiting, ch, segment[:1], func(outboundMessage) (publishConfirmation, error) {
+			t.Error("wrote while another write held the socket")
+			return resolved(true), nil
+		})
+		if next.abandoned || next.written != 0 || !errors.Is(next.err, context.DeadlineExceeded) {
+			t.Fatalf("second write = %+v, want it to stop waiting at its deadline", next)
+		}
+
+		close(unstick)
+		synctest.Wait()
+		if busy, _ := fx.watcher.register([]string{"stuck"}); busy == nil {
+			t.Fatal("the late message's id was reusable before its confirm")
+		}
+		close(late.done)
+		synctest.Wait()
+		mustRegister(t, fx.watcher, "stuck")
+		fx.watcher.release([]string{"first", "stuck"})
+	})
+}
+
+func TestPublishingDoesNotShareTheCallersBody(t *testing.T) {
+	body := []byte("before")
+	publishing, err := amqpPublishing(driver.OutboundMessage{Body: body})
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(body, "after!")
+	if string(publishing.Body) != "before" {
+		t.Fatalf("Body = %q, an abandoned write would send the caller's later data", publishing.Body)
 	}
 }

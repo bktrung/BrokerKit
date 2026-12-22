@@ -25,6 +25,9 @@ const publishChannelCount = 16
 type publishChannel struct {
 	channel *amqp.Channel
 	watcher *publishWatcher
+	// writing admits one segment writer, so a socket the broker stopped reading
+	// holds at most one abandoned goroutine per channel.
+	writing chan struct{}
 }
 
 type producer struct {
@@ -63,13 +66,23 @@ func (p *producer) openChannel(ctx context.Context) (*publishChannel, error) {
 	if err != nil {
 		return nil, classifyAMQP("producer", driver.KindTransient, err)
 	}
-	if err := raw.Confirm(false); err != nil {
+	confirming := make(chan error, 1)
+	if !p.conn.startDetached(func() { confirming <- raw.Confirm(false) }) {
+		return nil, classify("producer", driver.KindTransient, amqp.ErrClosed)
+	}
+	select {
+	case err = <-confirming:
+	case <-ctx.Done():
+		p.conn.startChannelClose(raw)
+		return nil, classify("producer", driver.KindTransient, p.conn.deadlineError(ctx))
+	}
+	if err != nil {
 		_ = p.conn.awaitChannelClose(ctx, p.conn.startChannelClose(raw))
 		return nil, classifyAMQP("producer", driver.KindFatal, err)
 	}
 	returns := raw.NotifyReturn(make(chan amqp.Return, 16))
 	closes := raw.NotifyClose(make(chan *amqp.Error, 1))
-	return &publishChannel{channel: raw, watcher: startPublishWatcher(p.conn, returns, closes)}, nil
+	return &publishChannel{channel: raw, watcher: startPublishWatcher(p.conn, returns, closes), writing: make(chan struct{}, 1)}, nil
 }
 
 // Publish sends messages in argument order and waits for broker confirmations.
@@ -193,8 +206,8 @@ func (p *producer) publishSegment(ctx context.Context, msgs []driver.OutboundMes
 			failAll(pending, err, failed)
 			return consumed, err
 		}
-		written, writeErr := p.write(ctx, channel, pending)
-		outcome := p.decide(ctx, channel, pending[:written], pending[written:], writeErr, failed)
+		result := p.write(ctx, channel, pending)
+		outcome := p.decide(ctx, channel, pending[:result.written], pending[result.written:], result, failed)
 		if outcome.err != nil {
 			return consumed, outcome.err
 		}
@@ -217,20 +230,111 @@ func failAll(messages []outboundMessage, err error, failed map[int]error) {
 	}
 }
 
-func (p *producer) write(ctx context.Context, channel *publishChannel, segment []outboundMessage) (int, error) {
-	for written := range segment {
-		// Gate each message because PublishWithDeferredConfirmWithContext only checks ctx on entry.
-		if err := p.conn.awaitUnblocked(ctx); err != nil {
-			return written, classify("publish", driver.KindTransient, err)
-		}
-		item := segment[written]
-		confirm, err := channel.channel.PublishWithDeferredConfirmWithContext(ctx, item.exchange, item.routingKey, true, false, item.publishing)
-		if err != nil {
-			return written, classifyAMQP("publish", driver.KindTransient, err)
-		}
-		segment[written].confirm = confirm
+type writeResult struct {
+	written int
+	err     error
+	// abandoned means the writer still owns the unwritten messages: it may be
+	// blocked inside the socket write of the first one.
+	abandoned bool
+}
+
+// write sends segment in order and returns when ctx ends even if the socket write
+// is stuck, because amqp091 cannot interrupt one without closing the connection.
+func (p *producer) write(ctx context.Context, channel *publishChannel, segment []outboundMessage) writeResult {
+	return p.writeWith(ctx, channel, segment, func(item outboundMessage) (publishConfirmation, error) {
+		return channel.channel.PublishWithDeferredConfirmWithContext(ctx, item.exchange, item.routingKey, true, false, item.publishing)
+	})
+}
+
+func (p *producer) writeWith(ctx context.Context, channel *publishChannel, segment []outboundMessage, send func(outboundMessage) (publishConfirmation, error)) writeResult {
+	select {
+	case channel.writing <- struct{}{}:
+	case <-ctx.Done():
+		return writeResult{err: classify("publish", driver.KindTransient, p.conn.deadlineError(ctx))}
 	}
-	return len(segment), nil
+	w := &segmentWriter{confirms: make([]publishConfirmation, len(segment)), done: make(chan struct{})}
+	items := slices.Clone(segment)
+	started := p.conn.startDetached(func() {
+		err := w.run(ctx, p.conn, items, send)
+		<-channel.writing
+		if w.finish(err) {
+			return
+		}
+		// The caller left. Its ids stay reserved until no late return can carry them.
+		for _, confirm := range w.confirms[w.left:w.written] {
+			<-confirm.Done()
+		}
+		channel.watcher.release(messageIDs(items[w.left:]))
+	})
+	if !started {
+		<-channel.writing
+		return writeResult{err: classify("publish", driver.KindTransient, amqp.ErrClosed)}
+	}
+	select {
+	case <-w.done:
+	case <-ctx.Done():
+	}
+	written, abandoned := w.leave()
+	for index := range segment[:written] {
+		segment[index].confirm = w.confirms[index]
+	}
+	if abandoned {
+		return writeResult{written: written, abandoned: true, err: classify("publish", driver.KindTransient, p.conn.deadlineError(ctx))}
+	}
+	return writeResult{written: written, err: w.err}
+}
+
+// segmentWriter hands a segment's confirms from the writing goroutine to its
+// caller. Whichever of finish and leave runs first decides who releases the rest.
+type segmentWriter struct {
+	confirms []publishConfirmation
+	done     chan struct{}
+
+	mu       sync.Mutex
+	written  int
+	left     int
+	finished bool
+	gone     bool
+	err      error
+}
+
+func (w *segmentWriter) run(ctx context.Context, c *conn, items []outboundMessage, send func(outboundMessage) (publishConfirmation, error)) error {
+	for index, item := range items {
+		// Gate each message because PublishWithDeferredConfirmWithContext only checks ctx on entry.
+		if err := c.awaitUnblocked(ctx); err != nil {
+			return classify("publish", driver.KindTransient, err)
+		}
+		confirm, err := send(item)
+		if err != nil {
+			return classifyAMQP("publish", driver.KindTransient, err)
+		}
+		w.mu.Lock()
+		w.confirms[index] = confirm
+		w.written++
+		w.mu.Unlock()
+	}
+	return nil
+}
+
+func (w *segmentWriter) finish(err error) (callerWaiting bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.gone {
+		return false
+	}
+	w.finished, w.err = true, err
+	close(w.done)
+	return true
+}
+
+func (w *segmentWriter) leave() (written int, abandoned bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.finished {
+		return w.written, false
+	}
+	w.gone, w.left = true, w.written
+	return w.written, true
 }
 
 type segmentOutcome struct {
@@ -241,7 +345,8 @@ type segmentOutcome struct {
 // decide awaits confirms, settles resolved ids with the watcher, and classifies outcomes.
 // Undecided tail messages are republished on another channel only when the close blames
 // a named cause belonging to another caller's message.
-func (p *producer) decide(ctx context.Context, channel *publishChannel, written, unwritten []outboundMessage, writeErr error, failed map[int]error) segmentOutcome {
+func (p *producer) decide(ctx context.Context, channel *publishChannel, written, unwritten []outboundMessage, result writeResult, failed map[int]error) segmentOutcome {
+	writeErr := result.err
 	var waitErr error
 	resolved := make([]bool, len(written))
 	acked := make([]bool, len(written))
@@ -266,10 +371,12 @@ func (p *producer) decide(ctx context.Context, channel *publishChannel, written,
 			unresolved = append(unresolved, item.confirm)
 		}
 	}
-	if waitErr != nil && writeErr != nil {
+	if (waitErr != nil && writeErr != nil) || result.abandoned {
 		waitErr = writeErr
 	}
-	settled = append(settled, messageIDs(unwritten)...)
+	if !result.abandoned {
+		settled = append(settled, messageIDs(unwritten)...)
+	}
 	// Wait for the close notification before settling so the watcher reports the close reason.
 	if errors.Is(writeErr, amqp.ErrClosed) {
 		select {
@@ -548,7 +655,8 @@ func amqpPublishing(message driver.OutboundMessage) (amqp.Publishing, error) {
 	publishing := amqp.Publishing{
 		DeliveryMode: amqp.Persistent,
 		Headers:      headers,
-		Body:         message.Body,
+		// An abandoned write can still read the body after Publish returns it to the caller.
+		Body: slices.Clone(message.Body),
 	}
 	// Stored outside cloudEvents: so the transport key does not surface as a portable header.
 	if len(message.Key) > 0 {
