@@ -41,6 +41,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   `driver.Capabilities.NativePriority` and `NativePriorityLevels`, and the `Retryable` methods on
   `driver.Error` and `driver.PublishError`. Compare `Kind()` with `driver.KindTransient` instead of
   calling `Retryable`.
+- Removed `conformance.Report.Pending`, which was always empty, and the "Pending groups" section of
+  the Markdown report.
+- The conformance capability group runs 13 checks instead of 23. One check covers what ten separate
+  declaration checks did, and the two checks of the suite's own report are gone, along with their
+  `Report/completeness` and `Report/vector` rows.
 - `make check-api-diff` and `make record-api-diff-baseline` now cover `testkit` via
   `testdata/api-diff/testkit.export`.
 

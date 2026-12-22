@@ -9,20 +9,18 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
-func init() { registerGroup("settle", runSettle) }
-
 func runSettle(group *groupContext) {
 	group.Check("ack removes delivered message from broker view", func(t *testing.T) {
-		const dest = "settle.ack"
+		dest := group.dest("settle.ack")
 		producer, consumer := openPair(t, group, dest, 1)
 		mustPublish(t, group, producer, dest)
 		ackMessage(t, group, receiveMessage(t, group, consumer))
 		waitForDrained(t, group, dest)
-		group.vector.add(BehaviorEvent{ID: "ack-visible", Outcome: "ack", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "ack-visible", Outcome: "ack", FinalDestination: dest})
 	})
 
 	group.Check("requeue nack returns the message for redelivery", func(t *testing.T) {
-		const dest = "settle.requeue"
+		dest := group.dest("settle.requeue")
 		producer, consumer := openPair(t, group, dest, 1)
 		mustPublish(t, group, producer, dest)
 		first := receiveMessage(t, group, consumer)
@@ -46,11 +44,11 @@ func runSettle(group *groupContext) {
 		}
 		ackMessage(t, group, second)
 		waitForDrained(t, group, dest)
-		group.vector.add(BehaviorEvent{ID: "nack-requeue", Outcome: "redelivered", AttemptCount: 2, FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "nack-requeue", Outcome: "redelivered", AttemptCount: 2, FinalDestination: dest})
 	})
 
 	group.Check("zero-value nack does not requeue", func(t *testing.T) {
-		const dest = "settle.discard"
+		dest := group.dest("settle.discard")
 		producer, consumer := openPair(t, group, dest, 2)
 		mustPublish(t, group, producer, dest)
 		mustNack(t, group, receiveMessage(t, group, consumer), driver.NackOptions{})
@@ -61,23 +59,23 @@ func runSettle(group *groupContext) {
 			return view.Ready == 0 && view.Unsettled == 1, fmt.Sprintf("view=%+v", view)
 		})
 		ackMessage(t, group, control)
-		group.vector.add(BehaviorEvent{ID: "nack-discard", Outcome: "discarded", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "nack-discard", Outcome: "discarded", FinalDestination: dest})
 	})
 
 	group.Check("discard nack does not deliver after settlement", func(t *testing.T) {
-		checkNoRedeliveryAfter(t, group, "settle.no-redelivery", "no-redelivery", "discarded", func(m driver.InboundMessage) {
+		checkNoRedeliveryAfter(t, group, group.dest("settle.no-redelivery"), "no-redelivery", "discarded", func(m driver.InboundMessage) {
 			mustNack(t, group, m, driver.NackOptions{Requeue: false})
 		})
 	})
 
 	group.Check("acked message is never redelivered", func(t *testing.T) {
-		checkNoRedeliveryAfter(t, group, "settle.ack-no-redelivery", "ack-no-redelivery", "ack", func(m driver.InboundMessage) {
+		checkNoRedeliveryAfter(t, group, group.dest("settle.ack-no-redelivery"), "ack-no-redelivery", "ack", func(m driver.InboundMessage) {
 			ackMessage(t, group, m)
 		})
 	})
 
 	group.Check("settling an already-acked message stays safe after a clean stop", func(t *testing.T) {
-		const dest = "settle.after-stop"
+		dest := group.dest("settle.after-stop")
 		producer, consumer := openPair(t, group, dest, 1)
 		mustPublish(t, group, producer, dest)
 		message := receiveMessage(t, group, consumer)
@@ -86,38 +84,38 @@ func runSettle(group *groupContext) {
 			t.Fatal(err)
 		}
 		assertErrIsAndKind(t, "settle after stop", message.Settle.Ack(group.ctx), driver.ErrAlreadySettled, driver.KindFatal)
-		group.vector.add(BehaviorEvent{ID: "settle-after-stop", Outcome: "already-settled", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "settle-after-stop", Outcome: "already-settled", FinalDestination: dest})
 	})
 
 	group.Check("ack then ack is already settled", func(t *testing.T) {
-		assertDoubleSettlement(t, group, "settle.double-ack",
+		assertDoubleSettlement(t, group, group.dest("settle.double-ack"),
 			func(m driver.InboundMessage) error { return m.Settle.Ack(group.ctx) },
 			func(m driver.InboundMessage) error { return m.Settle.Ack(group.ctx) },
 			BrokerView{Ready: 0, Unsettled: 0})
-		group.vector.add(BehaviorEvent{ID: "double-ack", Outcome: "already-settled", FinalDestination: "settle.double-ack"})
+		group.record(BehaviorEvent{ID: "double-ack", Outcome: "already-settled", FinalDestination: "settle.double-ack"})
 	})
 
 	group.Check("ack then nack is already settled", func(t *testing.T) {
-		assertDoubleSettlement(t, group, "settle.ack-nack",
+		assertDoubleSettlement(t, group, group.dest("settle.ack-nack"),
 			func(m driver.InboundMessage) error { return m.Settle.Ack(group.ctx) },
 			func(m driver.InboundMessage) error {
 				return m.Settle.Nack(group.ctx, driver.NackOptions{Requeue: true})
 			},
 			BrokerView{Ready: 0, Unsettled: 0})
-		group.vector.add(BehaviorEvent{ID: "ack-nack", Outcome: "already-settled", FinalDestination: "settle.ack-nack"})
+		group.record(BehaviorEvent{ID: "ack-nack", Outcome: "already-settled", FinalDestination: "settle.ack-nack"})
 	})
 
 	group.Check("nack then ack is already settled", func(t *testing.T) {
-		assertDoubleSettlement(t, group, "settle.nack-ack",
+		assertDoubleSettlement(t, group, group.dest("settle.nack-ack"),
 			func(m driver.InboundMessage) error { return m.Settle.Nack(group.ctx, driver.NackOptions{}) },
 			func(m driver.InboundMessage) error { return m.Settle.Ack(group.ctx) },
 			BrokerView{Ready: 0, Unsettled: 0})
-		group.vector.add(BehaviorEvent{ID: "nack-ack", Outcome: "already-settled", FinalDestination: "settle.nack-ack"})
+		group.record(BehaviorEvent{ID: "nack-ack", Outcome: "already-settled", FinalDestination: "settle.nack-ack"})
 	})
 
 	group.Check("nack then nack is already settled", func(t *testing.T) {
 		// Synchronous redelivery occupies the sole consumer's free prefetch slot.
-		assertDoubleSettlement(t, group, "settle.double-nack",
+		assertDoubleSettlement(t, group, group.dest("settle.double-nack"),
 			func(m driver.InboundMessage) error {
 				return m.Settle.Nack(group.ctx, driver.NackOptions{Requeue: true})
 			},
@@ -125,11 +123,11 @@ func runSettle(group *groupContext) {
 				return m.Settle.Nack(group.ctx, driver.NackOptions{Requeue: true})
 			},
 			BrokerView{Ready: 0, Unsettled: 1})
-		group.vector.add(BehaviorEvent{ID: "double-nack", Outcome: "already-settled", FinalDestination: "settle.double-nack"})
+		group.record(BehaviorEvent{ID: "double-nack", Outcome: "already-settled", FinalDestination: "settle.double-nack"})
 	})
 
 	group.Check("out-of-order settlement accounts for every message", func(t *testing.T) {
-		const dest = "settle.out-of-order"
+		dest := group.dest("settle.out-of-order")
 		producer := newPlacedProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 		consumer := openConsumer(t, group, dest, 3)
 		publishPlacedCount(t, group, producer, dest, 3)
@@ -138,11 +136,11 @@ func runSettle(group *groupContext) {
 			ackMessage(t, group, messages[index])
 		}
 		waitForDrained(t, group, dest)
-		group.vector.add(BehaviorEvent{ID: "out-of-order", Outcome: "ack", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "out-of-order", Outcome: "ack", FinalDestination: dest})
 	})
 
 	group.Check("out-of-order requeue and ack lose nothing", func(t *testing.T) {
-		const dest = "settle.mixed-order"
+		dest := group.dest("settle.mixed-order")
 		producer := newPlacedProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 		consumer := openConsumer(t, group, dest, 3)
 		publishPlacedCount(t, group, producer, dest, 3)
@@ -164,11 +162,11 @@ func runSettle(group *groupContext) {
 		}
 		ackMessage(t, group, receiveMessage(t, group, consumer))
 		waitForDrained(t, group, dest)
-		group.vector.add(BehaviorEvent{ID: "mixed-order", Outcome: "redelivered", AttemptCount: 2, FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "mixed-order", Outcome: "redelivered", AttemptCount: 2, FinalDestination: dest})
 	})
 
 	group.Check("settlement after failed stop is safe", func(t *testing.T) {
-		const dest = "settle.stop"
+		dest := group.dest("settle.stop")
 		producer, consumer := openPair(t, group, dest, 1)
 		mustPublish(t, group, producer, dest)
 		message := receiveMessage(t, group, consumer)
@@ -179,11 +177,11 @@ func runSettle(group *groupContext) {
 		if err := consumer.Stop(group.ctx); err != nil {
 			t.Fatal(err)
 		}
-		group.vector.add(BehaviorEvent{ID: "stop-after-settlement", Outcome: "ack", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "stop-after-settlement", Outcome: "ack", FinalDestination: dest})
 	})
 
 	group.Check("distinct messages settle concurrently", func(t *testing.T) {
-		const dest = "settle.concurrent"
+		dest := group.dest("settle.concurrent")
 		producer := newPlacedProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 		consumer := openConsumer(t, group, dest, 4)
 		publishPlacedCount(t, group, producer, dest, 4)
@@ -204,11 +202,11 @@ func runSettle(group *groupContext) {
 			}
 		}
 		waitForDrained(t, group, dest)
-		group.vector.add(BehaviorEvent{ID: "concurrent", Outcome: "ack", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "concurrent", Outcome: "ack", FinalDestination: dest})
 	})
 
 	group.Check("cancelled ack leaves the message unsettled", func(t *testing.T) {
-		const dest = "settle.cancel-ack"
+		dest := group.dest("settle.cancel-ack")
 		producer, consumer := openPair(t, group, dest, 1)
 		mustPublish(t, group, producer, dest)
 		message := receiveMessage(t, group, consumer)
@@ -220,11 +218,11 @@ func runSettle(group *groupContext) {
 			return view.Unsettled == 1, fmt.Sprintf("view=%+v", view)
 		})
 		ackMessage(t, group, message)
-		group.vector.add(BehaviorEvent{ID: "cancel-ack", Outcome: "cancelled", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "cancel-ack", Outcome: "cancelled", FinalDestination: dest})
 	})
 
 	group.Check("cancelled nack leaves the message unsettled", func(t *testing.T) {
-		const dest = "settle.cancel-nack"
+		dest := group.dest("settle.cancel-nack")
 		producer, consumer := openPair(t, group, dest, 1)
 		mustPublish(t, group, producer, dest)
 		message := receiveMessage(t, group, consumer)
@@ -237,7 +235,7 @@ func runSettle(group *groupContext) {
 		})
 		mustNack(t, group, message, driver.NackOptions{Requeue: true})
 		ackMessage(t, group, receiveMessage(t, group, consumer))
-		group.vector.add(BehaviorEvent{ID: "cancel-nack", Outcome: "cancelled", AttemptCount: 2, FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "cancel-nack", Outcome: "cancelled", AttemptCount: 2, FinalDestination: dest})
 	})
 }
 
@@ -251,7 +249,7 @@ func checkNoRedeliveryAfter(t *testing.T, group *groupContext, dest, eventID, ou
 	control := receiveMessage(t, group, consumer)
 	ackMessage(t, group, control)
 	assertNoDelivery(t, group, consumer, "settled message to stay out of Messages")
-	group.vector.add(BehaviorEvent{ID: eventID, Outcome: outcome, FinalDestination: dest})
+	group.record(BehaviorEvent{ID: eventID, Outcome: outcome, FinalDestination: dest})
 }
 
 // assertDoubleSettlement checks that a second settlement returns fatal

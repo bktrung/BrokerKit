@@ -12,7 +12,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -95,9 +94,6 @@ func runWith(t testReporter, suite Suite) Report {
 	if suite.NewInspector == nil {
 		t.Fatalf("conformance: NewInspector is required")
 	}
-	if err := validateManifestState(groupManifest, pendingGroups, groupRunners); err != nil {
-		t.Fatalf("conformance: invalid group manifest: %v", err)
-	}
 
 	ctx := context.Background()
 	factoryCapabilities := suite.Driver.Capabilities()
@@ -140,10 +136,7 @@ func runWith(t testReporter, suite Suite) Report {
 		}
 	}
 
-	report := Report{
-		Driver:  suite.Driver.Name(),
-		Pending: append([]string(nil), pendingGroups...),
-	}
+	report := Report{Driver: suite.Driver.Name()}
 	defer func() {
 		if data, err := json.Marshal(report); err == nil {
 			t.Logf("conformance report: %s", data)
@@ -160,7 +153,7 @@ func runWith(t testReporter, suite Suite) Report {
 		profileCompleted := false
 		t.runSubtest(profile.String(), func(profileTest testReporter) {
 			profileStarted = true
-			result = runProfile(profileTest, ctx, conn, inspect, runID, profile, factoryCapabilities, inject, deadline, &report, suite.Driver, suite.Config, suite.NewFaultInjector)
+			result = runProfile(profileTest, ctx, conn, inspect, runID, profile, factoryCapabilities, inject, deadline, &report, suite)
 			profileCompleted = true
 		})
 		if profileCompleted {
@@ -174,7 +167,7 @@ func runWith(t testReporter, suite Suite) Report {
 		}
 	}
 	report.Profiles = profileReports
-	if len(groupRunners) != 0 && groupsRan == 0 {
+	if len(groupManifest) != 0 && groupsRan == 0 {
 		t.Logf("conformance: behavior vector comparison skipped: no groups completed")
 		t.Fatalf("conformance: filtered run executed no groups")
 	}
@@ -184,9 +177,6 @@ func runWith(t testReporter, suite Suite) Report {
 		}
 	} else {
 		t.Logf("conformance: behavior vector comparison skipped: %d of 2 profiles completed", profilesRan)
-	}
-	for _, pending := range report.Pending {
-		t.Logf("conformance: pending group=%s", pending)
 	}
 	return report
 }
@@ -202,9 +192,7 @@ func runProfile(
 	inject FaultInjector,
 	deadline DeadlineFixture,
 	report *Report,
-	drv driver.Driver,
-	cfg driver.Config,
-	injectFactory func(driver.Conn) (FaultInjector, error),
+	suite Suite,
 ) ProfileReport {
 	effective := effectiveCapabilities(conn.Capabilities(), profile)
 	inspectScope := "conformance.inspect." + runID + "." + profile.String() + "."
@@ -294,15 +282,16 @@ func runProfile(
 
 	result := ProfileReport{Profile: profile, Vector: BehaviorVector{}, Groups: []GroupResult{}}
 	profileFailed := false
-	tracked := newTrackedConn(conn)
+	named := make(map[string]struct{})
 	// Registered before any check runs so reclaim and survivor verification run
 	// on pass, fatal failure, or panic. Keep both inside one cleanup because
 	// t.Cleanup is LIFO.
 	t.Cleanup(func() {
-		for _, err := range tracked.reclaimRun(ctx, runID) {
+		destinations := slices.Sorted(maps.Keys(named))
+		for _, err := range reclaim(ctx, conn, runID, destinations) {
 			t.Errorf("conformance %s profile reclaim: %v", profile, err)
 		}
-		survivors, err := tracked.unreclaimedDestinations(ctx, runID)
+		survivors, err := unreclaimedDestinations(ctx, conn, runID, destinations)
 		if err != nil {
 			t.Errorf("conformance %s profile reclaim verification: %v", profile, err)
 		}
@@ -311,32 +300,23 @@ func runProfile(
 		}
 	})
 	for _, entry := range groupManifest {
-		runner, runnerExists := groupRunners[entry.name]
-		if !runnerExists {
-			continue
-		}
-		tracked.beginGroup()
 		var groupResult *groupContext
 		groupOK := t.runSubtest(entry.name, func(groupTest testReporter) {
 			rawT := groupTest.testingT()
 			groupResult = &groupContext{
-				t: rawT, ctx: ctx, conn: tracked, inspect: inspect,
+				t: rawT, ctx: ctx, conn: conn, inspect: inspect,
 				profile: profile, effective: effective, factoryCapabilities: factoryCapabilities, inject: inject, report: report,
-				drv: drv, cfg: cfg, injectFactory: injectFactory,
+				drv: suite.Driver, cfg: suite.Config, injectFactory: suite.NewFaultInjector,
 				checkNames: make(map[string]struct{}),
 				skips:      make(map[string]string), deadline: deadline,
-				runID: runID,
+				runID: runID, destinations: named,
 			}
-			runner(groupResult)
+			entry.run(groupResult)
 		})
 		groupFailed := !groupOK
 		if !groupOK {
 			profileFailed = true
 			t.Errorf("conformance group %s failed", entry.name)
-			for _, cleanupErr := range tracked.cleanup(ctx) {
-				profileFailed = true
-				t.Errorf("conformance group %s cleanup: %v", entry.name, cleanupErr)
-			}
 		}
 		if groupResult == nil {
 			if groupFailed {
@@ -371,128 +351,44 @@ func runProfile(
 	return result
 }
 
-type trackedConn struct {
-	driver.Conn
-	mu        sync.Mutex
-	producers map[*trackedProducer]struct{}
-	consumers map[*trackedConsumer]struct{}
-	touched   map[string]struct{} // current group destinations (for failed-group cleanup)
-	created   map[string]struct{} // all profile destinations (for profile-exit reclaim)
-}
-
-func newTrackedConn(conn driver.Conn) *trackedConn {
-	return &trackedConn{
-		Conn:      conn,
-		producers: make(map[*trackedProducer]struct{}),
-		consumers: make(map[*trackedConsumer]struct{}),
-		touched:   make(map[string]struct{}),
-		created:   make(map[string]struct{}),
-	}
-}
-
-func (c *trackedConn) beginGroup() {
-	c.mu.Lock()
-	c.touched = make(map[string]struct{})
-	c.mu.Unlock()
-}
-
-func (c *trackedConn) rememberDestinations(names ...string) {
-	c.mu.Lock()
-	for _, name := range names {
-		if name != "" {
-			c.touched[name] = struct{}{}
-			c.created[name] = struct{}{}
-		}
-	}
-	c.mu.Unlock()
-}
-
-func (c *trackedConn) touchedDestinations() []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return slices.Sorted(maps.Keys(c.touched))
-}
-
-func (c *trackedConn) createdDestinations() []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return slices.Sorted(maps.Keys(c.created))
-}
-
-func (c *trackedConn) Admin() driver.Admin {
-	raw := c.Conn.Admin()
-	base := &trackedAdminBase{Admin: raw, owner: c}
-	maintenance, ok := raw.(driver.Maintenance)
-	if !ok {
-		return &trackedAdminWithoutMaintenance{trackedAdminBase: base}
-	}
-	return &trackedAdmin{trackedAdminBase: base, maintenance: maintenance}
-}
-
-func (c *trackedConn) Producer(ctx context.Context, cfg driver.ProducerConfig) (driver.Producer, error) {
-	producer, err := c.Conn.Producer(ctx, cfg)
-	if err != nil {
-		return nil, err
-	}
-	tracked := &trackedProducer{Producer: producer, owner: c}
-	c.mu.Lock()
-	c.producers[tracked] = struct{}{}
-	c.mu.Unlock()
-	return tracked, nil
-}
-
-func (c *trackedConn) Consumer(ctx context.Context, cfg driver.ConsumerConfig) (driver.Consumer, error) {
-	consumer, err := c.Conn.Consumer(ctx, cfg)
-	if err != nil {
-		return nil, err
-	}
-	tracked := &trackedConsumer{Consumer: consumer, owner: c}
-	c.rememberDestinations(cfg.Destinations...)
-	c.rememberDestinations(slices.Collect(maps.Keys(cfg.PerDestination))...)
-	c.mu.Lock()
-	c.consumers[tracked] = struct{}{}
-	c.mu.Unlock()
-	if pauser, ok := consumer.(driver.Pauser); ok {
-		return &trackedPauserConsumer{trackedConsumer: tracked, Pauser: pauser}, nil
-	}
-	return tracked, nil
-}
-
-type trackedPauserConsumer struct {
-	*trackedConsumer
-	driver.Pauser
-}
-
-// cleanup reclaims destinations touched by the current group after a failure.
-func (c *trackedConn) cleanup(ctx context.Context) []error {
-	consumers, producers := c.trackedHandles()
-	return c.reclaim(ctx, consumers, producers, c.touchedDestinations())
-}
-
-// reclaimRun reclaims every destination recorded or discovered for runID.
-func (c *trackedConn) reclaimRun(ctx context.Context, runID string) []error {
-	recorded := c.createdDestinations()
-	orphaned, err := c.discoverRunDestinations(ctx, runID, recorded)
+// reclaim deletes every destination the profile named or the broker still holds
+// for runID, and returns what it could not delete.
+func reclaim(ctx context.Context, conn driver.Conn, runID string, named []string) []error {
 	var errs []error
+	pending, err := runDestinations(ctx, conn, runID, named)
 	if err != nil {
 		errs = append(errs, err)
 	}
-	destinations := slices.Compact(slices.Sorted(slices.Values(append(recorded, orphaned...))))
-	consumers, producers := c.trackedHandles()
-	return append(errs, c.reclaim(ctx, consumers, producers, destinations)...)
+	// Retry prune refusals across passes to honor dependency order.
+	for len(pending) > 0 {
+		var next []string
+		var refused []error
+		for _, destination := range pending {
+			err := purgeAndPruneIfSupported(ctx, conn, destination)
+			if _, ok := errors.AsType[*pruneRefusalError](err); ok {
+				next = append(next, destination)
+				refused = append(refused, err)
+			} else if err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if len(next) == len(pending) {
+			return append(errs, refused...)
+		}
+		pending = next
+	}
+	return errs
 }
 
-// unreclaimedDestinations reports destinations created by this profile that
-// still exist after reclaimRun. Drivers without Maintenance are skipped.
-func (c *trackedConn) unreclaimedDestinations(ctx context.Context, runID string) ([]string, error) {
-	if _, ok := c.Conn.Admin().(driver.Maintenance); !ok {
+// unreclaimedDestinations reports the profile's destinations that still exist
+// after reclaim. Drivers without Maintenance are skipped.
+func unreclaimedDestinations(ctx context.Context, conn driver.Conn, runID string, named []string) ([]string, error) {
+	admin := conn.Admin()
+	if _, ok := admin.(driver.Maintenance); !ok {
 		return nil, nil
 	}
-	recorded := c.createdDestinations()
-	orphaned, err := c.discoverRunDestinations(ctx, runID, recorded)
-	candidates := slices.Compact(slices.Sorted(slices.Values(append(recorded, orphaned...))))
-	admin := c.Conn.Admin()
-	survivors := make([]string, 0, len(candidates))
+	candidates, err := runDestinations(ctx, conn, runID, named)
+	var survivors []string
 	for _, destination := range candidates {
 		_, describeErr := admin.DescribeTopology(ctx, []string{destination})
 		if errors.Is(describeErr, driver.ErrDestinationMissing) {
@@ -507,190 +403,30 @@ func (c *trackedConn) unreclaimedDestinations(ctx context.Context, runID string)
 	return survivors, err
 }
 
-// discoverRunDestinations scans broker scopes matching recorded head.runID.
-// prefixes so destinations created on private connections are also reclaimed.
-func (c *trackedConn) discoverRunDestinations(ctx context.Context, runID string, recorded []string) ([]string, error) {
-	if runID == "" {
-		return nil, nil
+// runDestinations returns named plus every destination the broker holds under
+// the same head.runID. scopes, so one a check derived from a scope prefix is
+// reclaimed too. When the scan fails it returns named with the error.
+func runDestinations(ctx context.Context, conn driver.Conn, runID string, named []string) ([]string, error) {
+	var scopes []string
+	for _, destination := range named {
+		head, _, _ := strings.Cut(destination, ".")
+		scopes = append(scopes, head+"."+runID+".")
 	}
-	seen := make(map[string]struct{}, len(recorded))
-	scopes := make([]string, 0, len(recorded))
-	for _, destination := range recorded {
-		head, _, ok := strings.Cut(destination, ".")
-		if !ok {
-			continue
-		}
-		scope := head + "." + runID + "."
-		if _, duplicate := seen[scope]; duplicate {
-			continue
-		}
-		seen[scope] = struct{}{}
-		scopes = append(scopes, scope)
-	}
+	slices.Sort(scopes)
+	scopes = slices.Compact(scopes)
 	if len(scopes) == 0 {
 		return nil, nil
 	}
-	diff, err := c.Conn.Admin().EnsureTopology(ctx, driver.TopologySpec{
-		Scope:     scopes,
-		Effective: c.Capabilities(),
-	})
+	diff, err := conn.Admin().EnsureTopology(ctx, driver.TopologySpec{Scope: scopes, Effective: conn.Capabilities()})
 	if err != nil {
-		return nil, fmt.Errorf("discover run destinations: %w", err)
+		return named, fmt.Errorf("discover run destinations: %w", err)
 	}
-	orphaned := make([]string, 0, len(diff.Orphaned))
+	all := slices.Clone(named)
 	for _, orphan := range diff.Orphaned {
-		orphaned = append(orphaned, orphan.Name)
+		all = append(all, orphan.Name)
 	}
-	return orphaned, nil
-}
-
-func (c *trackedConn) trackedHandles() ([]*trackedConsumer, []*trackedProducer) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	consumers := make([]*trackedConsumer, 0, len(c.consumers))
-	for consumer := range c.consumers {
-		consumers = append(consumers, consumer)
-	}
-	producers := make([]*trackedProducer, 0, len(c.producers))
-	for producer := range c.producers {
-		producers = append(producers, producer)
-	}
-	return consumers, producers
-}
-
-func (c *trackedConn) reclaim(ctx context.Context, consumers []*trackedConsumer, producers []*trackedProducer, destinations []string) []error {
-	var errs []error
-	// Release consumers first so Prune does not refuse attached destinations.
-	for _, consumer := range consumers {
-		if err := consumer.Release(ctx); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	// Retry prune refusals across passes to honor dependency order.
-	pending := slices.Clone(destinations)
-	for len(pending) > 0 {
-		next := make([]string, 0, len(pending))
-		var refused []error
-		progressed := false
-		for _, destination := range pending {
-			if err := purgeAndPruneIfSupported(ctx, c.Conn, destination); err != nil {
-				if _, ok := errors.AsType[*pruneRefusalError](err); ok {
-					next = append(next, destination)
-					refused = append(refused, err)
-					continue
-				}
-				errs = append(errs, err)
-				continue
-			}
-			progressed = true
-		}
-		if len(next) == 0 {
-			break
-		}
-		if !progressed {
-			errs = append(errs, refused...)
-			break
-		}
-		pending = next
-	}
-	for _, producer := range producers {
-		if err := producer.Close(ctx); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errs
-}
-
-func (c *trackedConn) removeProducer(producer *trackedProducer) {
-	c.mu.Lock()
-	delete(c.producers, producer)
-	c.mu.Unlock()
-}
-
-func (c *trackedConn) removeConsumer(consumer *trackedConsumer) {
-	c.mu.Lock()
-	delete(c.consumers, consumer)
-	c.mu.Unlock()
-}
-
-type trackedProducer struct {
-	driver.Producer
-	owner *trackedConn
-}
-
-func (p *trackedProducer) Publish(ctx context.Context, messages ...driver.OutboundMessage) error {
-	for _, message := range messages {
-		p.owner.rememberDestinations(message.Destination)
-	}
-	return p.Producer.Publish(ctx, messages...)
-}
-
-func (p *trackedProducer) Close(ctx context.Context) error {
-	err := p.Producer.Close(ctx)
-	if err == nil {
-		p.owner.removeProducer(p)
-	}
-	return err
-}
-
-type trackedConsumer struct {
-	driver.Consumer
-	owner *trackedConn
-}
-
-func (c *trackedConsumer) Stop(ctx context.Context) error {
-	err := c.Consumer.Stop(ctx)
-	if err == nil {
-		c.owner.removeConsumer(c)
-	}
-	return err
-}
-
-func (c *trackedConsumer) Release(ctx context.Context) error {
-	err := c.Consumer.Release(ctx)
-	if err == nil {
-		c.owner.removeConsumer(c)
-	}
-	return err
-}
-
-type trackedAdminBase struct {
-	driver.Admin
-	owner *trackedConn
-}
-
-func (a *trackedAdminBase) EnsureTopology(ctx context.Context, spec driver.TopologySpec) (driver.TopologyDiff, error) {
-	for _, destination := range spec.Destinations {
-		a.owner.rememberDestinations(destination.Name)
-	}
-	for _, binding := range spec.Bindings {
-		a.owner.rememberDestinations(binding.Destination)
-	}
-	return a.Admin.EnsureTopology(ctx, spec)
-}
-
-func (a *trackedAdminBase) DescribeTopology(ctx context.Context, names []string) (driver.TopologyState, error) {
-	a.owner.rememberDestinations(names...)
-	return a.Admin.DescribeTopology(ctx, names)
-}
-
-type trackedAdmin struct {
-	*trackedAdminBase
-	maintenance driver.Maintenance
-}
-
-func (a *trackedAdmin) Purge(ctx context.Context, name string) (int64, error) {
-	a.owner.rememberDestinations(name)
-	return a.maintenance.Purge(ctx, name)
-}
-
-func (a *trackedAdmin) Prune(ctx context.Context, names []string) ([]driver.PruneResult, error) {
-	a.owner.rememberDestinations(names...)
-	return a.maintenance.Prune(ctx, names)
-}
-
-type trackedAdminWithoutMaintenance struct {
-	*trackedAdminBase
+	slices.Sort(all)
+	return slices.Compact(all), nil
 }
 
 func purgeIfSupported(ctx context.Context, conn driver.Conn, destination string) error {
@@ -730,13 +466,8 @@ func cleanupProfileErrors(ctx context.Context, conn driver.Conn, producer driver
 		}
 	}
 	if consumer != nil {
-		if err := consumer.Stop(ctx); err != nil {
+		if err := stopOrRelease(ctx, consumer); err != nil {
 			errs = append(errs, fmt.Errorf("stop profile consumer: %w", err))
-			if errors.Is(err, driver.ErrResourcesOutstanding) {
-				if releaseErr := consumer.Release(ctx); releaseErr != nil {
-					errs = append(errs, fmt.Errorf("release profile consumer: %w", releaseErr))
-				}
-			}
 		}
 	}
 	if maintenance, ok := conn.Admin().(driver.Maintenance); ok {
@@ -753,6 +484,16 @@ func cleanupProfileErrors(ctx context.Context, conn driver.Conn, producer driver
 		}
 	}
 	return errs
+}
+
+// stopOrRelease stops consumer and returns why it could not. A consumer that did
+// not stop is released, because while it stays attached the broker refuses to
+// delete its destination.
+func stopOrRelease(ctx context.Context, consumer driver.Consumer) error {
+	if err := consumer.Stop(ctx); err != nil {
+		return errors.Join(err, consumer.Release(ctx))
+	}
+	return nil
 }
 
 type pruneRefusalError struct {
@@ -866,14 +607,6 @@ func (r Report) WriteMarkdown(w io.Writer) error {
 		if _, err := fmt.Fprintf(w, "| %s | %s | %s | %s | %s |\n",
 			capability.Profile, capability.Capability, capability.Declared,
 			capability.Status, capability.Evidence); err != nil {
-			return err
-		}
-	}
-	if _, err := fmt.Fprintln(w, "\n## Pending groups"); err != nil {
-		return err
-	}
-	for _, pending := range r.Pending {
-		if _, err := fmt.Fprintf(w, "- %s\n", pending); err != nil {
 			return err
 		}
 	}

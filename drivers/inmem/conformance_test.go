@@ -175,13 +175,14 @@ func TestConformance(t *testing.T) {
 	var output bytes.Buffer
 	report := runConformance(t, Driver{clock: clock.NewFake(clock.NewReal().Now())})
 	assertOnlyBacklogSkips(t, report)
+	assertEveryCapabilityHasEvidence(t, report)
 	require.NoError(t, report.WriteMarkdown(&output))
 	t.Log(output.String())
 }
 
 func TestConformanceMinimalCapabilities(t *testing.T) {
 	t.Parallel()
-	runConformance(t, Driver{clock: clock.NewFake(clock.NewReal().Now()), minimal: true})
+	assertEveryCapabilityHasEvidence(t, runConformance(t, Driver{clock: clock.NewFake(clock.NewReal().Now()), minimal: true}))
 }
 
 func runConformance(t *testing.T, candidate Driver) conformance.Report {
@@ -193,6 +194,31 @@ func runConformance(t *testing.T, candidate Driver) conformance.Report {
 		NewFaultInjector:   newFaultInjector,
 		NewDeadlineFixture: newDeadlineFixture,
 	})
+}
+
+// assertEveryCapabilityHasEvidence pins the capability rows of both profiles, so
+// a probe that returns early without recording its result is noticed.
+func assertEveryCapabilityHasEvidence(t *testing.T, report conformance.Report) {
+	t.Helper()
+	recorded := make(map[conformance.Profile][]string)
+	for _, result := range report.Capabilities {
+		recorded[result.Profile] = append(recorded[result.Profile], result.Capability)
+	}
+	for _, profile := range []conformance.Profile{conformance.ProfileFull, conformance.ProfileStrictPortability} {
+		require.ElementsMatch(t, []string{
+			"PerMessageAck", "PerMessageAck/independent",
+			"OrderedByKey", "OrderedByKey/receipt",
+			"Fanout", "Fanout/delivery",
+			"NativeDelay", "NativeDelay/delivery",
+			"NativeDeliveryCount", "NativeDeliveryCount/redelivery",
+			"NativeDLQ", "NackRequeueFalse/settlement",
+			"ConsumerScaling", "ConsumerScaling/delivery",
+			"LagQueryable", "LagQueryable/query",
+			"MaxMessageBytes", "MaxMessageBytes/probe",
+			"MaxHeaderBytes", "MaxHeaderBytes/probe",
+			"Exclusive/competition",
+		}, recorded[profile], "%s profile", profile)
+	}
 }
 
 // assertOnlyBacklogSkips pins the exact skips. The strict profile turns backlog

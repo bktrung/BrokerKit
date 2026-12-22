@@ -6,25 +6,18 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/bktrung/brokerkit/driver"
 )
 
-func reclaimGroupRunners(destination string) map[string]groupRunner {
-	return map[string]groupRunner{
-		"reclaim": func(group *groupContext) {
-			group.Check("a check creates a destination and leaves it to the run", func(t *testing.T) {
-				producer := newProducer(t, group, profileDestination(group, destination), driver.ProducerConfig{Effective: &group.effective})
-				if err := producer.Publish(group.ctx, driver.OutboundMessage{Destination: destination, Body: []byte("reclaim")}); err != nil {
-					t.Fatalf("Publish(%q): %v", destination, err)
-				}
-			})
-		},
-	}
+func reclaimGroup(name string) manifestEntry {
+	return manifestEntry{name: "reclaim", declared: 1, run: func(group *groupContext) {
+		group.Check("a check creates a destination and leaves it to the run", func(t *testing.T) {
+			mustPublish(t, group, openProducer(t, group, group.dest(name)), group.dest(name), []byte("reclaim")...)
+		})
+	}}
 }
 
 func TestRunReportsADestinationTheReclaimDidNotDelete(t *testing.T) {
-	useOnlyGroups(t, []manifestEntry{{name: "reclaim", declared: 1}}, reclaimGroupRunners("reclaim.survivor"))
+	useOnlyGroups(t, reclaimGroup("reclaim.survivor"))
 	conn := newFakeConn(fakeOptions{keepOnPrune: "survivor"})
 	_, out, failed, _ := runCapturing(t, Suite{Driver: fakeDriver{conn: conn}, NewInspector: fakeInspector}, nil)
 	if !failed {
@@ -38,7 +31,7 @@ func TestRunReportsADestinationTheReclaimDidNotDelete(t *testing.T) {
 }
 
 func TestRunReportsFailedDestinationRead(t *testing.T) {
-	useOnlyGroups(t, []manifestEntry{{name: "reclaim", declared: 1}}, reclaimGroupRunners("reclaim.read-failure"))
+	useOnlyGroups(t, reclaimGroup("reclaim.read-failure"))
 	conn := newFakeConn(fakeOptions{describeErrName: "read-failure", describeErr: errors.New("deliberate describe failure")})
 	_, out, failed, _ := runCapturing(t, Suite{Driver: fakeDriver{conn: conn}, NewInspector: fakeInspector}, nil)
 	if !failed {
@@ -58,7 +51,7 @@ func TestRunReportsFailedDestinationRead(t *testing.T) {
 }
 
 func TestRunKeepsADestinationTheFixtureCarriedBeforeIt(t *testing.T) {
-	useOnlyGroups(t, []manifestEntry{{name: "reclaim", declared: 1}}, reclaimGroupRunners("reclaim.fresh"))
+	useOnlyGroups(t, reclaimGroup("reclaim.fresh"))
 	const seeded = "reclaim.seeded.history"
 	conn := newFakeConn(fakeOptions{scanOrphans: true})
 	conn.queues[seeded] = nil
@@ -69,7 +62,7 @@ func TestRunKeepsADestinationTheFixtureCarriedBeforeIt(t *testing.T) {
 }
 
 func TestRunLooksForSurvivorsAfterItReclaims(t *testing.T) {
-	useOnlyGroups(t, []manifestEntry{{name: "reclaim", declared: 1}}, reclaimGroupRunners("reclaim.order"))
+	useOnlyGroups(t, reclaimGroup("reclaim.order"))
 	conn := newFakeConn(fakeOptions{})
 	Run(t, Suite{Driver: fakeDriver{conn: conn}, NewInspector: fakeInspector})
 

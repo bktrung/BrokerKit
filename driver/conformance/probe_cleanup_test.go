@@ -12,7 +12,7 @@ import (
 )
 
 func TestInspectProbeSurvivesADirtyBroker(t *testing.T) {
-	useOnlyGroups(t, nil, map[string]groupRunner{})
+	useOnlyGroups(t)
 	conn := newFakeConn(fakeOptions{})
 	for _, profile := range []Profile{ProfileFull, ProfileStrictPortability} {
 		conn.queues["conformance.inspect."+profile.String()+".probe"] = []fakeMessage{{message: driver.OutboundMessage{Body: []byte("old residue")}}}
@@ -42,11 +42,11 @@ func TestInspectProbeSurvivesADirtyBroker(t *testing.T) {
 }
 
 func TestInspectProbeReclaimsItsDestination(t *testing.T) {
-	useOnlyGroups(t, nil, map[string]groupRunner{})
+	useOnlyGroups(t)
 	conn := newFakeConn(fakeOptions{})
 	const destination = "conformance.inspect.reclaim-test-run.full.probe"
 	if !t.Run("completed profile", func(t *testing.T) {
-		runProfile(realReporter{t: t}, context.Background(), conn, fakeInspect(conn), "reclaim-test-run", ProfileFull, driver.Capabilities{}, nil, nil, &Report{}, fakeDriver{conn: conn}, driver.Config{}, nil)
+		runProfile(realReporter{t: t}, context.Background(), conn, fakeInspect(conn), "reclaim-test-run", ProfileFull, driver.Capabilities{}, nil, nil, &Report{}, Suite{Driver: fakeDriver{conn: conn}})
 	}) {
 		t.Fatal("completed profile failed")
 	}

@@ -10,22 +10,20 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
-func init() { registerGroup("publish", runPublish) }
-
 func runPublish(group *groupContext) {
 	group.Check("confirmed publish is visible in the destination", func(t *testing.T) {
-		const dest = "publish.visible"
+		dest := group.dest("publish.visible")
 		mustPublish(t, group, openProducer(t, group, dest), dest, []byte("visible")...)
 		assertReadyCount(t, group, dest, 1)
-		group.vector.add(BehaviorEvent{ID: "confirmed-visible", Outcome: "ok", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "confirmed-visible", Outcome: "ok", FinalDestination: dest})
 	})
 
 	group.Check("zero-value publish config accepts a normal message", func(t *testing.T) {
-		const dest = "publish.zero"
-		producer := newProducer(t, group, profileDestination(group, dest), driver.ProducerConfig{})
+		dest := group.dest("publish.zero")
+		producer := newProducer(t, group, dest, driver.ProducerConfig{})
 		mustPublish(t, group, producer, dest, []byte("default")...)
 		assertReadyCount(t, group, dest, 1)
-		group.vector.add(BehaviorEvent{ID: "zero-value", Outcome: "ok", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "zero-value", Outcome: "ok", FinalDestination: dest})
 	})
 
 	group.Check("canceled Producer creation returns transient without a producer", func(t *testing.T) {
@@ -44,70 +42,70 @@ func runPublish(group *groupContext) {
 		if err := next.Close(group.ctx); err != nil {
 			t.Fatalf("Producer.Close() after cancelled construction = %v", err)
 		}
-		group.vector.add(BehaviorEvent{ID: "cancel-producer", Outcome: "cancelled", FinalDestination: "producer"})
+		group.record(BehaviorEvent{ID: "cancel-producer", Outcome: "cancelled", FinalDestination: "producer"})
 	})
 
 	group.Check("cancelled producer Close returns transient and leaves the producer usable", func(t *testing.T) {
-		const dest = "publish.cancel-close"
+		dest := group.dest("publish.cancel-close")
 		producer := openProducer(t, group, dest)
 		ctx, cancel := context.WithCancel(group.ctx)
 		cancel()
 		assertCancelled(t, "Producer.Close", producer.Close(ctx))
 		mustPublish(t, group, producer, dest)
 		assertReadyCount(t, group, dest, 1)
-		group.vector.add(BehaviorEvent{ID: "cancel-producer-close", Outcome: "cancelled", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "cancel-producer-close", Outcome: "cancelled", FinalDestination: dest})
 	})
 
 	group.Check("partial publish reports only the missing message", func(t *testing.T) {
-		const dest = "publish.partial"
+		dest := group.dest("publish.partial")
 		producer := openProducer(t, group, dest)
 		err := producer.Publish(group.ctx,
 			driver.OutboundMessage{Destination: dest, Body: []byte("accepted")},
-			driver.OutboundMessage{Destination: "publish.missing", Body: []byte("rejected")},
+			driver.OutboundMessage{Destination: group.dest("publish.missing"), Body: []byte("rejected")},
 		)
 		assertMissingPublishIndexes(t, err, 1)
 		assertReadyCount(t, group, dest, 1)
-		group.vector.add(BehaviorEvent{ID: "partial-failure", Outcome: "partial", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "partial-failure", Outcome: "partial", FinalDestination: dest})
 	})
 
 	group.Check("publishing only to a missing destination is classified", func(t *testing.T) {
-		const missing = "publish.no-such-destination"
-		producer := openProducer(t, group, "publish.missing-only")
+		missing := group.dest("publish.no-such-destination")
+		producer := openProducer(t, group, group.dest("publish.missing-only"))
 		assertErrIsAndKind(t, "Publish", producer.Publish(group.ctx, driver.OutboundMessage{Destination: missing}), driver.ErrDestinationMissing, driver.KindNotFound)
-		group.vector.add(BehaviorEvent{ID: "missing-destination", Outcome: "not_found", FinalDestination: missing})
+		group.record(BehaviorEvent{ID: "missing-destination", Outcome: "not_found", FinalDestination: missing})
 	})
 
 	group.Check("total publish failure reports every message", func(t *testing.T) {
-		producer := openProducer(t, group, "publish.total")
+		producer := openProducer(t, group, group.dest("publish.total"))
 		err := producer.Publish(group.ctx,
-			driver.OutboundMessage{Destination: "publish.total.missing-a"},
-			driver.OutboundMessage{Destination: "publish.total.missing-b"},
+			driver.OutboundMessage{Destination: group.dest("publish.total.missing-a")},
+			driver.OutboundMessage{Destination: group.dest("publish.total.missing-b")},
 		)
 		assertMissingPublishIndexes(t, err, 0, 1)
-		group.vector.add(BehaviorEvent{ID: "total-failure", Outcome: "failed", FinalDestination: "publish.total"})
+		group.record(BehaviorEvent{ID: "total-failure", Outcome: "failed", FinalDestination: "publish.total"})
 	})
 
 	group.Check("empty publish is a no-op", func(t *testing.T) {
-		const dest = "publish.empty"
+		dest := group.dest("publish.empty")
 		if err := openProducer(t, group, dest).Publish(group.ctx); err != nil {
 			t.Fatalf("empty Publish() error = %v", err)
 		}
 		assertReadyCount(t, group, dest, 0)
-		group.vector.add(BehaviorEvent{ID: "empty-publish", Outcome: "ok", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "empty-publish", Outcome: "ok", FinalDestination: dest})
 	})
 
 	group.Check("cancelled context prevents publishing", func(t *testing.T) {
-		const dest = "publish.cancelled"
+		dest := group.dest("publish.cancelled")
 		producer := openProducer(t, group, dest)
 		ctx, cancel := context.WithCancel(group.ctx)
 		cancel()
 		assertCancelled(t, "Publish", producer.Publish(ctx, driver.OutboundMessage{Destination: dest}))
 		assertReadyCount(t, group, dest, 0)
-		group.vector.add(BehaviorEvent{ID: "cancelled", Outcome: "cancelled", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "cancelled", Outcome: "cancelled", FinalDestination: dest})
 	})
 
 	group.Check("body bytes survive publish", func(t *testing.T) {
-		const dest = "publish.body"
+		dest := group.dest("publish.body")
 		body := []byte{0, 1, 2, 255}
 		mustPublish(t, group, openProducer(t, group, dest), dest, body...)
 		message := receiveMessage(t, group, openConsumer(t, group, dest, 2))
@@ -115,11 +113,11 @@ func runPublish(group *groupContext) {
 			t.Fatalf("Body = %v, want %v", message.Body, body)
 		}
 		ackMessage(t, group, message)
-		group.vector.add(BehaviorEvent{ID: "body-fidelity", Outcome: "ok", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "body-fidelity", Outcome: "ok", FinalDestination: dest})
 	})
 
 	group.Check("headers survive publish", func(t *testing.T) {
-		const dest = "publish.headers"
+		dest := group.dest("publish.headers")
 		headers := []driver.Header{{Key: "x-trace", Value: []byte("trace-1")}, {Key: "x-empty", Value: nil}}
 		mustPublishMsgs(t, group, openProducer(t, group, dest), driver.OutboundMessage{Destination: dest, Headers: headers})
 		message := receiveMessage(t, group, openConsumer(t, group, dest, 2))
@@ -133,11 +131,11 @@ func runPublish(group *groupContext) {
 			t.Fatalf("x-empty value length = %d, want 0", len(empty.Value))
 		}
 		ackMessage(t, group, message)
-		group.vector.add(BehaviorEvent{ID: "header-fidelity", Outcome: "ok", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "header-fidelity", Outcome: "ok", FinalDestination: dest})
 	})
 
 	group.Check("routing key survives publish", func(t *testing.T) {
-		const dest = "publish.key"
+		dest := group.dest("publish.key")
 		key := []byte("order-42")
 		mustPublishMsgs(t, group, openProducer(t, group, dest), driver.OutboundMessage{Destination: dest, Key: key})
 		message := receiveMessage(t, group, openConsumer(t, group, dest, 2))
@@ -145,11 +143,11 @@ func runPublish(group *groupContext) {
 			t.Fatalf("Key = %q, want %q", message.Key, key)
 		}
 		ackMessage(t, group, message)
-		group.vector.add(BehaviorEvent{ID: "key-fidelity", Outcome: "ok", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "key-fidelity", Outcome: "ok", FinalDestination: dest})
 	})
 
 	group.Check("message and header inputs are not mutated by publish", func(t *testing.T) {
-		const dest = "publish.clone"
+		dest := group.dest("publish.clone")
 		message := driver.OutboundMessage{
 			Destination: dest,
 			Key:         []byte("original-key"),
@@ -164,16 +162,16 @@ func runPublish(group *groupContext) {
 			t.Fatalf("published message = %q, want %q", actual, want)
 		}
 		ackMessage(t, group, got)
-		group.vector.add(BehaviorEvent{ID: "input-copy", Outcome: "ok", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "input-copy", Outcome: "ok", FinalDestination: dest})
 	})
 
 	group.Check("over-limit publish is rejected", func(t *testing.T) {
-		const dest = "publish.limits"
+		dest := group.dest("publish.limits")
 		caps, producer := group.effective, openProducer(t, group, dest)
 		if caps.MaxMessageBytes > 0 {
 			err := producer.Publish(group.ctx, driver.OutboundMessage{Destination: dest, Body: make([]byte, caps.MaxMessageBytes+1)})
 			assertTooLargePublish(t, err, 0)
-			group.vector.add(BehaviorEvent{ID: "message-too-large", Outcome: "too_large", FinalDestination: dest})
+			group.record(BehaviorEvent{ID: "message-too-large", Outcome: "too_large", FinalDestination: dest})
 		}
 		if caps.MaxHeaderBytes > 0 {
 			err := producer.Publish(group.ctx, driver.OutboundMessage{
@@ -181,13 +179,14 @@ func runPublish(group *groupContext) {
 				Headers:     []driver.Header{{Key: "x-over-limit", Value: make([]byte, caps.MaxHeaderBytes+1)}},
 			})
 			assertTooLargePublish(t, err, 0)
-			group.vector.add(BehaviorEvent{ID: "headers-too-large", Outcome: "too_large", FinalDestination: dest})
+			group.record(BehaviorEvent{ID: "headers-too-large", Outcome: "too_large", FinalDestination: dest})
 		}
 		assertReadyCount(t, group, dest, 0)
 	})
 
 	group.Check("concurrent publishes are all confirmed", func(t *testing.T) {
-		const dest, count = "publish.concurrent", 8
+		dest := group.dest("publish.concurrent")
+		const count = 8
 		producer := openProducer(t, group, dest)
 		var wg sync.WaitGroup
 		start, ready, errs := make(chan struct{}), make(chan struct{}, count), make(chan error, count)
@@ -210,7 +209,7 @@ func runPublish(group *groupContext) {
 			}
 		}
 		assertReadyCount(t, group, dest, count)
-		group.vector.add(BehaviorEvent{ID: "concurrent-publish", Outcome: "ok", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "concurrent-publish", Outcome: "ok", FinalDestination: dest})
 	})
 }
 

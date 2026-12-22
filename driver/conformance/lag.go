@@ -6,11 +6,9 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
-func init() { registerGroup("lag", runLag) }
-
 func runLag(group *groupContext) {
 	group.Check("lag covers each subscribed destination and no others", func(t *testing.T) {
-		const first, second = "lag.coverage.first", "lag.coverage.second"
+		first, second := group.dest("lag.coverage.first"), group.dest("lag.coverage.second")
 		firstProducer, secondProducer := openProducer(t, group, first), openProducer(t, group, second)
 		consumer := newConsumerFor(t, group, driver.ConsumerConfig{Destinations: []string{first, second}, Prefetch: 1, Effective: &group.effective})
 		if err := consumer.Drain(group.ctx); err != nil {
@@ -28,7 +26,7 @@ func runLag(group *groupContext) {
 	})
 
 	group.Check("lag rises across each published backlog step", func(t *testing.T) {
-		const name = "lag.rises"
+		name := group.dest("lag.rises")
 		producer, consumer := openPair(t, group, name, 1)
 		previous, ok := lagFor(t, group, consumer, name)
 		if !ok {
@@ -46,7 +44,7 @@ func runLag(group *groupContext) {
 	})
 
 	group.Check("lag falls across each settled backlog step", func(t *testing.T) {
-		const name = "lag.falls"
+		name := group.dest("lag.falls")
 		producer, consumer := openPair(t, group, name, 1)
 		publishCount(t, group, producer, name, 3)
 		previous, ok := lagFor(t, group, consumer, name)
@@ -65,7 +63,7 @@ func runLag(group *groupContext) {
 	})
 
 	group.Check("lag equals broker ready depth at the same observation", func(t *testing.T) {
-		const name = "lag.accuracy"
+		name := group.dest("lag.accuracy")
 		producer, consumer := openPair(t, group, name, 1)
 		if err := consumer.Drain(group.ctx); err != nil {
 			t.Fatal(err)
@@ -79,7 +77,7 @@ func runLag(group *groupContext) {
 	})
 
 	group.Check("unavailable lag returns a classified unsupported error", func(t *testing.T) {
-		const name = "lag.unsupported"
+		name := group.dest("lag.unsupported")
 		_, consumer := openPair(t, group, name, 1)
 		_, err := consumer.Lag(group.ctx)
 		if group.effective.LagQueryable {

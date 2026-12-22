@@ -18,45 +18,27 @@ const (
 	publishOrderPartitions = 1
 )
 
-func init() { registerGroup("deferred", runDeferred) }
-
 func deferredDestinations(group *groupContext) []driver.DestinationSpec {
 	destinations := []driver.DestinationSpec{
-		{Name: "deferred.bounded-late", Delay: deferredDelay},
-		{Name: publishOrderName, Partitions: publishOrderPartitions, Delay: deferredDelay},
-		{Name: "deferred.destination-delay", Delay: deferredDelay},
-		{Name: "deferred.destination-delay.control"},
-		{Name: "deferred.zero"},
-		{Name: "deferred.auxiliary", Delay: deferredDelay},
-		{Name: "deferred.auxiliary.control"},
-		{Name: "deferred.ready", Delay: deferredDelay},
-		{Name: "deferred.ready.control"},
-		{Name: "deferred.release", Delay: deferredDelay},
-		{Name: "deferred.release.control"},
+		{Name: group.dest("deferred.bounded-late"), Delay: deferredDelay},
+		{Name: group.dest(publishOrderName), Partitions: publishOrderPartitions, Delay: deferredDelay},
+		{Name: group.dest("deferred.destination-delay"), Delay: deferredDelay},
+		{Name: group.dest("deferred.destination-delay.control")},
+		{Name: group.dest("deferred.zero")},
+		{Name: group.dest("deferred.auxiliary"), Delay: deferredDelay},
+		{Name: group.dest("deferred.auxiliary.control")},
+		{Name: group.dest("deferred.ready"), Delay: deferredDelay},
+		{Name: group.dest("deferred.ready.control")},
+		{Name: group.dest("deferred.release"), Delay: deferredDelay},
+		{Name: group.dest("deferred.release.control")},
 	}
 	if group.deadline != nil {
 		destinations = append(destinations,
-			driver.DestinationSpec{Name: "deferred.deadline", Delay: deferredDelay},
-			driver.DestinationSpec{Name: "deferred.deadline.control"},
+			driver.DestinationSpec{Name: group.dest("deferred.deadline"), Delay: deferredDelay},
+			driver.DestinationSpec{Name: group.dest("deferred.deadline.control")},
 		)
 	}
 	return destinations
-}
-
-func scopeDelays(group *groupContext, delays map[string]time.Duration) map[string]time.Duration {
-	if len(delays) == 0 {
-		return nil
-	}
-	scoped := make(map[string]time.Duration, len(delays))
-	for destination, delay := range delays {
-		if delay > 0 {
-			scoped[profileDestination(group, destination)] = delay
-		}
-	}
-	if len(scoped) == 0 {
-		return nil
-	}
-	return scoped
 }
 
 func warmDeferredTopology(group *groupContext) {
@@ -70,8 +52,8 @@ func runDeferred(group *groupContext) {
 	warmDeferredTopology(group)
 
 	group.Check("deferred delivery is bounded in lateness", func(t *testing.T) {
-		const name = "deferred.bounded-late"
-		producer := newDeferredProducer(t, group, profileDestination(group, name), deferredDelay)
+		name := group.dest("deferred.bounded-late")
+		producer := newDeferredProducer(t, group, name, deferredDelay)
 		consumer := deferredConsumer(t, group, []string{name}, map[string]time.Duration{name: deferredDelay}, 1)
 		earliestDue := deferredNow(group).Add(deferredDelay)
 		mustPublish(t, group, producer, name, []byte("bounded")...)
@@ -83,13 +65,13 @@ func runDeferred(group *groupContext) {
 			t.Fatalf("ReceivedAt=%s, want between %s and %s", message.ReceivedAt, earliestDue, latestDelivery)
 		}
 		ackMessage(t, group, message)
-		group.vector.add(BehaviorEvent{ID: "deferred-bounded-late", Outcome: "bounded", FinalDestination: name})
+		group.record(BehaviorEvent{ID: "deferred-bounded-late", Outcome: "bounded", FinalDestination: name})
 	})
 
 	group.Check("destination delay delivers a destination's messages in publish order", func(t *testing.T) {
-		const name = publishOrderName
+		name := group.dest(publishOrderName)
 		producer := newDeferredProducerFor(t, group, driver.DestinationSpec{
-			Name: profileDestination(group, name), Partitions: publishOrderPartitions, Delay: deferredDelay,
+			Name: name, Partitions: publishOrderPartitions, Delay: deferredDelay,
 		})
 		consumer := deferredConsumer(t, group, []string{name}, map[string]time.Duration{name: deferredDelay}, publishOrderCount)
 		for i := range publishOrderCount {
@@ -106,12 +88,12 @@ func runDeferred(group *groupContext) {
 			}
 			ackMessage(t, group, message)
 		}
-		group.vector.add(BehaviorEvent{ID: "deferred-publish-order", Outcome: "in-order", FinalDestination: name})
+		group.record(BehaviorEvent{ID: "deferred-publish-order", Outcome: "in-order", FinalDestination: name})
 	})
 
 	group.Check("destination delay holds a message until it is due", func(t *testing.T) {
-		const name, control = "deferred.destination-delay", "deferred.destination-delay.control"
-		producer := newDeferredProducer(t, group, profileDestination(group, name), deferredDelay)
+		name, control := group.dest("deferred.destination-delay"), group.dest("deferred.destination-delay.control")
+		producer := newDeferredProducer(t, group, name, deferredDelay)
 		controlProducer := openProducer(t, group, control)
 		consumer := deferredConsumer(t, group, []string{name, control}, map[string]time.Duration{name: deferredDelay}, 2)
 		publishedAt := deferredNow(group)
@@ -130,11 +112,11 @@ func runDeferred(group *groupContext) {
 			t.Fatalf("ReceivedAt=%s, want at or after %s", message.ReceivedAt, due)
 		}
 		ackMessage(t, group, message)
-		group.vector.add(BehaviorEvent{ID: "deferred-destination-delay", Outcome: "nominal-delay", FinalDestination: name})
+		group.record(BehaviorEvent{ID: "deferred-destination-delay", Outcome: "nominal-delay", FinalDestination: name})
 	})
 
 	group.Check("zero destination delay delivers immediately", func(t *testing.T) {
-		const name = "deferred.zero"
+		name := group.dest("deferred.zero")
 		producer := openProducer(t, group, name)
 		consumer := deferredConsumer(t, group, []string{name}, nil, 1)
 		publishedAt := deferredNow(group)
@@ -147,24 +129,24 @@ func runDeferred(group *groupContext) {
 			t.Fatalf("zero-value delivery at %s, want no later than %s", message.ReceivedAt, publishedAt.Add(deferredMargin))
 		}
 		ackMessage(t, group, message)
-		group.vector.add(BehaviorEvent{ID: "deferred-zero", Outcome: "immediate", FinalDestination: name})
+		group.record(BehaviorEvent{ID: "deferred-zero", Outcome: "immediate", FinalDestination: name})
 	})
 
 	group.Check("Auxiliary counts not-yet-due messages separately", func(t *testing.T) {
-		checkDeferredCountView(t, group, "deferred.auxiliary", "deferred-auxiliary", "counted", "deferred Auxiliary and Ready counts", func(v BrokerView) bool {
+		checkDeferredCountView(t, group, group.dest("deferred.auxiliary"), "deferred-auxiliary", "counted", "deferred Auxiliary and Ready counts", func(v BrokerView) bool {
 			return v.Auxiliary == 1
 		})
 	})
 
 	group.Check("Ready excludes Auxiliary messages and preserves total depth", func(t *testing.T) {
-		checkDeferredCountView(t, group, "deferred.ready", "deferred-ready", "excludes-auxiliary", "deferred Ready excludes Auxiliary", func(v BrokerView) bool {
+		checkDeferredCountView(t, group, group.dest("deferred.ready"), "deferred-ready", "excludes-auxiliary", "deferred Ready excludes Auxiliary", func(v BrokerView) bool {
 			return v.Ready == 0 && v.Ready+v.Auxiliary == 1
 		})
 	})
 
 	group.Check("Auxiliary messages become Ready at their due time", func(t *testing.T) {
-		const name, control = "deferred.release", "deferred.release.control"
-		producer := newDeferredProducer(t, group, profileDestination(group, name), deferredDelay)
+		name, control := group.dest("deferred.release"), group.dest("deferred.release.control")
+		producer := newDeferredProducer(t, group, name, deferredDelay)
 		controlProducer := openProducer(t, group, control)
 		due := deferredNow(group).Add(deferredDelay)
 		mustPublish(t, group, producer, name, []byte("release")...)
@@ -179,7 +161,7 @@ func runDeferred(group *groupContext) {
 		waitForView(t, group, "deferred message to become ready", name, func(v BrokerView) bool {
 			return v.Ready == 1 && v.Auxiliary == 0 && v.Ready+v.Auxiliary == 1
 		})
-		group.vector.add(BehaviorEvent{ID: "deferred-release", Outcome: "ready", FinalDestination: name})
+		group.record(BehaviorEvent{ID: "deferred-release", Outcome: "ready", FinalDestination: name})
 	})
 
 	group.Check("parked delivery does not consume an ack deadline", func(t *testing.T) {
@@ -187,19 +169,17 @@ func runDeferred(group *groupContext) {
 			group.Skip(t, "parked delivery does not consume an ack deadline", "deadline fixture is not configured")
 			return
 		}
-		const name, control = "deferred.deadline", "deferred.deadline.control"
-		producer := newDeferredProducer(t, group, profileDestination(group, name), deferredDelay)
+		name, control := group.dest("deferred.deadline"), group.dest("deferred.deadline.control")
+		producer := newDeferredProducer(t, group, name, deferredDelay)
 		controlProducer := openProducer(t, group, control)
-		cfg, logical := profileConsumerConfig(group, driver.ConsumerConfig{
+		consumer, err := group.deadline.Consumer(group.ctx, 10*time.Millisecond, driver.ConsumerConfig{
 			Destinations: []string{name, control}, Prefetch: 2,
-			Delays:    scopeDelays(group, map[string]time.Duration{name: deferredDelay}),
+			Delays:    map[string]time.Duration{name: deferredDelay},
 			Effective: &group.effective,
 		})
-		rawConsumer, err := group.deadline.Consumer(group.ctx, 10*time.Millisecond, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
-		consumer := newProfileConsumer(group, rawConsumer, logical)
 		t.Cleanup(func() {
 			if err := consumer.Stop(group.ctx); err != nil {
 				t.Errorf("stop deadline consumer: %v", err)
@@ -232,21 +212,21 @@ func runDeferred(group *groupContext) {
 		}
 		ackMessage(t, group, message)
 		assertNoDelivery(t, group, consumer, "parked message redelivered after ack deadline")
-		group.vector.add(BehaviorEvent{ID: "deferred-deadline", Outcome: "not-consumed", FinalDestination: name})
+		group.record(BehaviorEvent{ID: "deferred-deadline", Outcome: "not-consumed", FinalDestination: name})
 	})
 }
 
 func checkDeferredCountView(t *testing.T, group *groupContext, name, eventID, outcome, what string, pred func(BrokerView) bool) {
 	t.Helper()
 	control := name + ".control"
-	mustPublish(t, group, newDeferredProducer(t, group, profileDestination(group, name), deferredDelay), name)
+	mustPublish(t, group, newDeferredProducer(t, group, name, deferredDelay), name)
 	mustPublish(t, group, openProducer(t, group, control), control)
 	waitFor(t, group, what, func() (bool, string) {
 		view := inspectDestination(t, group, name)
 		controlView := inspectDestination(t, group, control)
 		return pred(view) && controlView.Ready == 1, fmt.Sprintf("deferred=%+v control=%+v", view, controlView)
 	})
-	group.vector.add(BehaviorEvent{ID: eventID, Outcome: outcome, FinalDestination: name})
+	group.record(BehaviorEvent{ID: eventID, Outcome: outcome, FinalDestination: name})
 }
 
 func newDeferredProducer(t *testing.T, group *groupContext, destination string, delay time.Duration) driver.Producer {
@@ -263,7 +243,7 @@ func deferredConsumer(t *testing.T, group *groupContext, destinations []string, 
 	t.Helper()
 	return newConsumerFor(t, group, driver.ConsumerConfig{
 		Destinations: destinations, Prefetch: prefetch,
-		Delays: scopeDelays(group, delays), Effective: &group.effective,
+		Delays: delays, Effective: &group.effective,
 	})
 }
 

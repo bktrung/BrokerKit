@@ -7,13 +7,11 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
-func init() { registerGroup("ordering", runOrdering) }
-
 // runOrdering checks per-key receipt order, capping unsettled counts via
 // deliveryCeiling when the driver is partition-bound and key-ordered.
 func runOrdering(group *groupContext) {
 	group.Check("initial same-key prefetch retains receipt order", func(t *testing.T) {
-		const dest = "ordering.initial"
+		dest := group.dest("ordering.initial")
 		producer := openProducer(t, group, dest)
 		consumer := orderingConsumer(t, group, dest, 3, false)
 		publishKeyed(t, group, producer, dest, "k", "one", "two", "three")
@@ -24,7 +22,7 @@ func runOrdering(group *groupContext) {
 	})
 
 	group.Check("same-key receipt order survives irregular prefetch refills", func(t *testing.T) {
-		const dest = "ordering.refill"
+		dest := group.dest("ordering.refill")
 		producer := openProducer(t, group, dest)
 		consumer := orderingConsumer(t, group, dest, 3, false)
 		bodies := []string{"one", "two", "three", "four", "five", "six"}
@@ -41,7 +39,7 @@ func runOrdering(group *groupContext) {
 	})
 
 	group.Check("independent keys retain independent receipt sequences", func(t *testing.T) {
-		const dest = "ordering.keys"
+		dest := group.dest("ordering.keys")
 		producer := openProducer(t, group, dest)
 		consumer := orderingConsumer(t, group, dest, 4, false)
 		publishKeyed(t, group, producer, dest, "a", "a1", "a2")
@@ -59,7 +57,7 @@ func runOrdering(group *groupContext) {
 	})
 
 	group.Check("distinct keys progress while another key is unsettled", func(t *testing.T) {
-		const dest = "ordering.progress"
+		dest := group.dest("ordering.progress")
 		producer := openProducer(t, group, dest)
 		consumer := orderingConsumer(t, group, dest, 2, false)
 		publishKeyed(t, group, producer, dest, "held", "held")
@@ -75,7 +73,7 @@ func runOrdering(group *groupContext) {
 	})
 
 	group.Check("requeued key returns before an undelivered successor", func(t *testing.T) {
-		const dest = "ordering.requeue"
+		dest := group.dest("ordering.requeue")
 		producer := openProducer(t, group, dest)
 		consumer := orderingConsumer(t, group, dest, 1, false)
 		publishKeyed(t, group, producer, dest, "k", "one", "two")
@@ -86,7 +84,7 @@ func runOrdering(group *groupContext) {
 	})
 
 	group.Check("nil-key messages deliver exactly once", func(t *testing.T) {
-		const dest = "ordering.nil"
+		dest := group.dest("ordering.nil")
 		producer := openProducer(t, group, dest)
 		consumer := orderingConsumer(t, group, dest, 1, false)
 		mustPublish(t, group, producer, dest, []byte("nil")...)
@@ -103,7 +101,7 @@ func runOrdering(group *groupContext) {
 	})
 
 	group.Check("exclusive ordering request creates a usable consumer", func(t *testing.T) {
-		const dest = "ordering.exclusive"
+		dest := group.dest("ordering.exclusive")
 		producer := openProducer(t, group, dest)
 		consumer := orderingConsumer(t, group, dest, 2, true)
 		publishKeyed(t, group, producer, dest, "k", "one", "two")
@@ -113,8 +111,8 @@ func runOrdering(group *groupContext) {
 	})
 
 	group.Check("zero-value producer configuration preserves ordered receipt", func(t *testing.T) {
-		const dest = "ordering.zero"
-		producer := newProducer(t, group, profileDestination(group, dest), driver.ProducerConfig{})
+		dest := group.dest("ordering.zero")
+		producer := newProducer(t, group, dest, driver.ProducerConfig{})
 		consumer := orderingConsumer(t, group, dest, 1, true)
 		publishKeyed(t, group, producer, dest, "k", "one", "two")
 		assertOrderedBodies(t, group, consumer, 1, "one", "two")
@@ -195,5 +193,5 @@ func waitForSaturation(t *testing.T, group *groupContext, destination string, un
 }
 
 func addOrderingEvent(group *groupContext, id, outcome, destination string) {
-	group.vector.add(BehaviorEvent{ID: id, Outcome: outcome, FinalDestination: destination})
+	group.record(BehaviorEvent{ID: id, Outcome: outcome, FinalDestination: destination})
 }

@@ -1,7 +1,6 @@
 package conformance
 
 import (
-	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -14,11 +13,9 @@ const (
 	enqueueLateMargin  = time.Second
 )
 
-func init() { registerGroup("enqueue", runEnqueue) }
-
 func runEnqueue(group *groupContext) {
 	group.Check("known enqueue time is in the publish and receive window", func(t *testing.T) {
-		const name = "enqueue.known"
+		name := group.dest("enqueue.known")
 		producer, consumer := openPair(t, group, name, 1)
 		publishedAt := deferredNow(group)
 		mustPublish(t, group, producer, name)
@@ -39,7 +36,7 @@ func runEnqueue(group *groupContext) {
 	})
 
 	group.Check("unknown enqueue time is paired with an unknown source", func(t *testing.T) {
-		const name = "enqueue.unknown"
+		name := group.dest("enqueue.unknown")
 		producer, consumer := openPair(t, group, name, 1)
 		mustPublish(t, group, producer, name)
 		message := receiveMessage(t, group, consumer)
@@ -53,7 +50,7 @@ func runEnqueue(group *groupContext) {
 	})
 
 	group.Check("backlog counts match Lag", func(t *testing.T) {
-		const name = "enqueue.backlog-lag"
+		name := group.dest("enqueue.backlog-lag")
 		producer, consumer, reader, ok := openBacklogPair(t, group, name)
 		if !ok {
 			return
@@ -86,7 +83,7 @@ func runEnqueue(group *groupContext) {
 	})
 
 	group.Check("backlog head is in the publish window or unknown", func(t *testing.T) {
-		const name = "enqueue.head-window"
+		name := group.dest("enqueue.head-window")
 		producer, consumer, reader, ok := openBacklogPair(t, group, name)
 		if !ok {
 			return
@@ -102,7 +99,7 @@ func runEnqueue(group *groupContext) {
 	})
 
 	group.Check("empty destination has an unknown backlog head", func(t *testing.T) {
-		const name = "enqueue.empty-head"
+		name := group.dest("enqueue.empty-head")
 		_, consumer, reader, ok := openBacklogPair(t, group, name)
 		if !ok {
 			return
@@ -117,7 +114,7 @@ func runEnqueue(group *groupContext) {
 	})
 
 	group.Check("backlog head does not get younger", func(t *testing.T) {
-		const name = "enqueue.head-order"
+		name := group.dest("enqueue.head-order")
 		producer, consumer, reader, ok := openBacklogPair(t, group, name)
 		if !ok {
 			return
@@ -187,47 +184,12 @@ func mustBacklogSample(t *testing.T, group *groupContext, reader driver.BacklogR
 
 func backlogReader(t *testing.T, group *groupContext, consumer driver.Consumer) (driver.BacklogReader, bool) {
 	t.Helper()
-	if p, ok := consumer.(*profilePauserConsumer); ok {
-		consumer = p.profileConsumer
-	}
-	wrapped, ok := consumer.(*profileConsumer)
-	if !ok {
-		t.Fatalf("consumer has type %T, want profileConsumer", consumer)
-	}
-	inner := wrapped.consumer
-	if p, ok := inner.(*trackedPauserConsumer); ok {
-		inner = p.trackedConsumer
-	}
-	tracked, ok := inner.(*trackedConsumer)
-	if !ok {
-		t.Fatalf("profile consumer has type %T, want trackedConsumer", wrapped.consumer)
-	}
-	reader, ok := tracked.Consumer.(driver.BacklogReader)
+	reader, ok := consumer.(driver.BacklogReader)
 	if !ok || !group.effective.LagQueryable {
 		group.Skip(t, group.currentCheck, "driver.BacklogReader is not available in this profile")
 		return nil, false
 	}
-	return &profileBacklogReader{reader: reader, logical: wrapped.logical}, true
-}
-
-type profileBacklogReader struct {
-	reader  driver.BacklogReader
-	logical map[string]string
-}
-
-func (r *profileBacklogReader) Backlog(ctx context.Context) (map[string]driver.BacklogSample, error) {
-	physical, err := r.reader.Backlog(ctx)
-	if err != nil {
-		return nil, err
-	}
-	logical := make(map[string]driver.BacklogSample, len(physical))
-	for destination, sample := range physical {
-		if name, ok := r.logical[destination]; ok {
-			destination = name
-		}
-		logical[destination] = sample
-	}
-	return logical, nil
+	return reader, true
 }
 
 func waitForLag(t *testing.T, group *groupContext, consumer driver.Consumer, destination string, want int64, atLeast bool) {

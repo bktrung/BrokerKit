@@ -15,13 +15,12 @@ import (
 )
 
 func TestRunFailurePathsInProcess(t *testing.T) {
-	okCheck := func(name string) groupRunner {
+	okCheck := func(name string) func(*groupContext) {
 		return func(g *groupContext) { g.Check(name, func(*testing.T) {}) }
 	}
 	for _, tc := range []struct {
 		name      string
 		entries   []manifestEntry
-		runners   map[string]groupRunner
 		driver    driver.Driver
 		inspector InspectorFactory
 		failWhen  func(string) bool
@@ -44,23 +43,20 @@ func TestRunFailurePathsInProcess(t *testing.T) {
 		},
 		{
 			name:    "short group",
-			entries: []manifestEntry{{name: "publish", declared: 2}},
-			runners: map[string]groupRunner{"publish": okCheck("one")},
+			entries: []manifestEntry{{name: "publish", declared: 2, run: okCheck("one")}},
 			wantAll: []string{"ran 1 checks; manifest declares 2"},
 		},
 		{
-			name:    "long group",
-			entries: []manifestEntry{{name: "publish", declared: 1}},
-			runners: map[string]groupRunner{"publish": func(g *groupContext) {
+			name: "long group",
+			entries: []manifestEntry{{name: "publish", declared: 1, run: func(g *groupContext) {
 				g.Check("declared", func(*testing.T) {})
 				g.Check("undeclared", func(*testing.T) {})
-			}},
+			}}},
 			wantAll: []string{"ran 2 checks; manifest declares 1"},
 		},
 		{
 			name:    "two failed groups",
-			entries: []manifestEntry{{name: "publish", declared: 1}, {name: "consume", declared: 1}},
-			runners: map[string]groupRunner{"publish": okCheck("pub"), "consume": okCheck("con")},
+			entries: []manifestEntry{{name: "publish", declared: 1, run: okCheck("pub")}, {name: "consume", declared: 1, run: okCheck("con")}},
 			failWhen: func(n string) bool {
 				return strings.HasSuffix(n, "/publish") || strings.HasSuffix(n, "/consume")
 			},
@@ -68,37 +64,33 @@ func TestRunFailurePathsInProcess(t *testing.T) {
 		},
 		{
 			name:     "profile failure continues to strict",
-			entries:  []manifestEntry{{name: "publish", declared: 1}},
-			runners:  map[string]groupRunner{"publish": okCheck("check")},
+			entries:  []manifestEntry{{name: "publish", declared: 1, run: okCheck("check")}},
 			failWhen: func(n string) bool { return n == "full/publish" },
 			wantSub:  "strict",
 		},
 		{
 			name:    "profile setup failure continues to strict",
-			entries: []manifestEntry{{name: "publish", declared: 1}},
-			runners: map[string]groupRunner{"publish": okCheck("check")},
+			entries: []manifestEntry{{name: "publish", declared: 1, run: okCheck("check")}},
 			driver:  fakeDriver{opts: fakeOptions{failFullProfileSetup: true}},
 			wantSub: "strict",
 		},
 		{
-			name:    "vector diff emits report",
-			entries: []manifestEntry{{name: "publish", declared: 1}},
-			runners: map[string]groupRunner{"publish": func(g *groupContext) {
-				g.Check("diff", func(*testing.T) { g.vector.add(BehaviorEvent{ID: "profile", Outcome: g.profile.String()}) })
-			}},
+			name: "vector diff emits report",
+			entries: []manifestEntry{{name: "publish", declared: 1, run: func(g *groupContext) {
+				g.Check("diff", func(*testing.T) { g.record(BehaviorEvent{ID: "profile", Outcome: g.profile.String()}) })
+			}}},
 			wantAll: []string{"full and strict behavior vectors differ", "conformance report:"},
 		},
 		{
 			name:     "validates count after failed group",
-			entries:  []manifestEntry{{name: "publish", declared: 2}},
-			runners:  map[string]groupRunner{"publish": okCheck("short")},
+			entries:  []manifestEntry{{name: "publish", declared: 2, run: okCheck("short")}},
 			failWhen: func(n string) bool { return strings.HasSuffix(n, "/publish") },
 			wantAll:  []string{`conformance group "publish" ran 1 checks; manifest declares 2`},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.runners != nil {
-				useOnlyGroups(t, tc.entries, tc.runners)
+			if tc.entries != nil {
+				useOnlyGroups(t, tc.entries...)
 			}
 			drv, insp := tc.driver, tc.inspector
 			if drv == nil {
@@ -129,6 +121,7 @@ func TestManifestGroupCheckRejections(t *testing.T) {
 	for _, tc := range []struct{ mode, want string }{
 		{mode: "duplicate-group", want: "duplicate check name"},
 		{mode: "unrecorded-group", want: "skipped without an explicit fixture record"},
+		{mode: "failed-holding-delivery", want: "destinations left behind: 0"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=TestManifestFailureHelper", "-test.v") //nolint:gosec // intentional test binary self-exec for manifest.go *testing.T failure.
@@ -149,29 +142,38 @@ func TestManifestFailureHelper(t *testing.T) {
 	if mode == "" {
 		return
 	}
+	conn := newFakeConn(fakeOptions{})
 	switch mode {
+	// The unsettled delivery makes Stop refuse, and a consumer left attached makes
+	// the broker refuse to delete the destination.
+	case "failed-holding-delivery":
+		useOnlyGroups(t, manifestEntry{name: "consume", declared: 1, run: func(g *groupContext) {
+			g.Check("fails while it holds a delivery", func(t *testing.T) {
+				producer, consumer := openPair(t, g, g.dest("consume.held"), 1)
+				mustPublish(t, g, producer, g.dest("consume.held"), []byte("held")...)
+				receiveMessage(t, g, consumer)
+				t.Fatal("deliberate check failure")
+			})
+		}})
+		t.Cleanup(func() { t.Logf("destinations left behind: %d", len(conn.queues)) })
 	case "duplicate-group":
-		useOnlyGroups(t, []manifestEntry{{name: "publish", declared: 2}}, map[string]groupRunner{
-			"publish": func(g *groupContext) {
-				g.Check("same", func(*testing.T) {})
-				g.Check("same", func(*testing.T) {})
-			},
-		})
+		useOnlyGroups(t, manifestEntry{name: "publish", declared: 2, run: func(g *groupContext) {
+			g.Check("same", func(*testing.T) {})
+			g.Check("same", func(*testing.T) {})
+		}})
 	case "unrecorded-group":
-		useOnlyGroups(t, []manifestEntry{{name: "publish", declared: 1}}, map[string]groupRunner{
-			"publish": func(g *groupContext) {
-				g.Check("unrecorded skip", func(ct *testing.T) { ct.Skip("fixture pending") })
-			},
-		})
+		useOnlyGroups(t, manifestEntry{name: "publish", declared: 1, run: func(g *groupContext) {
+			g.Check("unrecorded skip", func(ct *testing.T) { ct.Skip("fixture pending") })
+		}})
 	default:
 		t.Fatalf("unknown mode %q", mode)
 	}
-	Run(t, Suite{Driver: fakeDriver{}, NewInspector: fakeInspector})
+	Run(t, Suite{Driver: fakeDriver{conn: conn}, NewInspector: fakeInspector})
 	t.Fatal("Run returned after expected failure")
 }
 
 func TestRunUsesOneConnectionAndInspector(t *testing.T) {
-	useOnlyGroups(t, nil, map[string]groupRunner{})
+	useOnlyGroups(t)
 	opens, inspectors := 0, 0
 	report := Run(t, Suite{
 		Driver: fakeDriver{opts: fakeOptions{opens: &opens}},
@@ -185,38 +187,8 @@ func TestRunUsesOneConnectionAndInspector(t *testing.T) {
 	}
 }
 
-func TestTrackedAdminRecordsMaintenanceDestinations(t *testing.T) {
-	raw := newFakeConn(fakeOptions{})
-	raw.queues["tracked.prune.a"] = nil
-	raw.queues["tracked.prune.b"] = nil
-	tracked := newTrackedConn(raw)
-	admin, ok := tracked.Admin().(driver.Maintenance)
-	if !ok {
-		t.Fatal("tracked admin does not expose driver.Maintenance")
-	}
-	if _, err := admin.Purge(context.Background(), "tracked.purge"); err != nil {
-		t.Fatalf("Purge: %v", err)
-	}
-	results, err := admin.Prune(context.Background(), []string{"tracked.prune.a", "tracked.prune.b"})
-	if err != nil {
-		t.Fatalf("Prune: %v", err)
-	}
-	for _, result := range results {
-		if !result.Deleted {
-			t.Fatalf("Prune(%q) = %+v, want deleted", result.Name, result)
-		}
-	}
-	tracked.mu.Lock()
-	defer tracked.mu.Unlock()
-	for _, name := range []string{"tracked.purge", "tracked.prune.a", "tracked.prune.b"} {
-		if _, ok := tracked.touched[name]; !ok {
-			t.Fatalf("tracked destinations = %v, missing %q", tracked.touched, name)
-		}
-	}
-}
-
 func TestMaintenanceLessDriverSkipsMaintenanceChecksLoudly(t *testing.T) {
-	useOnlyGroups(t, []manifestEntry{{name: "topology", declared: 19}}, map[string]groupRunner{"topology": runTopology})
+	useOnlyGroups(t, manifestEntry{name: "topology", declared: 19, run: runTopology})
 	report := Run(t, Suite{
 		Driver:       fakeDriver{opts: fakeOptions{name: "no-maintenance", noMaintenance: true, scanOrphans: true}},
 		NewInspector: fakeInspector,
@@ -266,16 +238,12 @@ func TestInspectorAndManifestValidation(t *testing.T) {
 	if group.checks != 1 || group.skips["fixture-gated"] != "deadline fixture unavailable" {
 		t.Fatalf("checks=%d skips=%#v", group.checks, group.skips)
 	}
-	manifest := []manifestEntry{{name: "publish", declared: 1}}
-	runner := groupRunner(func(*groupContext) {})
-	for _, err := range []error{
-		validateManifestState(manifest, nil, map[string]groupRunner{}),
-		validateManifestState(manifest, []string{"publish"}, map[string]groupRunner{"publish": runner}),
-		validateManifestState(manifest, []string{"missing"}, map[string]groupRunner{}),
-	} {
-		if err == nil {
-			t.Fatal("expected manifest validation error")
+	names := make(map[string]bool)
+	for _, entry := range groupManifest {
+		if entry.run == nil || entry.declared == 0 || names[entry.name] {
+			t.Fatalf("manifest entry %q must be unique and have a runner and checks", entry.name)
 		}
+		names[entry.name] = true
 	}
 }
 
@@ -291,13 +259,12 @@ func TestBehaviorVectorDiffAndReportArchive(t *testing.T) {
 		Driver:       "inmem",
 		Profiles:     []ProfileReport{{Profile: ProfileFull}},
 		Capabilities: []CapabilityResult{{Profile: ProfileFull, Capability: "NativeDelay", Declared: "true", Status: "passed", Evidence: "native"}},
-		Pending:      []string{"publish"},
 	}
 	var jsonOut, mdOut bytes.Buffer
 	if err := report.WriteJSON(&jsonOut); err != nil || !strings.Contains(jsonOut.String(), "NativeDelay") {
 		t.Fatalf("WriteJSON err=%v out=%s", err, jsonOut.String())
 	}
-	if err := report.WriteMarkdown(&mdOut); err != nil || !strings.Contains(mdOut.String(), "Pending groups") {
+	if err := report.WriteMarkdown(&mdOut); err != nil || !strings.Contains(mdOut.String(), "NativeDelay") {
 		t.Fatalf("WriteMarkdown err=%v out=%s", err, mdOut.String())
 	}
 }
@@ -504,7 +471,7 @@ func (p *nonFaultFakeProducer) Close(ctx context.Context) error {
 }
 
 func TestFaultInjectorLessDriverRunsNonFaultChecks(t *testing.T) {
-	useOnlyGroups(t, []manifestEntry{{name: "failure", declared: 23}}, map[string]groupRunner{"failure": runFailure})
+	useOnlyGroups(t, manifestEntry{name: "failure", declared: 23, run: runFailure})
 	report := Run(t, Suite{
 		Driver:       nonFaultFakeDriver{fakeDriver: fakeDriver{opts: fakeOptions{name: "no-fault-injector"}}},
 		NewInspector: func(raw driver.Conn) (Inspect, error) { return fakeInspect(raw.(*nonFaultFakeConn).fakeConn), nil },

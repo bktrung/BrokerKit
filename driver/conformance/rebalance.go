@@ -9,14 +9,12 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
-func init() { registerGroup("rebalance", runRebalance) }
-
 func warmRebalanceTopology(group *groupContext) {
 	names := []string{
-		"rebalance.scale-up", "rebalance.reassign", "rebalance.in-flight",
-		"rebalance.delivery-count", "rebalance.prefetch", "rebalance.repeat",
-		"rebalance.settle", "rebalance.key-a", "rebalance.key-b",
-		"rebalance.affinity", "rebalance.join-in-flight", "rebalance.idle-join",
+		group.dest("rebalance.scale-up"), group.dest("rebalance.reassign"), group.dest("rebalance.in-flight"),
+		group.dest("rebalance.delivery-count"), group.dest("rebalance.prefetch"), group.dest("rebalance.repeat"),
+		group.dest("rebalance.settle"), group.dest("rebalance.key-a"), group.dest("rebalance.key-b"),
+		group.dest("rebalance.affinity"), group.dest("rebalance.join-in-flight"), group.dest("rebalance.idle-join"),
 	}
 	destinations := make([]driver.DestinationSpec, len(names))
 	for i, name := range names {
@@ -29,7 +27,7 @@ func runRebalance(group *groupContext) {
 	warmRebalanceTopology(group)
 
 	group.Check("adding a consumer distributes new work to both consumers", func(t *testing.T) {
-		const dest = "rebalance.scale-up"
+		dest := group.dest("rebalance.scale-up")
 		producer := newRebalanceProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 		first := newRebalanceConsumer(t, group, dest, 1)
 		waitForRebalanceAssignment(t, group, first)
@@ -41,11 +39,11 @@ func runRebalance(group *groupContext) {
 		)
 		ackMessage(t, group, receiveMessage(t, group, first))
 		ackMessage(t, group, receiveMessage(t, group, second))
-		group.vector.add(BehaviorEvent{ID: "rebalance-scale-up", Outcome: "distributed", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "rebalance-scale-up", Outcome: "distributed", FinalDestination: dest})
 	})
 
 	group.Check("draining a consumer reassigns new work to a survivor", func(t *testing.T) {
-		const dest = "rebalance.reassign"
+		dest := group.dest("rebalance.reassign")
 		producer := newRebalanceProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 		departing := newRebalanceConsumer(t, group, dest, 1)
 		waitForRebalanceAssignment(t, group, departing)
@@ -56,11 +54,11 @@ func runRebalance(group *groupContext) {
 		publishRebalanceCount(t, group, producer, dest, 4)
 		ackAll(t, group, survivor, 4)
 		assertNoDelivery(t, group, departing, "drained consumer to remain without reassigned work")
-		group.vector.add(BehaviorEvent{ID: "rebalance-reassign", Outcome: "reassigned", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "rebalance-reassign", Outcome: "reassigned", FinalDestination: dest})
 	})
 
 	group.Check("drained consumer requeues in-flight work to one survivor", func(t *testing.T) {
-		const dest = "rebalance.in-flight"
+		dest := group.dest("rebalance.in-flight")
 		producer := newRebalanceProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 		first := newRebalanceConsumer(t, group, dest, 1)
 		waitForRebalanceAssignment(t, group, first)
@@ -75,11 +73,11 @@ func runRebalance(group *groupContext) {
 		mustPublish(t, group, producer, dest, []byte("next")...)
 		ackMessage(t, group, receiveBody(t, group, survivor, "next"))
 		waitForDrained(t, group, dest)
-		group.vector.add(BehaviorEvent{ID: "rebalance-in-flight", Outcome: "redelivered", AttemptCount: 2, FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "rebalance-in-flight", Outcome: "redelivered", AttemptCount: 2, FinalDestination: dest})
 	})
 
 	group.Check("redelivery count advances only when available", func(t *testing.T) {
-		const dest = "rebalance.delivery-count"
+		dest := group.dest("rebalance.delivery-count")
 		producer := newRebalanceProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 		firstConsumer := newRebalanceConsumer(t, group, dest, 1)
 		waitForRebalanceAssignment(t, group, firstConsumer)
@@ -99,11 +97,11 @@ func runRebalance(group *groupContext) {
 			t.Fatalf("DeliveryCount = %d, want -1 when unavailable", redelivery.DeliveryCount)
 		}
 		ackMessage(t, group, redelivery)
-		group.vector.add(BehaviorEvent{ID: "rebalance-delivery-count", Outcome: "redelivered", AttemptCount: 2, FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "rebalance-delivery-count", Outcome: "redelivered", AttemptCount: 2, FinalDestination: dest})
 	})
 
 	group.Check("each consumer keeps its own prefetch budget after joining", func(t *testing.T) {
-		const dest = "rebalance.prefetch"
+		dest := group.dest("rebalance.prefetch")
 		const firstPrefetch, secondPrefetch = 1, 2
 		producer := newRebalanceProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 		first := newRebalanceConsumer(t, group, dest, firstPrefetch)
@@ -150,11 +148,11 @@ func runRebalance(group *groupContext) {
 			drained = view.Ready == 0 && view.Unsettled == 0
 		}
 		waitForDrained(t, group, dest)
-		group.vector.add(BehaviorEvent{ID: "rebalance-prefetch", Outcome: "bounded", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "rebalance-prefetch", Outcome: "bounded", FinalDestination: dest})
 	})
 
 	group.Check("repeating a departure leaves redistribution stable", func(t *testing.T) {
-		const dest = "rebalance.repeat"
+		dest := group.dest("rebalance.repeat")
 		producer := newRebalanceProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 		departing := newRebalanceConsumer(t, group, dest, 1)
 		waitForRebalanceAssignment(t, group, departing)
@@ -166,11 +164,11 @@ func runRebalance(group *groupContext) {
 		}
 		mustPublish(t, group, producer, dest)
 		ackMessage(t, group, receiveMessage(t, group, survivor))
-		group.vector.add(BehaviorEvent{ID: "rebalance-repeat", Outcome: "stable", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "rebalance-repeat", Outcome: "stable", FinalDestination: dest})
 	})
 
 	group.Check("delivery made before a membership change remains settleable", func(t *testing.T) {
-		const dest = "rebalance.settle"
+		dest := group.dest("rebalance.settle")
 		producer := newRebalanceProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 		first := newRebalanceConsumer(t, group, dest, 1)
 		waitForRebalanceAssignment(t, group, first)
@@ -203,11 +201,11 @@ func runRebalance(group *groupContext) {
 			})
 		}
 		waitForDrained(t, group, dest)
-		group.vector.add(BehaviorEvent{ID: "rebalance-settle", Outcome: "bounded", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "rebalance-settle", Outcome: "bounded", FinalDestination: dest})
 	})
 
 	group.Check("a key remains ordered across bounded ownership transfer", func(t *testing.T) {
-		const keyA, keyB = "rebalance.key-a", "rebalance.key-b"
+		keyA, keyB := group.dest("rebalance.key-a"), group.dest("rebalance.key-b")
 		producerA := newRebalanceProducer(t, group, keyA, driver.ProducerConfig{Effective: &group.effective})
 		producerB := newRebalanceProducer(t, group, keyB, driver.ProducerConfig{Effective: &group.effective})
 		departing := newRebalanceConsumerFor(t, group, driver.ConsumerConfig{Destinations: []string{keyA, keyB}, Prefetch: 4, Effective: &group.effective})
@@ -244,11 +242,11 @@ func runRebalance(group *groupContext) {
 		assertNoDelivery(t, group, survivor, "survivor to remain free of duplicate keyed deliveries")
 		waitForDrained(t, group, keyA)
 		waitForDrained(t, group, keyB)
-		group.vector.add(BehaviorEvent{ID: "rebalance-key-exclusive", Outcome: "bounded", FinalDestination: keyA})
+		group.record(BehaviorEvent{ID: "rebalance-key-exclusive", Outcome: "bounded", FinalDestination: keyA})
 	})
 
 	group.Check("settled key reassigns after its holder drains", func(t *testing.T) {
-		const dest = "rebalance.affinity"
+		dest := group.dest("rebalance.affinity")
 		producer := newRebalanceProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 		departing := newRebalanceConsumer(t, group, dest, 1)
 		waitForRebalanceAssignment(t, group, departing)
@@ -261,11 +259,11 @@ func runRebalance(group *groupContext) {
 		waitForRebalanceAssignment(t, group, survivor)
 		mustPublishMsgs(t, group, producer, driver.OutboundMessage{Destination: dest, Key: []byte("order")})
 		ackMessage(t, group, receiveMessage(t, group, survivor))
-		group.vector.add(BehaviorEvent{ID: "rebalance-settled-key", Outcome: "reassigned", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "rebalance-settled-key", Outcome: "reassigned", FinalDestination: dest})
 	})
 
 	group.Check("joining consumer handles bounded ownership transfer", func(t *testing.T) {
-		const dest = "rebalance.join-in-flight"
+		dest := group.dest("rebalance.join-in-flight")
 		producer := newRebalanceProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 		first := newRebalanceConsumer(t, group, dest, 1)
 		waitForRebalanceAssignment(t, group, first)
@@ -287,11 +285,11 @@ func runRebalance(group *groupContext) {
 		transfer := map[string]bool{"old": !settleBeforeOwnershipTransfer(t, group, old)}
 		assertBoundedTransfer(t, group, joining, transfer, "later", "control")
 		waitForDrained(t, group, dest)
-		group.vector.add(BehaviorEvent{ID: "rebalance-join-in-flight", Outcome: "bounded", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "rebalance-join-in-flight", Outcome: "bounded", FinalDestination: dest})
 	})
 
 	group.Check("joining an idle destination receives newly published work", func(t *testing.T) {
-		const dest = "rebalance.idle-join"
+		dest := group.dest("rebalance.idle-join")
 		producer := newRebalanceProducer(t, group, dest, driver.ProducerConfig{Effective: &group.effective})
 		departing := newRebalanceConsumer(t, group, dest, 1)
 		waitForRebalanceAssignment(t, group, departing)
@@ -302,7 +300,7 @@ func runRebalance(group *groupContext) {
 		waitForRebalanceAssignment(t, group, joining)
 		publishRebalanceCount(t, group, producer, dest, 4)
 		ackAll(t, group, joining, 4)
-		group.vector.add(BehaviorEvent{ID: "rebalance-idle-join", Outcome: "joined", FinalDestination: dest})
+		group.record(BehaviorEvent{ID: "rebalance-idle-join", Outcome: "joined", FinalDestination: dest})
 	})
 }
 
@@ -355,7 +353,7 @@ const rebalancePartitionCount = placementPartitions
 func newRebalanceProducer(t *testing.T, group *groupContext, destination string, config driver.ProducerConfig) driver.Producer {
 	t.Helper()
 	return newProducerForSpec(t, group, driver.DestinationSpec{
-		Name: profileDestination(group, destination), Partitions: rebalancePartitionCount,
+		Name: destination, Partitions: rebalancePartitionCount,
 	}, config)
 }
 

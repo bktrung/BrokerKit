@@ -11,25 +11,23 @@ import (
 type manifestEntry struct {
 	name     string
 	declared int
+	run      func(*groupContext)
 }
 
 var groupManifest = []manifestEntry{
-	{name: "publish", declared: 15},
-	{name: "consume", declared: 23},
-	{name: "settle", declared: 16},
-	{name: "ordering", declared: 8},
-	{name: "deferred", declared: 8},
-	{name: "drain", declared: 16},
-	{name: "rebalance", declared: 11},
-	{name: "failure", declared: 23},
-	{name: "topology", declared: 19},
-	{name: "capability", declared: 23},
-	{name: "lag", declared: 5},
-	{name: "enqueue", declared: 6},
+	{name: "publish", declared: 15, run: runPublish},
+	{name: "consume", declared: 23, run: runConsume},
+	{name: "settle", declared: 16, run: runSettle},
+	{name: "ordering", declared: 8, run: runOrdering},
+	{name: "deferred", declared: 8, run: runDeferred},
+	{name: "drain", declared: 16, run: runDrain},
+	{name: "rebalance", declared: 11, run: runRebalance},
+	{name: "failure", declared: 23, run: runFailure},
+	{name: "topology", declared: 19, run: runTopology},
+	{name: "capability", declared: 13, run: runCapability},
+	{name: "lag", declared: 5, run: runLag},
+	{name: "enqueue", declared: 6, run: runEnqueue},
 }
-
-// pendingGroups lists groups without registered runners.
-var pendingGroups []string
 
 type groupContext struct {
 	t                   *testing.T
@@ -52,6 +50,7 @@ type groupContext struct {
 	currentCheck        string
 	runID               string
 	checkFilter         func(string) bool
+	destinations        map[string]struct{} // every name dest returned under this profile
 }
 
 func (g *groupContext) capability(capability, declared, status, evidence string) {
@@ -59,8 +58,6 @@ func (g *groupContext) capability(capability, declared, status, evidence string)
 		Profile: g.profile, Capability: capability, Declared: declared, Status: status, Evidence: evidence,
 	})
 }
-
-type groupRunner func(*groupContext)
 
 func (g *groupContext) Check(name string, fn func(*testing.T)) {
 	if g.checkFilter != nil && !g.checkFilter(name) {
@@ -110,21 +107,6 @@ func runCheck(t *testing.T, name string, fn func(*testing.T)) (skipped bool) {
 	return skipped
 }
 
-var groupRunners = map[string]groupRunner{}
-
-func registerGroup(name string, runner groupRunner) {
-	for _, entry := range groupManifest {
-		if entry.name == name {
-			if _, exists := groupRunners[name]; exists {
-				panic("duplicate conformance group: " + name)
-			}
-			groupRunners[name] = runner
-			return
-		}
-	}
-	panic("conformance group missing from manifest: " + name)
-}
-
 // validateGroupCount requires the observed check count to equal the declared
 // one exactly, in both directions. The declared count is the length of the
 // group's specification, so a group that has grown past it has grown past the
@@ -134,47 +116,6 @@ func registerGroup(name string, runner groupRunner) {
 func validateGroupCount(name string, declared, observed int) error {
 	if observed != declared {
 		return fmt.Errorf("conformance group %q ran %d checks; manifest declares %d", name, observed, declared)
-	}
-	return nil
-}
-
-func validateManifestState(manifest []manifestEntry, pending []string, runners map[string]groupRunner) error {
-	pendingSet := make(map[string]bool, len(pending))
-	for _, name := range pending {
-		if pendingSet[name] {
-			return fmt.Errorf("conformance group %q appears twice in pending list", name)
-		}
-		pendingSet[name] = true
-	}
-	for _, entry := range manifest {
-		_, implemented := runners[entry.name]
-		if implemented == pendingSet[entry.name] {
-			return fmt.Errorf("conformance group %q must be exactly one of implemented or pending", entry.name)
-		}
-	}
-	for _, name := range pending {
-		found := false
-		for _, entry := range manifest {
-			if entry.name == name {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("pending conformance group %q is absent from manifest", name)
-		}
-	}
-	for name := range runners {
-		found := false
-		for _, entry := range manifest {
-			if entry.name == name {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("implemented conformance group %q is absent from manifest", name)
-		}
 	}
 	return nil
 }

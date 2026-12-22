@@ -113,11 +113,6 @@ type BehaviorEvent struct {
 // BehaviorVector is an ordered, diffable record of observable behavior.
 type BehaviorVector []BehaviorEvent
 
-// add appends one event to the vector in observation order.
-func (v *BehaviorVector) add(event BehaviorEvent) {
-	*v = append(*v, event)
-}
-
 // ProfileReport contains one profile's vectors and group results.
 type ProfileReport struct {
 	// Profile is the capability policy used for this report.
@@ -174,8 +169,6 @@ type Report struct {
 	Profiles []ProfileReport
 	// Capabilities contains the capability checks recorded during the run.
 	Capabilities []CapabilityResult
-	// Pending lists conformance groups declared but not registered by this package.
-	Pending []string
 }
 
 // Diff returns a human-readable vector difference, or an empty string.

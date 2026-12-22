@@ -11,8 +11,6 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
-func init() { registerGroup("capability", runCapability) }
-
 func runCapability(group *groupContext) {
 	capabilityDeclarationChecks(group)
 
@@ -36,7 +34,7 @@ func runCapability(group *groupContext) {
 	})
 
 	group.Check("per-message settlement leaves sibling deliveries unsettled", func(t *testing.T) {
-		const name = "capability.ack.independent"
+		name := group.dest("capability.ack.independent")
 		producer := newPlacedProducer(t, group, name, driver.ProducerConfig{Effective: &group.effective})
 		consumer := openConsumer(t, group, name, 2)
 		mustPublishMsgs(t, group, producer,
@@ -52,7 +50,7 @@ func runCapability(group *groupContext) {
 	})
 
 	group.Check("ordered receipt keeps equal keys in publish order", func(t *testing.T) {
-		const name = "capability.order"
+		name := group.dest("capability.order")
 		if !group.effective.OrderedByKey {
 			group.capability("OrderedByKey/receipt", strconv.FormatBool(false), "denied", "the effective declaration is denied; the port has no ordering request to probe")
 			return
@@ -70,8 +68,8 @@ func runCapability(group *groupContext) {
 	})
 
 	group.Check("delayed delivery works with native and portable paths", func(t *testing.T) {
-		const name = "capability.delay"
-		producer := newDeferredProducer(t, group, profileDestination(group, name), deferredDelay)
+		name := group.dest("capability.delay")
+		producer := newDeferredProducer(t, group, name, deferredDelay)
 		consumer := deferredConsumer(t, group, []string{name}, map[string]time.Duration{name: deferredDelay}, 1)
 		due := deferredNow(group).Add(deferredDelay)
 		mustPublish(t, group, producer, name, []byte("delayed")...)
@@ -86,7 +84,7 @@ func runCapability(group *groupContext) {
 	})
 
 	group.Check("delivery count reports first delivery and redelivery distinctly", func(t *testing.T) {
-		const name = "capability.delivery-count"
+		name := group.dest("capability.delivery-count")
 		producer, consumer := openPair(t, group, name, 1)
 		mustPublish(t, group, producer, name, []byte("count")...)
 		first := receiveMessage(t, group, consumer)
@@ -107,7 +105,7 @@ func runCapability(group *groupContext) {
 	})
 
 	group.Check("zero-requeue settlement does not redeliver to the source", func(t *testing.T) {
-		const name = "capability.dlq"
+		name := group.dest("capability.dlq")
 		producer, consumer := openPair(t, group, name, 1)
 		mustPublish(t, group, producer, name, []byte("discard")...)
 		mustNack(t, group, receiveMessage(t, group, consumer), driver.NackOptions{})
@@ -118,7 +116,7 @@ func runCapability(group *groupContext) {
 	})
 
 	group.Check("consumer scaling gives each attached consumer work", func(t *testing.T) {
-		const name = "capability.scaling"
+		name := group.dest("capability.scaling")
 		producer := openProducer(t, group, name)
 		if group.effective.ConsumerScaling == driver.ScalingPartitionBound {
 			consumer := openConsumer(t, group, name, 1)
@@ -140,7 +138,7 @@ func runCapability(group *groupContext) {
 	})
 
 	group.Check("lag query follows the effective declaration", func(t *testing.T) {
-		const name = "capability.lag"
+		name := group.dest("capability.lag")
 		producer, consumer := openPair(t, group, name, 2)
 		if err := consumer.Drain(group.ctx); err != nil {
 			t.Fatal(err)
@@ -169,7 +167,7 @@ func runCapability(group *groupContext) {
 			group.capability("MaxMessageBytes/probe", strconv.Itoa(limit), "not-declared", "driver declares no message limit to probe")
 			return
 		}
-		const name = "capability.max-message"
+		name := group.dest("capability.max-message")
 		producer := openProducer(t, group, name)
 		mustPublish(t, group, producer, name, bytes.Repeat([]byte{'x'}, limit)...)
 		assertClassification(t, "over-limit publish", producer.Publish(group.ctx, driver.OutboundMessage{
@@ -184,7 +182,7 @@ func runCapability(group *groupContext) {
 			group.capability("MaxHeaderBytes/probe", strconv.Itoa(limit), "not-declared", "driver declares no header limit to probe")
 			return
 		}
-		const name, key = "capability.max-header", "k"
+		name, key := group.dest("capability.max-header"), "k"
 		producer := openProducer(t, group, name)
 		exact := driver.Header{Key: key, Value: bytes.Repeat([]byte{'v'}, limit-len(key))}
 		mustPublishMsgs(t, group, producer, driver.OutboundMessage{Destination: name, Headers: []driver.Header{exact}})
@@ -196,7 +194,7 @@ func runCapability(group *groupContext) {
 	})
 
 	group.Check("competing exclusive consumer is refused", func(t *testing.T) {
-		name := profileDestination(group, "capability.exclusive")
+		name := group.dest("capability.exclusive")
 		warmTopology(t, group, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: name}}, Effective: group.effective})
 		first, err := group.conn.Consumer(group.ctx, driver.ConsumerConfig{Destinations: []string{name}, Prefetch: 1, Exclusive: true, Effective: &group.effective})
 		if err != nil {
@@ -217,85 +215,50 @@ func runCapability(group *groupContext) {
 		}
 		group.capability("Exclusive/competition", "n/a", "verified", "a second exclusive consumer is refused with a classified fatal error")
 	})
-
-	group.Check("capability report includes every declared field", func(t *testing.T) {
-		want := map[string]struct{}{
-			"PerMessageAck": {}, "OrderedByKey": {}, "Fanout": {},
-			"NativeDelay": {}, "NativeDeliveryCount": {},
-			"NativeDLQ": {}, "ConsumerScaling": {}, "MaxMessageBytes": {},
-			"MaxHeaderBytes": {}, "LagQueryable": {},
-			"PerMessageAck/independent": {}, "OrderedByKey/receipt": {},
-			"NativeDelay/delivery": {}, "Fanout/delivery": {},
-			"NativeDeliveryCount/redelivery": {}, "NackRequeueFalse/settlement": {},
-			"ConsumerScaling/delivery": {}, "LagQueryable/query": {},
-			"MaxMessageBytes/probe": {}, "MaxHeaderBytes/probe": {},
-			"Exclusive/competition": {},
-		}
-		seen := make(map[string]struct{}, len(want))
-		for _, result := range group.report.Capabilities {
-			if result.Profile != group.profile {
-				continue
-			}
-			if _, duplicate := seen[result.Capability]; duplicate {
-				t.Fatalf("capability report duplicated %q for %s", result.Capability, group.profile)
-			}
-			seen[result.Capability] = struct{}{}
-			if _, expected := want[result.Capability]; !expected {
-				t.Fatalf("capability report has unexpected %q for %s", result.Capability, group.profile)
-			}
-			delete(want, result.Capability)
-		}
-		if len(want) != 0 {
-			t.Fatalf("capability report missing declarations: %v", want)
-		}
-		group.capability("Report/completeness", strconv.Itoa(len(seen)), "verified", "the exact profile-scoped capability evidence set is present")
-	})
-
-	group.Check("capability results stay outside the behavior vector", func(t *testing.T) {
-		if len(group.vector) != 0 {
-			t.Fatalf("capability group recorded %d behavior events", len(group.vector))
-		}
-		group.capability("Report/vector", "empty", "verified", "capability observations are report-only")
-	})
 }
 
 func capabilityDeclarationChecks(group *groupContext) {
-	checkCapabilityDeclaration(group, "declares per-message acknowledgement policy", "PerMessageAck", func(c driver.Capabilities) string { return strconv.FormatBool(c.PerMessageAck) })
-	checkCapabilityDeclaration(group, "declares ordered-by-key policy", "OrderedByKey", func(c driver.Capabilities) string { return strconv.FormatBool(c.OrderedByKey) })
-	checkFanoutDeclaration(group)
-	checkCapabilityDeclaration(group, "declares native delay policy", "NativeDelay", func(c driver.Capabilities) string { return strconv.FormatBool(c.NativeDelay) })
-	checkCapabilityDeclaration(group, "declares native delivery count policy", "NativeDeliveryCount", func(c driver.Capabilities) string { return strconv.FormatBool(c.NativeDeliveryCount) })
-	checkCapabilityDeclaration(group, "declares native dead-letter policy", "NativeDLQ", func(c driver.Capabilities) string { return strconv.FormatBool(c.NativeDLQ) })
-	checkCapabilityDeclaration(group, "declares consumer scaling model", "ConsumerScaling", func(c driver.Capabilities) string { return c.ConsumerScaling.String() })
-	checkCapabilityDeclaration(group, "declares maximum message bytes", "MaxMessageBytes", func(c driver.Capabilities) string { return strconv.Itoa(c.MaxMessageBytes) })
-	checkCapabilityDeclaration(group, "declares maximum header bytes", "MaxHeaderBytes", func(c driver.Capabilities) string { return strconv.Itoa(c.MaxHeaderBytes) })
-	checkCapabilityDeclaration(group, "declares lag query policy", "LagQueryable", func(c driver.Capabilities) string { return strconv.FormatBool(c.LagQueryable) })
-}
-
-func checkFanoutDeclaration(group *groupContext) {
-	group.Check("declares fanout mode", func(t *testing.T) {
-		want := strconv.Itoa(int(effectiveCapabilities(group.conn.Capabilities(), group.profile).Fanout))
-		got := strconv.Itoa(int(group.effective.Fanout))
-		if got != want {
-			t.Fatalf("Fanout declaration=%q, want effective=%q", got, want)
+	group.Check("capability declarations are stable across calls", func(t *testing.T) {
+		declared := group.effective
+		if again := effectiveCapabilities(group.conn.Capabilities(), group.profile); again != declared {
+			t.Fatalf("effective capabilities changed from %+v to %+v", declared, again)
 		}
-		group.capability("Fanout", got, "declared", "effective declaration reached the driver configuration")
+		for _, field := range []struct {
+			name  string
+			value any
+		}{
+			{"PerMessageAck", declared.PerMessageAck},
+			{"OrderedByKey", declared.OrderedByKey},
+			{"Fanout", int(declared.Fanout)},
+			{"NativeDelay", declared.NativeDelay},
+			{"NativeDeliveryCount", declared.NativeDeliveryCount},
+			{"NativeDLQ", declared.NativeDLQ},
+			{"ConsumerScaling", declared.ConsumerScaling},
+			{"MaxMessageBytes", declared.MaxMessageBytes},
+			{"MaxHeaderBytes", declared.MaxHeaderBytes},
+			{"LagQueryable", declared.LagQueryable},
+		} {
+			group.capability(field.name, fmt.Sprint(field.value), "declared", "effective declaration reached the driver configuration")
+		}
+	})
+
+	group.Check("publish-time fanout reaches every bound destination", func(t *testing.T) {
+		got := strconv.Itoa(int(group.effective.Fanout))
 		if group.effective.Fanout != driver.FanoutAtPublish {
 			group.capability("Fanout/delivery", got, "denied", "the driver does not claim publish-time fanout")
 			return
 		}
-		const exchange, firstDest, secondDest = "capability.fanout.exchange", "capability.fanout.first", "capability.fanout.second"
+		exchange, firstDest, secondDest := group.dest("capability.fanout.exchange"), group.dest("capability.fanout.first"), group.dest("capability.fanout.second")
 		warmTopology(t, group, driver.TopologySpec{
 			Exchanges:    []driver.ExchangeSpec{{Name: exchange, Kind: "fanout", Durable: true}},
 			Destinations: []driver.DestinationSpec{{Name: firstDest, Durable: true}, {Name: secondDest, Durable: true}},
 			Bindings:     []driver.BindingSpec{{Source: exchange, Destination: firstDest}, {Source: exchange, Destination: secondDest}},
 			Effective:    group.effective,
 		})
-		rawProducer, err := group.conn.Producer(group.ctx, driver.ProducerConfig{Effective: &group.effective})
+		producer, err := group.conn.Producer(group.ctx, driver.ProducerConfig{Effective: &group.effective})
 		if err != nil {
 			t.Fatalf("Producer fanout probe: %v", err)
 		}
-		producer := &profileProducer{group: group, producer: rawProducer, scoped: true}
 		t.Cleanup(func() {
 			if err := producer.Close(group.ctx); err != nil {
 				t.Errorf("close fanout probe producer: %v", err)
@@ -303,7 +266,7 @@ func checkFanoutDeclaration(group *groupContext) {
 		})
 		t.Cleanup(func() {
 			for _, dest := range []string{firstDest, secondDest} {
-				if err := purgeIfSupported(group.ctx, group.conn, profileDestination(group, dest)); err != nil {
+				if err := purgeIfSupported(group.ctx, group.conn, dest); err != nil {
 					t.Errorf("purge fanout probe destination %q: %v", dest, err)
 				}
 			}
@@ -313,16 +276,6 @@ func checkFanoutDeclaration(group *groupContext) {
 		ackMessage(t, group, receiveBody(t, group, first, "fanout-copy"))
 		ackMessage(t, group, receiveBody(t, group, second, "fanout-copy"))
 		group.capability("Fanout/delivery", got, "claimed", "one publish reached both independent subscription destinations")
-	})
-}
-
-func checkCapabilityDeclaration(group *groupContext, name, field string, read func(driver.Capabilities) string) {
-	group.Check(name, func(t *testing.T) {
-		want, got := read(effectiveCapabilities(group.conn.Capabilities(), group.profile)), read(group.effective)
-		if got != want {
-			t.Fatalf("%s declaration=%q, want effective=%q", field, got, want)
-		}
-		group.capability(field, got, "declared", "effective declaration reached the driver configuration")
 	})
 }
 

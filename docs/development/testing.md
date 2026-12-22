@@ -63,8 +63,8 @@ The main pure areas are:
   retry sanity checks;
 - [`internal/sched/`](https://github.com/bktrung/brokerkit/tree/main/internal/sched) for weighted lanes, deadline promotion, and
   fairness;
-- [`internal/dispatch/`](https://github.com/bktrung/brokerkit/tree/main/internal/dispatch) for worker routing,
-  ordered keys, and the in-flight registry; and
+- [`internal/dispatch/`](https://github.com/bktrung/brokerkit/tree/main/internal/dispatch) for the in-flight
+  count; and
 - [`internal/lifecycle/`](https://github.com/bktrung/brokerkit/tree/main/internal/lifecycle) for drain state and
   shutdown phases.
 
@@ -315,7 +315,7 @@ features or production broker configuration.
 Read [`driver/driver.go`](https://github.com/bktrung/brokerkit/blob/main/driver/driver.go) and
 [`driver/conformance/`](https://github.com/bktrung/brokerkit/tree/main/driver/conformance) together when a port test
 fails. The conformance page explains full and strict profiles, behavior vectors,
-pending groups, fixture registration, and provider run paths.
+skipped checks, fixture registration, and provider run paths.
 
 ## Broker-backed RabbitMQ and Kafka tests
 

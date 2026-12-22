@@ -451,18 +451,12 @@ func (a fakeMaintenanceAdmin) Prune(ctx context.Context, names []string) ([]driv
 	return results, nil
 }
 
-// useOnlyGroups replaces the registered manifest for one test and restores it on cleanup.
-func useOnlyGroups(t *testing.T, entries []manifestEntry, runners map[string]groupRunner) {
+// useOnlyGroups replaces the manifest for one test and restores it on cleanup.
+func useOnlyGroups(t *testing.T, entries ...manifestEntry) {
 	t.Helper()
-	manifest, pending, registered := groupManifest, pendingGroups, groupRunners
+	manifest := groupManifest
 	groupManifest = entries
-	pendingGroups = nil
-	groupRunners = runners
-	t.Cleanup(func() {
-		groupManifest = manifest
-		pendingGroups = pending
-		groupRunners = registered
-	})
+	t.Cleanup(func() { groupManifest = manifest })
 }
 
 type fatalAbort struct{}

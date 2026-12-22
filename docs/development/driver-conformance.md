@@ -57,11 +57,10 @@ flowchart TB
     VECTOR --> COMPARE[Compare full and strict]
 ```
 
-[`conformance.Run`](https://github.com/bktrung/brokerkit/blob/main/driver/conformance/run.go) validates the manifest,
-opens one connection, builds the provider fixtures, and runs the profile
+[`conformance.Run`](https://github.com/bktrung/brokerkit/blob/main/driver/conformance/run.go) opens one connection, builds the provider fixtures, and runs the profile
 subtests. Each profile uses isolated destinations derived from the run ID and
-profile name. The tracked connection records resources and touched
-destinations so failures can be cleaned up before the next group.
+profile name. The run remembers every destination name it hands to a check and
+deletes those destinations when the profile ends, whether it passed or failed.
 
 The runner performs a broker-state self-check before the behavior groups: it
 publishes two messages, or one when the driver declares
@@ -111,10 +110,9 @@ portable implementation. The suite scopes destinations per profile so the
 profiles do not consume or settle one another's messages.
 
 The capability group separately checks that the live declaration is honest:
-the connection cannot widen the driver's static ceiling, declared limits
-match accepted boundaries, unsupported operations return the standard
-classified error, and capability observations do not become behavior-vector
-events. The field-level source is
+the connection cannot widen the driver's static ceiling, a second read returns
+the same capabilities, declared limits match accepted boundaries, and
+unsupported operations return the standard classified error. The field-level source is
 [`driver/conformance/capability.go`](https://github.com/bktrung/brokerkit/blob/main/driver/conformance/capability.go);
 the capability definitions and strict transformation are in
 [`driver/capability.go`](https://github.com/bktrung/brokerkit/blob/main/driver/capability.go).
@@ -199,7 +197,7 @@ the useful reading guide, not a second test manifest:
 | Rebalance | Work redistribution, per-consumer budgets, in-flight transfer, key ordering across ownership changes, and stable repeated departure | [`rebalance.go`](https://github.com/bktrung/brokerkit/blob/main/driver/conformance/rebalance.go) |
 | Lag | Per-destination coverage, backlog growth and fall, broker-depth agreement, and classified unsupported behavior | [`lag.go`](https://github.com/bktrung/brokerkit/blob/main/driver/conformance/lag.go) |
 | Topology | Admin policies, scope, drift, description, purge, prune, and cancellation | [`topology.go`](https://github.com/bktrung/brokerkit/blob/main/driver/conformance/topology.go) |
-| Capabilities | Declaration honesty, native and portable paths, limits, scaling, fanout, priority, and capability-report isolation | [`capability.go`](https://github.com/bktrung/brokerkit/blob/main/driver/conformance/capability.go) |
+| Capabilities | Declaration honesty, native and portable paths, limits, scaling, fanout, and exclusive consumers | [`capability.go`](https://github.com/bktrung/brokerkit/blob/main/driver/conformance/capability.go) |
 
 The suite tests driver-level retry and redelivery primitives. It does not
 reproduce the root worker's retry ladder or dead-letter successor publication;
@@ -220,15 +218,15 @@ difference fails the run. This catches a portable path that passes in
 isolation but changes the result when native capabilities are unavailable.
 
 The report also records profile group status, declared and observed group
-counts, every skip a group recorded with the reason it stated, capability
-observations, and pending groups. `Run` logs a JSON report; the in-memory test
+counts, every skip a group recorded with the reason it stated, and capability
+observations. `Run` logs a JSON report; the in-memory test
 additionally exercises the Markdown report writer. Use [`Report`](https://github.com/bktrung/brokerkit/blob/main/driver/conformance/types.go) and
 the report writers in [`run.go`](https://github.com/bktrung/brokerkit/blob/main/driver/conformance/run.go) when a
 machine-readable or archived result is needed.
 
-## Pending and unsupported checks
+## Skipped and unsupported checks
 
-There are three different states, and a driver implementation must not blur
+There are two different states, and a driver implementation must not blur
 them:
 
 1. A behavior is implemented and passes. It contributes to the vector and the
@@ -238,10 +236,9 @@ them:
    absent fixture, a deferral model the check does not apply to, or a declared
    capability the check is written for. The result is visible as a skipped
    check or a `passed-with-skips` group, not as an unreported pass.
-3. A conformance group is not implemented yet. Its name must appear in both
-   the manifest and `pendingGroups`, with no registered runner. Manifest
-   validation rejects a group that is both pending and implemented, missing
-   from the manifest, or absent from both sets.
+
+The manifest names each group's function next to its check count, so a group
+cannot be declared without an implementation.
 
 An unavailable optional interface such as `driver.Maintenance` is an explicit
 fixture condition for the checks that require it. An unsupported capability is
@@ -261,9 +258,9 @@ never-early bound; the post-publication sample plus that delay and the lateness
 allowance is the upper bound. Fixture clocks advance from the latter sample,
 so time spent publishing is not mistaken for late release.
 
-The authoritative pending list and group counts are in
-[`manifest.go`](https://github.com/bktrung/brokerkit/blob/main/driver/conformance/manifest.go). Do not copy the list or
-counts into another document.
+The authoritative group list is in
+[`manifest.go`](https://github.com/bktrung/brokerkit/blob/main/driver/conformance/manifest.go). Do not copy it into another
+document.
 
 ## Adding a driver
 
@@ -282,9 +279,10 @@ When a new adapter is ready to implement the port, use this sequence:
 4. Register a fault injector when the provider can deterministically exercise
    the shared failure contract. Register a deadline fixture only when the
    provider needs adapter-specific clock or acknowledgement-deadline control.
-5. Make provider cleanup safe for failed groups. The harness tracks resources
-   and uses `driver.Maintenance` when available, but the adapter must still
-   release consumers, close producers, and tolerate the cleanup context rules.
+5. Make provider cleanup safe for failed groups. The harness releases a consumer
+   that refuses to stop and deletes destinations through `driver.Maintenance`
+   when the driver implements it, but the adapter must still tolerate the cleanup
+   context rules.
 6. Run both profiles. If a behavior is truly not available, make the
    capability declaration, deferral model, or explicit fixture skip explain that fact; do not
    hide a failed contract behind a provider-only test.
