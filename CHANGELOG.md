@@ -43,6 +43,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - `LoadConfig` rejects unknown keys under `broker.tls` and `broker.sasl`. A misspelled key such as
   `tls.enable` was ignored, which left TLS off without an error.
+- A subscription that is draining no longer makes the client replace its connection when releasing
+  the consumer fails, so other subscriptions keep running.
 - The driver conformance suite runs its pause and resume checks again. They were skipped for every
   driver after `Pause` and `Resume` moved to `driver.Pauser`.
 

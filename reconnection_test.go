@@ -2389,3 +2389,15 @@ func TestWakeWaitersAndUnservedClaim(t *testing.T) {
 	default:
 	}
 }
+
+// A draining runner is leaving, so its failed consumer release must not rebuild
+// the connection the client's other runners are using.
+func TestDrainingRunnerDoesNotRequestReconnect(t *testing.T) {
+	t.Parallel()
+	client := &Client{lifecycle: lifecycleIn(lifecycle.Ready), supervisorCtx: context.Background(), reconnectRequests: make(chan reconnectRequest, 1)}
+	drain := make(chan struct{})
+	close(drain)
+	require.ErrorIs(t, client.awaitRebuild(context.Background(), errors.New("release failed"), 0, drain), errRunnerDraining)
+	require.Empty(t, client.reconnectRequests)
+	require.False(t, client.isReconnecting())
+}

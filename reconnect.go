@@ -343,6 +343,14 @@ func (c *Client) awaitRebuild(ctx context.Context, cause error, epoch uint64, dr
 	ask := cause != nil && !reconnecting && !c.staleClaimLocked(epoch)
 	c.mu.Unlock()
 	if ask {
+		// A rebuild abandons every runner on the client. A runner whose Drain
+		// started while its consumer release was failing arrives here with a
+		// cause but no use for a new connection, so it leaves without asking.
+		select {
+		case <-drain:
+			return errRunnerDraining
+		default:
+		}
 		if err := c.requestReconnect(cause, epoch); err != nil {
 			return err
 		}
