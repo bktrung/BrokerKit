@@ -23,7 +23,7 @@ func TestTeardownAfterAFailedLeave(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newLeaveTestConsumer(t, newLeaveTestConnection("leave-failed"), "leave-failed", 1)
-			c.leaveFn = func(context.Context, leaveRequest) error { return kerr.CoordinatorNotAvailable }
+			c.leaveFn = func(context.Context) error { return kerr.CoordinatorNotAvailable }
 
 			if err := tc.teardown(c, context.Background()); !errors.Is(err, kerr.CoordinatorNotAvailable) {
 				t.Fatalf("%s = %v, want CoordinatorNotAvailable", tc.name, err)
@@ -113,7 +113,7 @@ func TestTeardownKeepsConsumerWhenCallerContextEndsFirst(t *testing.T) {
 			release := make(chan struct{})
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			c.leaveFn = func(context.Context, leaveRequest) error {
+			c.leaveFn = func(context.Context) error {
 				cancel()
 				<-release
 				return nil
@@ -142,7 +142,7 @@ func TestTeardownKeepsConsumerWhenCallerContextEndsFirst(t *testing.T) {
 		release := make(chan struct{})
 		drainCtx, cancelDrain := context.WithCancel(context.Background())
 		defer cancelDrain()
-		c.leaveFn = func(context.Context, leaveRequest) error {
+		c.leaveFn = func(context.Context) error {
 			cancelDrain()
 			<-release
 			return nil
@@ -156,11 +156,6 @@ func TestTeardownKeepsConsumerWhenCallerContextEndsFirst(t *testing.T) {
 		go func() { done <- c.Stop(stopCtx) }()
 		timer := clock.NewReal().Timer(time.Second)
 		defer timer.Stop()
-		select {
-		case <-c.leaveRequestC:
-		case <-timer.C:
-			t.Fatal("Stop did not reach leave wait")
-		}
 		cancelStop()
 		stopTimer := clock.NewReal().Timer(time.Second)
 		defer stopTimer.Stop()
@@ -188,13 +183,9 @@ func TestTeardownKeepsConsumerWhenCallerContextEndsFirst(t *testing.T) {
 func TestWaitForLeavePrefersAFinishedOutcome(t *testing.T) {
 	c := newLeaveTestConsumer(t, newLeaveTestConnection("leave-tie"), "leave-tie", 1)
 	wantErr := errors.New("leave failed")
-	c.leaveMu.Lock()
-	c.leaveStarted = true
-	c.leaveMu.Unlock()
-	c.mu.Lock()
+	c.leaveRequested.Store(true)
 	c.leaveErr = wantErr
-	c.mu.Unlock()
-	close(c.leaveFinished)
+	close(c.leaveDone)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	for i := range 100 {
@@ -206,7 +197,7 @@ func TestWaitForLeavePrefersAFinishedOutcome(t *testing.T) {
 
 func TestStopAfterDrainTearsDownAfterAFailedLeave(t *testing.T) {
 	c := newLeaveTestConsumer(t, newLeaveTestConnection("stop-after-drain"), "stop-after-drain", 1)
-	c.leaveFn = func(context.Context, leaveRequest) error { return kerr.CoordinatorNotAvailable }
+	c.leaveFn = func(context.Context) error { return kerr.CoordinatorNotAvailable }
 	if err := c.Drain(context.Background()); !errors.Is(err, kerr.CoordinatorNotAvailable) || !leaveTestConsumerRegistered(c) {
 		t.Fatalf("Drain = %v registered=%t", err, leaveTestConsumerRegistered(c))
 	}
@@ -241,8 +232,7 @@ func newLeaveTestConsumer(t *testing.T, connection *conn, destination string, bu
 		stopDone:        make(chan struct{}),
 		userPaused:      make(map[string]bool),
 		unsettled:       make(map[string]int),
-		outstanding:     make(map[partitionKey]int),
-		settlers:        make(map[*settler]struct{}),
+		settlers:        make(map[partitionKey]*settler),
 		trackers:        make(map[partitionKey]*ackTracker),
 		owned:           make(map[partitionKey]bool),
 		requeued:        make(map[partitionKey]int),
@@ -250,14 +240,13 @@ func newLeaveTestConsumer(t *testing.T, connection *conn, destination string, bu
 		pending:         make(map[partitionKey][]*kgo.Record),
 		heldUntil:       make(map[partitionKey]time.Time),
 		settlerCh:       make(chan struct{}, 1), commitFn: commitNothing,
-		clock:          clock.NewReal(),
-		cancelPoll:     func() {},
-		leaveRequestC:  make(chan struct{}, 1),
-		leaveStopC:     make(chan struct{}),
-		leaveFinished:  make(chan struct{}),
-		leaveLoopDone:  make(chan struct{}),
+		clock:      clock.NewReal(),
+		cancelPoll: func() {},
+		leaveCtx:   context.Background(),
+		leaveDone:  make(chan struct{}),
+
 		forwarderStopC: make(chan struct{}),
-		leaveFn:        func(context.Context, leaveRequest) error { return nil },
+		leaveFn:        func(context.Context) error { return nil },
 	}
 	connection.mu.Lock()
 	connection.consumers[c] = struct{}{}

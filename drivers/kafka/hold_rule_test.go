@@ -36,7 +36,7 @@ func TestConsumerHoldRule(t *testing.T) {
 		if !c.flushPending() || len(queuedRecords(c, key)) != 1 || queuedRecords(c, key)[0] != second {
 			t.Fatalf("pending = %v, want [second]", queuedRecords(c, key))
 		}
-		c.completeSettlement(holdRuleDelivery(t, c).Settle.(*settler), false)
+		c.completeSettlement(holdRuleDelivery(t, c).Settle.(*settler))
 		if !c.flushPending() || len(queuedRecords(c, key)) != 0 {
 			t.Fatalf("pending after settlement = %v, want empty", queuedRecords(c, key))
 		}
@@ -70,8 +70,8 @@ func TestConsumerHoldRule(t *testing.T) {
 		seedQueuedRecords(c, holdRuleRecord(key, 0))
 		c.flushPending()
 		c.dropTracker(key.destination, key.partition)
-		if c.outstanding[key] != 0 {
-			t.Fatalf("buffered drop outstanding = %d, want 0", c.outstanding[key])
+		if heldCount(c, key) != 0 {
+			t.Fatalf("buffered drop outstanding = %d, want 0", heldCount(c, key))
 		}
 
 		c2, key2 := newHoldRuleConsumer(t, holdRuleBudget)
@@ -79,12 +79,12 @@ func TestConsumerHoldRule(t *testing.T) {
 		c2.flushPending()
 		d := holdRuleDelivery(t, c2)
 		c2.dropTracker(key2.destination, key2.partition)
-		if c2.outstanding[key2] != 1 {
-			t.Fatalf("in-flight drop outstanding = %d, want 1", c2.outstanding[key2])
+		if heldCount(c2, key2) != 1 {
+			t.Fatalf("in-flight drop outstanding = %d, want 1", heldCount(c2, key2))
 		}
-		c2.completeSettlement(d.Settle.(*settler), false)
-		if c2.outstanding[key2] != 0 {
-			t.Fatalf("post-settlement outstanding = %d, want 0", c2.outstanding[key2])
+		c2.completeSettlement(d.Settle.(*settler))
+		if heldCount(c2, key2) != 0 {
+			t.Fatalf("post-settlement outstanding = %d, want 0", heldCount(c2, key2))
 		}
 	})
 }

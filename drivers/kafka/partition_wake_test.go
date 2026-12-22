@@ -32,7 +32,7 @@ func TestSettlementWakeAndPartialPasses(t *testing.T) {
 		if d.Settle.(*settler).key == second {
 			waiting = first
 		}
-		c.completeSettlement(d.Settle.(*settler), false)
+		c.completeSettlement(d.Settle.(*settler))
 		c.flushPending()
 		if got := holdRuleDelivery(t, c).Settle.(*settler).key; got != waiting {
 			t.Fatalf("delivered %v, want waiting %v", got, waiting)
@@ -43,10 +43,10 @@ func TestSettlementWakeAndPartialPasses(t *testing.T) {
 		seedQueuedRecords(c, holdRuleRecord(key, 0))
 		c.flushPending()
 		s := holdRuleDelivery(t, c).Settle.(*settler)
-		if err := s.tracker.AckOwn(0, func(int64) error { return nil }); err != nil {
+		if err := s.tracker.Ack(0, func(int64) error { return nil }); err != nil {
 			t.Fatalf("AckOwn: %v", err)
 		}
-		c.completeSettlement(s, false)
+		c.completeSettlement(s)
 		seedQueuedRecords(c, holdRuleRecord(key, 0), holdRuleRecord(key, 1))
 		c.flushPending()
 		if got := holdRuleDelivery(t, c).Settle.(*settler).record.Offset; got != 1 {
@@ -337,7 +337,7 @@ func TestAggregateAdmission(t *testing.T) {
 			}
 			c.messages = make(chan driver.InboundMessage)
 			c.stopForwarders()
-			if c.deliverHead(first) != headStopped || c.admitted != 0 || c.unsettled[first.destination] != 0 || c.outstanding[first] != 0 {
+			if c.deliverHead(first) != headStopped || c.admitted != 0 || c.unsettled[first.destination] != 0 || heldCount(c, first) != 0 {
 				t.Fatalf("canceled emission leaked charges")
 			}
 			if err := c.Stop(context.Background()); err != nil {

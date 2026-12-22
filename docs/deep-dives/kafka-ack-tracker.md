@@ -12,9 +12,9 @@ One delivery at a time per partition makes that rule simple, at the cost of lett
 
 ## The committed offset
 
-Ownership matters as much as offset order. A delivery from the current assignment can commit past offsets Kafka skipped. An old delivery cannot use that permission after the partition is lost and regained: it must match the offset the current ownership owes. Otherwise a late ack could pass a different record that the new assignment has not finished. The [offset tracker](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/acktracker.go) and the [consumer's ownership boundary](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/settler.go) are the executable owners.
+Ownership matters as much as offset order. A delivery from the current assignment can commit past offsets Kafka skipped. An old delivery cannot commit at all once its ownership has ended, even if this consumer gets the partition back. Otherwise a late ack could pass a different record that the new assignment has not finished. The [offset tracker](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/acktracker.go) and the [consumer's ownership boundary](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/settler.go) are the executable owners.
 
-The figure traces why a stale ack for any offset other than the current one is refused. The refused acks in it come from a delivery whose ownership has ended; a delivery of the current ownership never sends them.
+The figure traces why a stale ack is refused. The refused acks in it come from a delivery whose ownership has ended; a delivery of the current ownership never sends them.
 
 <BrokerKitKafkaCursorStepper />
 
@@ -39,7 +39,7 @@ A crash before a successful commit can deliver the current record again. This is
 
 ## Why commits stay ordered
 
-BrokerKit first moves its in-memory offset forward, then sends the commit to Kafka, and does both for one partition one at a time. Without that, commits can arrive out of order. One ack could move to 11 and begin `commit(11)`. A second could move to 12 and begin `commit(12)`. If Kafka receives 12 before 11, its position moves backwards.
+BrokerKit sends the commit to Kafka, moves its in-memory offset forward once Kafka confirms, and does both for one partition one at a time. Without that, commits can arrive out of order. One ack could move to 11 and begin `commit(11)`. A second could move to 12 and begin `commit(12)`. If Kafka receives 12 before 11, its position moves backwards.
 
 ```mermaid
 sequenceDiagram
@@ -51,18 +51,18 @@ sequenceDiagram
     B->>K: commit(12) sent
     Note over K: 12 arrives first, then 11
     Note over K: position moves back to 11
-    Note over A,K: BrokerKit: one move-and-commit at a time
+    Note over A,K: BrokerKit: one commit-and-move at a time
     A->>K: commit(11)
     K-->>A: committed
     B->>K: commit(12)
     K-->>B: committed
 ```
 
-Serialization must cover the whole move-and-commit, not just the local offset update. Releasing it before the broker call finishes would admit the out-of-order sequence above. Batching points from different partitions does not remove this requirement; the [commit batching owner](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/committer.go) preserves the confirmation boundary.
+Serialization must cover the whole commit-and-move, not just the local offset update. Releasing it before the broker call finishes would admit the out-of-order sequence above. Batching points from different partitions does not remove this requirement; the [commit batching owner](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/committer.go) preserves the confirmation boundary.
 
-A failed commit restores the local offset while the partition is still owned. An ambiguous error does not prove whether Kafka stored the request: later commits or a restart can produce duplicate work, and the outcome is not limited to repeating the same offset. Rollback favors replay over skipping work.
+A failed commit leaves the local offset where it was. An ambiguous error does not prove whether Kafka stored the request: later commits or a restart can produce duplicate work, and the outcome is not limited to repeating the same offset. Staying put favors replay over skipping work.
 
-If ownership ends while the commit is running, rollback must not revive the old assignment. A successful commit remains successful if ownership ends just after it; an old tracker stays ended even when a fresh assignment is created.
+If ownership ends while the commit is running, its result must not revive the old assignment. A successful commit remains successful if ownership ends just after it; an old tracker stays ended even when a fresh assignment is created.
 
 ## Requeue keeps the original record
 
@@ -87,7 +87,7 @@ sequenceDiagram
     Note over O: late ack is rejected
 ```
 
-A late ack or discard is rejected when another member now owns the partition. If this same consumer gets the partition back, a late ack can still succeed, but only for the offset that is current again. That is safe: the ack says the same record is done, and the ack cannot name any other offset.
+A late ack or discard is rejected once the revoke completes, whether another member now owns the partition or this same consumer gets it back. The record is delivered again from Kafka's stored position.
 
 A late requeue does not commit and cannot be finished through the new member. If the partition comes back, BrokerKit builds a new offset tracker for it, starting from the lowest offset this consumer still owes, instead of reusing the old tracker that old deliveries still point to.
 

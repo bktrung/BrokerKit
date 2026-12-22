@@ -22,7 +22,6 @@ func (c *consumer) detachAllTrackersLocked() []*ackTracker {
 	clear(c.requeued)
 	clear(c.unsettled)
 	c.admitted = 0
-	clear(c.outstanding)
 	clear(c.partitionPauses)
 	clear(c.pending)
 	clear(c.heldUntil)
@@ -88,16 +87,11 @@ func (c *consumer) dropTracker(destination string, partition int32) *ackTracker 
 	c.syncHeadTimerLocked()
 	if queuedRequeues > 0 {
 		c.releaseSlotsLocked(destination, queuedRequeues)
-		c.releasePartitionLocked(key, queuedRequeues)
 	}
 	buffered := c.discardBufferedLocked(key)
 	for _, s := range buffered {
-		delete(c.settlers, s)
-		c.releaseSlotsLocked(destination, 1)
-		c.releasePartitionLocked(key, 1)
-	}
-	if len(buffered) > 0 {
-		c.signalSettlerDoneLocked()
+		// The caller leaves the group, after a revoke has committed.
+		c.finishSettlerLocked(s, false)
 	}
 	return tracker
 }
@@ -283,8 +277,9 @@ func (c *consumer) onPartitionsAssigned(_ context.Context, _ *kgo.Client, partit
 	c.sendRebalanceError("assigned", partitions)
 }
 
-func (c *consumer) detachPartitions(partitions map[string][]int32) (revoked []revokedAssignment, draining, requestLeave bool) {
+func (c *consumer) detachPartitions(partitions map[string][]int32) []revokedAssignment {
 	c.assignmentMu.Lock()
+	defer c.assignmentMu.Unlock()
 	c.mu.Lock()
 	for topic, partitionList := range partitions {
 		for _, partition := range partitionList {
@@ -292,23 +287,14 @@ func (c *consumer) detachPartitions(partitions map[string][]int32) (revoked []re
 		}
 	}
 	c.mu.Unlock()
-	revoked = c.unown(partitions)
-	c.mu.Lock()
-	draining = c.draining
-	requestLeave = draining && len(c.settlers) == 0 && !c.leaveRequested
-	if requestLeave {
-		c.leaveRequested = true
-	}
-	c.mu.Unlock()
-	c.assignmentMu.Unlock()
-	return revoked, draining, requestLeave
+	return c.unown(partitions)
 }
 
 func (c *consumer) onPartitionsRevoked(ctx context.Context, _ *kgo.Client, partitions map[string][]int32) {
 	if len(partitions) == 0 {
 		return
 	}
-	revoked, draining, requestLeave := c.detachPartitions(partitions)
+	revoked := c.detachPartitions(partitions)
 	c.sendRebalanceError("revoked", partitions)
 	keys := make(map[partitionKey]struct{}, len(revoked))
 	for _, assignment := range revoked {
@@ -317,27 +303,20 @@ func (c *consumer) onPartitionsRevoked(ctx context.Context, _ *kgo.Client, parti
 	c.waitForSettlers(keys, c.settleBound())
 	c.revokeTrackers(revoked)
 	c.commitSettledPrefix(ctx, revoked)
-	if draining {
-		c.mu.Lock()
-		if !requestLeave && c.draining && len(c.settlers) == 0 && !c.leaveRequested {
-			c.leaveRequested = true
-			requestLeave = true
-		}
-		c.mu.Unlock()
-		if requestLeave {
-			c.requestLeave()
-		}
-	}
+	// Leave only after the commit: leaving ends the group session it runs in.
+	c.mu.Lock()
+	c.leaveWhenSettledLocked()
+	c.mu.Unlock()
 }
 
 func (c *consumer) onPartitionsLost(_ context.Context, _ *kgo.Client, partitions map[string][]int32) {
 	if len(partitions) == 0 {
 		return
 	}
-	revoked, _, requestLeave := c.detachPartitions(partitions)
+	revoked := c.detachPartitions(partitions)
 	c.revokeTrackers(revoked)
-	if requestLeave {
-		c.requestLeave()
-	}
 	c.sendRebalanceError("lost", partitions)
+	c.mu.Lock()
+	c.leaveWhenSettledLocked()
+	c.mu.Unlock()
 }

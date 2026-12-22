@@ -325,7 +325,7 @@ one lives in the code.
 - **Scheduling**: `internal/sched/scheduler.go` (`Next`, `mostOverdue`);
   `internal/sched/doc_trace_test.go` checks the committed interactive trace;
   `prefetch.go` and `dispatch.go` share lane sizing and dispatch admission.
-- **Kafka ack tracker**: `drivers/kafka/acktracker.go` (`Ack`, `AckOwn`,
+- **Kafka ack tracker**: `drivers/kafka/acktracker.go` (`Ack`,
   `Drop`, `CommitPoint`); `drivers/kafka/committer.go` batches confirmed
   settlement points; `drivers/kafka/settler.go` routes late settlements.
 - **Kafka rebalance ownership**: `drivers/kafka/balancer.go` selects the

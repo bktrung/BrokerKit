@@ -8,7 +8,7 @@ import (
 func TestAckTrackerInOrderAcks(t *testing.T) {
 	tracker := newAckTracker(10)
 	for offset := int64(10); offset < 15; offset++ {
-		if err := tracker.Ack(offset, nil); err != nil {
+		if err := tracker.Ack(offset, commitOK); err != nil {
 			t.Fatalf("Ack(%d): %v", offset, err)
 		}
 		if got := tracker.CommitPoint(); got != offset+1 {
@@ -17,15 +17,7 @@ func TestAckTrackerInOrderAcks(t *testing.T) {
 	}
 }
 
-func TestAckTrackerRoutedAckRejectsGap(t *testing.T) {
-	tracker := newAckTracker(10)
-	if err := tracker.Ack(12, nil); !errors.Is(err, errAckTrackerAlreadySettled) {
-		t.Fatalf("Ack(12) = %v, want cursor error", err)
-	}
-	if got := tracker.CommitPoint(); got != 10 {
-		t.Fatalf("CommitPoint after rejected Ack = %d, want 10", got)
-	}
-}
+func commitOK(int64) error { return nil }
 
 func TestAckTrackerRollbackOnCommitFailure(t *testing.T) {
 	tracker := newAckTracker(0)
@@ -36,7 +28,7 @@ func TestAckTrackerRollbackOnCommitFailure(t *testing.T) {
 	if got := tracker.CommitPoint(); got != 0 {
 		t.Fatalf("CommitPoint after failed commit = %d, want 0", got)
 	}
-	if err := tracker.Ack(0, nil); err != nil {
+	if err := tracker.Ack(0, commitOK); err != nil {
 		t.Fatalf("retry Ack(0): %v", err)
 	}
 	if got := tracker.CommitPoint(); got != 1 {
@@ -47,7 +39,7 @@ func TestAckTrackerRollbackOnCommitFailure(t *testing.T) {
 func TestAckTrackerDropRevokesSettlements(t *testing.T) {
 	tracker := newAckTracker(4)
 	tracker.Drop()
-	if err := tracker.Ack(4, nil); !errors.Is(err, ErrRevoked) {
+	if err := tracker.Ack(4, commitOK); !errors.Is(err, ErrRevoked) {
 		t.Fatalf("Ack after Drop = %v, want ErrRevoked", err)
 	}
 	if got := tracker.CommitPoint(); got != 4 {
@@ -108,8 +100,7 @@ func TestAckTrackerRejectsSettledOffsetOnBothPaths(t *testing.T) {
 		name string
 		ack  func(*ackTracker) error
 	}{
-		{name: "routed", ack: func(tracker *ackTracker) error { return tracker.Ack(9, nil) }},
-		{name: "own", ack: func(tracker *ackTracker) error { return tracker.AckOwn(9, nil) }},
+		{name: "routed", ack: func(tracker *ackTracker) error { return tracker.Ack(9, commitOK) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tracker := newAckTracker(10)
@@ -127,11 +118,11 @@ func TestAckTrackerOwnAckRollbackOnGapCommitFailure(t *testing.T) {
 	tracker := newAckTracker(10)
 	commitErr := errors.New("commit failed")
 	var attempted int64
-	if err := tracker.AckOwn(12, func(offset int64) error {
+	if err := tracker.Ack(12, func(offset int64) error {
 		attempted = offset
 		return commitErr
 	}); !errors.Is(err, commitErr) {
-		t.Fatalf("AckOwn(12) = %v, want commit failure", err)
+		t.Fatalf("Ack(12) = %v, want commit failure", err)
 	}
 	if attempted != 13 {
 		t.Fatalf("failed commit offset = %d, want 13", attempted)
@@ -140,11 +131,11 @@ func TestAckTrackerOwnAckRollbackOnGapCommitFailure(t *testing.T) {
 		t.Fatalf("CommitPoint after failed gap commit = %d, want 10", got)
 	}
 	var committed int64
-	if err := tracker.AckOwn(12, func(offset int64) error {
+	if err := tracker.Ack(12, func(offset int64) error {
 		committed = offset
 		return nil
 	}); err != nil {
-		t.Fatalf("retry AckOwn(12): %v", err)
+		t.Fatalf("retry Ack(12): %v", err)
 	}
 	if committed != 13 {
 		t.Fatalf("retry committed offset = %d, want 13", committed)

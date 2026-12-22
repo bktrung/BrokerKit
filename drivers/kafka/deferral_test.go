@@ -21,8 +21,8 @@ func TestConsumerAdmissionUsesRecordTimestamp(t *testing.T) {
 		budgets: map[string]int{"retry": 1}, userPaused: make(map[string]bool),
 		partitionPauses: make(map[partitionKey]partitionPauseSet), heldUntil: make(map[partitionKey]time.Time),
 		pending: make(map[partitionKey][]*kgo.Record), owned: map[partitionKey]bool{key: true},
-		unsettled: make(map[string]int), outstanding: make(map[partitionKey]int),
-		trackers: make(map[partitionKey]*ackTracker), clock: clock.NewFake(now),
+		unsettled: make(map[string]int),
+		trackers:  make(map[partitionKey]*ackTracker), clock: clock.NewFake(now),
 	}
 	rec := &kgo.Record{Topic: "retry", Partition: 0, Offset: 0, Timestamp: now.Truncate(time.Millisecond)}
 	c.mu.Lock()
@@ -70,9 +70,9 @@ func TestHeldHeadRevokeDropsQueueAndTimer(t *testing.T) {
 		partitionPauses: map[partitionKey]partitionPauseSet{key: {partitionPauseHeadHold: {}}},
 		pending:         map[partitionKey][]*kgo.Record{key: {{Topic: "topic", Partition: 0, Offset: 7}}},
 		heldUntil:       map[partitionKey]time.Time{key: now.Add(time.Minute)}, owned: map[partitionKey]bool{key: true},
-		trackers: make(map[partitionKey]*ackTracker), settlers: make(map[*settler]struct{}),
+		trackers: make(map[partitionKey]*ackTracker), settlers: make(map[partitionKey]*settler),
 		messages: make(chan driver.InboundMessage, 1), errors: make(chan error, 1),
-		unsettled: make(map[string]int), outstanding: make(map[partitionKey]int),
+		unsettled: make(map[string]int),
 		settlerCh: make(chan struct{}, 1), commitFn: commitNothing, clock: clock.NewFake(now),
 	}
 	c.mu.Lock()
@@ -174,13 +174,13 @@ func requeueRevokeConsumer(t *testing.T, key partitionKey, tracker *ackTracker) 
 		userPaused: make(map[string]bool), partitionPauses: make(map[partitionKey]partitionPauseSet),
 		pending: make(map[partitionKey][]*kgo.Record), heldUntil: make(map[partitionKey]time.Time),
 		requeued: make(map[partitionKey]int), owned: map[partitionKey]bool{key: true},
-		trackers: map[partitionKey]*ackTracker{key: tracker}, settlers: make(map[*settler]struct{}),
+		trackers: map[partitionKey]*ackTracker{key: tracker}, settlers: make(map[partitionKey]*settler),
 		messages: make(chan driver.InboundMessage, 1), errors: make(chan error, 1),
-		unsettled: map[string]int{key.destination: 1}, admitted: 1, outstanding: map[partitionKey]int{key: 1},
+		unsettled: map[string]int{key.destination: 1}, admitted: 1,
 		settlerCh: make(chan struct{}, 1), commitFn: commitNothing, clock: clock.NewFake(time.Unix(100, 0)),
 	}
 	s := &settler{owner: c, record: &kgo.Record{Topic: key.destination, Partition: key.partition, Offset: 4}, tracker: tracker, key: key}
-	c.settlers[s] = struct{}{}
+	c.settlers[s.key] = s
 	return c, s
 }
 
@@ -199,14 +199,14 @@ func TestConsumerRequeueRevokeAndReassignment(t *testing.T) {
 			if tc.reassign {
 				c.onPartitionsAssigned(context.Background(), nil, map[string][]int32{key.destination: {key.partition}})
 				c.mu.Lock()
-				c.trackers[key], c.unsettled[key.destination], c.admitted, c.outstanding[key] = newAckTracker(4), 1, 1, 1
+				c.trackers[key] = newAckTracker(4)
 				c.mu.Unlock()
 			}
 			if err := s.Nack(context.Background(), driver.NackOptions{Requeue: true}); err != nil {
 				t.Fatalf("Nack(requeue) = %v", err)
 			}
-			if c.requeued[key] != 0 || len(c.pending[key]) != 0 || c.unsettled[key.destination] != 0 || c.outstanding[key] != 0 {
-				t.Fatalf("stale requeue retained state: req=%d pend=%d uns=%d out=%d", c.requeued[key], len(c.pending[key]), c.unsettled[key.destination], c.outstanding[key])
+			if c.requeued[key] != 0 || len(c.pending[key]) != 0 || c.unsettled[key.destination] != 0 || heldCount(c, key) != 0 {
+				t.Fatalf("stale requeue retained state: req=%d pend=%d uns=%d out=%d", c.requeued[key], len(c.pending[key]), c.unsettled[key.destination], heldCount(c, key))
 			}
 		})
 	}
@@ -217,8 +217,8 @@ func TestConsumerRequeueRevokeAndReassignment(t *testing.T) {
 			t.Fatalf("owned paused requeue: err=%v req=%d uns=%d", err, c.requeued[key], c.unsettled[key.destination])
 		}
 		c.dropTracker(key.destination, key.partition)
-		if c.unsettled[key.destination] != 0 || c.outstanding[key] != 0 || c.requeued[key] != 0 {
-			t.Fatalf("revoke kept charges: uns=%d out=%d req=%d", c.unsettled[key.destination], c.outstanding[key], c.requeued[key])
+		if c.unsettled[key.destination] != 0 || heldCount(c, key) != 0 || c.requeued[key] != 0 {
+			t.Fatalf("revoke kept charges: uns=%d out=%d req=%d", c.unsettled[key.destination], heldCount(c, key), c.requeued[key])
 		}
 	})
 	t.Run("hands redelivery over and releases on revoke", func(t *testing.T) {
@@ -227,8 +227,8 @@ func TestConsumerRequeueRevokeAndReassignment(t *testing.T) {
 			t.Fatalf("handoff: err=%v msgs=%d req=%d uns=%d", err, len(c.messages), c.requeued[key], c.unsettled[key.destination])
 		}
 		c.dropTracker(key.destination, key.partition)
-		if c.unsettled[key.destination] != 0 || c.outstanding[key] != 0 {
-			t.Fatalf("revoke kept buffered charge: uns=%d out=%d", c.unsettled[key.destination], c.outstanding[key])
+		if c.unsettled[key.destination] != 0 || heldCount(c, key) != 0 {
+			t.Fatalf("revoke kept buffered charge: uns=%d out=%d", c.unsettled[key.destination], heldCount(c, key))
 		}
 	})
 	t.Run("full destination stays fetchable", func(t *testing.T) {
@@ -255,9 +255,9 @@ func TestConsumerRequeueRevokeKeepsOtherPartitionCharged(t *testing.T) {
 	first, second := partitionKey{destination: "topic", partition: 0}, partitionKey{destination: "topic", partition: 1}
 	c, pred := requeueRevokeConsumer(t, first, newAckTracker(4))
 	c.cfg.Prefetch, c.budgets[first.destination], c.unsettled[first.destination], c.admitted = 2, 2, 2, 2
-	c.outstanding[second], c.owned[second], c.trackers[second] = 1, true, newAckTracker(4)
+	c.owned[second], c.trackers[second] = true, newAckTracker(4)
 	other := &settler{owner: c, key: second, tracker: c.trackers[second], record: &kgo.Record{Topic: "topic", Partition: 1, Offset: 4}}
-	c.settlers[other] = struct{}{}
+	c.settlers[other.key] = other
 	c.userPaused[first.destination] = true
 
 	revoked := make(chan struct{})
@@ -280,9 +280,9 @@ func TestConsumerRequeueRevokeKeepsOtherPartitionCharged(t *testing.T) {
 		t.Fatalf("Nack(requeue) = %v", err)
 	}
 	c.mu.Lock()
-	_, predRet := c.settlers[pred]
-	_, otherRet := c.settlers[other]
-	if c.unsettled[first.destination] != 1 || c.admitted != 1 || c.outstanding[first] != 0 || c.outstanding[second] != 1 ||
+	predRet := c.settlers[first] == pred
+	otherRet := c.settlers[second] == other
+	if c.unsettled[first.destination] != 1 || c.admitted != 1 || heldCount(c, first) != 0 || heldCount(c, second) != 1 ||
 		len(c.pending[first]) != 0 || c.requeued[first] != 0 || !pred.settled || predRet || other.settled || !otherRet {
 		c.mu.Unlock()
 		t.Fatal("requeue/revoke did not end only predecessor")
@@ -294,7 +294,7 @@ func TestConsumerRequeueRevokeKeepsOtherPartitionCharged(t *testing.T) {
 	if err := other.Nack(context.Background(), driver.NackOptions{Requeue: true}); err != nil {
 		t.Fatalf("other Nack = %v", err)
 	}
-	if c.unsettled[first.destination] != 0 || c.admitted != 0 || c.outstanding[first] != 0 || c.outstanding[second] != 0 {
+	if c.unsettled[first.destination] != 0 || c.admitted != 0 || heldCount(c, first) != 0 || heldCount(c, second) != 0 {
 		t.Fatal("charges remained after both deliveries ended")
 	}
 }
@@ -316,7 +316,7 @@ func TestConsumerRevokedSettlerCannotCommitThroughReassignedTracker(t *testing.T
 			c, s := requeueRevokeConsumer(t, key, newAckTracker(4))
 			commits := 0
 			c.commitFn = func(context.Context, map[partitionKey]int64) map[partitionKey]error { commits++; return nil }
-			c.dropTracker(key.destination, key.partition)
+			c.onPartitionsLost(context.Background(), nil, map[string][]int32{key.destination: {key.partition}})
 			c.onPartitionsAssigned(context.Background(), nil, map[string][]int32{key.destination: {key.partition}})
 			var reassigned *ackTracker
 			if tc.installNew {
@@ -336,4 +336,11 @@ func TestConsumerRevokedSettlerCannotCommitThroughReassignedTracker(t *testing.T
 			}
 		})
 	}
+}
+
+func heldCount(c *consumer, key partitionKey) int {
+	if c.settlers[key] != nil {
+		return 1
+	}
+	return 0
 }

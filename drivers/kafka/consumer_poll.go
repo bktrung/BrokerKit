@@ -158,26 +158,6 @@ func (c *consumer) releaseSlotsLocked(destination string, slots int) (contended 
 	return contended
 }
 
-func (c *consumer) chargeDeliveryLocked(key partitionKey) {
-	if c.outstanding == nil {
-		c.outstanding = make(map[partitionKey]int)
-	}
-	c.outstanding[key]++
-}
-
-func (c *consumer) releasePartitionLocked(key partitionKey, slots int) {
-	charged := c.outstanding[key]
-	slots = min(slots, charged)
-	if slots == 0 {
-		return
-	}
-	if remaining := charged - slots; remaining == 0 {
-		delete(c.outstanding, key)
-	} else {
-		c.outstanding[key] = remaining
-	}
-}
-
 type headOutcome uint8
 
 const (
@@ -235,11 +215,10 @@ func (c *consumer) deliverHead(key partitionKey) headOutcome {
 	}
 	// Retain the fetched record for requeue; inboundMessage deep-copies for the caller.
 	s := &settler{owner: c, record: record, tracker: tracker, key: key}
-	c.settlers[s] = struct{}{}
+	c.settlers[key] = s
 	if !reused {
 		c.unsettled[record.Topic]++
 		c.admitted++
-		c.chargeDeliveryLocked(key)
 		c.lastAdmitted = key
 	}
 	message := inboundMessage(record, s, c.currentTime())

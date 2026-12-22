@@ -183,7 +183,7 @@ func newRevokeTestConsumer(t *testing.T, errCap int, drainTimeout time.Duration)
 	return &consumer{
 		client: cl, errors: make(chan error, errCap), rebalanceDrainTimeout: drainTimeout,
 		clock: clock.NewReal(), trackers: map[partitionKey]*ackTracker{key: tr},
-		owned: map[partitionKey]bool{key: true}, settlers: make(map[*settler]struct{}),
+		owned: map[partitionKey]bool{key: true}, settlers: make(map[partitionKey]*settler),
 		settlerCh: make(chan struct{}, 1), commitFn: commitNothing, unsettled: map[string]int{"topic": 1},
 		admitted: 1, budgets: map[string]int{"topic": 1}, userPaused: make(map[string]bool),
 	}, key, tr
@@ -192,7 +192,7 @@ func newRevokeTestConsumer(t *testing.T, errCap int, drainTimeout time.Duration)
 func newAdmissionTestConsumer(msgCap, budget int) *consumer {
 	return &consumer{
 		trackers: make(map[partitionKey]*ackTracker), owned: make(map[partitionKey]bool),
-		settlers: make(map[*settler]struct{}), messages: make(chan driver.InboundMessage, msgCap), commitFn: commitNothing,
+		settlers: make(map[partitionKey]*settler), messages: make(chan driver.InboundMessage, msgCap), commitFn: commitNothing,
 		budgets: map[string]int{"topic": budget}, unsettled: map[string]int{"topic": 0},
 		userPaused: make(map[string]bool), clock: clock.NewFake(time.Unix(0, 0)),
 	}
@@ -202,7 +202,7 @@ func TestConsumerRevokeAndLostBounds(t *testing.T) {
 	t.Run("waits inside bound", func(t *testing.T) {
 		c, key, tr := newRevokeTestConsumer(t, 1, 500*time.Millisecond)
 		s := &settler{owner: c, record: &kgo.Record{Topic: "topic", Partition: 0}, tracker: tr, key: key}
-		c.settlers[s] = struct{}{}
+		c.settlers[s.key] = s
 		done := make(chan struct{})
 		start := time.Now()
 		go func() {
@@ -214,7 +214,7 @@ func TestConsumerRevokeAndLostBounds(t *testing.T) {
 			defer c.mu.Unlock()
 			return !c.owned[key]
 		})
-		c.completeSettlement(s, false)
+		c.completeSettlement(s)
 		select {
 		case <-done:
 		case <-time.After(time.Second):
@@ -223,13 +223,13 @@ func TestConsumerRevokeAndLostBounds(t *testing.T) {
 		if time.Since(start) >= 450*time.Millisecond {
 			t.Fatalf("revoke waited too long: %v", time.Since(start))
 		}
-		if err := tr.Ack(0, nil); !errors.Is(err, ErrRevoked) {
+		if err := tr.Ack(0, commitOK); !errors.Is(err, ErrRevoked) {
 			t.Fatalf("Ack after drop = %v, want ErrRevoked", err)
 		}
 	})
 	t.Run("tombstones after bound", func(t *testing.T) {
 		c, key, tr := newRevokeTestConsumer(t, 1, 60*time.Millisecond)
-		c.settlers[&settler{owner: c, record: &kgo.Record{Topic: "topic", Partition: 0}, tracker: tr, key: key}] = struct{}{}
+		c.settlers[key] = &settler{owner: c, record: &kgo.Record{Topic: "topic", Partition: 0}, tracker: tr, key: key}
 		start := time.Now()
 		done := make(chan struct{})
 		go func() {
@@ -244,19 +244,19 @@ func TestConsumerRevokeAndLostBounds(t *testing.T) {
 		if elapsed := time.Since(start); elapsed < 50*time.Millisecond || elapsed > 350*time.Millisecond {
 			t.Fatalf("elapsed = %v, want ~60ms", elapsed)
 		}
-		if err := tr.Ack(0, nil); !errors.Is(err, ErrRevoked) {
+		if err := tr.Ack(0, commitOK); !errors.Is(err, ErrRevoked) {
 			t.Fatalf("Ack after bound = %v, want ErrRevoked", err)
 		}
 	})
 	t.Run("lost drops immediately", func(t *testing.T) {
 		c, key, tr := newRevokeTestConsumer(t, 2, 5*time.Second)
-		c.settlers[&settler{owner: c, record: &kgo.Record{Topic: "topic", Partition: 0}, tracker: tr, key: key}] = struct{}{}
+		c.settlers[key] = &settler{owner: c, record: &kgo.Record{Topic: "topic", Partition: 0}, tracker: tr, key: key}
 		start := time.Now()
 		c.onPartitionsLost(context.Background(), nil, map[string][]int32{"topic": {0}})
 		if time.Since(start) > 100*time.Millisecond {
 			t.Fatalf("onPartitionsLost waited: %v", time.Since(start))
 		}
-		if err := tr.Ack(0, nil); !errors.Is(err, ErrRevoked) {
+		if err := tr.Ack(0, commitOK); !errors.Is(err, ErrRevoked) {
 			t.Fatalf("Ack after lost = %v, want ErrRevoked", err)
 		}
 		for {
@@ -298,7 +298,7 @@ func TestWaitForSettlersTimesOutOnFakeClock(t *testing.T) {
 		t.Helper()
 		fake := clock.NewFake(time.Unix(0, 0))
 		s := &settler{key: key}
-		c := &consumer{clock: fake, settlerCh: make(chan struct{}, 1), commitFn: commitNothing, settlers: map[*settler]struct{}{s: {}}}
+		c := &consumer{clock: fake, settlerCh: make(chan struct{}, 1), commitFn: commitNothing, settlers: map[partitionKey]*settler{s.key: s}}
 		done := make(chan struct{})
 		go func() {
 			c.waitForSettlers(map[partitionKey]struct{}{key: {}}, 60*time.Millisecond)
@@ -319,7 +319,7 @@ func TestWaitForSettlersTimesOutOnFakeClock(t *testing.T) {
 	t.Run("settlement releases", func(t *testing.T) {
 		c, s, _, done := runWait(t)
 		c.mu.Lock()
-		delete(c.settlers, s)
+		delete(c.settlers, s.key)
 		c.mu.Unlock()
 		c.settlerCh <- struct{}{}
 		select {
@@ -376,11 +376,11 @@ func TestConsumerStaleRecordFencing(t *testing.T) {
 		c := &consumer{
 			trackers: map[partitionKey]*ackTracker{key: t0, {destination: "topic", partition: 1}: t1},
 			owned:    map[partitionKey]bool{key: true, {destination: "topic", partition: 1}: true},
-			settlers: make(map[*settler]struct{}), unsettled: map[string]int{"topic": 7},
+			settlers: make(map[partitionKey]*settler), unsettled: map[string]int{"topic": 7},
 			admitted: 7, budgets: map[string]int{"topic": 10}, userPaused: make(map[string]bool), clock: clock.NewReal(),
 		}
 		c.dropTracker("topic", 0)
-		if c.unsettled["topic"] != 7 || c.trackers[partitionKey{destination: "topic", partition: 1}] != t1 || t1.Ack(0, nil) != nil {
+		if c.unsettled["topic"] != 7 || c.trackers[partitionKey{destination: "topic", partition: 1}] != t1 || t1.Ack(0, commitOK) != nil {
 			t.Fatal("dropping partition 0 disturbed destination or partition 1")
 		}
 	})
@@ -437,7 +437,7 @@ func TestConsumerNotificationsObservableAndQuietOnClose(t *testing.T) {
 	c := &consumer{
 		errors: make(chan error, 8), userPaused: make(map[string]bool),
 		trackers: make(map[partitionKey]*ackTracker), owned: make(map[partitionKey]bool),
-		settlers: make(map[*settler]struct{}), clock: clock.NewFake(time.Unix(0, 0)), commitFn: commitNothing,
+		settlers: make(map[partitionKey]*settler), clock: clock.NewFake(time.Unix(0, 0)), commitFn: commitNothing,
 	}
 	assertNote := func(want string) {
 		t.Helper()
@@ -467,95 +467,6 @@ func TestConsumerNotificationsObservableAndQuietOnClose(t *testing.T) {
 	case err := <-c.Errors():
 		t.Fatalf("unexpected notification after close: %v", err)
 	default:
-	}
-}
-
-func TestConsumerLeaveSelectsMembershipPath(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		static     bool
-		instanceID string
-	}{
-		{name: "static instance", static: true, instanceID: "worker-1"},
-		{name: "dynamic member"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			wantErr := errors.New("leave failed")
-			var staticCalls, dynamicCalls int
-			var gotGroup, gotID string
-			c := &consumer{
-				group: "group", staticMembership: tc.static, instanceID: tc.instanceID,
-				errors: make(chan error, 1), clock: clock.NewReal(),
-				leaveRequestC: make(chan struct{}, 1), leaveStopC: make(chan struct{}),
-				leaveFinished: make(chan struct{}), leaveLoopDone: make(chan struct{}),
-			}
-			c.leaveStatic = func(_ context.Context, g, id string) error { staticCalls++; gotGroup, gotID = g, id; return wantErr }
-			c.leaveDynamic = func(context.Context) error { dynamicCalls++; return wantErr }
-			c.leaveFn = c.leaveGroup
-			if _, err := c.waitForLeave(context.Background()); !errors.Is(err, wantErr) {
-				t.Fatalf("waitForLeave = %v, want %v", err, wantErr)
-			}
-			<-c.leaveLoopDone
-			if tc.static && (staticCalls != 1 || dynamicCalls != 0 || gotGroup != "group" || gotID != tc.instanceID) {
-				t.Fatalf("static=(%d,%q,%q) dynamic=%d", staticCalls, gotGroup, gotID, dynamicCalls)
-			}
-			if !tc.static && (staticCalls != 0 || dynamicCalls != 1) {
-				t.Fatalf("static=%d dynamic=%d", staticCalls, dynamicCalls)
-			}
-			select {
-			case err := <-c.errors:
-				if !errors.Is(err, wantErr) {
-					t.Fatalf("Errors() = %v, want %v", err, wantErr)
-				}
-			default:
-				t.Fatal("leave error not reported")
-			}
-		})
-	}
-}
-
-func TestConsumerLeaveTeardownCancelsBoundedOperation(t *testing.T) {
-	c := newLeaveTestConsumer(t, newLeaveTestConnection("topic"), "topic", 1)
-	c.pollDone = make(chan struct{})
-	c.rebalanceDrainTimeout = time.Hour
-	started, canceled := make(chan struct{}), make(chan struct{})
-	c.leaveFn = func(ctx context.Context, _ leaveRequest) error {
-		close(started)
-		<-ctx.Done()
-		close(canceled)
-		return ctx.Err()
-	}
-	drainCtx, cancelDrain := context.WithCancel(context.Background())
-	drainDone := make(chan error, 1)
-	go func() { drainDone <- c.Drain(drainCtx) }()
-	waitForKafkaConsumerState(t, c, "draining", func() bool {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return c.draining
-	})
-	cancelDrain()
-	if err := <-drainDone; !errors.Is(err, context.Canceled) {
-		t.Fatalf("Drain = %v, want context.Canceled", err)
-	}
-	c.requestLeave()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("leave did not start")
-	}
-	tCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	done := make(chan struct{})
-	go func() { c.closeTeardown(tCtx); close(done) }()
-	select {
-	case <-canceled:
-	case <-tCtx.Done():
-		t.Fatal("leave context not canceled")
-	}
-	select {
-	case <-done:
-	case <-tCtx.Done():
-		t.Fatal("teardown exceeded context")
 	}
 }
 
@@ -649,18 +560,17 @@ func TestConsumerRevokeWhileDrainingWaitsAndPreservesRetained(t *testing.T) {
 		rebalanceDrainTimeout: 500 * time.Millisecond,
 		trackers:              map[partitionKey]*ackTracker{p0: t0, p1: t1},
 		owned:                 map[partitionKey]bool{p0: true, p1: true},
-		settlers:              map[*settler]struct{}{s0: {}, s1: {}},
+		settlers:              map[partitionKey]*settler{p0: s0, p1: s1},
 		settlerCh:             make(chan struct{}, 1), commitFn: commitNothing,
-		unsettled:     map[string]int{"topic": 2},
-		admitted:      2,
-		budgets:       map[string]int{"topic": 2},
-		userPaused:    make(map[string]bool),
-		draining:      true,
-		leaveRequestC: make(chan struct{}, 1),
-		leaveStopC:    make(chan struct{}),
-		leaveFinished: make(chan struct{}),
-		leaveLoopDone: make(chan struct{}),
-		leaveFn: func(context.Context, leaveRequest) error {
+		unsettled:  map[string]int{"topic": 2},
+		admitted:   2,
+		budgets:    map[string]int{"topic": 2},
+		userPaused: make(map[string]bool),
+		draining:   true,
+		leaveCtx:   context.Background(),
+		leaveDone:  make(chan struct{}),
+
+		leaveFn: func(context.Context) error {
 			leaveCalls.Add(1)
 			return nil
 		},
@@ -693,12 +603,9 @@ func TestConsumerRevokeWhileDrainingWaitsAndPreservesRetained(t *testing.T) {
 		t.Fatal("onPartitionsRevoked returned before revoked settler finished")
 	default:
 	}
-	c.mu.Lock()
-	if c.leaveRequested {
-		c.mu.Unlock()
-		t.Fatal("leaveRequested set prematurely while settlers remain active")
+	if leaveCalls.Load() != 0 {
+		t.Fatal("left prematurely")
 	}
-	c.mu.Unlock()
 
 	// Settle s0: Ack must succeed (not ErrRevoked) because dropTracker no longer tombstones draining settlers.
 	if err := s0.Ack(context.Background()); err != nil {
@@ -711,11 +618,8 @@ func TestConsumerRevokeWhileDrainingWaitsAndPreservesRetained(t *testing.T) {
 	}
 
 	// s1 on retained p1 is still active, so leave must NOT have been requested yet.
-	c.mu.Lock()
-	leaveReq := c.leaveRequested
-	c.mu.Unlock()
-	if leaveReq || leaveCalls.Load() != 0 {
-		t.Fatalf("leaveRequested=%t leaveCalls=%d while retained p1 settler still active", leaveReq, leaveCalls.Load())
+	if leaveCalls.Load() != 0 {
+		t.Fatalf("leaveCalls=%d while retained p1 settler still active", leaveCalls.Load())
 	}
 
 	// Settled prefix commit for p0 must have recorded offset 11.
@@ -735,11 +639,9 @@ func TestConsumerRevokeWhileDrainingWaitsAndPreservesRetained(t *testing.T) {
 	if err := s1.Ack(context.Background()); err != nil {
 		t.Fatalf("s1.Ack = %v, want nil", err)
 	}
-	c.mu.Lock()
-	leaveReq = c.leaveRequested
-	c.mu.Unlock()
-	if !leaveReq {
-		t.Fatal("leaveRequested = false after final retained settler settled")
+	<-c.leaveDone
+	if leaveCalls.Load() != 1 {
+		t.Fatal("no leave after final retained settler settled")
 	}
 }
 
@@ -750,7 +652,7 @@ func TestWaitForSettlersWakesOnDetachAllTrackers(t *testing.T) {
 	c := &consumer{
 		clock:     fake,
 		settlerCh: make(chan struct{}, 1), commitFn: commitNothing,
-		settlers: map[*settler]struct{}{s: {}},
+		settlers: map[partitionKey]*settler{s.key: s},
 		trackers: map[partitionKey]*ackTracker{key: newAckTracker(0)},
 		owned:    map[partitionKey]bool{key: true},
 	}
@@ -968,5 +870,147 @@ func TestHandleFetchesExitsOnFencedInstanceID(t *testing.T) {
 		}
 	default:
 		t.Fatal("expected fatal FencedInstanceID error on c.Errors()")
+	}
+}
+
+func TestConsumerLeaveSelectsMembershipPath(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		static     bool
+		instanceID string
+	}{
+		{name: "static instance", static: true, instanceID: "worker-1"},
+		{name: "dynamic member"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantErr := errors.New("leave failed")
+			var staticCalls, dynamicCalls int
+			var gotGroup, gotID string
+			c := &consumer{
+				group: "group", staticMembership: tc.static, instanceID: tc.instanceID,
+				errors: make(chan error, 1), clock: clock.NewReal(),
+				leaveCtx:  context.Background(),
+				leaveDone: make(chan struct{}),
+			}
+			c.leaveStatic = func(_ context.Context, g, id string) error { staticCalls++; gotGroup, gotID = g, id; return wantErr }
+			c.leaveDynamic = func(context.Context) error { dynamicCalls++; return wantErr }
+			c.leaveFn = c.leaveGroup
+			if _, err := c.waitForLeave(context.Background()); !errors.Is(err, wantErr) {
+				t.Fatalf("waitForLeave = %v, want %v", err, wantErr)
+			}
+			if tc.static && (staticCalls != 1 || dynamicCalls != 0 || gotGroup != "group" || gotID != tc.instanceID) {
+				t.Fatalf("static=(%d,%q,%q) dynamic=%d", staticCalls, gotGroup, gotID, dynamicCalls)
+			}
+			if !tc.static && (staticCalls != 0 || dynamicCalls != 1) {
+				t.Fatalf("static=%d dynamic=%d", staticCalls, dynamicCalls)
+			}
+			select {
+			case err := <-c.errors:
+				if !errors.Is(err, wantErr) {
+					t.Fatalf("Errors() = %v, want %v", err, wantErr)
+				}
+			default:
+				t.Fatal("leave error not reported")
+			}
+		})
+	}
+}
+
+func TestRevokeWhileDrainingCommitsBeforeLeaving(t *testing.T) {
+	c := newLeaveTestConsumer(t, newLeaveTestConnection("topic"), "topic", 1)
+	key := partitionKey{destination: "topic", partition: 0}
+	tracker := newAckTracker(0)
+	if err := tracker.Ack(0, commitOK); err != nil {
+		t.Fatal(err)
+	}
+	var left atomic.Bool
+	c.leaveFn = func(context.Context) error { left.Store(true); return nil }
+	committed := false
+	c.commitFn = func(_ context.Context, points map[partitionKey]int64) map[partitionKey]error {
+		time.Sleep(20 * time.Millisecond) // let a leave that started too early run
+		if left.Load() {
+			t.Error("left the group before the final commit")
+		}
+		committed = points[key] == 1
+		return nil
+	}
+	c.mu.Lock()
+	c.draining = true
+	c.owned = map[partitionKey]bool{key: true}
+	c.trackers = map[partitionKey]*ackTracker{key: tracker}
+	c.mu.Unlock()
+	c.onPartitionsRevoked(context.Background(), nil, map[string][]int32{"topic": {0}})
+	<-c.leaveDone
+	if !committed || !left.Load() {
+		t.Fatalf("committed=%t left=%t, want both", committed, left.Load())
+	}
+}
+
+func TestRevokeWhileDrainingCommitsBeforeUnreadDeliveriesLeave(t *testing.T) {
+	c := newLeaveTestConsumer(t, newLeaveTestConnection("topic"), "topic", 1)
+	key := partitionKey{destination: "topic", partition: 0}
+	tracker := newAckTracker(0)
+	if err := tracker.Ack(0, commitOK); err != nil {
+		t.Fatal(err)
+	}
+	c.leaveFn = func(context.Context) error { return nil }
+	committed := false
+	c.commitFn = func(context.Context, map[partitionKey]int64) map[partitionKey]error {
+		committed = true
+		if c.leaveRequested.Load() {
+			t.Error("requested the leave before the final commit")
+		}
+		return nil
+	}
+	unread := &settler{owner: c, record: &kgo.Record{Topic: "topic", Offset: 1}, tracker: tracker, key: key}
+	c.mu.Lock()
+	c.draining = true
+	c.owned = map[partitionKey]bool{key: true}
+	c.trackers = map[partitionKey]*ackTracker{key: tracker}
+	c.settlers = map[partitionKey]*settler{key: unread}
+	c.messages = make(chan driver.InboundMessage, 1)
+	c.messages <- driver.InboundMessage{Settle: unread}
+	c.mu.Unlock()
+	c.onPartitionsRevoked(context.Background(), nil, map[string][]int32{"topic": {0}})
+	<-c.leaveDone
+	if !committed {
+		t.Fatal("the settled prefix was not committed")
+	}
+}
+
+func TestDrainDoesNotWaitForALeaveAlreadyRequested(t *testing.T) {
+	c := newLeaveTestConsumer(t, newLeaveTestConnection("topic"), "topic", 1)
+	release := make(chan struct{})
+	c.leaveFn = func(context.Context) error { <-release; return errors.New("leave failed") }
+	c.requestLeave()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := c.Drain(ctx); err != nil {
+		t.Fatalf("Drain = %v, want nil while the leave runs", err)
+	}
+	close(release)
+	<-c.leaveDone
+}
+
+func TestRevokedSettlementWakesTheReassignedDelayedHead(t *testing.T) {
+	c := newLeaveTestConsumer(t, newLeaveTestConnection("topic"), "topic", 1)
+	key := partitionKey{destination: "topic", partition: 0}
+	old := newAckTracker(0)
+	old.Drop()
+	late := &settler{owner: c, record: &kgo.Record{Topic: "topic"}, tracker: old, key: key}
+	c.mu.Lock()
+	c.owned = map[partitionKey]bool{key: true}
+	c.trackers = map[partitionKey]*ackTracker{key: newAckTracker(1)}
+	c.settlers = map[partitionKey]*settler{key: late}
+	c.setHeadHoldLocked(key, c.currentTime().Add(time.Hour))
+	c.pollWakePending = false
+	c.mu.Unlock()
+	if err := late.Ack(context.Background()); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("Ack = %v, want ErrRevoked", err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.pollWakePending {
+		t.Fatal("the hold was cleared and nothing will look at the delayed head again")
 	}
 }

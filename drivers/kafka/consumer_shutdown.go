@@ -11,81 +11,42 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
-type leaveRequest struct {
-	group      string
-	instanceID string
-	static     bool
-}
-
-type leaveFunc func(context.Context, leaveRequest) error
-
-func (c *consumer) requestLeaveLocked() {
-	if c.leaveClosed {
+// requestLeave starts the one bounded group leave this consumer makes. It never
+// blocks, so callers may hold c.mu.
+func (c *consumer) requestLeave() {
+	if !c.leaveRequested.CompareAndSwap(false, true) {
 		return
 	}
-	if !c.leaveStarted {
-		timeout := c.rebalanceDrainTimeout
-		if timeout <= 0 {
-			timeout = defaultKafkaRebalanceDrainTimeout
+	go func() {
+		defer close(c.leaveDone)
+		if c.leaveErr = c.leaveFn(c.leaveCtx); c.leaveErr != nil {
+			c.sendError(classify("consumer.leave", kafkaErrorKind(c.leaveErr), c.leaveErr))
 		}
-		c.leaveCtx, c.leaveCancel = context.WithTimeout(context.Background(), timeout)
-		c.leaveStarted = true
-		go c.leaveLoop()
-	}
-	select {
-	case c.leaveRequestC <- struct{}{}:
-	default:
-	}
-}
-
-func (c *consumer) requestLeave() {
-	c.leaveMu.Lock()
-	c.requestLeaveLocked()
-	c.leaveMu.Unlock()
+	}()
 }
 
 func (c *consumer) waitForLeave(ctx context.Context) (finished bool, leaveErr error) {
-	c.leaveMu.Lock()
-	c.mu.Lock()
-	if c.leaveClosed {
-		c.mu.Unlock()
-		c.leaveMu.Unlock()
-		return true, nil
-	}
-	c.leaveRequested = true
-	c.requestLeaveLocked()
-	c.mu.Unlock()
-	c.leaveMu.Unlock()
+	c.requestLeave()
 	select {
-	case <-c.leaveFinished:
+	case <-c.leaveDone:
+		return true, c.leaveErr
 	case <-ctx.Done():
-		// Prefer a completed leave over a simultaneous ctx cancellation.
-		select {
-		case <-c.leaveFinished:
-		default:
-			return false, ctx.Err()
-		}
 	}
-	c.mu.Lock()
-	leaveErr = c.leaveErr
-	c.mu.Unlock()
-	return true, leaveErr
-}
-
-func (c *consumer) finishLeave(err error) {
-	c.mu.Lock()
-	c.leaveErr = err
-	c.mu.Unlock()
-	c.leaveFinishOnce.Do(func() { close(c.leaveFinished) })
-	if err != nil {
-		c.sendError(classify("consumer.leave", kafkaErrorKind(err), err))
+	// Prefer a completed leave over a simultaneous ctx cancellation.
+	select {
+	case <-c.leaveDone:
+		return true, c.leaveErr
+	default:
+		return false, ctx.Err()
 	}
 }
 
-func (c *consumer) leaveGroup(ctx context.Context, request leaveRequest) error {
+func (c *consumer) leaveGroup(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, c.settleBound())
+	defer cancel()
 	var err error
-	if request.static && request.instanceID != "" {
-		err = c.leaveStatic(ctx, request.group, request.instanceID)
+	if c.staticMembership && c.instanceID != "" {
+		err = c.leaveStatic(ctx, c.group, c.instanceID)
 	} else {
 		err = c.leaveDynamic(ctx)
 	}
@@ -95,27 +56,14 @@ func (c *consumer) leaveGroup(ctx context.Context, request leaveRequest) error {
 	return err
 }
 
-func (c *consumer) leaveLoop() {
-	defer func() {
-		if c.leaveCancel != nil {
-			c.leaveCancel()
-		}
-		close(c.leaveLoopDone)
-	}()
-	select {
-	case <-c.leaveRequestC:
-		c.finishLeave(c.leaveFn(c.leaveCtx, leaveRequest{
-			group:      c.group,
-			instanceID: c.instanceID,
-			static:     c.staticMembership,
-		}))
-	case <-c.leaveStopC:
-		c.finishLeave(nil)
-	}
-}
-
 func (c *consumer) stopForwarders() {
 	c.forwarderStopOnce.Do(func() { close(c.forwarderStopC) })
+}
+
+func (c *consumer) leaveWhenSettledLocked() {
+	if c.draining && len(c.settlers) == 0 {
+		c.requestLeave()
+	}
 }
 
 // beginDrain stops forwarders, marks the consumer draining under deliveryMu+mu,
@@ -205,7 +153,9 @@ func (c *consumer) drain(ctx context.Context) (leaveFinished bool, err error) {
 		return false, err
 	}
 	c.mu.Lock()
-	leaveNow := len(c.settlers) == 0 && !c.leaveRequested
+	// A leave the last settlement already started reports through Errors and
+	// Stop; Drain does not wait for it.
+	leaveNow := len(c.settlers) == 0 && !c.leaveRequested.Load()
 	c.mu.Unlock()
 	if leaveNow {
 		finished, leaveErr := c.waitForLeave(ctx)
@@ -258,28 +208,6 @@ func (c *consumer) Stop(ctx context.Context) error {
 func (c *consumer) closeTeardown(ctx context.Context) {
 	if c.client != nil {
 		c.client.AllowRebalance()
-	}
-	c.leaveMu.Lock()
-	leaveStarted := false
-	if !c.leaveClosed {
-		c.leaveClosed = true
-		leaveStarted = c.leaveStarted
-		if leaveStarted {
-			if c.leaveCancel != nil {
-				c.leaveCancel()
-			}
-			close(c.leaveStopC)
-		}
-	}
-	c.leaveMu.Unlock()
-	if leaveStarted {
-		select {
-		case <-c.leaveLoopDone:
-		case <-ctx.Done():
-			if c.client != nil {
-				c.client.Close()
-			}
-		}
 	}
 	if c.client != nil {
 		c.client.Close()

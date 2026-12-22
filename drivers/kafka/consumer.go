@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -42,14 +43,13 @@ type consumer struct {
 	userPaused       map[string]bool
 	unsettled        map[string]int
 	admitted         int
-	outstanding      map[partitionKey]int
 	// partitionPauses unifies read-ahead and head-hold pauses per partition.
 	partitionPauses         map[partitionKey]partitionPauseSet
 	pending                 map[partitionKey][]*kgo.Record
 	heldUntil               map[partitionKey]time.Time
 	flushKeys               []partitionKey
 	lastAdmitted            partitionKey
-	settlers                map[*settler]struct{}
+	settlers                map[partitionKey]*settler // the one unsettled delivery each partition may have
 	trackers                map[partitionKey]*ackTracker
 	owned                   map[partitionKey]bool
 	warned                  map[string]bool
@@ -71,26 +71,18 @@ type consumer struct {
 	// Lock order: assignmentMu -> deliveryMu -> c.mu.
 	assignmentMu      sync.Mutex
 	deliveryMu        sync.Mutex
-	leaveMu           sync.Mutex
 	mu                sync.Mutex
 	draining          bool
 	stopped           bool
 	pollCancel        context.CancelFunc
 	pollWakePending   bool
-	leaveRequested    bool
-	leaveErr          error
-	leaveCtx          context.Context
-	leaveCancel       context.CancelFunc
-	leaveFn           leaveFunc
+	leaveRequested    atomic.Bool
+	leaveCtx          context.Context // never cancelled: the leave outlives the poll loop and its callers
+	leaveFn           func(context.Context) error
 	leaveStatic       func(ctx context.Context, group, instanceID string) error
 	leaveDynamic      func(ctx context.Context) error
-	leaveClosed       bool
-	leaveStarted      bool
-	leaveRequestC     chan struct{}
-	leaveStopC        chan struct{}
-	leaveFinished     chan struct{}
-	leaveFinishOnce   sync.Once
-	leaveLoopDone     chan struct{}
+	leaveErr          error // written before leaveDone closes
+	leaveDone         chan struct{}
 	forwarderStopC    chan struct{}
 	forwarderStopOnce sync.Once
 }
@@ -152,21 +144,17 @@ func newConsumer(ctx context.Context, connection *conn, cfg driver.ConsumerConfi
 		errors:                make(chan error, 8),
 		pollCtx:               pollCtx,
 		cancelPoll:            cancelPoll,
-		leaveCtx:              context.Background(),
 		pollDone:              make(chan struct{}),
 		stopDone:              make(chan struct{}),
-		leaveRequestC:         make(chan struct{}, 1),
-		leaveStopC:            make(chan struct{}),
-		leaveFinished:         make(chan struct{}),
-		leaveLoopDone:         make(chan struct{}),
+		leaveCtx:              context.Background(),
+		leaveDone:             make(chan struct{}),
 		forwarderStopC:        make(chan struct{}),
 		userPaused:            make(map[string]bool, len(cfg.Destinations)),
 		unsettled:             make(map[string]int, len(cfg.Destinations)),
-		outstanding:           make(map[partitionKey]int),
 		partitionPauses:       make(map[partitionKey]partitionPauseSet),
 		pending:               make(map[partitionKey][]*kgo.Record),
 		heldUntil:             make(map[partitionKey]time.Time),
-		settlers:              make(map[*settler]struct{}),
+		settlers:              make(map[partitionKey]*settler),
 		trackers:              make(map[partitionKey]*ackTracker),
 		owned:                 make(map[partitionKey]bool),
 		warned:                make(map[string]bool),

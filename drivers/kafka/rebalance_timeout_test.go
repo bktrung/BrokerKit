@@ -66,16 +66,16 @@ func TestConsumerRevokeCommitIsBatchedAndBounded(t *testing.T) {
 		p0, p1, p2 := partitionKey{destination: "topic", partition: 0}, partitionKey{destination: "topic", partition: 1}, partitionKey{destination: "topic", partition: 2}
 		t0, t1, t2 := newAckTracker(41), newAckTracker(10), newAckTracker(7)
 		for off := int64(10); off <= 12; off++ {
-			_ = t1.Ack(off, nil)
+			_ = t1.Ack(off, commitOK)
 		}
-		_ = t2.Ack(7, nil)
+		_ = t2.Ack(7, commitOK)
 		s := &settler{record: &kgo.Record{Topic: "topic", Partition: 0, Offset: 41}, tracker: t0, key: p0}
 		clk := clock.NewFake(time.Unix(0, 0))
 		return &consumer{
 			errors: make(chan error, 8), clock: clk, rebalanceDrainTimeout: drain,
 			trackers: map[partitionKey]*ackTracker{p0: t0, p1: t1, p2: t2},
 			owned:    map[partitionKey]bool{p0: true, p1: true, p2: true},
-			settlers: map[*settler]struct{}{s: {}}, settlerCh: make(chan struct{}, 1), commitFn: commitNothing,
+			settlers: map[partitionKey]*settler{s.key: s}, settlerCh: make(chan struct{}, 1), commitFn: commitNothing,
 			userPaused: make(map[string]bool),
 		}, clk, s
 	}
@@ -141,7 +141,7 @@ func TestConsumerRevokeCommitIsBatchedAndBounded(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("onPartitionsRevoked hung")
 		}
-		if clk.Since(start) != drain+bound || <-obs == nil || calls != 1 || !errors.Is(held.tracker.Ack(41, nil), ErrRevoked) {
+		if clk.Since(start) != drain+bound || <-obs == nil || calls != 1 || !errors.Is(held.tracker.Ack(41, commitOK), ErrRevoked) {
 			t.Fatalf("elapsed=%s calls=%d", clk.Since(start), calls)
 		}
 		assertExpired(t, c, 3)

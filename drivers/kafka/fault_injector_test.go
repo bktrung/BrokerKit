@@ -53,7 +53,7 @@ func kafkaRequeueActive(ctx context.Context, conn *conn, kind conformance.FaultK
 			continue
 		}
 		settlers := make([]*settler, 0, len(item.settlers))
-		for settler := range item.settlers {
+		for _, settler := range item.settlers {
 			settlers = append(settlers, settler)
 		}
 		item.mu.Unlock()

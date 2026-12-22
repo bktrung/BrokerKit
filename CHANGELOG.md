@@ -72,6 +72,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   Messages another group still had queued used to come first.
 - A RabbitMQ connection attempt that times out during the handshake is always a transient error. It
   was sometimes reported as wrong credentials.
+- The Kafka consumer reports a failed group leave on `Errors` before it closes that channel.
 - The driver conformance suite runs its pause and resume checks again. They were skipped for every
   driver after `Pause` and `Resume` moved to `driver.Pauser`.
 

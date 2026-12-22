@@ -67,7 +67,7 @@ func (c *consumer) admissionLocked(record *kgo.Record) bool {
 	// record kept its slot charges.
 	return requeued || (c.unsettled[record.Topic] < budget &&
 		(c.cfg.Prefetch <= 0 || c.admitted < c.cfg.Prefetch) &&
-		c.outstanding[key] == 0)
+		c.settlers[key] == nil)
 }
 
 func (c *consumer) setHeadHoldLocked(key partitionKey, due time.Time) {
