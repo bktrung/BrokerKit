@@ -174,7 +174,7 @@ func TestConformance(t *testing.T) {
 	t.Parallel()
 	var output bytes.Buffer
 	report := runConformance(t, Driver{clock: clock.NewFake(clock.NewReal().Now())})
-	assertNoDeferredSkips(t, report)
+	assertOnlyBacklogSkips(t, report)
 	require.NoError(t, report.WriteMarkdown(&output))
 	t.Log(output.String())
 }
@@ -195,16 +195,27 @@ func runConformance(t *testing.T, candidate Driver) conformance.Report {
 	})
 }
 
-func assertNoDeferredSkips(t *testing.T, report conformance.Report) {
+// assertOnlyBacklogSkips pins the exact skips. The strict profile turns backlog
+// reporting off; any other skip means the suite stopped seeing something the
+// driver implements.
+func assertOnlyBacklogSkips(t *testing.T, report conformance.Report) {
 	t.Helper()
 	require.Len(t, report.Profiles, 2)
+	skipped := make(map[conformance.Profile][]string)
 	for _, profile := range report.Profiles {
 		for _, group := range profile.Groups {
-			if group.Name == "deferred" {
-				require.Empty(t, group.Skipped, "profile %s skipped deferred checks", profile.Profile)
+			for _, skip := range group.Skipped {
+				skipped[profile.Profile] = append(skipped[profile.Profile], group.Name+"/"+skip.Name)
 			}
 		}
 	}
+	require.Empty(t, skipped[conformance.ProfileFull])
+	require.ElementsMatch(t, []string{
+		"enqueue/backlog counts match Lag",
+		"enqueue/backlog head is in the publish window or unknown",
+		"enqueue/empty destination has an unknown backlog head",
+		"enqueue/backlog head does not get younger",
+	}, skipped[conformance.ProfileStrictPortability])
 }
 
 func TestConformanceBoundedTiming(t *testing.T) {

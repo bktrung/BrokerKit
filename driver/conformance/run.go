@@ -452,7 +452,15 @@ func (c *trackedConn) Consumer(ctx context.Context, cfg driver.ConsumerConfig) (
 	c.mu.Lock()
 	c.consumers[tracked] = struct{}{}
 	c.mu.Unlock()
+	if pauser, ok := consumer.(driver.Pauser); ok {
+		return &trackedPauserConsumer{trackedConsumer: tracked, Pauser: pauser}, nil
+	}
 	return tracked, nil
+}
+
+type trackedPauserConsumer struct {
+	*trackedConsumer
+	driver.Pauser
 }
 
 // cleanup reclaims destinations touched by the current group after a failure.

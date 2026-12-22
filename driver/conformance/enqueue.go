@@ -187,11 +187,18 @@ func mustBacklogSample(t *testing.T, group *groupContext, reader driver.BacklogR
 
 func backlogReader(t *testing.T, group *groupContext, consumer driver.Consumer) (driver.BacklogReader, bool) {
 	t.Helper()
+	if p, ok := consumer.(*profilePauserConsumer); ok {
+		consumer = p.profileConsumer
+	}
 	wrapped, ok := consumer.(*profileConsumer)
 	if !ok {
 		t.Fatalf("consumer has type %T, want profileConsumer", consumer)
 	}
-	tracked, ok := wrapped.consumer.(*trackedConsumer)
+	inner := wrapped.consumer
+	if p, ok := inner.(*trackedPauserConsumer); ok {
+		inner = p.trackedConsumer
+	}
+	tracked, ok := inner.(*trackedConsumer)
 	if !ok {
 		t.Fatalf("profile consumer has type %T, want trackedConsumer", wrapped.consumer)
 	}
