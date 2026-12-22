@@ -239,7 +239,7 @@ func newLeaveTestConsumer(t *testing.T, connection *conn, destination string, bu
 		errors:          make(chan error, 1),
 		pollDone:        pollDone,
 		stopDone:        make(chan struct{}),
-		pauseReasons:    make(map[string]pauseReasonSet),
+		userPaused:      make(map[string]bool),
 		unsettled:       make(map[string]int),
 		outstanding:     make(map[partitionKey]int),
 		settlers:        make(map[*settler]struct{}),

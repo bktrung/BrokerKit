@@ -76,7 +76,7 @@ func TestConsumerRevokeCommitIsBatchedAndBounded(t *testing.T) {
 			trackers: map[partitionKey]*ackTracker{p0: t0, p1: t1, p2: t2},
 			owned:    map[partitionKey]bool{p0: true, p1: true, p2: true},
 			settlers: map[*settler]struct{}{s: {}}, settlerCh: make(chan struct{}, 1),
-			pauseReasons: make(map[string]pauseReasonSet),
+			userPaused: make(map[string]bool),
 		}, clk, s
 	}
 	waitWaiter := func(t *testing.T, clk *clock.Fake) {

@@ -18,7 +18,7 @@ func TestConsumerAdmissionUsesRecordTimestamp(t *testing.T) {
 	key := partitionKey{destination: "retry", partition: 0}
 	c := &consumer{
 		cfg:     driver.ConsumerConfig{Delays: map[string]time.Duration{"retry": 10 * time.Second}},
-		budgets: map[string]int{"retry": 1}, pauseReasons: make(map[string]pauseReasonSet),
+		budgets: map[string]int{"retry": 1}, userPaused: make(map[string]bool),
 		partitionPauses: make(map[partitionKey]partitionPauseSet), heldUntil: make(map[partitionKey]time.Time),
 		pending: make(map[partitionKey][]*kgo.Record), owned: map[partitionKey]bool{key: true},
 		unsettled: make(map[string]int), outstanding: make(map[partitionKey]int),
@@ -66,7 +66,7 @@ func TestHeldHeadRevokeDropsQueueAndTimer(t *testing.T) {
 	key := partitionKey{destination: "topic", partition: 0}
 	c := &consumer{
 		cfg: driver.ConsumerConfig{Destinations: []string{"topic"}}, budgets: map[string]int{"topic": 1},
-		pauseReasons:    make(map[string]pauseReasonSet),
+		userPaused:      make(map[string]bool),
 		partitionPauses: map[partitionKey]partitionPauseSet{key: {partitionPauseHeadHold: {}}},
 		pending:         map[partitionKey][]*kgo.Record{key: {{Topic: "topic", Partition: 0, Offset: 7}}},
 		heldUntil:       map[partitionKey]time.Time{key: now.Add(time.Minute)}, owned: map[partitionKey]bool{key: true},
@@ -171,7 +171,7 @@ func requeueRevokeConsumer(t *testing.T, key partitionKey, tracker *ackTracker) 
 	t.Helper()
 	c := &consumer{
 		cfg: driver.ConsumerConfig{Destinations: []string{key.destination}}, budgets: map[string]int{key.destination: 1},
-		pauseReasons: make(map[string]pauseReasonSet), partitionPauses: make(map[partitionKey]partitionPauseSet),
+		userPaused: make(map[string]bool), partitionPauses: make(map[partitionKey]partitionPauseSet),
 		pending: make(map[partitionKey][]*kgo.Record), heldUntil: make(map[partitionKey]time.Time),
 		requeued: make(map[partitionKey]int), owned: map[partitionKey]bool{key: true},
 		trackers: map[partitionKey]*ackTracker{key: tracker}, settlers: make(map[*settler]struct{}),
@@ -212,7 +212,7 @@ func TestConsumerRequeueRevokeAndReassignment(t *testing.T) {
 	}
 	t.Run("revoke releases queued requeue charge", func(t *testing.T) {
 		c, s := requeueRevokeConsumer(t, key, newAckTracker(4))
-		c.pauseReasons[key.destination] = pauseReasonSet{pauseReasonUserPaused: {}}
+		c.userPaused[key.destination] = true
 		if err := s.Nack(context.Background(), driver.NackOptions{Requeue: true}); err != nil || c.requeued[key] != 1 || c.unsettled[key.destination] != 1 {
 			t.Fatalf("owned paused requeue: err=%v req=%d uns=%d", err, c.requeued[key], c.unsettled[key.destination])
 		}
@@ -231,19 +231,22 @@ func TestConsumerRequeueRevokeAndReassignment(t *testing.T) {
 			t.Fatalf("revoke kept buffered charge: uns=%d out=%d", c.unsettled[key.destination], c.outstanding[key])
 		}
 	})
-	t.Run("keeps prefetch pause at budget", func(t *testing.T) {
-		c, s := requeueRevokeConsumer(t, key, newAckTracker(4))
-		c.mu.Lock()
-		c.setPauseReasonLocked(key.destination, pauseReasonPrefetch, true)
-		c.setPauseReasonLocked(key.destination, pauseReasonUserPaused, true)
-		c.mu.Unlock()
-		if err := s.Nack(context.Background(), driver.NackOptions{Requeue: true}); err != nil {
-			t.Fatalf("Nack(requeue) = %v", err)
+	t.Run("full destination stays fetchable", func(t *testing.T) {
+		c, _ := requeueRevokeConsumer(t, key, newAckTracker(4))
+		client, err := kgo.NewClient(noDialKafkaOption())
+		if err != nil {
+			t.Fatal(err)
 		}
+		defer client.Close()
+		c.client = client
 		c.mu.Lock()
-		defer c.mu.Unlock()
-		if _, ok := c.pauseReasons[key.destination][pauseReasonPrefetch]; !ok {
-			t.Fatal("Nack(requeue) cleared pauseReasonPrefetch")
+		admitted := c.admissionLocked(&kgo.Record{Topic: key.destination, Partition: 1, Offset: 1})
+		c.mu.Unlock()
+		if admitted {
+			t.Fatal("record admitted past the destination budget")
+		}
+		if paused := client.PauseFetchTopics(); len(paused) != 0 {
+			t.Fatalf("a full budget paused %v; franz-go would discard and refetch its buffered records", paused)
 		}
 	})
 }
@@ -255,7 +258,7 @@ func TestConsumerRequeueRevokeKeepsOtherPartitionCharged(t *testing.T) {
 	c.outstanding[second], c.owned[second], c.trackers[second] = 1, true, newAckTracker(4)
 	other := &settler{owner: c, key: second, tracker: c.trackers[second], record: &kgo.Record{Topic: "topic", Partition: 1, Offset: 4}}
 	c.settlers[other] = struct{}{}
-	c.pauseReasons[first.destination] = pauseReasonSet{pauseReasonUserPaused: {}}
+	c.userPaused[first.destination] = true
 
 	revoked := make(chan struct{})
 	c.beforeRequeueCompletion = func() {

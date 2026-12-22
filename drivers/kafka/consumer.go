@@ -24,43 +24,6 @@ import (
 	kafkarules "github.com/bktrung/brokerkit/internal/kafka"
 )
 
-type pauseReason string
-
-const (
-	pauseReasonPrefetch   pauseReason = "prefetch-full"
-	pauseReasonUserPaused pauseReason = "user-paused"
-)
-
-type pauseReasonSet map[pauseReason]struct{}
-
-func (s pauseReasonSet) add(reason pauseReason) bool {
-	if _, exists := s[reason]; exists {
-		return false
-	}
-	s[reason] = struct{}{}
-	return len(s) == 1
-}
-
-func (s pauseReasonSet) remove(reason pauseReason) bool {
-	if _, exists := s[reason]; !exists {
-		return false
-	}
-	delete(s, reason)
-	return len(s) == 0
-}
-
-func (s pauseReasonSet) empty() bool          { return len(s) == 0 }
-func (s pauseReasonSet) blocksDelivery() bool { return len(s) > 0 }
-
-func (s pauseReasonSet) permitsRedelivery() bool {
-	for reason := range s {
-		if reason != pauseReasonPrefetch {
-			return false
-		}
-	}
-	return true
-}
-
 type partitionKey struct {
 	destination string
 	partition   int32
@@ -92,7 +55,7 @@ type consumer struct {
 	cancelPoll       context.CancelFunc
 	pollDone         chan struct{}
 	stopDone         chan struct{}
-	pauseReasons     map[string]pauseReasonSet
+	userPaused       map[string]bool
 	unsettled        map[string]int
 	admitted         int
 	outstanding      map[partitionKey]int
@@ -379,7 +342,7 @@ func newConsumer(ctx context.Context, connection *conn, cfg driver.ConsumerConfi
 		leaveFinished:         make(chan struct{}),
 		leaveLoopDone:         make(chan struct{}),
 		forwarderStopC:        make(chan struct{}),
-		pauseReasons:          make(map[string]pauseReasonSet, len(cfg.Destinations)),
+		userPaused:            make(map[string]bool, len(cfg.Destinations)),
 		unsettled:             make(map[string]int, len(cfg.Destinations)),
 		outstanding:           make(map[partitionKey]int),
 		partitionPauses:       make(map[partitionKey]partitionPauseSet),
@@ -941,9 +904,6 @@ func (c *consumer) releaseSlotsLocked(destination string, slots int) (contended 
 			c.wakePollLocked()
 		}
 	}
-	if budget > 0 && charged-slots < budget && c.client != nil {
-		c.setPauseReasonLocked(destination, pauseReasonPrefetch, false)
-	}
 	return contended
 }
 
@@ -1011,7 +971,6 @@ func (c *consumer) deliverHead(key partitionKey) headOutcome {
 		records[0] = nil
 		c.pending[key] = records[1:]
 	}
-	budget := max(c.budgets[record.Topic], 1)
 	tracker := c.trackerForLocked(record)
 	reused := c.requeued[key] > 0
 	if !reused && tracker.CommitPoint() > record.Offset {
@@ -1032,9 +991,6 @@ func (c *consumer) deliverHead(key partitionKey) headOutcome {
 		c.admitted++
 		c.chargeDeliveryLocked(key)
 		c.lastAdmitted = key
-	}
-	if c.unsettled[record.Topic] >= budget {
-		c.setPauseReasonLocked(record.Topic, pauseReasonPrefetch, true)
 	}
 	message := inboundMessage(record, s, c.currentTime())
 	c.mu.Unlock()
@@ -1151,9 +1107,6 @@ func (c *consumer) completeSettlementLocked(s *settler, preserveUnsettled bool) 
 	if !exists {
 		c.signalSettlerDoneLocked()
 		return contended, false
-	}
-	if budget := c.budgets[s.record.Topic]; budget > 0 && c.unsettled[s.record.Topic] < budget {
-		c.setPauseReasonLocked(s.record.Topic, pauseReasonPrefetch, false)
 	}
 	c.signalSettlerDoneLocked()
 	shouldLeave = c.draining && len(c.settlers) == 0 && !c.leaveRequested
@@ -1328,57 +1281,24 @@ func (c *consumer) setUserPaused(destinations []string, paused bool) error {
 		}
 	}
 	for _, destination := range destinations {
-		laneFaulted := !paused && c.laneFaultDestination == destination
+		if paused {
+			if !c.userPaused[destination] {
+				c.userPaused[destination] = true
+				c.client.PauseFetchTopics(destination)
+			}
+			continue
+		}
+		laneFaulted := c.laneFaultDestination == destination
 		if laneFaulted {
 			c.laneFaultDestination = ""
 		}
-		c.setPauseReasonLocked(destination, pauseReasonUserPaused, paused)
-		if laneFaulted && c.pauseReasons[destination].empty() && !c.draining && !c.stopped && c.client != nil {
+		if c.userPaused[destination] || laneFaulted {
+			delete(c.userPaused, destination)
 			c.client.ResumeFetchTopics(destination)
+			c.wakePollLocked()
 		}
 	}
 	return nil
-}
-
-func (c *consumer) setPauseReasonLocked(destination string, reason pauseReason, add bool) {
-	reasons := c.pauseReasons[destination]
-	if !add {
-		if _, exists := reasons[reason]; !exists {
-			return
-		}
-		if reasons.remove(reason) {
-			delete(c.pauseReasons, destination)
-			if !c.draining && !c.stopped {
-				if c.client != nil {
-					c.client.ResumeFetchTopics(destination)
-				}
-				c.markDestinationPendingDirtyLocked(destination)
-				c.wakePollLocked()
-			}
-		} else if reasons.permitsRedelivery() && !c.draining && !c.stopped {
-			c.markDestinationPendingDirtyLocked(destination)
-			c.wakePollLocked()
-		}
-		return
-	}
-	if reasons == nil {
-		reasons = make(pauseReasonSet)
-		c.pauseReasons[destination] = reasons
-	}
-	if !reasons.add(reason) {
-		return
-	}
-	if c.client != nil {
-		c.client.PauseFetchTopics(destination)
-	}
-}
-
-func (c *consumer) markDestinationPendingDirtyLocked(destination string) {
-	for key := range c.pending {
-		if key.destination == destination {
-			c.markDirtyLocked(key)
-		}
-	}
 }
 
 // beginDrain stops forwarders, marks the consumer draining under deliveryMu+mu,

@@ -58,16 +58,13 @@ func (c *consumer) admissionLocked(record *kgo.Record) bool {
 	}
 
 	budget := max(c.budgets[record.Topic], 1)
-	reasons := c.pauseReasons[record.Topic]
-	if requeued {
-		if !reasons.permitsRedelivery() {
-			return false
-		}
-	} else if reasons.blocksDelivery() {
+	if c.userPaused[record.Topic] {
 		return false
 	}
+	// A full destination is held here and not by pausing the topic: franz-go
+	// discards the records it has buffered for a paused topic and fetches them
+	// again on resume, which repeats on every settlement at the limit.
 	if c.unsettled[record.Topic] >= budget && !requeued {
-		c.setPauseReasonLocked(record.Topic, pauseReasonPrefetch, true)
 		return false
 	}
 	if !requeued && c.cfg.Prefetch > 0 && c.admitted >= c.cfg.Prefetch {

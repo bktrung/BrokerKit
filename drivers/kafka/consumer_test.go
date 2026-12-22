@@ -185,7 +185,7 @@ func newRevokeTestConsumer(t *testing.T, errCap int, drainTimeout time.Duration)
 		clock: clock.NewReal(), trackers: map[partitionKey]*ackTracker{key: tr},
 		owned: map[partitionKey]bool{key: true}, settlers: make(map[*settler]struct{}),
 		settlerCh: make(chan struct{}, 1), unsettled: map[string]int{"topic": 1},
-		admitted: 1, budgets: map[string]int{"topic": 1}, pauseReasons: make(map[string]pauseReasonSet),
+		admitted: 1, budgets: map[string]int{"topic": 1}, userPaused: make(map[string]bool),
 	}, key, tr
 }
 
@@ -194,7 +194,7 @@ func newAdmissionTestConsumer(msgCap, budget int) *consumer {
 		trackers: make(map[partitionKey]*ackTracker), owned: make(map[partitionKey]bool),
 		settlers: make(map[*settler]struct{}), messages: make(chan driver.InboundMessage, msgCap),
 		budgets: map[string]int{"topic": budget}, unsettled: map[string]int{"topic": 0},
-		pauseReasons: make(map[string]pauseReasonSet), clock: clock.NewFake(time.Unix(0, 0)),
+		userPaused: make(map[string]bool), clock: clock.NewFake(time.Unix(0, 0)),
 	}
 }
 
@@ -377,7 +377,7 @@ func TestConsumerStaleRecordFencing(t *testing.T) {
 			trackers: map[partitionKey]*ackTracker{key: t0, {destination: "topic", partition: 1}: t1},
 			owned:    map[partitionKey]bool{key: true, {destination: "topic", partition: 1}: true},
 			settlers: make(map[*settler]struct{}), unsettled: map[string]int{"topic": 7},
-			admitted: 7, budgets: map[string]int{"topic": 10}, pauseReasons: make(map[string]pauseReasonSet), clock: clock.NewReal(),
+			admitted: 7, budgets: map[string]int{"topic": 10}, userPaused: make(map[string]bool), clock: clock.NewReal(),
 		}
 		c.dropTracker("topic", 0)
 		if c.unsettled["topic"] != 7 || c.trackers[partitionKey{destination: "topic", partition: 1}] != t1 || t1.Ack(0, nil) != nil {
@@ -435,7 +435,7 @@ func TestConsumerErrorChannelPriority(t *testing.T) {
 
 func TestConsumerNotificationsObservableAndQuietOnClose(t *testing.T) {
 	c := &consumer{
-		errors: make(chan error, 8), pauseReasons: make(map[string]pauseReasonSet),
+		errors: make(chan error, 8), userPaused: make(map[string]bool),
 		trackers: make(map[partitionKey]*ackTracker), owned: make(map[partitionKey]bool),
 		settlers: make(map[*settler]struct{}), clock: clock.NewFake(time.Unix(0, 0)),
 	}
@@ -679,7 +679,7 @@ func TestConsumerRevokeWhileDrainingWaitsAndPreservesRetained(t *testing.T) {
 		unsettled:             map[string]int{"topic": 2},
 		admitted:              2,
 		budgets:               map[string]int{"topic": 2},
-		pauseReasons:          make(map[string]pauseReasonSet),
+		userPaused:            make(map[string]bool),
 		draining:              true,
 		leaveRequestC:         make(chan struct{}, 1),
 		leaveStopC:            make(chan struct{}),

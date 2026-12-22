@@ -45,6 +45,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   `tls.enable` was ignored, which left TLS off without an error.
 - A subscription that is draining no longer makes the client replace its connection when releasing
   the consumer fails, so other subscriptions keep running.
+- The Kafka consumer no longer pauses a topic when its prefetch budget is full. The pause made the
+  client discard buffered records and fetch them again, 24 to 30 times over in a test with eight
+  partitions and a budget of eight. A partition can now buffer up to `max(budget, 100)` records
+  plus one fetch while its handlers are busy.
 - The RabbitMQ driver validates `rabbitmq.consumerTimeout` and `rabbitmq.managementPort` before it
   dials, so a bad value is a fatal error even while the broker is unreachable.
 - The RabbitMQ consumer's `Lag` and `Backlog` use the connection's capabilities when
