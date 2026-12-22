@@ -47,6 +47,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   the consumer fails, so other subscriptions keep running.
 - The RabbitMQ driver validates `rabbitmq.consumerTimeout` and `rabbitmq.managementPort` before it
   dials, so a bad value is a fatal error even while the broker is unreachable.
+- The RabbitMQ consumer's `Lag` and `Backlog` use the connection's capabilities when
+  `driver.ConsumerConfig.Effective` is nil, instead of returning `driver.ErrUnsupported`.
 - The driver conformance suite runs its pause and resume checks again. They were skipped for every
   driver after `Pause` and `Resume` moved to `driver.Pauser`.
 

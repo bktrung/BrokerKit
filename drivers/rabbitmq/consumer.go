@@ -543,7 +543,7 @@ func (c *consumer) emitMessages(lane *lane) {
 		if admitted == nil {
 			return
 		}
-		message := c.inboundMessage(lane.destination, item.Delivery, admitted, c.nativeDeliveryCount(), c.trustBrokerTimestamp)
+		message := c.inboundMessage(lane.destination, item.Delivery, admitted, c.effective().NativeDeliveryCount, c.trustBrokerTimestamp)
 		select {
 		case c.messages <- message:
 		case <-c.forwarderStopC:
@@ -610,11 +610,13 @@ func (c *consumer) hasDestination(destination string) bool {
 
 var _ driver.Pauser = (*consumer)(nil)
 
-func (c *consumer) nativeDeliveryCount() bool {
+// effective returns the capabilities selected by the core, or the connection's
+// when the core left them unset.
+func (c *consumer) effective() driver.Capabilities {
 	if c.cfg.Effective == nil {
-		return c.conn.caps.NativeDeliveryCount
+		return c.conn.caps
 	}
-	return c.cfg.Effective.NativeDeliveryCount
+	return *c.cfg.Effective
 }
 
 func (c *consumer) watchClose(closes <-chan *amqp.Error) {
@@ -1021,7 +1023,7 @@ func (c *consumer) readLag(ctx context.Context, operation string) (map[string]in
 	if err := ctx.Err(); err != nil {
 		return nil, classify(operation, driver.KindTransient, err)
 	}
-	if c.cfg.Effective == nil || !c.cfg.Effective.LagQueryable {
+	if !c.effective().LagQueryable {
 		return nil, classify(operation, driver.KindFatal, driver.ErrUnsupported)
 	}
 	a := &admin{conn: c.conn}

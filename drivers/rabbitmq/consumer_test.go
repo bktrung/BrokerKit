@@ -443,3 +443,20 @@ func TestReadDeliveriesDrainsSupersededChannel(t *testing.T) {
 	close(c.stoppedC)
 	c.readers.Wait()
 }
+
+func TestConsumerCapabilitiesFallBackToTheConnection(t *testing.T) {
+	c := &consumer{conn: &conn{caps: driver.Capabilities{LagQueryable: true, NativeDeliveryCount: true}}}
+	if got := c.effective(); !got.LagQueryable || !got.NativeDeliveryCount {
+		t.Fatalf("unset Effective resolved to %+v, want the connection's capabilities", got)
+	}
+	if lag, err := c.Lag(context.Background()); err != nil || len(lag) != 0 {
+		t.Fatalf("Lag with unset Effective = (%v, %v), want an empty map from a queryable connection", lag, err)
+	}
+	c.cfg.Effective = &driver.Capabilities{}
+	if got := c.effective(); got.LagQueryable || got.NativeDeliveryCount {
+		t.Fatalf("explicit zero Effective resolved to %+v, want it taken verbatim", got)
+	}
+	if _, err := c.readLag(context.Background(), "lag"); !errors.Is(err, driver.ErrUnsupported) {
+		t.Fatalf("readLag error = %v, want ErrUnsupported", err)
+	}
+}
