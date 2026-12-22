@@ -2,7 +2,6 @@ package brokerkit
 
 import (
 	"errors"
-	"maps"
 	"slices"
 
 	"github.com/bktrung/brokerkit/internal/wire"
@@ -24,14 +23,6 @@ type detailsError struct {
 	err       error
 	details   map[string]string
 	discarded []string
-}
-type detailsErrorCarrier interface {
-	DeathDetails() map[string]string
-	discardedDetails() []string
-}
-
-func (e *detailsError) discardedDetails() []string {
-	return e.discarded
 }
 
 func (e *detailsError) Error() string {
@@ -102,15 +93,8 @@ func collectDeathDetails(err error) (map[string]string, []string) {
 		} else if wrapped, ok := current.(interface{ Unwrap() error }); ok {
 			visit(wrapped.Unwrap())
 		}
-		if carrier, ok := current.(detailsErrorCarrier); ok {
-			if len(carrier.DeathDetails()) > 0 {
-				if details == nil {
-					details = make(map[string]string)
-				}
-				maps.Copy(details, carrier.DeathDetails())
-			}
-			discarded = append(discarded, carrier.discardedDetails()...)
-			return
+		if own, ok := current.(*detailsError); ok { //nolint:errorlint // this node only
+			discarded = append(discarded, own.discarded...)
 		}
 		if carrier, ok := current.(interface {
 			DeathDetails() map[string]string

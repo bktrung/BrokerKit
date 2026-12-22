@@ -753,3 +753,9 @@ func TestHarnessSmoke(t *testing.T) {
 	})
 	waitUntil(t, time.Second, func() bool { return true })
 }
+
+func headerSlice(headers map[string]string) []driver.Header {
+	return headerListOf(headers).driverHeaders()
+}
+
+func headerBytes(headers map[string]string) int { return headerListOf(headers).size }

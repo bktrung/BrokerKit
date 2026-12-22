@@ -95,10 +95,7 @@ func (c *Client) newObserverGuard(kind ObserverKind, token Token) observerFinish
 // Kind and At from the guard and the client clock, emits once, and marks
 // the guard finished so a deferred abandon is a no-op.
 func (g *observerFinishGuard) finishWith(event FinishEvent) {
-	if g == nil || g.client == nil {
-		return
-	}
-	if g.finished {
+	if g == nil || g.client == nil || g.finished {
 		return
 	}
 	g.finished = true
@@ -109,19 +106,7 @@ func (g *observerFinishGuard) finishWith(event FinishEvent) {
 
 // abandon emits an abandoned Finish unless finish already ran.
 func (g *observerFinishGuard) abandon() {
-	if g == nil || g.client == nil {
-		return
-	}
-	if g.finished {
-		return
-	}
-	g.finished = true
-	event := FinishEvent{
-		Kind:    g.kind,
-		At:      g.client.options.clock.Now(),
-		Outcome: ObserverOutcomeAbandoned,
-	}
-	g.client.observeFinish(g.token, event)
+	g.finishWith(FinishEvent{Outcome: ObserverOutcomeAbandoned})
 }
 
 // errorClassOf maps err to the bounded ErrorClass carried on events. Nil

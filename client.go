@@ -80,7 +80,8 @@ type Client struct {
 	// current.conn == nil and reconnectErr != nil.
 	conn            connState
 	activePublishes int
-	publishIdle     chan struct{}
+	// publishIdle is created by a waiter and closed when activePublishes hits zero.
+	publishIdle chan struct{}
 	// producerTeardown is set under mu once activePublishes hits zero during Close,
 	// blocking new successor publishes before flush/producer close.
 	producerTeardown    bool
@@ -622,6 +623,9 @@ func (c *Client) publishQuiescence(waitCtx context.Context, onQuiescent func()) 
 			c.mu.Unlock()
 			return nil
 		}
+		if c.publishIdle == nil {
+			c.publishIdle = make(chan struct{})
+		}
 		idle := c.publishIdle
 		c.mu.Unlock()
 		select {
@@ -805,10 +809,8 @@ func (c *Client) finishClose(producerCloseErr error) error {
 	return producerCloseErr
 }
 
-// errNilProducer is the refusal a driver that returned no producer gets. Each
-// publish path decides for itself how to report it, because one of them treats
-// it as a creation failure and the other does not, and a caller that compares
-// against it can keep that difference without a second build path.
+// errNilProducer is unclassified, so it never asks for a reconnect: a driver
+// that returned no producer said nothing about the connection.
 var errNilProducer = errors.New("driver returned a nil producer")
 
 // producerResult is what asking for the shared producer produced: the producer
@@ -897,11 +899,7 @@ func publishMessages(c *Client, ctx context.Context, messages ...driver.Outbound
 		return result.refused
 	}
 	if result.buildErr != nil {
-		// The driver's own failure is evidence about the connection; a driver
-		// that returned no producer at all said nothing about it.
-		if !errors.Is(result.buildErr, errNilProducer) {
-			requestReconnectOnTransient(ctx, c, result.buildErr, result.epoch)
-		}
+		requestReconnectOnTransient(ctx, c, result.buildErr, result.epoch)
 		return result.buildErr
 	}
 	defer endPublish(c)
@@ -966,16 +964,13 @@ func carriesTransientCause(partial *driver.PublishError) bool {
 
 func beginPublish(c *Client) {
 	c.activePublishes++
-	if c.activePublishes == 1 {
-		c.publishIdle = make(chan struct{})
-	}
 }
 
 func endPublish(c *Client) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.activePublishes--
-	if c.activePublishes == 0 {
+	if c.activePublishes == 0 && c.publishIdle != nil {
 		close(c.publishIdle)
 		c.publishIdle = nil
 	}

@@ -2622,7 +2622,7 @@ type successorPublishSpec struct {
 	priority    Priority
 	attempt     int
 	injectTrace bool
-	encode      func(injectCtx context.Context) (map[string]string, error)
+	encode      func(injectCtx context.Context) (*headerList, error)
 }
 
 func publishObservedSuccessor(r *Runner, ctx context.Context, message driver.InboundMessage, state *deliveryState, spec successorPublishSpec) (bool, error) {
@@ -2645,7 +2645,7 @@ func publishObservedSuccessor(r *Runner, ctx context.Context, message driver.Inb
 	out := driver.OutboundMessage{
 		Destination: spec.destination,
 		Key:         append([]byte(nil), message.Key...),
-		Headers:     headerSlice(headers),
+		Headers:     headers.driverHeaders(),
 		Body:        append([]byte(nil), message.Body...),
 	}
 	if err := publishSuccessor(r, runnerSettlementContext(r, ctx), out); err != nil {
@@ -2685,7 +2685,7 @@ func deadLetter(r *Runner, ctx context.Context, message driver.InboundMessage, e
 	}
 	if reason == ReasonDecode && envelope.ID == "" {
 		// Preserve raw headers when the envelope itself failed to decode.
-		spec.encode = func(context.Context) (map[string]string, error) {
+		spec.encode = func(context.Context) (*headerList, error) {
 			var headers map[string]string
 			if state != nil && state.headers != nil {
 				headers = maps.Clone(state.headers)
@@ -2698,10 +2698,7 @@ func deadLetter(r *Runner, ctx context.Context, message driver.InboundMessage, e
 				}
 			}
 			setDeathHeaders(headers, reason, lastErr, now, message.Destination)
-			if err := capMalformedDeathHeaders(headers, headerMaxBytes); err != nil {
-				return nil, err
-			}
-			return headers, nil
+			return capMalformedDeathHeaders(headerListOf(headers), headerMaxBytes)
 		}
 	} else {
 		death = envelope
@@ -2734,14 +2731,14 @@ func deadLetter(r *Runner, ctx context.Context, message driver.InboundMessage, e
 		death.DeathTime = &now
 		notifyAttempt = death.Attempt
 		spec.injectTrace = true
-		spec.encode = func(injectCtx context.Context) (map[string]string, error) {
+		spec.encode = func(injectCtx context.Context) (*headerList, error) {
 			if injectCtx != nil && r.client != nil && r.client.traceInjector != nil {
 				if traceParent, traceState := r.client.injectTrace(injectCtx); traceParent != "" {
 					death.TraceParent = traceParent
 					death.TraceState = traceState
 				}
 			}
-			return death.EncodeHeaders(headerMaxBytes)
+			return death.encode(headerMaxBytes)
 		}
 	}
 
@@ -2763,29 +2760,16 @@ func deadLetter(r *Runner, ctx context.Context, message driver.InboundMessage, e
 	return nil
 }
 
-func capMalformedDeathHeaders(headers map[string]string, maxHeaderBytes int) error {
-	limit := CoreMaxHeaderBytes
-	if maxHeaderBytes > 0 && maxHeaderBytes < limit {
-		limit = maxHeaderBytes
+func capMalformedDeathHeaders(h *headerList, maxHeaderBytes int) (*headerList, error) {
+	limit := effectiveHeaderLimit(maxHeaderBytes, 0)
+	if !h.shedTo(limit, []func(){
+		func() { h.shrinkDeathError(limit, deathErrorFloor) },
+		func() { h.drop(func(key string) bool { return !knownHeaders[key] }) },
+		func() { h.shrinkDeathError(limit, 0) },
+	}) {
+		return nil, fmt.Errorf("brokerkit: malformed envelope dead-letter headers exceed cap: %w", ErrEnvelopeTooLarge)
 	}
-	size := headerBytes(headers)
-	if size <= limit {
-		return nil
-	}
-	shrinkDeathErrorTo(headers, &size, limit, deathErrorFloor)
-	if size <= limit {
-		return nil
-	}
-	for key := range headers {
-		if !knownHeaders[key] {
-			deleteHeader(headers, &size, key)
-		}
-	}
-	shrinkDeathErrorTo(headers, &size, limit, 0)
-	if size > limit {
-		return fmt.Errorf("brokerkit: malformed envelope dead-letter headers exceed cap: %w", ErrEnvelopeTooLarge)
-	}
-	return nil
+	return h, nil
 }
 
 // observeDeadLetterPublished emits dead letter published on a confirmed
@@ -3004,14 +2988,14 @@ func retryAndSettle(r *Runner, ctx context.Context, message driver.InboundMessag
 		priority:    priority,
 		attempt:     successorAttempt(envelope),
 		injectTrace: true,
-		encode: func(injectCtx context.Context) (map[string]string, error) {
+		encode: func(injectCtx context.Context) (*headerList, error) {
 			if injectCtx != nil && r.client != nil && r.client.traceInjector != nil {
 				if traceParent, traceState := r.client.injectTrace(injectCtx); traceParent != "" {
 					copyEnvelope.TraceParent = traceParent
 					copyEnvelope.TraceState = traceState
 				}
 			}
-			return copyEnvelope.EncodeHeaders(state.headerMaxBytes)
+			return copyEnvelope.encode(state.headerMaxBytes)
 		},
 	})
 	if err != nil {
@@ -3152,27 +3136,6 @@ func inboundHeaders(headers []driver.Header) map[string]string {
 	for _, header := range headers {
 		result[header.Key] = string(header.Value)
 	}
-	return result
-}
-
-func headerSlice(headers map[string]string) []driver.Header {
-	if len(headers) == 0 {
-		return []driver.Header{}
-	}
-	total := 0
-	for _, value := range headers {
-		total += len(value)
-	}
-	buf := make([]byte, total)
-	result := make([]driver.Header, 0, len(headers))
-	for key, value := range headers {
-		n := copy(buf, value)
-		result = append(result, driver.Header{Key: key, Value: buf[:n:n]})
-		buf = buf[n:]
-	}
-	slices.SortFunc(result, func(a, b driver.Header) int {
-		return strings.Compare(a.Key, b.Key)
-	})
 	return result
 }
 

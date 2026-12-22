@@ -2,12 +2,13 @@ package brokerkit
 
 import (
 	"fmt"
-	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/wire"
 )
 
@@ -83,6 +84,19 @@ const CoreMaxHeaderBytes = 8 * 1024
 // ErrEnvelopeTooLarge. Invalid priorities and reserved extension keys return
 // errors.
 func (e Envelope) EncodeHeaders(maxHeaderBytes int) (map[string]string, error) {
+	h, err := e.encode(maxHeaderBytes)
+	if err != nil {
+		return nil, err
+	}
+	headers := make(map[string]string, len(h.fields))
+	for _, f := range h.fields {
+		headers[f.key] = f.value
+	}
+	return headers, nil
+}
+
+// encode is EncodeHeaders without the map, for the publish path.
+func (e *Envelope) encode(maxHeaderBytes int) (*headerList, error) {
 	if !e.Priority.Valid() {
 		return nil, ErrInvalidPriority
 	}
@@ -92,153 +106,165 @@ func (e Envelope) EncodeHeaders(maxHeaderBytes int) (map[string]string, error) {
 		}
 	}
 
-	limit := CoreMaxHeaderBytes
-	if maxHeaderBytes > 0 && maxHeaderBytes < limit {
-		limit = maxHeaderBytes
-	}
+	limit := effectiveHeaderLimit(maxHeaderBytes, 0)
 
-	h := make(map[string]string, len(e.Forwarded)+len(e.Extensions)+len(e.DeathDetails)+16)
-	hasForwarded := len(e.Forwarded) > 0
-	if hasForwarded {
-		maps.Copy(h, e.Forwarded)
-	}
-	size := 0
-	setHeader(h, &size, wire.SpecVersion, e.SpecVersion)
-	setHeader(h, &size, wire.ID, e.ID)
-	setHeader(h, &size, wire.Source, e.Source)
-	setHeader(h, &size, wire.Type, e.Type)
-	setHeader(h, &size, wire.Time, e.Time.Format(timeLayout))
-	setHeader(h, &size, wire.IdempotencyKey, e.IdempotencyKey)
-	setHeader(h, &size, wire.Priority, e.Priority.String())
-	setHeader(h, &size, wire.Attempt, strconv.Itoa(e.Attempt))
-	setOpt(h, &size, wire.DataContentType, e.DataContentType)
-	setOpt(h, &size, wire.Subject, e.Subject)
-	setOpt(h, &size, wire.DataSchema, e.DataSchema)
+	h := &headerList{fields: make([]headerField, 0, len(e.Forwarded)+len(e.Extensions)+len(e.DeathDetails)+16)}
+	h.set(wire.SpecVersion, e.SpecVersion)
+	h.set(wire.ID, e.ID)
+	h.set(wire.Source, e.Source)
+	h.set(wire.Type, e.Type)
+	h.set(wire.Time, e.Time.Format(timeLayout))
+	h.set(wire.IdempotencyKey, e.IdempotencyKey)
+	h.set(wire.Priority, e.Priority.String())
+	h.set(wire.Attempt, strconv.Itoa(e.Attempt))
+	h.setOpt(wire.DataContentType, e.DataContentType)
+	h.setOpt(wire.Subject, e.Subject)
+	h.setOpt(wire.DataSchema, e.DataSchema)
 	if e.MaxAttempts != 0 {
-		setHeader(h, &size, wire.MaxAttempts, strconv.Itoa(e.MaxAttempts))
+		h.set(wire.MaxAttempts, strconv.Itoa(e.MaxAttempts))
 	}
-	setOptTime(h, &size, wire.DueTime, e.DueTime)
-	setOpt(h, &size, wire.OriginalDest, e.OriginalDest)
+	h.setOptTime(wire.DueTime, e.DueTime)
+	h.setOpt(wire.OriginalDest, e.OriginalDest)
 	if e.CorrelationID != "" {
-		setHeader(h, &size, wire.CorrelationID, e.CorrelationID)
+		h.set(wire.CorrelationID, e.CorrelationID)
 	} else {
-		setHeader(h, &size, wire.CorrelationID, e.ID) // Root events use their ID as the correlation ID.
+		h.set(wire.CorrelationID, e.ID) // Root events use their ID as the correlation ID.
 	}
-	setOpt(h, &size, wire.CausationID, e.CausationID)
-	setOpt(h, &size, wire.Producer, e.Producer)
-	setOpt(h, &size, wire.PartitionKey, e.PartitionKey)
-	setOptTime(h, &size, wire.Expiry, e.Expiry)
-	setOpt(h, &size, wire.DeathError, e.DeathError)
+	h.setOpt(wire.CausationID, e.CausationID)
+	h.setOpt(wire.Producer, e.Producer)
+	h.setOpt(wire.PartitionKey, e.PartitionKey)
+	h.setOptTime(wire.Expiry, e.Expiry)
+	h.setOpt(wire.DeathError, e.DeathError)
 	if e.DeathReason != ReasonUnspecified {
-		setHeader(h, &size, wire.DeathReason, e.DeathReason.String())
+		h.set(wire.DeathReason, e.DeathReason.String())
 	}
-	setOptTime(h, &size, wire.DeathTime, e.DeathTime)
+	h.setOptTime(wire.DeathTime, e.DeathTime)
 	for key, value := range e.DeathDetails {
 		if !validDeathDetailKey(key) {
 			// This final wire guard has no logger; discarded keys are reported when the dead-letter copy is built.
 			continue
 		}
-		setHeader(h, &size, wire.DetailPrefix+key, value)
+		h.set(wire.DetailPrefix+key, value)
 	}
-	setOpt(h, &size, wire.TraceParent, e.TraceParent)
-	setOpt(h, &size, wire.TraceState, e.TraceState)
+	h.setOpt(wire.TraceParent, e.TraceParent)
+	h.setOpt(wire.TraceState, e.TraceState)
 
 	for k, v := range e.Extensions {
-		setHeader(h, &size, k, v)
+		h.set(k, v)
 	}
 
-	if hasForwarded {
-		size = headerBytes(h)
-	}
-	if size <= limit {
-		return h, nil
-	}
-	for k := range e.Extensions {
-		deleteHeader(h, &size, k)
-	}
-	if size <= limit {
-		return h, nil
-	}
-	shrinkDeathErrorTo(h, &size, limit, deathErrorFloor)
-	if size <= limit {
-		return h, nil
-	}
-	for k := range h {
-		if strings.HasPrefix(k, wire.DetailPrefix) {
-			deleteHeader(h, &size, k)
+	// Forwarded comes last so it never overwrites a header set above.
+	for k, v := range e.Forwarded {
+		if h.index(k) < 0 {
+			h.set(k, v)
 		}
 	}
-	if size <= limit {
-		return h, nil
+
+	sheds := [...]func(){
+		func() { h.drop(func(k string) bool { _, ok := e.Extensions[k]; return ok }) },
+		func() { h.shrinkDeathError(limit, deathErrorFloor) },
+		func() { h.drop(func(k string) bool { return strings.HasPrefix(k, wire.DetailPrefix) }) },
+		func() { h.drop(func(k string) bool { _, ok := e.Forwarded[k]; return ok && !knownHeaders[k] }) },
+		func() { h.drop(func(k string) bool { return k == wire.TraceState }) },
+		func() { h.drop(func(k string) bool { return k == wire.DataSchema }) },
+		func() { h.drop(func(k string) bool { return k == wire.Subject }) },
+		func() { h.drop(func(k string) bool { return k == wire.TraceParent }) },
+		func() { h.shrinkDeathError(limit, 0) },
 	}
-	for k := range e.Forwarded {
-		if !knownHeaders[k] {
-			deleteHeader(h, &size, k)
-		}
-	}
-	if size <= limit {
-		return h, nil
-	}
-	optionalHeaders := [...]string{wire.TraceState, wire.DataSchema, wire.Subject, wire.TraceParent}
-	for _, k := range optionalHeaders {
-		deleteHeader(h, &size, k)
-		if size <= limit {
-			return h, nil
-		}
-	}
-	shrinkDeathErrorTo(h, &size, limit, 0)
-	if size > limit {
+	if !h.shedTo(limit, sheds[:]) {
 		return nil, fmt.Errorf("brokerkit: envelope headers exceed cap for id=%q source=%q type=%q: %w", e.ID, e.Source, e.Type, ErrEnvelopeTooLarge)
 	}
 	return h, nil
 }
 
-func setHeader(h map[string]string, size *int, key, v string) {
-	h[key] = v
-	*size += len(key) + len(v)
+type headerField struct{ key, value string }
+
+// headerList is the header set under construction, with its encoded size.
+type headerList struct {
+	fields []headerField
+	size   int
 }
 
-func deleteHeader(h map[string]string, size *int, key string) {
-	if prev, ok := h[key]; ok {
-		*size -= len(key) + len(prev)
-		delete(h, key)
+func (h *headerList) set(key, value string) {
+	h.fields = append(h.fields, headerField{key, value})
+	h.size += len(key) + len(value)
+}
+
+func (h *headerList) setOpt(key, value string) {
+	if value != "" {
+		h.set(key, value)
 	}
 }
 
-func setOpt(h map[string]string, size *int, key, v string) {
-	if v != "" {
-		setHeader(h, size, key, v)
+func (h *headerList) setOptTime(key string, value *time.Time) {
+	if value != nil {
+		h.set(key, value.Format(timeLayout))
 	}
 }
 
-func setOptTime(h map[string]string, size *int, key string, v *time.Time) {
-	if v != nil {
-		setHeader(h, size, key, v.Format(timeLayout))
-	}
+func (h *headerList) index(key string) int {
+	return slices.IndexFunc(h.fields, func(f headerField) bool { return f.key == key })
 }
 
-func headerBytes(h map[string]string) int {
-	n := 0
-	for k, v := range h {
-		n += len(k) + len(v)
+func (h *headerList) drop(match func(key string) bool) {
+	h.fields = slices.DeleteFunc(h.fields, func(f headerField) bool {
+		if !match(f.key) {
+			return false
+		}
+		h.size -= len(f.key) + len(f.value)
+		return true
+	})
+}
+
+// shedTo runs sheds in order until the size fits limit and reports whether it does.
+func (h *headerList) shedTo(limit int, sheds []func()) bool {
+	for _, shed := range sheds {
+		if h.size <= limit {
+			return true
+		}
+		shed()
 	}
-	return n
+	return h.size <= limit
+}
+
+// headerListOf copies a raw header map.
+func headerListOf(headers map[string]string) *headerList {
+	h := &headerList{fields: make([]headerField, 0, len(headers))}
+	for key, value := range headers {
+		h.set(key, value)
+	}
+	return h
+}
+
+// driverHeaders returns the fields sorted by key, with values in one buffer.
+func (h *headerList) driverHeaders() []driver.Header {
+	total := 0
+	for _, f := range h.fields {
+		total += len(f.value)
+	}
+	buf := make([]byte, total)
+	result := make([]driver.Header, len(h.fields))
+	for i, f := range h.fields {
+		n := copy(buf, f.value)
+		result[i] = driver.Header{Key: f.key, Value: buf[:n:n]}
+		buf = buf[n:]
+	}
+	slices.SortFunc(result, func(a, b driver.Header) int { return strings.Compare(a.Key, b.Key) })
+	return result
 }
 
 const deathErrorFloor = 512
 
-// shrinkDeathErrorTo trims brokerkitdeatherror until *size fits limit or its
+// shrinkDeathError trims brokerkitdeatherror until the size fits limit or the
 // value cannot be trimmed below floor; a floor of zero means no lower bound.
-func shrinkDeathErrorTo(h map[string]string, size *int, limit, floor int) {
-	if *size <= limit {
-		return
-	}
-	v, ok := h[wire.DeathError]
-	if !ok || v == "" {
+func (h *headerList) shrinkDeathError(limit, floor int) {
+	i := h.index(wire.DeathError)
+	if i < 0 {
 		return // There is no remaining field to shrink.
 	}
+	v := h.fields[i].value
 	previousLen := len(v)
-	over := *size - limit
+	over := h.size - limit
 	cut := max(previousLen-over, floor)
 	if cut >= previousLen {
 		return // The floor prevents further shrinking.
@@ -255,8 +281,8 @@ func shrinkDeathErrorTo(h map[string]string, size *int, limit, floor int) {
 	if cut >= previousLen {
 		return // The floor falls inside the final rune.
 	}
-	h[wire.DeathError] = v[:cut]
-	*size -= previousLen - cut
+	h.fields[i].value = v[:cut]
+	h.size -= previousLen - cut
 }
 
 func validDeathDetailKey(key string) bool {

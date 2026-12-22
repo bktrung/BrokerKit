@@ -112,7 +112,8 @@ func TestPublishQuiescenceAndWaitSpansLateGenerations(t *testing.T) {
 			client := newPublishClientWithConn(t, &publishConn{info: driver.BrokerInfo{Kind: "test", Version: "1"}})
 			client.mu.Lock()
 			beginPublish(client)
-			idleA := client.publishIdle
+			idleA := make(chan struct{})
+			client.publishIdle = idleA
 			client.mu.Unlock()
 			done := make(chan error, 1)
 			go func() { done <- tc.waitFn(client) }()

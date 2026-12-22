@@ -282,9 +282,9 @@ func TestCloseDrainsRunnerBeforeWaitingForPublishIdle(t *testing.T) {
 	}()
 	waitSignal(t, d.firstPublishStarted, 2*time.Second, "first publish")
 	client.mu.Lock()
-	idle := client.publishIdle
+	idle := make(chan struct{})
+	client.publishIdle = idle
 	client.mu.Unlock()
-	require.NotNil(t, idle)
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- client.Close(context.Background()) }()
 	waitSignal(t, d.drainStarted, 2*time.Second, "drain start")
