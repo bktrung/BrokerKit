@@ -2621,10 +2621,23 @@ func matchHandler(handlers map[string]Handler, eventType string) Handler {
 	return match
 }
 
+// inboundHeaders converts the values through one shared string, so a delivery
+// costs one copy instead of one per header.
 func inboundHeaders(headers []driver.Header) map[string]string {
+	total := 0
+	for _, header := range headers {
+		total += len(header.Value)
+	}
+	var values strings.Builder
+	values.Grow(total)
+	for _, header := range headers {
+		values.Write(header.Value)
+	}
+	rest := values.String()
 	result := make(map[string]string, len(headers))
 	for _, header := range headers {
-		result[header.Key] = string(header.Value)
+		n := len(header.Value)
+		result[header.Key], rest = rest[:n], rest[n:]
 	}
 	return result
 }
