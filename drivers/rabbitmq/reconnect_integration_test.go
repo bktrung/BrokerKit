@@ -567,8 +567,9 @@ func TestRabbitMQPostRealDropSettlementIsTransient(t *testing.T) {
 			queue := fmt.Sprintf("rabbitmq-post-drop-settle-%s-%d-%d", settle.name, os.Getpid(), seq)
 			proxy := newRabbitResetProxy(t, brokerAddress(defaultEndpoint))
 			raw, err := (Driver{}).Open(ctx, driver.Config{
-				Endpoints: []string{proxy.endpoint(t)},
-				ClientID:  queue,
+				Endpoints:     []string{proxy.endpoint(t)},
+				ClientID:      queue,
+				DriverOptions: map[string]string{managementPortOption: strconv.Itoa(rabbitManagementPort(t))},
 			})
 			if err != nil {
 				t.Fatalf("Open: %v", err)
