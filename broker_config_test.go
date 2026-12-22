@@ -7,6 +7,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -307,4 +308,34 @@ func TestCustomFourthDriverExtensionTrace(t *testing.T) {
 	require.NotNil(t, gotConsumer.Effective)
 	require.Equal(t, driver.Capabilities{}, *gotConsumer.Effective)
 	require.NoError(t, client.Close(context.Background()))
+}
+
+// A misspelled security key must fail the load: ignoring it would connect
+// without TLS or without credentials while the file says otherwise.
+func TestLoadConfigChecksNestedBrokerKeys(t *testing.T) {
+	for name, tc := range map[string]struct {
+		broker  string
+		wantErr string
+		wantTLS bool
+	}{
+		"misspelled tls key":         {broker: "tls: {enable: true}", wantErr: `broker.tls: brokerkit: unknown key "enable"`},
+		"misspelled skip verify key": {broker: "tls: {enabled: true, insecureSkipVerfy: true}", wantErr: `unknown key "insecureSkipVerfy"`},
+		"misspelled sasl key":        {broker: "sasl: {mechansim: plain}", wantErr: `broker.sasl: brokerkit: unknown key "mechansim"`},
+		"misspelled key via alias":   {broker: "kafka: &shared {enable: \"true\"}\n    tls: *shared", wantErr: `unknown key "enable"`},
+		"every tls key":              {broker: "tls: {enabled: true, caFile: a, certFile: b, keyFile: c, serverName: d, insecureSkipVerify: false}", wantTLS: true},
+		"empty blocks":               {broker: "tls:\n    sasl:"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			document := "brokerkit:\n  env: dev\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [\"localhost:9092\"]\n    " + tc.broker + "\n"
+			require.NoError(t, os.WriteFile(path, []byte(document), 0o600))
+			cfg, err := LoadConfig(path)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantTLS, cfg.Broker.TLS.Enabled)
+		})
+	}
 }

@@ -26,8 +26,35 @@ type BrokerConfig struct {
 	DriverOptions   map[string]string
 }
 
+// requireKnownNestedKeys checks the mapping under key. Decoding into a struct
+// ignores unknown fields, so a misspelled "enabled" would leave TLS off.
+func requireKnownNestedKeys(node *yaml.Node, key string, keys ...string) error {
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value != key {
+			continue
+		}
+		value := node.Content[i+1]
+		if value.Kind == yaml.AliasNode {
+			value = value.Alias
+		}
+		if value.Tag == "!!null" {
+			return nil
+		}
+		if err := requireKnownKeys(value, keys...); err != nil {
+			return fmt.Errorf("broker.%s: %w", key, err)
+		}
+	}
+	return nil
+}
+
 func decodeBroker(node *yaml.Node, dst *BrokerConfig) error {
 	if err := requireKnownKeys(node, "driver", "endpoints", "connectTimeout", "maxReconnectAttempts", "defaultPrefetch", "tls", "sasl", "kafka", "rabbitmq"); err != nil {
+		return err
+	}
+	if err := requireKnownNestedKeys(node, "tls", "enabled", "caFile", "certFile", "keyFile", "serverName", "insecureSkipVerify"); err != nil {
+		return err
+	}
+	if err := requireKnownNestedKeys(node, "sasl", "mechanism", "username", "password"); err != nil {
 		return err
 	}
 	raw := struct {

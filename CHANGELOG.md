@@ -41,6 +41,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- `LoadConfig` rejects unknown keys under `broker.tls` and `broker.sasl`. A misspelled key such as
+  `tls.enable` was ignored, which left TLS off without an error.
 - The driver conformance suite runs its pause and resume checks again. They were skipped for every
   driver after `Pause` and `Resume` moved to `driver.Pauser`.
 
