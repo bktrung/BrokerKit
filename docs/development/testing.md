@@ -553,13 +553,6 @@ the result through the same boundary a caller uses.
 Tests protect runtime behavior, but repository gates protect the surfaces that
 make those tests meaningful:
 
-- API-surface checks compare exported symbols in the root package, `codec`,
-  `driver`, `testkit`, and `otelkit` with their committed fixtures, including
-  [`testdata/public-api-otelkit.json`](https://github.com/bktrung/brokerkit/blob/main/testdata/public-api-otelkit.json).
-  The checker lives in
-  [`tools/apisurface`](https://github.com/bktrung/brokerkit/tree/main/tools/apisurface), and the owning Makefile
-  targets are `check-api-surface` and its package-specific variants, including
-  `check-api-surface-otelkit`.
 - API-diff checks compare the current root, driver, codec, `testkit`, and `otelkit`
   surfaces with their committed baselines in
   [`testdata/api-diff/`](https://github.com/bktrung/brokerkit/tree/main/testdata/api-diff); the
@@ -569,8 +562,8 @@ make those tests meaningful:
   baseline-maintenance detail; record it only through the Makefile's explicitly
   approved baseline workflow. An addition fails too, until the same commit
   records it in the baseline with
-  `make record-api-diff-baseline`, which puts the addition in the diff a
-  reviewer reads. Either half can be turned off for one local run:
+  `make record-api-diff-baseline`, which prints the recorded
+  changes. The baselines are binary, so copy that output into the commit message. Either half can be turned off for one local run:
   `API_DIFF_ENFORCE=0` for incompatible changes and `API_DIFF_ADDITIONS_ENFORCE=0`
   for additions.
 - See [API compatibility](/development/api-compatibility) for the public

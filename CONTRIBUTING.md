@@ -19,8 +19,6 @@ make verify-agnostic
 make verify-self-contained
 make check-doc-source-links
 make check-observer-events
-make check-api-surface
-make check-api-surface-otelkit
 make check-api-diff
 make otlp-boundary
 make test-fast
@@ -30,7 +28,7 @@ CI runs the same gates and the broker-backed suites on every pull request; runni
 
 ## Public API changes
 
-Read [API compatibility](docs/development/api-compatibility.md) before changing a public API. Run `make check-api-diff`; record compatible additions with `make record-api-diff-baseline`. A breaking change needs explicit approval recorded in the commit that makes it.
+Read [API compatibility](docs/development/api-compatibility.md) before changing a public API. Run `make check-api-diff`; record compatible additions with `make record-api-diff-baseline` and copy the changes it prints into the commit message. A breaking change needs explicit approval recorded in the commit that makes it.
 
 ## Changelog
 

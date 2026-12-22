@@ -38,10 +38,7 @@ draft-API decision.
 
 ## Enforcement
 
-The `check-api-surface` target and the per-package
-`check-api-surface-codec`, `check-api-surface-driver`,
-`check-api-surface-testkit`, and `check-api-surface-otelkit` targets compare
-exported symbols with committed surface fixtures. The `check-api-diff` target
+The `check-api-diff` target
 compares `brokerkit`, `driver`, `codec`, `testkit`, and `otelkit` with recorded
 API-diff baselines. See [API and repository boundary checks](./testing.md#api-and-repository-boundary-checks) for
 the commands and their failure rules.

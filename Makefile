@@ -18,7 +18,6 @@ GOFUMPT_DIR := $(CURDIR)/.tools/bin/gofumpt-$(GOFUMPT_VERSION)-$(GO_VERSION)
 GOFUMPT := $(GOFUMPT_DIR)/gofumpt
 export GOLANGCI_LINT_CACHE := $(CURDIR)/.cache/golangci-lint
 
-APISURFACE := $(CURDIR)/.tools/bin/apisurface
 APIDIFF := $(CURDIR)/.tools/bin/apidiff
 APIDIFF_NORMALIZE := $(CURDIR)/.tools/bin/apidiff-normalize
 API_DIFF_BASELINE_DIR := $(CURDIR)/testdata/api-diff
@@ -40,7 +39,7 @@ KAFKA_PORT ?= 19092
 KAFKA_PROJECT ?= docker
 KAFKA_COMPOSE := KAFKA_PORT=$(KAFKA_PORT) $(CONTAINER_CLI) compose --project-name "$(KAFKA_PROJECT)" -f docker/docker-compose.yml
 
-.PHONY: build format format-check test-fast coverage-split test lint vulncheck otlp-boundary verify-agnostic verify-self-contained check-fixture check-doc-source-links check-observer-events check-api-surface check-api-surface-codec check-api-surface-driver check-api-surface-testkit check-api-surface-otelkit check-api-diff record-api-diff-baseline
+.PHONY: build format format-check test-fast coverage-split test lint vulncheck otlp-boundary verify-agnostic verify-self-contained check-fixture check-doc-source-links check-observer-events check-api-diff record-api-diff-baseline
 
 ## build: compile all packages with reproducible build flags.
 build:
@@ -174,7 +173,7 @@ verify-self-contained:
 ## docs/development/testing.md.
 check-fixture:
 	go test -count=1 ./...
-	$(MAKE) check-api-surface check-api-surface-codec check-api-surface-driver check-api-surface-testkit check-api-surface-otelkit check-api-diff check-doc-source-links check-observer-events
+	$(MAKE) check-api-diff check-doc-source-links check-observer-events
 
 ## check-doc-source-links: reject source line references and links to missing repository files in published docs.
 check-doc-source-links:
@@ -210,26 +209,6 @@ check-observer-events:
 	fi; \
 	echo "check-observer-events: 0 issues."
 
-## check-api-surface: verify exported symbols against the brokerkit public API fixture.
-check-api-surface: $(APISURFACE)
-	$(APISURFACE) -package brokerkit -fixture testdata/public-api.json
-
-## check-api-surface-codec: verify exported symbols against the codec public API fixture.
-check-api-surface-codec: $(APISURFACE)
-	$(APISURFACE) -package codec -fixture testdata/public-api-codec.json
-
-## check-api-surface-driver: verify exported driver symbols against the port fixture.
-check-api-surface-driver: $(APISURFACE)
-	$(APISURFACE) -package driver -fixture testdata/public-api-driver.json
-
-## check-api-surface-testkit: verify exported testkit symbols against its fixture.
-check-api-surface-testkit: $(APISURFACE)
-	$(APISURFACE) -package testkit -fixture testdata/public-api-testkit.json
-
-## check-api-surface-otelkit: verify exported otelkit symbols against its fixture.
-check-api-surface-otelkit: $(APISURFACE)
-	$(APISURFACE) -package otelkit -fixture testdata/public-api-otelkit.json
-
 ## check-api-diff: report API changes; fail on incompatible changes unless
 ## API_DIFF_ENFORCE=0, and on unrecorded compatible changes unless
 ## API_DIFF_ADDITIONS_ENFORCE=0. Both are enforced by default.
@@ -239,7 +218,8 @@ check-api-surface-otelkit: $(APISURFACE)
 ## record-api-diff-baseline
 ##
 ## An addition is recorded by running make record-api-diff-baseline in the commit
-## that adds the symbol, which puts it in the diff a reviewer reads.
+## that adds the symbol. The baselines are binary, so that target prints the
+## changes it records: copy them into the commit message for the reviewer.
 check-api-diff: $(APIDIFF) $(APIDIFF_NORMALIZE)
 	@set -e; \
 	for spec in \
@@ -285,10 +265,13 @@ record-api-diff-baseline: $(APIDIFF) $(APIDIFF_NORMALIZE)
 		[ -f "$(API_DIFF_BASELINE_DIR)/driver.export" ] && \
 		[ -f "$(API_DIFF_BASELINE_DIR)/codec.export" ] && \
 		[ -f "$(API_DIFF_BASELINE_DIR)/testkit.export" ] && \
-		[ "$(API_DIFF_BREAKING_CHANGE)" != "1" ]; then \
-		$(MAKE) check-api-diff API_DIFF_ADDITIONS_ENFORCE=0; \
-	elif [ "$(API_DIFF_BREAKING_CHANGE)" = "1" ]; then \
-		echo "api-diff: refreshing baseline with breaking-change approval"; \
+		[ -f "$(API_DIFF_BASELINE_DIR)/otelkit.export" ]; then \
+		if [ "$(API_DIFF_BREAKING_CHANGE)" = "1" ]; then \
+			echo "api-diff: refreshing baseline with breaking-change approval"; \
+			$(MAKE) check-api-diff API_DIFF_ENFORCE=0 API_DIFF_ADDITIONS_ENFORCE=0; \
+		else \
+			$(MAKE) check-api-diff API_DIFF_ADDITIONS_ENFORCE=0; \
+		fi; \
 	else \
 		echo "api-diff: creating initial baseline"; \
 	fi
@@ -308,9 +291,6 @@ record-api-diff-baseline: $(APIDIFF) $(APIDIFF_NORMALIZE)
 		$(APIDIFF_NORMALIZE) "$$raw" "$(API_DIFF_BASELINE_DIR)/$$baseline"; \
 		rm -f "$$raw"; \
 	done
-
-$(APISURFACE): tools/apisurface/main.go tools/apisurface/go.mod
-	cd tools/apisurface && go build -o ../../.tools/bin/apisurface .
 
 $(APIDIFF): tools/apidiff/go.mod tools/apidiff/go.sum
 	cd tools/apidiff && go build -o ../../.tools/bin/apidiff golang.org/x/exp/cmd/apidiff

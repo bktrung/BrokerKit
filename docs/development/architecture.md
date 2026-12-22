@@ -174,7 +174,7 @@ own the details.
 | `drivers/rabbitmq/` | RabbitMQ transport, topology, management, settlement, reconnect, and broker-specific tests | [`drivers/rabbitmq/rabbitmq.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/rabbitmq.go) |
 | `drivers/kafka/` | Kafka transport, classic consumer groups, topology, offsets, rebalancing, and broker-specific tests | [`drivers/kafka/kafka.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/kafka.go) |
 | `testkit/` | Black-box handler-test client backed by the in-memory driver and a fake clock | [`testkit/testkit.go`](https://github.com/bktrung/brokerkit/blob/main/testkit/testkit.go) |
-| `tools/` | API-surface and API-diff checks for public packages | [`tools/apisurface/main.go`](https://github.com/bktrung/brokerkit/blob/main/tools/apisurface/main.go), [`tools/apidiff/normalize.go`](https://github.com/bktrung/brokerkit/blob/main/tools/apidiff/normalize.go) |
+| `tools/` | API-diff checks for public packages | [`tools/apidiff/normalize.go`](https://github.com/bktrung/brokerkit/blob/main/tools/apidiff/normalize.go) |
 
 ## Ownership of the runtime
 

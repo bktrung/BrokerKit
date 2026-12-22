@@ -54,6 +54,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The conformance capability group runs 13 checks instead of 23. One check covers what ten separate
   declaration checks did, and the two checks of the suite's own report are gone, along with their
   `Report/completeness` and `Report/vector` rows.
+- `conformance.Suite.StabilityWindow` sets how long a check watches for something that must not
+  happen. The default stays 250 ms.
+- Removed the `make check-api-surface` targets. `make check-api-diff` covers the same packages, and
+  `make record-api-diff-baseline` now prints the changes it records.
 - `make check-api-diff` and `make record-api-diff-baseline` now cover `testkit` via
   `testdata/api-diff/testkit.export`.
 
