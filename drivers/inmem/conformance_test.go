@@ -60,7 +60,7 @@ func newFaultInjector(raw driver.Conn) (conformance.FaultInjector, error) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		c.lock()
+		c.mu.Lock()
 		defer c.mu.Unlock()
 		switch kind {
 		case conformance.FaultPublishFailure:
@@ -147,7 +147,7 @@ func (f *deadlineFixture) Now() time.Time { return f.fake.Now() }
 
 func (f *deadlineFixture) Advance(duration time.Duration) {
 	f.fake.Advance(duration)
-	f.conn.lock()
+	f.conn.mu.Lock()
 	f.conn.expireDeadlinesLocked()
 	f.conn.dispatchLocked()
 	f.conn.signalWake()

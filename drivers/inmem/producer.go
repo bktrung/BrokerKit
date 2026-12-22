@@ -22,7 +22,7 @@ func (p *producer) Publish(ctx context.Context, messages ...driver.OutboundMessa
 	if err := ctx.Err(); err != nil {
 		return classify("publish", driver.KindTransient, err)
 	}
-	p.conn.lock()
+	p.conn.mu.Lock()
 	defer p.conn.mu.Unlock()
 	if p.closed {
 		return classify("publish", driver.KindFatal, errors.New("producer closed"))
@@ -63,9 +63,11 @@ func (p *producer) Publish(ctx context.Context, messages ...driver.OutboundMessa
 		}
 		message = cloneOutbound(message)
 		queued := &queuedMessage{
-			message:  message,
-			sequence: p.conn.nextMessage.Add(1),
-			due:      due,
+			message:    message,
+			enqueuedAt: p.conn.clock.Now(),
+			sequence:   p.conn.nextMessage.Add(1),
+			due:        due,
+			key:        string(message.Key),
 		}
 		dest.messages = append(dest.messages, queued)
 		p.conn.recordHistoryLocked(message.Destination, &queuedMessage{

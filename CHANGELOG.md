@@ -58,6 +58,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   dials, so a bad value is a fatal error even while the broker is unreachable.
 - The RabbitMQ consumer's `Lag` and `Backlog` use the connection's capabilities when
   `driver.ConsumerConfig.Effective` is nil, instead of returning `driver.ErrUnsupported`.
+- The in-memory driver replays retained messages to a late `StartEarliest` group in publish order.
+  Messages another group still had queued used to come first.
 - The driver conformance suite runs its pause and resume checks again. They were skipped for every
   driver after `Pause` and `Resume` moved to `driver.Pauser`.
 

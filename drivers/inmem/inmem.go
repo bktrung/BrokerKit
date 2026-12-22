@@ -283,7 +283,6 @@ type conn struct {
 	consumers        map[*consumer]struct{}
 	groups           map[string]*groupState
 	producers        int
-	activeOffers     int
 	closed           bool
 	closing          bool
 	failPublish      bool
@@ -304,17 +303,13 @@ type conn struct {
 var _ driver.Conn = (*conn)(nil)
 
 type destination struct {
-	spec             driver.DestinationSpec
-	messages         []*queuedMessage
-	consumers        map[*consumer]struct{}
-	affinity         map[affinityKey]*consumer
-	order            []*consumer
-	next             map[string]int
-	dispatchCursor   int
-	dispatchKnownLen int
-	dispatchPrepends int
-	dispatchStates   map[*consumer]dispatchConsumerState
-	dispatchNextDue  time.Time
+	spec         driver.DestinationSpec
+	messages     []*queuedMessage
+	consumers    map[*consumer]struct{}
+	affinity     map[affinityKey]*consumer
+	order        []*consumer
+	next         map[string]int
+	delayChanged bool
 }
 
 type affinityKey struct {
@@ -390,15 +385,6 @@ func (m *queuedMessage) recordRequeue(cs *consumer, now time.Time) {
 	}
 }
 
-type dispatchConsumerState struct {
-	stopped     bool
-	draining    bool
-	paused      bool
-	outstanding int
-	unsettled   int
-	channelFull bool
-}
-
 // Capabilities returns the capabilities of this connection.
 func (c *conn) Capabilities() driver.Capabilities { return c.caps }
 
@@ -436,7 +422,7 @@ func (c *conn) newConsumer(ctx context.Context, cfg driver.ConsumerConfig, ackDe
 	}
 	destinations := dedupStrings(cfg.Destinations)
 	cfg.Destinations = append([]string(nil), destinations...)
-	c.lock()
+	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || c.closing {
 		return nil, classify("consumer", driver.KindFatal, driver.ErrResourcesOutstanding)
@@ -483,7 +469,14 @@ func (c *conn) newConsumer(ctx context.Context, cfg driver.ConsumerConfig, ackDe
 			startAfter[name] = c.nextMessage.Load()
 		}
 	}
-	capacity := max(cfg.Prefetch, 1)
+	// The channel holds every delivery the budget admits, so a dispatch never blocks.
+	capacity := cfg.Prefetch
+	if capacity <= 0 {
+		capacity = 0
+		for _, name := range destinations {
+			capacity += destinationLimit(cfg, name)
+		}
+	}
 	cs := &consumer{
 		conn:         c,
 		cfg:          cfg,
@@ -536,9 +529,11 @@ func (c *conn) replayHistoryLocked(group string, destinations []string, startAft
 				deliveryCount:   original.deliveryCount,
 				sequence:        original.sequence,
 				due:             original.due,
+				key:             string(original.message.Key),
 				deliveredGroups: deliveredGroups,
 			})
 		}
+		slices.SortStableFunc(dest.messages, func(a, b *queuedMessage) int { return cmp.Compare(a.sequence, b.sequence) })
 	}
 }
 
@@ -602,11 +597,6 @@ func (c *conn) Close(ctx context.Context) error {
 	return nil
 }
 
-func (c *conn) lock() {
-	c.mu.Lock()
-	c.cancelAllOffersLocked()
-}
-
 func (c *conn) signalWake() {
 	select {
 	case c.wake <- struct{}{}:
@@ -619,7 +609,7 @@ func (c *conn) ReleaseDue() {
 	if c == nil {
 		return
 	}
-	c.lock()
+	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return
@@ -631,7 +621,7 @@ func (c *conn) ReleaseDue() {
 func (c *conn) pump() {
 	defer close(c.pumpDone)
 	for {
-		c.lock()
+		c.mu.Lock()
 		if c.closed {
 			c.mu.Unlock()
 			return
@@ -725,7 +715,6 @@ func (c *conn) expireDeadlinesLocked() {
 }
 
 func (c *conn) expireDeadlinesAtLocked(now time.Time) {
-	c.cancelAllOffersLocked()
 	for consumer := range c.consumers {
 		if consumer.ackDeadline <= 0 {
 			continue
@@ -740,7 +729,6 @@ func (c *conn) expireDeadlinesAtLocked(now time.Time) {
 }
 
 func (c *conn) requeueDeliveryLocked(delivery *settler, now time.Time) {
-	delivery.consumer.cancelOfferLocked()
 	delivery.mu.Lock()
 	if delivery.settled {
 		delivery.mu.Unlock()
@@ -759,7 +747,7 @@ func (c *conn) requeueDeliveryLocked(delivery *settler, now time.Time) {
 
 // drainRetiredLocked removes already-retired deliveries sitting unread in
 // cs.messages while preserving the FIFO order of live deliveries.
-// Caller must hold c.mu and have cancelled any pending offer for cs.
+// Caller must hold c.mu.
 func (cs *consumer) drainRetiredLocked() {
 	if cs.stopped {
 		return
@@ -806,12 +794,9 @@ func (d *destination) requeueLocked(message *queuedMessage) {
 		}
 	}
 	d.messages = slices.Insert(d.messages, idx, message)
-	d.dispatchCursor = 0
-	d.dispatchPrepends++
 }
 
 func (c *conn) dropInFlightLocked(op string) {
-	c.cancelAllOffersLocked()
 	now := c.clock.Now()
 	for consumer := range c.consumers {
 		select {
@@ -826,114 +811,16 @@ func (c *conn) dropInFlightLocked(op string) {
 	c.signalWake()
 }
 
-func (d *destination) resetDispatchLocked() {
-	d.dispatchCursor = 0
-	d.dispatchKnownLen = 0
-	d.dispatchPrepends = 0
-	d.dispatchNextDue = time.Time{}
-}
-
-func (d *destination) prepareDispatch(now time.Time) {
-	if len(d.messages) < d.dispatchKnownLen {
-		d.resetDispatchLocked()
-	}
-	if d.dispatchPrepends > 0 {
-		d.dispatchCursor = 0
-	}
-	newMessages := len(d.messages) - d.dispatchKnownLen - d.dispatchPrepends
-	if newMessages <= 0 {
-		d.dispatchKnownLen = len(d.messages)
-		d.dispatchPrepends = 0
-		return
-	}
-	start := len(d.messages) - newMessages
-	for _, message := range d.messages[start:] {
-		if message.enqueuedAt.IsZero() {
-			message.enqueuedAt = now
-		}
-		if message.key == "" && len(message.message.Key) != 0 {
-			message.key = string(message.message.Key)
-		}
-		if !message.due.IsZero() &&
-			(d.dispatchNextDue.IsZero() || message.due.Before(d.dispatchNextDue)) {
-			d.dispatchNextDue = message.due
-		}
-	}
-	d.dispatchKnownLen = len(d.messages)
-	d.dispatchPrepends = 0
-}
-
-func (d *destination) recordNextDue(due time.Time) {
-	d.dispatchNextDue = minTime(d.dispatchNextDue, due)
-}
-
 func (d *destination) hasEligibleConsumer() bool {
 	for _, consumer := range d.order {
 		if consumer.stopped || consumer.draining || consumer.paused[d.spec.Name] {
 			continue
 		}
-		if consumer.canReceive(d.spec.Name) && len(consumer.messages) < cap(consumer.messages) {
+		if consumer.canReceive(d.spec.Name) {
 			return true
 		}
 	}
 	return false
-}
-
-func (d *destination) dispatchStateChanged() bool {
-	if d.dispatchStates == nil {
-		d.dispatchStates = make(map[*consumer]dispatchConsumerState)
-		return true
-	}
-	if len(d.dispatchStates) != len(d.order) {
-		return true
-	}
-	for _, consumer := range d.order {
-		previous, ok := d.dispatchStates[consumer]
-		if !ok || previous != d.consumerState(consumer) {
-			return true
-		}
-	}
-	return false
-}
-
-func (d *destination) rememberDispatchState() {
-	clear(d.dispatchStates)
-	for _, consumer := range d.order {
-		d.dispatchStates[consumer] = d.consumerState(consumer)
-	}
-}
-
-func (d *destination) consumerState(consumer *consumer) dispatchConsumerState {
-	return dispatchConsumerState{
-		stopped:     consumer.stopped,
-		draining:    consumer.draining,
-		paused:      consumer.paused[d.spec.Name],
-		outstanding: consumer.outstanding,
-		unsettled:   consumer.unsettled[d.spec.Name],
-		channelFull: len(consumer.messages) >= cap(consumer.messages),
-	}
-}
-
-type feedOffer struct {
-	dest     *destination
-	msg      *queuedMessage
-	inbound  driver.InboundMessage
-	delivery *settler
-}
-
-func (c *conn) cancelAllOffersLocked() {
-	if c.activeOffers == 0 {
-		return
-	}
-	for cs := range c.consumers {
-		cs.cancelOfferLocked()
-	}
-}
-
-func (c *conn) commitOfferLocked(cs *consumer, offer feedOffer) {
-	offer.delivery.deliveredAt = c.clock.Now()
-	idx := slices.Index(offer.dest.messages, offer.msg)
-	c.recordDeliveryLocked(offer.dest, cs, offer.msg, offer.delivery, idx)
 }
 
 func (c *conn) recordDeliveryLocked(dest *destination, cs *consumer, msg *queuedMessage, delivery *settler, idx int) {
@@ -951,7 +838,6 @@ func (c *conn) recordDeliveryLocked(dest *destination, cs *consumer, msg *queued
 	}
 	if idx >= 0 && c.messageComplete(dest, msg) {
 		dest.messages = append(dest.messages[:idx], dest.messages[idx+1:]...)
-		dest.dispatchKnownLen = len(dest.messages)
 	}
 }
 
@@ -959,102 +845,25 @@ func (c *conn) dispatchLocked() {
 	c.dispatchAtLocked(c.clock.Now())
 }
 
-func (c *conn) offerFullDestLocked(dest *destination, now time.Time) {
-	hasFull := false
-	for _, cs := range dest.order {
-		if !cs.stopped && !cs.draining && !cs.paused[dest.spec.Name] && !cs.offering &&
-			cs.canReceive(dest.spec.Name) && len(cs.messages) >= cap(cs.messages) {
-			hasFull = true
-			break
-		}
-	}
-	if !hasFull {
-		return
-	}
-	for _, msg := range dest.messages {
-		if msg.attempts == nil && !msg.due.IsZero() && now.Before(msg.due) {
-			continue
-		}
-		cs, _, _, _, _, _, _ := dest.selectConsumer(msg, now, nil, true)
-		if cs == nil || cs.offering || len(cs.messages) < cap(cs.messages) {
-			continue
-		}
-		cs.offerLocked(dest, msg, now)
-		return
-	}
-}
-
 func (c *conn) dispatchAtLocked(now time.Time) {
-	c.cancelAllOffersLocked()
 	for _, name := range c.destinationNamesLocked() {
 		dest := c.destinations[name]
-		dest.prepareDispatch(now)
-		stateChanged := dest.dispatchStateChanged()
-		if stateChanged {
-			dest.dispatchCursor = 0
-			if !dest.dispatchNextDue.IsZero() && !now.Before(dest.dispatchNextDue) {
-				dest.dispatchNextDue = time.Time{}
-			}
-		}
-		if !dest.hasEligibleConsumer() {
-			c.offerFullDestLocked(dest, now)
-			dest.rememberDispatchState()
-			continue
-		}
-		if !dest.dispatchNextDue.IsZero() && !now.Before(dest.dispatchNextDue) {
-			dest.dispatchCursor = 0
-			dest.dispatchNextDue = time.Time{}
-		}
-		if dest.dispatchCursor > len(dest.messages) {
-			dest.dispatchCursor = 0
-		}
-		firstBlocked := -1
-		var fullConsumers map[*consumer]bool
-	dispatchLoop:
-		for dest.dispatchCursor < len(dest.messages) {
-			i := dest.dispatchCursor
+		for i := 0; i < len(dest.messages) && dest.hasEligibleConsumer(); {
 			msg := dest.messages[i]
-			dest.dispatchCursor++
-			if msg.attempts == nil && !msg.due.IsZero() && now.Before(msg.due) {
-				dest.recordNextDue(msg.due)
-				continue
+			if msg.attempts == nil && !dest.delayChanged && now.Before(msg.due) {
+				break // Messages are in sequence order under one delay, so every later one is due later still.
 			}
-			cs, blocked, nextDue, group, prevNext := dest.pickConsumerForDispatch(msg, now, fullConsumers)
-			dest.recordNextDue(nextDue)
-			if blocked && firstBlocked < 0 {
-				firstBlocked = i
-			}
+			cs := dest.selectConsumer(msg, now)
 			if cs == nil {
+				i++
 				continue
 			}
 			inbound, delivery := c.inboundAtLocked(cs, dest.spec.Name, msg, now)
-			select {
-			case cs.messages <- inbound:
-				c.recordDeliveryLocked(dest, cs, msg, delivery, i)
-				dest.dispatchCursor = i
-				if !dest.hasEligibleConsumer() {
-					break dispatchLoop
-				}
-			default:
-				if prevNext >= 0 {
-					dest.next[group] = prevNext
-				}
-				if firstBlocked < 0 {
-					firstBlocked = i
-				}
-				if fullConsumers == nil {
-					fullConsumers = make(map[*consumer]bool)
-				}
-				fullConsumers[cs] = true
-				cs.offerLocked(dest, msg, now)
-				dest.dispatchCursor = i
-			}
+			// This cannot block while c.mu is held: the channel has room for the whole
+			// budget, and a retired delivery leaves it before its slot is freed.
+			cs.messages <- inbound
+			c.recordDeliveryLocked(dest, cs, msg, delivery, i)
 		}
-		if firstBlocked >= 0 && firstBlocked < dest.dispatchCursor {
-			dest.dispatchCursor = firstBlocked
-		}
-		dest.dispatchKnownLen = len(dest.messages)
-		dest.rememberDispatchState()
 	}
 }
 
@@ -1067,151 +876,41 @@ func (c *conn) destinationNamesLocked() []string {
 	return names
 }
 
-func (d *destination) pickConsumerForDispatch(
-	message *queuedMessage,
-	now time.Time,
-	full map[*consumer]bool,
-) (chosen *consumer, blocked bool, nextDue time.Time, chosenGroup string, prevNext int) {
-	chosen, _, blocked, nextDue, chosenGroup, prevNext, _ = d.selectConsumer(message, now, full, false)
-	return chosen, blocked, nextDue, chosenGroup, prevNext
-}
-
-func (d *destination) takingGroup(message *queuedMessage, now time.Time) (string, *consumer, int) {
-	chosen, holder, _, _, group, _, readyCount := d.selectConsumer(message, now, nil, true)
-	if chosen == nil {
-		return "", nil, 0
-	}
-	if holder {
-		return group, chosen, 0
-	}
-	return group, nil, readyCount
-}
-
-func (d *destination) selectConsumer(
-	message *queuedMessage,
-	now time.Time,
-	full map[*consumer]bool,
-	ignoreFull bool,
-) (chosen *consumer, isHolder bool, blocked bool, nextDue time.Time, chosenGroup string, prevNext int, readyCount int) {
-	prevNext = -1
-	if len(d.order) == 0 {
-		return nil, false, false, time.Time{}, "", -1, 0
-	}
-	key := message.key
-	isFull := func(cs *consumer) bool {
-		return !ignoreFull && (full[cs] || len(cs.messages) >= cap(cs.messages))
-	}
-	if len(d.order) == 1 {
-		cs := d.order[0]
-		group := cs.cfg.Group
-		if message.deliveredGroups[group] {
-			return nil, false, false, time.Time{}, "", -1, 0
+// selectConsumer picks the next consumer message can be handed to now. Groups are
+// tried in attach order; a key held by one consumer goes only to that consumer.
+func (d *destination) selectConsumer(message *queuedMessage, now time.Time) *consumer {
+	for i, first := range d.order {
+		group := first.cfg.Group
+		if message.deliveredGroups[group] || slices.ContainsFunc(d.order[:i], func(cs *consumer) bool { return cs.cfg.Group == group }) {
+			continue
 		}
-		if key != "" {
-			if holder := d.affinity[affinityKey{group: group, key: key}]; holder != nil {
-				if !holder.eligibleFor(message, d.spec.Name) {
-					return nil, false, false, time.Time{}, "", -1, 0
-				}
-				if due := message.effectiveDue(holder); !due.IsZero() && now.Before(due) {
-					return nil, false, false, due, "", -1, 0
-				}
-				if isFull(holder) {
-					return nil, false, true, time.Time{}, "", -1, 0
-				}
-				return holder, true, false, time.Time{}, group, -1, 0
+		holder := d.affinity[affinityKey{group: group, key: message.key}]
+		var ready []*consumer
+		for _, cs := range d.order[i:] {
+			if cs.cfg.Group != group || (holder != nil && cs != holder) || !cs.eligibleFor(message, d.spec.Name) {
+				continue
 			}
-		}
-		if !cs.eligibleFor(message, d.spec.Name) {
-			return nil, false, false, time.Time{}, "", -1, 0
-		}
-		if due := message.effectiveDue(cs); !due.IsZero() && now.Before(due) {
-			return nil, false, false, due, "", -1, 0
-		}
-		if isFull(cs) {
-			return nil, false, true, time.Time{}, "", -1, 0
-		}
-		if !ignoreFull {
-			prevNext = d.next[group]
-			d.next[group] = 1
-		}
-		return cs, false, false, time.Time{}, group, prevNext, 1
-	}
-
-	type dispatchGroup struct {
-		group   string
-		holder  *consumer
-		skip    bool
-		blocked bool
-		nextDue time.Time
-		ready   []*consumer
-	}
-	var groups []dispatchGroup
-	seen := make(map[string]int)
-	for _, cs := range d.order {
-		group := cs.cfg.Group
-		if message.deliveredGroups[group] {
-			continue
-		}
-		idx, ok := seen[group]
-		if !ok {
-			idx = len(groups)
-			seen[group] = idx
-			entry := dispatchGroup{group: group}
-			if key != "" {
-				if holder := d.affinity[affinityKey{group: group, key: key}]; holder != nil {
-					entry.skip = true
-					if holder.eligibleFor(message, d.spec.Name) {
-						if due := message.effectiveDue(holder); !due.IsZero() && now.Before(due) {
-							entry.nextDue = due
-						} else if isFull(holder) {
-							entry.blocked = true
-						} else {
-							entry.holder = holder
-						}
-					}
-					groups = append(groups, entry)
-					continue
-				}
+			if now.Before(message.effectiveDue(cs)) {
+				continue
 			}
-			groups = append(groups, entry)
+			ready = append(ready, cs)
 		}
-		entry := &groups[idx]
-		if entry.skip {
+		if len(ready) == 0 {
 			continue
 		}
-		if !cs.eligibleFor(message, d.spec.Name) {
-			continue
+		if holder != nil {
+			return holder
 		}
-		if due := message.effectiveDue(cs); !due.IsZero() && now.Before(due) {
-			entry.nextDue = minTime(entry.nextDue, due)
-			continue
+		// A consumer without a prefetch budget gets a second message only when no group peer is idle.
+		busy := func(cs *consumer) bool { return cs.cfg.Prefetch <= 0 && len(cs.messages) > 0 }
+		if slices.ContainsFunc(ready, func(cs *consumer) bool { return !busy(cs) }) {
+			ready = slices.DeleteFunc(ready, busy)
 		}
-		if isFull(cs) {
-			entry.blocked = true
-			continue
-		}
-		entry.ready = append(entry.ready, cs)
+		next := d.next[group] % len(ready)
+		d.next[group] = next + 1
+		return ready[next]
 	}
-	for i := range groups {
-		entry := &groups[i]
-		nextDue = minTime(nextDue, entry.nextDue)
-		if entry.holder != nil {
-			return entry.holder, true, blocked, nextDue, entry.group, -1, 0
-		}
-		if len(entry.ready) > 0 {
-			if ignoreFull {
-				return entry.ready[0], false, false, nextDue, entry.group, -1, len(entry.ready)
-			}
-			prevNext = d.next[entry.group]
-			next := prevNext % len(entry.ready)
-			d.next[entry.group] = next + 1
-			return entry.ready[next], false, blocked, nextDue, entry.group, prevNext, len(entry.ready)
-		}
-		if entry.blocked {
-			blocked = true
-		}
-	}
-	return nil, false, blocked, nextDue, "", -1, 0
+	return nil
 }
 
 // messageComplete reports whether every group with a claim on dest has received message.
@@ -1245,14 +944,15 @@ func (c *consumer) canReceive(destination string) bool {
 	if c.cfg.Prefetch > 0 && c.outstanding >= c.cfg.Prefetch {
 		return false
 	}
-	limit, ok := c.cfg.PerDestination[destination]
+	return c.unsettled[destination] < destinationLimit(c.cfg, destination)
+}
+
+func destinationLimit(cfg driver.ConsumerConfig, destination string) int {
+	limit, ok := cfg.PerDestination[destination]
 	if !ok {
-		limit = c.cfg.Prefetch
+		limit = cfg.Prefetch
 	}
-	if limit < 1 {
-		limit = 1
-	}
-	return c.unsettled[destination] < limit
+	return max(limit, 1)
 }
 
 func (c *consumer) visible(message *queuedMessage, destination string) bool {
@@ -1293,7 +993,7 @@ func (c *consumer) Backlog(ctx context.Context) (map[string]driver.BacklogSample
 	if !c.effectiveCapabilities().LagQueryable {
 		return nil, classify("backlog", driver.KindFatal, driver.ErrUnsupported)
 	}
-	c.conn.lock()
+	c.conn.mu.Lock()
 	defer c.conn.mu.Unlock()
 	c.conn.dispatchLocked()
 	out := make(map[string]driver.BacklogSample, len(c.destinations))

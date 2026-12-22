@@ -228,29 +228,6 @@ func BenchmarkDispatchBacklog(b *testing.B) {
 	closeBench(b, ctx, impl, p, cs)
 }
 
-func BenchmarkDispatchDueBacklog(b *testing.B) {
-	for _, tc := range []struct {
-		name  string
-		reset bool
-	}{{"cursor", false}, {"no-cursor", true}} {
-		b.Run(tc.name, func(b *testing.B) {
-			ctx, impl, p, cs := openBench(b, clock.NewFake(time.Unix(0, 0)), driver.DestinationSpec{Name: "orders", Delay: time.Hour}, 4096)
-			impl.mu.Lock()
-			dest := impl.destinations["orders"]
-			b.ResetTimer()
-			for range b.N {
-				if tc.reset {
-					dest.dispatchCursor = 0
-				}
-				impl.dispatchLocked()
-			}
-			b.StopTimer()
-			impl.mu.Unlock()
-			closeBench(b, ctx, impl, p, cs)
-		})
-	}
-}
-
 func TestDispatchDoesNotRescanBlockedBacklog(t *testing.T) {
 	ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
 	cs := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 1})
@@ -266,13 +243,11 @@ func TestDispatchDoesNotRescanBlockedBacklog(t *testing.T) {
 
 	impl.mu.Lock()
 	dest := impl.destinations["orders"]
-	dest.dispatchCursor = 0
 	for range 4 {
 		impl.dispatchLocked()
 	}
-	cursor, remaining := dest.dispatchCursor, len(dest.messages)
+	remaining := len(dest.messages)
 	impl.mu.Unlock()
-	require.Zero(t, cursor)
 	require.Equal(t, len(backlog), remaining)
 	requireNoDelivery(t, impl, cs)
 
@@ -282,7 +257,7 @@ func TestDispatchDoesNotRescanBlockedBacklog(t *testing.T) {
 	require.NoError(t, next.Settle.Ack(ctx))
 }
 
-func TestDispatchCursorSkipsDueBacklog(t *testing.T) {
+func TestDispatchHoldsDueBacklog(t *testing.T) {
 	fake := clock.NewFake(time.Unix(0, 0))
 	ctx, impl, p := openConn(t, fake, driver.DestinationSpec{Name: "orders", Delay: time.Hour})
 	cs := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 1})
@@ -297,9 +272,7 @@ func TestDispatchCursorSkipsDueBacklog(t *testing.T) {
 	impl.mu.Lock()
 	dest := impl.destinations["orders"]
 	require.True(t, dest.hasEligibleConsumer())
-	require.Equal(t, len(backlog), dest.dispatchCursor)
 	impl.dispatchLocked()
-	require.Equal(t, len(backlog), dest.dispatchCursor)
 	impl.mu.Unlock()
 	requireNoDelivery(t, impl, cs)
 

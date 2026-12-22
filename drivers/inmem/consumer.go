@@ -26,12 +26,6 @@ type consumer struct {
 	unsettledKey map[deliveryKey]int
 	ackDeadline  time.Duration
 	inflight     map[*settler]struct{}
-	offer        feedOffer
-	offering     bool
-	feedCh       chan feedOffer
-	cancelCh     chan struct{}
-	ackCh        chan bool
-	feedDone     chan struct{}
 }
 
 type deliveryKey struct {
@@ -58,7 +52,7 @@ func (c *consumer) Resume(destinations ...string) error {
 }
 
 func (c *consumer) setPaused(destinations []string, paused bool) error {
-	c.conn.lock()
+	c.conn.mu.Lock()
 	defer c.conn.mu.Unlock()
 	if c.stopped {
 		return classify("consumer", driver.KindFatal, errors.New("consumer stopped"))
@@ -84,7 +78,7 @@ func (c *consumer) Drain(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return classify("drain", driver.KindTransient, err)
 	}
-	c.conn.lock()
+	c.conn.mu.Lock()
 	defer c.conn.mu.Unlock()
 	c.draining = true
 	c.conn.signalWake()
@@ -99,7 +93,7 @@ func (c *consumer) Stop(ctx context.Context) error {
 		}
 		return classify("stop", driver.KindTransient, err)
 	}
-	c.conn.lock()
+	c.conn.mu.Lock()
 	defer c.conn.mu.Unlock()
 	if c.stopped {
 		return nil
@@ -108,7 +102,6 @@ func (c *consumer) Stop(ctx context.Context) error {
 		return classify("stop", driver.KindFatal, fmt.Errorf("%w: cannot stop with %d outstanding messages", driver.ErrResourcesOutstanding, c.outstanding))
 	}
 	c.stopped = true
-	c.stopFeederLocked()
 	c.detachLocked()
 	close(c.messages)
 	close(c.errs)
@@ -119,7 +112,7 @@ func (c *consumer) Stop(ctx context.Context) error {
 
 // Release ends the consumer, requeues its unsettled messages, and closes its message and error channels.
 func (c *consumer) Release(ctx context.Context) error {
-	c.conn.lock()
+	c.conn.mu.Lock()
 	defer c.conn.mu.Unlock()
 	if c.stopped {
 		return nil
@@ -132,76 +125,12 @@ func (c *consumer) Release(ctx context.Context) error {
 		c.conn.requeueDeliveryLocked(delivery, now)
 	}
 	c.stopped = true
-	c.stopFeederLocked()
 	c.detachLocked()
 	close(c.messages)
 	close(c.errs)
 	c.conn.dispatchLocked()
 	c.conn.signalWake()
 	return nil
-}
-
-func (c *consumer) feed() {
-	defer close(c.feedDone)
-	for offer := range c.feedCh {
-		accepted := false
-		select {
-		case c.messages <- offer.inbound:
-			accepted = true
-		case <-c.cancelCh:
-		}
-		c.ackCh <- accepted
-		if accepted {
-			c.conn.signalWake()
-		}
-	}
-}
-
-func (c *consumer) offerLocked(dest *destination, msg *queuedMessage, now time.Time) {
-	if c.offering || c.stopped || c.draining {
-		return
-	}
-	if c.feedCh == nil {
-		c.feedCh = make(chan feedOffer, 1)
-		c.cancelCh = make(chan struct{}, 1)
-		c.ackCh = make(chan bool, 1)
-		c.feedDone = make(chan struct{})
-		go c.feed()
-	}
-	inbound, delivery := c.conn.inboundAtLocked(c, dest.spec.Name, msg, now)
-	offer := feedOffer{dest: dest, msg: msg, inbound: inbound, delivery: delivery}
-	c.offer = offer
-	c.offering = true
-	c.conn.activeOffers++
-	c.feedCh <- offer
-}
-
-func (c *consumer) cancelOfferLocked() {
-	if !c.offering {
-		return
-	}
-	offer := c.offer
-	c.offering = false
-	c.offer = feedOffer{}
-	c.conn.activeOffers--
-	c.cancelCh <- struct{}{}
-	accepted := <-c.ackCh
-	select {
-	case <-c.cancelCh:
-	default:
-	}
-	if accepted {
-		c.conn.commitOfferLocked(c, offer)
-	}
-}
-
-func (c *consumer) stopFeederLocked() {
-	c.cancelOfferLocked()
-	if c.feedCh != nil {
-		close(c.feedCh)
-		<-c.feedDone
-		c.feedCh = nil
-	}
 }
 
 // detachLocked removes the consumer from its destinations.
@@ -241,7 +170,7 @@ func (c *consumer) Lag(ctx context.Context) (map[string]int64, error) {
 	if !c.effectiveCapabilities().LagQueryable {
 		return nil, classify("lag", driver.KindFatal, driver.ErrUnsupported)
 	}
-	c.conn.lock()
+	c.conn.mu.Lock()
 	defer c.conn.mu.Unlock()
 	c.conn.dispatchLocked()
 	out := make(map[string]int64, len(c.destinations))
@@ -280,7 +209,7 @@ func (s *settler) settle(ctx context.Context, opt driver.NackOptions, nack bool)
 	if err := ctx.Err(); err != nil {
 		return classify("settle", driver.KindTransient, err)
 	}
-	s.conn.lock()
+	s.conn.mu.Lock()
 	defer s.conn.mu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()

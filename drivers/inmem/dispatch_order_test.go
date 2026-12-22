@@ -4,7 +4,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 func mkTestConsumer(group string, buf int) *consumer {
@@ -34,29 +37,8 @@ func TestDispatchSinglePassPreservesGroupAttachOrderWithLaterEligibleConsumer(t 
 	}
 	msg := &queuedMessage{message: driver.OutboundMessage{Destination: "orders", Key: []byte("k1")}, key: "k1", sequence: 1}
 
-	if group, holder, count := dest.takingGroup(msg, now); group != "group-a" || holder != nil || count != 1 {
-		t.Fatalf("takingGroup() = (%q, %v, %d), want (\"group-a\", nil, 1)", group, holder, count)
-	}
-	if chosen, blocked, _, chosenGroup, _ := dest.pickConsumerForDispatch(msg, now, nil); chosen != groupASecond || chosenGroup != "group-a" || blocked {
-		t.Fatalf("pickConsumerForDispatch() = (%p, %q, blocked=%t), want (%p, \"group-a\", blocked=false)",
-			chosen, chosenGroup, blocked, groupASecond)
-	}
-}
-
-func TestPickConsumerForDispatchDoesNotMarkBlockedWhenGroupHasReadyConsumer(t *testing.T) {
-	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
-	full, ready := mkTestConsumer("group-a", 1), mkTestConsumer("group-a", 1)
-	full.messages <- driver.InboundMessage{}
-	dest := &destination{
-		spec:     driver.DestinationSpec{Name: "orders"},
-		order:    []*consumer{full, ready},
-		affinity: make(map[affinityKey]*consumer),
-		next:     make(map[string]int),
-	}
-	msg := &queuedMessage{message: driver.OutboundMessage{Destination: "orders"}, sequence: 1}
-	if chosen, blocked, _, chosenGroup, _ := dest.pickConsumerForDispatch(msg, now, nil); chosen != ready || chosenGroup != "group-a" || blocked {
-		t.Fatalf("pickConsumerForDispatch() = (%p, %q, blocked=%t), want (%p, \"group-a\", blocked=false)",
-			chosen, chosenGroup, blocked, ready)
+	if chosen := dest.selectConsumer(msg, now); chosen != groupASecond {
+		t.Fatalf("selectConsumer() = %p, want %p", chosen, groupASecond)
 	}
 }
 
@@ -84,4 +66,35 @@ func TestRetireLockedUsesCachedMessageKey(t *testing.T) {
 	if _, ok := dest.affinity[affinityKey{group: "g", key: "cached"}]; ok {
 		t.Fatal("expected cached key affinity to be removed")
 	}
+}
+
+func TestShortenedDelayIsNotHeldBehindOlderMessages(t *testing.T) {
+	fake := clock.NewFake(time.Unix(0, 0))
+	ctx, impl, p := openConn(t, fake, driver.DestinationSpec{Name: "orders", Delay: time.Hour})
+	cs := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 2})
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("slow")})
+	_, err := impl.Admin().EnsureTopology(ctx, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: "orders", Delay: time.Second}}})
+	require.NoError(t, err)
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("fast")})
+	fake.Advance(time.Second)
+	got := receiveNow(t, impl, cs)
+	require.Equal(t, "fast", string(got.Body))
+	require.NoError(t, got.Settle.Ack(ctx))
+	require.NoError(t, cs.Release(ctx))
+}
+
+func TestReplayedMessageIsNotHeldBehindDelayedMessages(t *testing.T) {
+	fake := clock.NewFake(time.Unix(0, 0))
+	ctx, impl, p := openConn(t, fake, driver.DestinationSpec{Name: "orders", Delay: time.Second})
+	g1 := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "g1", Destinations: []string{"orders"}, Prefetch: 2, StartAt: driver.StartEarliest})
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("old")})
+	fake.Advance(time.Second)
+	require.NoError(t, receiveNow(t, impl, g1).Settle.Ack(ctx))
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("new")})
+	g2 := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "g2", Destinations: []string{"orders"}, Prefetch: 2, StartAt: driver.StartEarliest})
+	got := receiveNow(t, impl, g2)
+	require.Equal(t, "old", string(got.Body))
+	require.NoError(t, got.Settle.Ack(ctx))
+	require.NoError(t, g1.Release(ctx))
+	require.NoError(t, g2.Release(ctx))
 }

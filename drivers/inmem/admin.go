@@ -30,7 +30,7 @@ func (a *admin) begin(ctx context.Context, operation string) error {
 	if a.handle != nil && a.handle.isClosed() {
 		return classify(operation, driver.KindTransient, errors.New("connection closed"))
 	}
-	a.conn.lock()
+	a.conn.mu.Lock()
 	if a.conn.closed || a.conn.closing {
 		a.conn.mu.Unlock()
 		return classify(operation, driver.KindTransient, errors.New("connection closed"))
@@ -63,6 +63,7 @@ func (a *admin) EnsureTopology(ctx context.Context, spec driver.TopologySpec) (d
 	for _, item := range spec.Destinations {
 		if stored, ok := a.conn.destinations[item.Name]; ok {
 			// Redeclared delays apply to subsequent publishes; already-queued messages keep their due time.
+			stored.delayChanged = stored.delayChanged || stored.spec.Delay != item.Delay
 			stored.spec.Delay = item.Delay
 			diff.ExistingDestinations = append(diff.ExistingDestinations, item.Name)
 			continue
@@ -169,7 +170,6 @@ func (a *admin) Purge(ctx context.Context, name string) (int64, error) {
 	}
 	n := int64(len(item.messages))
 	item.messages = nil
-	item.resetDispatchLocked()
 	delete(a.conn.history, name)
 	return n, nil
 }
