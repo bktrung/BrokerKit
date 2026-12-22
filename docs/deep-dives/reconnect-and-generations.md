@@ -12,10 +12,10 @@ Installing the connection and its number in one locked step prevents work from
 seeing a new connection with an old number. The same swap updates the broker's
 features and limits and retires the old shared producer.
 
-A transient consumer error can request repair of that consumer; an
-unclassified error requests connection replacement. A fatal consumer error
-ends the runner. Other classified errors can be reported without recovery:
-not every error says the transport is broken.
+A transient or unclassified consumer error requests repair of that consumer
+first. A fatal, not-found, or permission error ends the runner. Other classified
+errors can be reported without recovery: not every error says the transport is
+broken.
 
 A publish is stricter: only a transient error counts as evidence of a bad connection, because one bad message should not tear down the connection for everyone. In a batch where some messages failed, at least one failed message must itself be transient; a transient label on the batch as a whole is only a hint to the caller that trying the batch again may work.
 
@@ -146,11 +146,10 @@ Not every consumer error means the connection is bad. RabbitMQ can close the cha
 ```mermaid
 flowchart TB
     E[consumer error] --> K{kind?}
-    K -->|fatal| F[stop runner]
-    K -->|no kind| R[new connection]
+    K -->|fatal, not found, permission| F[stop runner]
     K -->|other| G[report, keep running]
-    K -->|transient| C{client reconnecting?}
-    C -->|yes, join it| R
+    K -->|transient or no kind| C{client reconnecting?}
+    C -->|yes, join it| R[new connection]
     C -->|no| L{repair exhausted?}
     L -->|yes| R
     L -->|no| O[release consumer]
@@ -158,7 +157,7 @@ flowchart TB
     O --> N[open new consumer]
 ```
 
-Only an error the driver marks transient is repaired this way. An error with no kind goes straight to a connection replacement, because nothing says the connection is fine. If the client is already reconnecting, the runner waits for that instead of repairing on a connection about to go away. Errors such as a missing queue or a refused permission are reported and the consumer keeps running.
+A transient error is repaired this way, and so is an error with no kind. If the client is already reconnecting, the runner waits for that instead of repairing on a connection about to go away. A missing queue or a refused permission ends the runner, while an oversized message is reported and the consumer keeps running.
 
 A consumer that keeps failing before finishing a message gives little evidence
 that the smaller repair works. Repeated failed replacements therefore escalate

@@ -216,8 +216,11 @@ func eventFromDelivery(r *Runner, message driver.InboundMessage, envelope Envelo
 	return &Event{envelope: eventEnvelope, raw: append([]byte(nil), message.Body...), codec: eventCodec, headers: headers}
 }
 
-// resolveDeliveryTopic returns the declared topic family for message's
-// destination, falling back to envelope.Type outside declared families.
+// resolveDeliveryTopic returns the topic family the delivery came from. A
+// declared destination decides it, not the envelope: a producer controls the
+// headers and must not steer a message to another family's retry or dead-letter
+// destination, and a publish with WithTopic keeps an event type of a different
+// family. Only an undeclared destination falls back to envelope.Type.
 func resolveDeliveryTopic(r *Runner, envelope Envelope, message driver.InboundMessage) string {
 	if lane, ok := r.currentPlan().byDestination[message.Destination]; ok {
 		return lane.topic
@@ -225,8 +228,9 @@ func resolveDeliveryTopic(r *Runner, envelope Envelope, message driver.InboundMe
 	return topicFor(envelope.Type)
 }
 
-// resolveDeliveryPriority returns the declared priority for message's
-// destination, falling back to envelope.Priority outside declared destinations.
+// resolveDeliveryPriority returns the priority of the lane the delivery came
+// from, for the same reason. Only an undeclared destination falls back to
+// envelope.Priority.
 func resolveDeliveryPriority(r *Runner, envelope Envelope, message driver.InboundMessage) Priority {
 	if lane, ok := r.currentPlan().byDestination[message.Destination]; ok {
 		return lane.priority

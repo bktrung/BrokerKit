@@ -52,14 +52,13 @@ flowchart LR
 
 An ended goroutine and a reported consumer error are different facts. A fetch or
 pipeline failure does not by itself request connection recovery. On the
-consumer error stream, a fatal error ends the runner; not-found, too-large, and
-permission errors are reported without stopping the consumer. The error reader
+consumer error stream, a fatal, not-found, or permission error ends the runner; a
+too-large error is reported without stopping the consumer. The error reader
 keeps watching, so a later fatal error is not missed. Routine notifications do
 not trigger recovery either.
 
-A transient consumer error asks for repair on the same connection. An
-unclassified error asks for connection replacement instead: there is no
-classification supporting the smaller repair. Repeated replacement consumers
+A transient or unclassified consumer error asks for repair on the same
+connection, which leaves other subscriptions running. Repeated replacement consumers
 that fail before finishing a message also escalate to connection replacement.
 The distinction is about the failed transport, not the handler's retry policy.
 

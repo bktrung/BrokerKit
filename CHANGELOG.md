@@ -41,6 +41,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   `driver.Capabilities.NativePriority` and `NativePriorityLevels`, and the `Retryable` methods on
   `driver.Error` and `driver.PublishError`. Compare `Kind()` with `driver.KindTransient` instead of
   calling `Retryable`.
+- A consumer error that the driver did not classify is now repaired like a transient one: the
+  subscription reopens its consumer on the same connection up to two times before the client
+  replaces the connection. It used to replace the connection at once, which interrupted every
+  other subscription. The built-in drivers classify their errors, so this affects custom drivers.
 - Removed `conformance.Report.Pending`, which was always empty, and the "Pending groups" section of
   the Markdown report.
 - The conformance capability group runs 13 checks instead of 23. One check covers what ten separate

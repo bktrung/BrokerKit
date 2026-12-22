@@ -434,6 +434,20 @@ func TestLaneRepairLifecycle(t *testing.T) {
 		require.Same(t, d.connections[0], d.publishedConn)
 		d.mu.Unlock()
 	})
+	t.Run("repairs an unclassified error before replacing the connection", func(t *testing.T) {
+		d := &laneRepairDriver{created: make(chan *laneRepairConsumer, 16)}
+		client := newLaneRepairClient(t, d)
+		runner, _ := startLaneRunner(t, client, laneRepairSubscription("orders", new(atomic.Int32)))
+		consumer := waitLaneConsumer(t, d, "orders")
+		waitReconnectCondition(t, func() bool { return runnerState(runner) == lifecycle.Ready })
+		for range maxConsumerRepairs {
+			consumer.sendError(errors.New("unclassified"))
+			consumer = waitLaneConsumer(t, d, "orders")
+			require.Equal(t, 1, d.openCount())
+		}
+		consumer.sendError(errors.New("unclassified"))
+		waitReconnectCondition(t, func() bool { return d.openCount() >= 2 })
+	})
 	t.Run("escalates when repair cannot open", func(t *testing.T) {
 		d := &laneRepairDriver{created: make(chan *laneRepairConsumer, 16)}
 		client := newLaneRepairClient(t, d)
