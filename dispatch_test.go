@@ -19,6 +19,7 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/clock"
 	"github.com/bktrung/brokerkit/internal/dispatch"
+	"github.com/bktrung/brokerkit/internal/sched"
 )
 
 func TestPendingDeliveryKeepsItsChannelEnqueueStamp(t *testing.T) {
@@ -146,7 +147,7 @@ func TestTerminalNotificationsCannotBlockSettlement(t *testing.T) {
 			client, err := New(context.Background(), testClientConfig(t), WithDriver(&dispatchDriver{conn: &dispatchConn{producer: &dispatchProducer{}}}))
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = client.Close(context.Background()) })
-			runner := &Runner{client: client, asyncGroup: new(sync.WaitGroup), subscription: Subscription{Name: "orders"}}
+			runner := &Runner{client: client, subscription: Subscription{Name: "orders"}}
 			result := make(chan bool, 1)
 			if kind == "dead-letter" {
 				runner.subscription.OnDeadLetter = func(ctx context.Context, _ DeadLettered) { cb(ctx) }
@@ -185,11 +186,11 @@ func TestInvokeHandlerStuckAndCancelled(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = client.Close(context.Background()) })
 		handled := false
-		runner := &Runner{client: client, group: new(sync.WaitGroup), subscription: Subscription{Name: "orders", HandlerTimeout: time.Second}}
+		runner := &Runner{client: client, subscription: Subscription{Name: "orders", HandlerTimeout: time.Second}}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		res := invokeHandler(runner, ctx, HandlerFunc(func(ctx context.Context, _ *Event) error { handled = true; return ctx.Err() }), &Event{}, "", 0)
-		runner.group.Wait()
+		runner.asyncGroup.Wait()
 		require.True(t, res.stuck)
 		require.False(t, handled)
 	})
@@ -515,7 +516,7 @@ func TestRunnerLanePlanSaturatesRetryBudgetOnOverflow(t *testing.T) {
 		},
 	}
 	foundRetry := false
-	for _, lane := range runnerLanePlan(runner) {
+	for _, lane := range runner.currentPlan().lanes {
 		if strings.Contains(lane.id, retryDestinationSegment) {
 			foundRetry = true
 			require.Equal(t, time.Duration(math.MaxInt64), lane.budget)
@@ -574,11 +575,11 @@ func newOrderedTestRunner(t *testing.T, clk clock.Clock, obs Observer, concurren
 			Handlers:       map[string]Handler{"orders.created": handler},
 		},
 	}
-	meta := map[string]destinationMetadata{}
+	meta := map[string]runnerLane{}
 	for _, p := range runner.subscription.Priorities {
-		meta["brokerkit.test.orders.created."+p.String()] = destinationMetadata{topic: "orders.created", priority: p}
+		meta["brokerkit.test.orders.created."+p.String()] = runnerLane{topic: "orders.created", priority: p}
 	}
-	runner.destinationMetadataSnapshot.Store(&meta)
+	setPlanLanes(runner, meta)
 	return runner
 }
 
@@ -828,4 +829,77 @@ func TestOrderedDispatchBlockedDeferredKeyNotOvertakenByHigherPriority(t *testin
 	require.NotEqual(t, -1, lowIdx, "k1-low missing from %v", order)
 	require.NotEqual(t, -1, highIdx, "k1-high missing from %v", order)
 	require.Less(t, lowIdx, highIdx, "k1-high overtook k1-low: %v", order)
+}
+
+// A key whose lane is full when its turn comes must keep its place and enter
+// the lane once there is room, or its remaining deliveries are never handled.
+func TestOrderedDispatchKeepsAKeyWhoseLaneIsFull(t *testing.T) {
+	scheduler, err := sched.New([]sched.LaneSpec{{ID: "lane", Group: "lane", Weight: 1, Capacity: 1}}, clock.NewFake(time.Unix(0, 0)), false)
+	require.NoError(t, err)
+	ordered := &orderedDispatch{queues: make(map[string][]*delivery)}
+	item := func(key string) *delivery {
+		return &delivery{message: driver.InboundMessage{Key: []byte(key)}, lane: "lane"}
+	}
+	next := func() *delivery {
+		picked, _, ok := scheduler.Next()
+		require.True(t, ok)
+		return picked.Value.(*delivery)
+	}
+	first, second, other := item("a"), item("a"), item("b")
+	for _, step := range []*delivery{first, second} {
+		placed, err := ordered.admit(nil, scheduler, step)
+		require.NoError(t, err)
+		require.True(t, placed)
+	}
+	require.Same(t, first, next())
+	placed, err := ordered.admit(nil, scheduler, other)
+	require.NoError(t, err)
+	require.True(t, placed)
+
+	require.NoError(t, ordered.finish(nil, scheduler, "a"))
+	require.Equal(t, 1, ordered.waiting, "the lane is full, so the key still waits")
+	require.Same(t, other, next())
+	require.NoError(t, ordered.promote(nil, scheduler))
+	require.Zero(t, ordered.waiting)
+	require.Same(t, second, next())
+}
+
+// Deliveries waiting behind a busy key count against the prefetch budget, so a
+// hot key cannot make the runner hold an unbounded backlog in memory.
+func TestOrderedDispatchStopsReadingAtThePrefetchBudget(t *testing.T) {
+	const budget = 4
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	runner := newOrderedTestRunner(t, clock.NewFake(time.Unix(0, 0)), nil, 2, nil, func(context.Context, *Event) error {
+		<-release
+		return nil
+	})
+	deliveries, done := make(chan delivery), make(chan error, 1)
+	go func() { done <- runDispatchPipeline(runner, context.Background(), deliveries, budget) }()
+	next := func(i int) delivery {
+		return delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, fmt.Sprintf("hot-%d", i), "hot", PriorityLow)}
+	}
+	for i := range budget {
+		select {
+		case deliveries <- next(i):
+		case <-time.After(2 * time.Second):
+			t.Fatalf("delivery %d was not read", i)
+		}
+	}
+	extra := next(budget)
+	select {
+	case deliveries <- extra:
+		t.Fatal("read past the prefetch budget")
+	case <-time.After(50 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case deliveries <- extra:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reading did not resume after the key's deliveries finished")
+	}
+	close(deliveries)
+	require.NoError(t, waitCh(t, done, 2*time.Second, "ordered dispatch pipeline"))
 }

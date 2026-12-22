@@ -1,6 +1,7 @@
 package brokerkit
 
 import (
+	"maps"
 	"reflect"
 	"slices"
 	"sort"
@@ -94,7 +95,7 @@ func TestSubscriptionTopologyMatchesFanoutModes(t *testing.T) {
 			}
 			wantSubscribed := append(append([]string(nil), test.main...), wantRetry...)
 			sort.Strings(wantSubscribed)
-			if got := subscriptionDestinations(effective, source, sub); !reflect.DeepEqual(got, wantSubscribed) {
+			if got := slices.Sorted(maps.Keys(newConsumePlan(&Runner{client: &Client{}, subscription: sub}, effective, source).byDestination)); !reflect.DeepEqual(got, wantSubscribed) {
 				t.Fatalf("subscribed destinations = %v, want %v", got, wantSubscribed)
 			}
 

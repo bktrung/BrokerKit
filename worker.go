@@ -43,6 +43,8 @@ type delivery struct {
 	id         uint64
 	message    driver.InboundMessage
 	enqueuedAt time.Time // stamped when leaving fetch channel for deadline promotion
+	lane       string    // scheduler lane, resolved when leaving the fetch channel
+	key        string    // ordering key; settling hands message.Key back to the driver
 }
 
 type settlementOperation uint8
@@ -98,7 +100,6 @@ type runnerEventKind uint8
 
 const (
 	runnerEventSourceDone runnerEventKind = iota
-	runnerEventHandledDelivery
 	runnerEventConsumerError
 	runnerEventConsumerReport
 	runnerEventConsumerOpened
@@ -130,7 +131,6 @@ type runnerOwner struct {
 	outstanding        int
 	sourceErr          error
 	consumerReport     error
-	successfulDelivery bool
 	consumerError      bool
 	failureCause       error
 	abandoned          bool
@@ -158,7 +158,7 @@ type runnerOwner struct {
 func (o *runnerOwner) beginGeneration() {
 	o.outstanding = 0
 	o.sourceErr = nil
-	o.successfulDelivery = false
+	o.runner.handled.Store(false)
 	o.consumerError = false
 	o.failureCause = nil
 	o.abandoned = false
@@ -224,8 +224,6 @@ func (o *runnerOwner) handle(event runnerEvent) {
 		if event.err != nil && o.sourceErr == nil {
 			o.sourceErr = event.err
 		}
-	case runnerEventHandledDelivery:
-		o.successfulDelivery = true
 	case runnerEventConsumerError:
 		if event.transient {
 			o.consumerError = true
@@ -375,7 +373,6 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	r.handlerCtx, r.handlerCancel = handlerCtx, handlerCancel
 	handlerShutdownCtx, handlerShutdownCancel := context.WithCancel(context.Background())
 	r.handlerShutdownCtx, r.handlerShutdownCancel = handlerShutdownCtx, handlerShutdownCancel
-	r.asyncGroup = new(sync.WaitGroup)
 	r.errorSlots = newErrorHandlerSlots(r.subscription.Concurrency)
 	r.events = make(chan runnerEvent)
 	if r.leftoverLimit == nil {
@@ -443,10 +440,12 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		runCtx, cancel = context.WithCancel(ctx)
 		owner.base = runCtx
 		owner.cancel = cancel
-		group := beginRunnerGeneration(r, cancel)
+		r.mu.Lock()
+		r.cancel = cancel
+		r.mu.Unlock()
 		owner.beginGeneration()
 
-		prefetch := runnerConsumerPrefetch(r, r.subscription.Prefetch, runnerLanePlan(r))
+		prefetch := runnerConsumerPrefetch(r, r.subscription.Prefetch, r.currentPlan().lanes)
 		owner.startOpen(ctx, prefetch)
 		owner.pumpUntil(func() bool { return owner.opened })
 		consumer, openedEpoch, err := owner.openConsumer, owner.openEpoch, owner.openErr
@@ -575,20 +574,13 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		}
 
 		deliveries := make(chan delivery, r.subscription.Concurrency)
-		runPipeline := func(run func() error) error {
-			if err := run(); err != nil {
-				cancel()
-				return err
-			}
-			return nil
-		}
 		// Each source reports its own end from a deferred function, which runs
 		// on the way out of a panic too. The report is what the owner waits
 		// for, so a source that dies abnormally still ends the generation
 		// instead of stranding the owner on an event that never arrives.
 		startSource := func(run func() error) {
 			owner.outstanding++
-			group.Go(func() {
+			go func() {
 				var err error
 				defer func() {
 					if recovered := recover(); recovered != nil {
@@ -604,8 +596,10 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 					}
 					r.report(runnerEvent{kind: runnerEventSourceDone, err: err})
 				}()
-				err = runPipeline(run)
-			})
+				if err = run(); err != nil {
+					cancel()
+				}
+			}()
 		}
 		startSource(func() error { return fetchRunner(r, runCtx, deliveries) })
 		startSource(func() error { return runDispatchPipeline(r, runCtx, deliveries, prefetch) })
@@ -683,7 +677,7 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 			break
 		}
 		if owner.consumerError && !clientReconnecting {
-			if owner.successfulDelivery {
+			if r.handled.Load() {
 				owner.failedRepairCycles = 0
 				owner.repairCycleActive = false
 			}
@@ -747,41 +741,41 @@ func (r *Runner) recordRunExit(ctx context.Context, err error) {
 
 var errRunnerDraining = errors.New("brokerkit: runner is draining")
 
-// beginRunnerGeneration starts a generation: it records the cancel that stops
-// its sources and the group that owns them. It resets nothing else. The
-// settlement window is deliberately not part of it: the window belongs to the
-// drain, and starting a generation is not the drain.
-func beginRunnerGeneration(r *Runner, cancel context.CancelFunc) *sync.WaitGroup {
-	r.mu.Lock()
-	r.cancel = cancel
-	group := new(sync.WaitGroup)
-	r.group = group
-	r.mu.Unlock()
-	return group
-}
-
 // --- Dispatch and scheduling ---
 
-// runDispatchPipeline chooses work from the scheduler and hands it to the pool.
-// prefetch is the consumer's total in-flight budget for this generation, the
-// value the driver was given, and it bounds the ordered pipeline buffer.
+// runDispatchPipeline chooses work from the scheduler and hands it to the
+// workers. prefetch is the consumer's total in-flight budget for this
+// generation, the value the driver was given, and it bounds the ordered
+// pipeline.
 func runDispatchPipeline(r *Runner, ctx context.Context, deliveries <-chan delivery, prefetch int) error {
 	scheduler, err := newRunnerScheduler(r)
 	if err != nil {
 		return err
 	}
-	pipelineCtx := context.WithoutCancel(ctx)
-	orderedMode := r.subscription.Mode == OrderedByKey
-	pool, err := dispatch.NewPool(pipelineCtx, r.subscription.Concurrency, r.subscription.Concurrency)
-	if err != nil {
-		return err
+	// Both channels hold one slot per worker and running never exceeds the
+	// worker count, so neither the loop nor a worker blocks on them, even when
+	// the loop returns early.
+	concurrency := r.subscription.Concurrency
+	work, finished := make(chan *delivery, concurrency), make(chan *delivery, concurrency)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	defer close(work)
+	for range concurrency {
+		workers.Go(func() {
+			for item := range work {
+				processDelivery(r, ctx, *item)
+				finished <- item
+			}
+		})
 	}
-	defer pool.Close()
 
-	var ordered *orderedDispatchState
-	if orderedMode {
-		ordered = newOrderedDispatchState(max(prefetch, r.subscription.Concurrency))
+	var ordered *orderedDispatch
+	place := func(item *delivery) (bool, error) { return enqueueLane(r, scheduler, item) }
+	if r.subscription.Mode == OrderedByKey {
+		ordered = &orderedDispatch{queues: make(map[string][]*delivery)}
+		place = func(item *delivery) (bool, error) { return ordered.admit(r, scheduler, item) }
 	}
+	maxPipeline := max(prefetch, concurrency)
 
 	var limiter *promotionLimiter
 	if r.client != nil && r.client.observer != nil {
@@ -789,52 +783,29 @@ func runDispatchPipeline(r *Runner, ctx context.Context, deliveries <-chan deliv
 	}
 
 	var pending *delivery
-	pendingLane := ""
-	open := true
+	running, open := 0, true
 	for {
-		if ordered != nil {
-			if err := ordered.drainDoneKeys(r, scheduler); err != nil {
-				return err
-			}
-			if err := ordered.promoteBlocked(r, scheduler); err != nil {
-				return err
-			}
-		}
-		// Choose only what the pool can start now. The scheduler is asked for
-		// an item after the pool reports room, so its answer stays current
-		// instead of being queued behind earlier picks.
-		for pool.Free() {
+		// Choose only what the workers can start now. The scheduler is asked for
+		// an item once a worker is free, so its answer stays current instead of
+		// being queued behind earlier picks.
+		for running < concurrency {
 			item, prom, ok := scheduler.Next()
 			if !ok {
 				break
 			}
 			if limiter != nil && prom.LaneID != "" {
-				now := r.client.options.clock.Now()
-				if event, record := limiter.promotionEvent(prom, item.EnqueuedAt, now); record {
+				if event, record := limiter.promotionEvent(prom, item.EnqueuedAt, r.client.options.clock.Now()); record {
 					r.client.observeRecord(event)
 				}
 			}
-			work := item.Value.(*delivery)
-			var run func(context.Context)
+			running++
+			work <- item.Value.(*delivery)
 			if ordered != nil {
-				key := string(work.message.Key)
-				delete(ordered.inScheduler, key)
-				ordered.inFlight[key] = struct{}{}
-				done := ordered.done
-				run = func(context.Context) {
-					defer done.push(key)
-					processDelivery(r, ctx, *work)
-				}
-				// Offer newly vacated lane slots to already-waiting same-key
-				// heads before reading more deliveries from incoming.
-				if err := ordered.promoteBlocked(r, scheduler); err != nil {
+				// Offer the vacated lane slot to a waiting key before reading
+				// more deliveries.
+				if err := ordered.promote(r, scheduler); err != nil {
 					return err
 				}
-			} else {
-				run = func(context.Context) { processDelivery(r, ctx, *work) }
-			}
-			if err := pool.Submit(pipelineCtx, dispatch.Work{Run: run}); err != nil {
-				return err
 			}
 		}
 		// A delivery whose lane is full stays here, and is retried after the
@@ -842,44 +813,40 @@ func runDispatchPipeline(r *Runner, ctx context.Context, deliveries <-chan deliv
 		// ErrLaneFull: the fallback lane can take deliveries several
 		// destinations overflow into.
 		if pending != nil {
-			laneID, queued, err := enqueueOrDefer(r, scheduler, ordered, pending, pendingLane)
+			queued, err := place(pending)
 			if err != nil {
 				return err
 			}
 			if queued {
+				// The dispatch pass above ran before this lane took the item, so
+				// a free worker has not been offered it yet. Parking here would
+				// wait for a completion that cannot arrive.
 				pending = nil
-				pendingLane = ""
-				// The dispatch pass above ran before this lane took the item,
-				// so a free worker has not been offered it yet. Parking here
-				// would wait for a completion that cannot arrive: the item is
-				// in a lane, not with a worker, and the only other wake-up is
-				// another delivery. One delivery read while the pool is free
-				// and no further traffic is a reachable quiescent state (the
-				// runner is idle with work in hand), so offer it now.
 				continue
 			}
-			pendingLane = laneID
 		}
-		if !open && pending == nil && scheduler.Pending() == 0 && ordered.pendingCount() == 0 {
+		waiting := 0
+		if ordered != nil {
+			waiting = ordered.waiting
+		}
+		if !open && pending == nil && waiting == 0 && scheduler.Pending() == 0 {
 			return nil
 		}
 		// Read more deliveries only while the channel is open and nothing is
 		// held back: a held delivery must reach its lane before later ones,
 		// and reading past it could wedge a full lane behind its own refill.
 		var incoming <-chan delivery
-		if open && pending == nil && (ordered == nil || ordered.inPipeline(scheduler.Pending()) < ordered.maxPipeline) {
+		if open && pending == nil && (ordered == nil || running+scheduler.Pending()+waiting < maxPipeline) {
 			incoming = deliveries
 		}
-		var doneNotify <-chan struct{}
-		if ordered != nil {
-			doneNotify = ordered.done.notify
-		}
 		select {
-		case <-doneNotify:
-			if err := ordered.drainDoneKeys(r, scheduler); err != nil {
-				return err
+		case item := <-finished:
+			running--
+			if ordered != nil {
+				if err := ordered.finish(r, scheduler, item.key); err != nil {
+					return err
+				}
 			}
-		case <-pool.FreeSignal():
 		case item, ok := <-incoming:
 			if !ok {
 				open = false
@@ -891,42 +858,32 @@ func runDispatchPipeline(r *Runner, ctx context.Context, deliveries <-chan deliv
 			// time the delivery spent queued, and it is what the promotion
 			// decision and the reported lane wait measure.
 			item.enqueuedAt = r.client.options.clock.Now()
+			item.lane = deliveryLane(r, item.message)
 			pending = &item
-			pendingLane = ""
 		}
 	}
 }
 
-func enqueuePendingDelivery(r *Runner, scheduler *sched.Scheduler, pending *delivery, pendingLane string) (string, bool, error) {
-	laneID := pendingLane
-	if laneID == "" {
-		laneID = deliveryLane(r, pending.message)
-	}
-	item := sched.Item{Value: pending, EnqueuedAt: pending.enqueuedAt}
-	err := scheduler.Enqueue(laneID, item)
-	if err == nil {
-		return "", true, nil
-	}
-	if errors.Is(err, sched.ErrLaneFull) {
-		return laneID, false, nil
-	}
-
-	fallbackLane := fallbackDeliveryLane(r)
-	lastResortRunnerLogger(r).Warn("brokerkit unknown delivery lane; routing to fallback lane",
-		"subscription", r.subscription.Name,
-		"lane", laneID,
-	)
-	err = scheduler.Enqueue(fallbackLane, item)
-	if err == nil {
-		return "", true, nil
+// enqueueLane puts item on its lane, or on the fallback lane when the scheduler
+// does not know that lane. It reports false when the lane is full.
+func enqueueLane(r *Runner, scheduler *sched.Scheduler, item *delivery) (bool, error) {
+	entry := sched.Item{Value: item, EnqueuedAt: item.enqueuedAt}
+	err := scheduler.Enqueue(item.lane, entry)
+	if err != nil && !errors.Is(err, sched.ErrLaneFull) {
+		lastResortRunnerLogger(r).Warn("brokerkit unknown delivery lane; routing to fallback lane",
+			"subscription", r.subscription.Name,
+			"lane", item.lane,
+		)
+		item.lane = fallbackDeliveryLane(r)
+		err = scheduler.Enqueue(item.lane, entry)
 	}
 	if errors.Is(err, sched.ErrLaneFull) {
-		return fallbackLane, false, nil
+		return false, nil
 	}
-	return fallbackLane, false, err
+	return err == nil, err
 }
 
-// runnerLane holds the scheduler ID, destination, and capacity for one lane.
+// runnerLane is one consume destination and the scheduler lane that serves it.
 type runnerLane struct {
 	id          string
 	group       string
@@ -936,71 +893,62 @@ type runnerLane struct {
 	capacity    int
 	topic       string
 	priority    Priority
+	tier        int // 0 for the main destination
 }
 
-type destinationMetadata struct {
-	topic    string
-	priority Priority
-	tier     int
+// consumePlan is everything a consumer open derives from the connection it
+// opens on. It is immutable once published, so the scheduler, observers and
+// settlement read back what this consumer was built from even after the
+// client's capabilities move.
+type consumePlan struct {
+	lanes          []runnerLane // sorted by id
+	byDestination  map[string]runnerLane
+	headerMaxBytes int
 }
 
-// runnerLanePlan returns the plan captured when opening the consumer, or
-// derives one from live client capabilities if no consumer has opened yet.
-func runnerLanePlan(r *Runner) []runnerLane {
-	r.mu.Lock()
-	opened := r.lanePlan
-	r.mu.Unlock()
-	if opened != nil {
-		return opened
+// currentPlan returns the plan of the last consumer opened, or one derived from
+// the live connection when none has.
+func (r *Runner) currentPlan() *consumePlan {
+	if plan := r.plan.Load(); plan != nil {
+		return plan
 	}
 	r.client.mu.Lock()
-	effective := r.client.effective
-	source := r.client.source
+	effective, source := r.client.effective, r.client.source
 	r.client.mu.Unlock()
-	return runnerLanePlanFor(r, effective, source)
+	return newConsumePlan(r, effective, source)
 }
 
-// runnerLanePlanFor builds the lane plan from capabilities the caller already
-// read, so a consumer open sizes its caps from the same read that named its
-// destinations.
-func runnerLanePlanFor(r *Runner, effective driver.Capabilities, source string) []runnerLane {
-	budgets := r.subscription.Fairness.Budgets
+func newConsumePlan(r *Runner, effective driver.Capabilities, source string) *consumePlan {
+	sub := r.subscription
 	sizing := subscriptionLaneSizing(SubscriptionConfig{
-		Topics: r.subscription.Topics, Priorities: r.subscription.Priorities,
-		Concurrency: r.subscription.Concurrency, Fairness: r.subscription.Fairness,
-		Retry: r.subscription.Retry,
+		Topics: sub.Topics, Priorities: sub.Priorities,
+		Concurrency: sub.Concurrency, Fairness: sub.Fairness, Retry: sub.Retry,
 	})
-	meta := make(map[string]runnerLane, len(r.subscription.Topics)*len(r.subscription.Priorities)*(1+r.subscription.Retry.tierCount()))
-	forEachDestination(effective, source, r.subscription, func(logical string, priority Priority, tier int, destination string) {
-		laneID := schedulerLaneID(logical, priority, tier)
-		group := laneID
-		laneWeight, laneBudget := sizing.mainWeight(priority), budgets[priority]
+	plan := &consumePlan{
+		byDestination:  make(map[string]runnerLane),
+		headerMaxBytes: effectiveHeaderLimit(r.client.config.Codec.MaxHeaderBytes, effective.MaxHeaderBytes),
+	}
+	forEachDestination(effective, source, sub, func(topic string, priority Priority, tier int, destination string) {
+		id := schedulerLaneID(topic, priority, tier)
+		lane := runnerLane{
+			id: id, group: id, destination: destination,
+			weight: sizing.mainWeight(priority), budget: sub.Fairness.Budgets[priority],
+			topic: topic, priority: priority, tier: tier,
+		}
 		if tier > 0 {
-			group = schedulerRetryGroupID(logical, priority)
-			laneWeight = sizing.retryWeight(priority)
-			if laneBudget > math.MaxInt64/retryBudgetMultiplier {
-				laneBudget = math.MaxInt64
+			lane.group = schedulerRetryGroupID(topic, priority)
+			lane.weight = sizing.retryWeight(priority)
+			if lane.budget > math.MaxInt64/retryBudgetMultiplier {
+				lane.budget = math.MaxInt64
 			} else {
-				laneBudget *= retryBudgetMultiplier
+				lane.budget *= retryBudgetMultiplier
 			}
 		}
-		meta[laneID] = runnerLane{
-			id: laneID, group: group, destination: destination,
-			weight: laneWeight, budget: laneBudget,
-			topic: logical, priority: priority,
-		}
-	})
-	ids := make([]string, 0, len(meta))
-	for id := range meta {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-	plan := make([]runnerLane, 0, len(ids))
-	for _, id := range ids {
-		lane := meta[id]
 		lane.capacity = sizing.capacity(lane.weight)
-		plan = append(plan, lane)
-	}
+		plan.lanes = append(plan.lanes, lane)
+		plan.byDestination[destination] = lane
+	})
+	slices.SortFunc(plan.lanes, func(a, b runnerLane) int { return cmp.Compare(a.id, b.id) })
 	return plan
 }
 
@@ -1031,7 +979,7 @@ func runnerConsumerPrefetch(r *Runner, configured int, lanes []runnerLane) int {
 // newRunnerScheduler converts fairness weights into lane capacity and applies
 // the retry divisor and prefetch factor without changing the scheduling graph.
 func newRunnerScheduler(r *Runner) (*sched.Scheduler, error) {
-	lanes := runnerLanePlan(r)
+	lanes := r.currentPlan().lanes
 	specs := make([]sched.LaneSpec, 0, len(lanes))
 	for _, lane := range lanes {
 		specs = append(specs, sched.LaneSpec{
@@ -1053,47 +1001,12 @@ func schedulerRetryGroupID(topic string, priority Priority) string {
 	return fmt.Sprintf("%s.%s.%s", topic, priority, retryDestinationSegment)
 }
 
-func (r *Runner) lookupDestinationMetadata(destination string) (destinationMetadata, bool) {
-	if snapshot := r.destinationMetadataSnapshot.Load(); snapshot != nil {
-		metadata, ok := (*snapshot)[destination]
-		return metadata, ok
-	}
-	r.mu.Lock()
-	metadata, ok := r.destinationMetadata[destination]
-	r.mu.Unlock()
-	return metadata, ok
-}
-
-func (r *Runner) currentHeaderLimit() int {
-	if limit := r.headerMaxBytes.Load(); limit > 0 {
-		return int(limit)
-	}
-	r.client.mu.Lock()
-	limit := effectiveHeaderLimit(r.client.config.Codec.MaxHeaderBytes, r.client.effective.MaxHeaderBytes)
-	r.client.mu.Unlock()
-	return limit
-}
-
 func deliveryLane(r *Runner, message driver.InboundMessage) string {
-	metadata, known := r.lookupDestinationMetadata(message.Destination)
-	if known {
-		return schedulerLaneID(metadata.topic, metadata.priority, metadata.tier)
+	if lane, known := r.currentPlan().byDestination[message.Destination]; known {
+		return lane.id
 	}
-	envelope, err := DecodeHeaders(inboundHeaders(message.Headers))
-	if err == nil {
-		topic := topicFor(envelope.Type)
-		r.client.mu.Lock()
-		effective := r.client.effective
-		source := r.client.source
-		r.client.mu.Unlock()
-		for _, configured := range r.subscription.Topics {
-			logical := topicFor(configured)
-			if consumeDestination(effective, source, logical, envelope.Priority, r.subscription.Name) == message.Destination {
-				topic = logical
-				break
-			}
-		}
-		return schedulerLaneID(topic, envelope.Priority, 0)
+	if envelope, err := DecodeHeaders(inboundHeaders(message.Headers)); err == nil {
+		return schedulerLaneID(topicFor(envelope.Type), envelope.Priority, 0)
 	}
 	return fallbackDeliveryLane(r)
 }
@@ -1105,42 +1018,11 @@ func fallbackDeliveryLane(r *Runner) string {
 	return ""
 }
 
-// consumingDestinationMetadata resolves the declared destination metadata
-// owning destination, ignoring envelope headers so producers cannot spoof it.
-func consumingDestinationMetadata(r *Runner, destination string) (destinationMetadata, bool) {
-	if metadata, known := r.lookupDestinationMetadata(destination); known {
-		return metadata, true
-	}
-	r.client.mu.Lock()
-	effective := r.client.effective
-	source := r.client.source
-	r.client.mu.Unlock()
-	var found destinationMetadata
-	ok := false
-	forEachDestination(effective, source, r.subscription, func(topic string, priority Priority, tier int, name string) {
-		if !ok && name == destination {
-			found = destinationMetadata{topic: topic, priority: priority, tier: tier}
-			ok = true
-		}
-	})
-	return found, ok
-}
-
-// consumingTopicFamily resolves the logical topic whose declared destination
-// owns destination, ignoring envelope headers so producers cannot spoof it.
-func consumingTopicFamily(r *Runner, destination string) (string, bool) {
-	metadata, known := consumingDestinationMetadata(r, destination)
-	if !known {
-		return "", false
-	}
-	return metadata.topic, true
-}
-
 // Drain stops fetching and waits for all worker deliveries to settle. A
 // runner that has not started is already drained. Non-fatal consumer reports
 // from a successfully replaced generation do not make draining fail; fatal
 // consumer and runner-source failures remain reportable across generations.
-func (r *Runner) Drain(ctx context.Context) error {
+func (r *Runner) Drain(ctx context.Context) error { //nolint:contextcheck // the grace timers follow the runner's lifetime, not the caller's.
 	if r == nil {
 		return errors.New("brokerkit: runner is nil")
 	}
@@ -1150,7 +1032,7 @@ func (r *Runner) Drain(ctx context.Context) error {
 		return nil
 	}
 	handlerCancel := r.handlerCancel
-	handlerShutdownCancel := r.handlerShutdownCancel
+	shutdownCtx, handlerShutdownCancel := r.handlerShutdownCtx, r.handlerShutdownCancel
 	done := r.done
 	cancel := r.cancel
 	if r.lifecycle != nil {
@@ -1178,7 +1060,8 @@ func (r *Runner) Drain(ctx context.Context) error {
 			return fmt.Errorf("brokerkit: runner cannot drain from lifecycle state %s", r.lifecycle.State())
 		}
 	}
-	if !r.draining {
+	first := !r.draining
+	if first {
 		r.draining = true
 		if r.drainStarted != nil {
 			close(r.drainStarted)
@@ -1212,48 +1095,31 @@ func (r *Runner) Drain(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
-	if handlerCancel != nil {
-		drainTimeout := r.client.config.Lifecycle.DrainTimeout
-		if drainTimeout > 0 {
-			grace := r.client.config.Lifecycle.HandlerGrace
-			if grace < 0 || grace >= drainTimeout {
-				grace = 0
-			}
-			delay := drainTimeout - grace
-			// The grace timer must not join the group whose completion it waits for.
-			// It watches done, and done is closed only after that group's Wait returns,
-			// so putting it there makes Wait block for the whole grace delay even when
-			// every delivery has already finished. asyncGroup is never waited by the
-			// runner, which is exactly what this goroutine needs.
-			r.mu.Lock()
-			group := r.asyncGroup
-			r.mu.Unlock()
-			if delay <= 0 || group == nil {
-				handlerCancel()
-				if handlerShutdownCancel != nil {
-					handlerShutdownCancel()
-				}
-			} else {
-				group.Go(func() {
-					timer := r.client.options.clock.Timer(delay)
-					defer timer.Stop()
-					select {
-					case <-timer.C:
-						handlerCancel()
-						if handlerShutdownCancel != nil {
-							graceTimer := r.client.options.clock.Timer(grace)
-							defer graceTimer.Stop()
-							select {
-							case <-graceTimer.C:
-								handlerShutdownCancel()
-							case <-done:
-							}
-						}
-					case <-done:
-					}
-				})
-			}
+	if drainTimeout := r.client.config.Lifecycle.DrainTimeout; first && handlerCancel != nil && drainTimeout > 0 {
+		grace := r.client.config.Lifecycle.HandlerGrace
+		if grace < 0 || grace >= drainTimeout {
+			grace = 0
 		}
+		// Finishing the runner cancels shutdownCtx, which also ends these waits.
+		r.asyncGroup.Go(func() {
+			elapsed := func(d time.Duration) bool {
+				timer := r.client.options.clock.Timer(d)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+					return true
+				case <-shutdownCtx.Done():
+					return false
+				}
+			}
+			if !elapsed(drainTimeout - grace) {
+				return
+			}
+			handlerCancel()
+			if elapsed(grace) {
+				handlerShutdownCancel()
+			}
+		})
 	}
 	select {
 	case <-done:
@@ -1551,30 +1417,20 @@ func openRunnerConsumerWith(r *Runner, waitCtx, genCtx context.Context, prefetch
 	if conn == nil {
 		return nil, 0, errors.New("brokerkit: client is not connected")
 	}
-	destinations := subscriptionDestinations(effective, source, r.subscription)
-	destinationMetadata := buildDestinationMetadataMap(effective, source, r.subscription)
 	// The plan is built from the effective and source read with conn, so a swap
 	// during EnsureTopology cannot rename the destinations this open declares
-	// and caps. It is stored beside the destination metadata so the scheduler
-	// and the promotion table read back the plan this consumer was built from
-	// instead of deriving a second plan from capabilities that have moved.
+	// and caps.
 	//
 	// Each destination's cap is its lane's capacity, so a lane can never hold
 	// more than the driver lets that destination have outstanding. Reading the
 	// shared delivery channel into lanes then cannot jam behind one full lane
 	// while another lane's work waits in the channel.
-	lanes := runnerLanePlanFor(r, effective, source)
-	perDestination := make(map[string]int, len(lanes))
-	for _, lane := range lanes {
+	plan := newConsumePlan(r, effective, source)
+	perDestination := make(map[string]int, len(plan.lanes))
+	for _, lane := range plan.lanes {
 		perDestination[lane.destination] = lane.capacity
 	}
-	headerMaxBytes := effectiveHeaderLimit(r.client.config.Codec.MaxHeaderBytes, effective.MaxHeaderBytes)
-	r.headerMaxBytes.Store(int64(headerMaxBytes))
-	r.destinationMetadataSnapshot.Store(&destinationMetadata)
-	r.mu.Lock()
-	r.destinationMetadata = destinationMetadata
-	r.lanePlan = lanes
-	r.mu.Unlock()
+	r.plan.Store(plan)
 	// Every policy goes through the admin, TopologyNone included: under None the
 	// driver does no broker work but still records what the spec said, and a
 	// consumer's retry delay must not depend on whether the core decided to make
@@ -1592,7 +1448,7 @@ func openRunnerConsumerWith(r *Runner, waitCtx, genCtx context.Context, prefetch
 	logTopologyDrift(lastResortRunnerLogger(r), diff)
 	consumer, err := conn.Consumer(genCtx, driver.ConsumerConfig{
 		Group:          r.subscription.Name,
-		Destinations:   destinations,
+		Destinations:   slices.Sorted(maps.Keys(perDestination)),
 		Prefetch:       prefetch,
 		PerDestination: perDestination,
 		Delays:         destinationDelays(topology),
@@ -1770,17 +1626,6 @@ func fetchRunnerAfterCancel(r *Runner, parent context.Context, messages <-chan d
 	}
 }
 
-func runnerDestinationObservation(r *Runner, destination string) (string, Priority) {
-	if r == nil {
-		return "", 0
-	}
-	metadata, ok := r.lookupDestinationMetadata(destination)
-	if !ok {
-		return "", 0
-	}
-	return metadata.topic, metadata.priority
-}
-
 func enqueueDelivery(r *Runner, ctx context.Context, dispatch chan<- delivery, message driver.InboundMessage) bool {
 	id := r.inflight.Add()
 	item := delivery{id: id, message: message}
@@ -1795,14 +1640,14 @@ func enqueueDelivery(r *Runner, ctx context.Context, dispatch chan<- delivery, m
 			}
 		}
 		enqueuedAt, enqueuedAtSource := observerEnqueueFields(message)
-		topic, priority := runnerDestinationObservation(r, message.Destination)
+		lane := r.currentPlan().byDestination[message.Destination]
 		r.client.observeRecord(PointEvent{
 			Kind:             ObserverDeliveryReceived,
 			At:               r.client.options.clock.Now(),
-			Topic:            topic,
+			Topic:            lane.topic,
 			Subscription:     r.subscription.Name,
 			ConsumerGroup:    r.subscription.Name,
-			Priority:         priority,
+			Priority:         lane.priority,
 			Destination:      message.Destination,
 			MessageID:        messageID,
 			CorrelationID:    correlationID,
@@ -1918,8 +1763,7 @@ func effectiveMaxAttempts(eventMaxAttempts, policyMaxAttempts int) int {
 // the header limit and the pending drop report are recorded, so a call site
 // must hold the delivery's own state rather than a temporary nothing else sees.
 func dispatchMessage(r *Runner, ctx context.Context, message driver.InboundMessage, envelopeOut *Envelope, abandoned *bool, state *deliveryState) bool {
-	headerMaxBytes := r.currentHeaderLimit()
-	state.headerMaxBytes = headerMaxBytes
+	state.headerMaxBytes = r.currentPlan().headerMaxBytes
 	headers := inboundHeaders(message.Headers)
 	state.headers = headers
 	envelope, err := DecodeHeaders(headers)
@@ -2072,16 +1916,6 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 	base := r.handlerCtx //nolint:contextcheck // handlerCtx is derived from the Run context and survives the drain grace window.
 	shutdownCtx := r.handlerShutdownCtx
 	draining := r.draining
-	drainStarted := r.drainStarted
-	// Normal runs attach handlers to asyncGroup; direct tests and pre-Run
-	// dispatch use the generation group, then a local fallback if neither exists.
-	group := r.asyncGroup
-	if group == nil {
-		group = r.group
-	}
-	if group == nil {
-		group = new(sync.WaitGroup)
-	}
 	if base == nil {
 		base = parent
 	}
@@ -2092,7 +1926,7 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 	r.mu.Unlock()
 	// Admit before starting ObserverProcess so a latched leftover threshold
 	// never emits a phantom Start+Abandoned pair.
-	invocation := r.admitUserInvocation(group)
+	invocation := r.admitUserInvocation()
 	if invocation == nil {
 		return handlerResult{stuck: true}
 	}
@@ -2116,8 +1950,8 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 		// destination while keeping its event type. Fall back to the
 		// historical derivation outside every declared family.
 		topic = topicFor(event.envelope.Type)
-		if family, ok := consumingTopicFamily(r, message.Destination); ok {
-			topic = family
+		if lane, ok := r.currentPlan().byDestination[message.Destination]; ok {
+			topic = lane.topic
 		}
 		return topic
 	}
@@ -2177,7 +2011,7 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 	handlerCtx, cancel := context.WithTimeout(observerCtx, timeout)
 	defer cancel()
 	done := make(chan handlerResult, 1)
-	r.launchUserInvocation(group, invocation, func(inv *userInvocation) {
+	r.launchUserInvocation(invocation, func(inv *userInvocation) {
 		result := handlerResult{}
 		func() {
 			defer func() {
@@ -2201,7 +2035,6 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 	parentDone := parent.Done()
 	if draining {
 		parentDone = nil
-		drainStarted = nil
 	}
 	var shutdownDone <-chan struct{}
 	if shutdownCtx != nil {
@@ -2270,7 +2103,7 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 				return handlerResult{stuck: true}, true
 			}
 			remainingTimer := clk.Timer(remainingAfterGrace)
-			group.Go(func() {
+			r.asyncGroup.Go(func() {
 				defer remainingTimer.Stop()
 				select {
 				case <-done:
@@ -2296,7 +2129,7 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 	}
 	// The first explicit 2x phase warns; only after it completes does the
 	// second explicit 2x phase begin, making the terminal threshold cumulative 4x.
-	if result, ended := handlePhaseEnd(awaitHandlerPhase(r, done, &parentDone, &drainStarted, shutdownDone, stuck.C)); ended {
+	if result, ended := handlePhaseEnd(awaitHandlerPhase(r, done, &parentDone, shutdownDone, stuck.C)); ended {
 		return result
 	}
 	lastResortRunnerLogger(r).LogAttrs(handlerCtx, slog.LevelWarn, "brokerkit stuck worker",
@@ -2306,7 +2139,7 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 		slog.String("topic", resolveTopic()))
 	stackTimer := clk.Timer(timeout * stuckPhaseMultiplier)
 	defer stackTimer.Stop()
-	if result, ended := handlePhaseEnd(awaitHandlerPhase(r, done, &parentDone, &drainStarted, shutdownDone, stackTimer.C)); ended {
+	if result, ended := handlePhaseEnd(awaitHandlerPhase(r, done, &parentDone, shutdownDone, stackTimer.C)); ended {
 		return result
 	}
 	r.markUserLeftover(invocation)
@@ -2327,16 +2160,13 @@ const (
 	handlerPhaseShutdown
 )
 
-// awaitHandlerPhase waits inside one stuck phase. parentDone and drainStarted
-// are cleared once acted upon to prevent spinning on closed channels.
-func awaitHandlerPhase(r *Runner, done <-chan handlerResult, parentDone *<-chan struct{}, drainStarted *chan struct{}, shutdownDone <-chan struct{}, phase <-chan time.Time) (handlerResult, handlerPhaseEnd) {
+// awaitHandlerPhase waits inside one stuck phase. parentDone is cleared once
+// acted upon to prevent spinning on a closed channel.
+func awaitHandlerPhase(r *Runner, done <-chan handlerResult, parentDone *<-chan struct{}, shutdownDone <-chan struct{}, phase <-chan time.Time) (handlerResult, handlerPhaseEnd) {
 	for {
 		select {
 		case result := <-done:
 			return result, handlerPhaseDone
-		case <-*drainStarted:
-			*parentDone = nil
-			*drainStarted = nil
 		case <-*parentDone:
 			r.mu.Lock()
 			draining := r.draining
@@ -2377,7 +2207,8 @@ func startSettleObservation(r *Runner, ctx context.Context, message driver.Inbou
 	if r == nil || r.client == nil || r.client.observer == nil {
 		return observerFinishGuard{}, FinishEvent{}, false
 	}
-	topic, priority := runnerDestinationObservation(r, message.Destination)
+	lane := r.currentPlan().byDestination[message.Destination]
+	topic, priority := lane.topic, lane.priority
 	start := StartEvent{
 		Kind:          ObserverSettle,
 		At:            r.client.options.clock.Now(),
@@ -2431,8 +2262,8 @@ func ackDeliveryAs(r *Runner, ctx context.Context, message driver.InboundMessage
 	if observed {
 		finishObservationFromError(&settleGuard, settleBase, err)
 	}
-	if r != nil && state.settled && handled {
-		r.report(runnerEvent{kind: runnerEventHandledDelivery})
+	if state.settled && handled && !r.handled.Load() {
+		r.handled.Store(true)
 	}
 	if state.settled {
 		reportPendingAfterAck(r, ctx, message, state)
@@ -2883,8 +2714,8 @@ func failSuccessorHandoff(r *Runner, ctx context.Context, op string, event *Even
 // resolveDeliveryTopic returns the declared topic family for message's
 // destination, falling back to envelope.Type outside declared families.
 func resolveDeliveryTopic(r *Runner, envelope Envelope, message driver.InboundMessage) string {
-	if family, ok := consumingTopicFamily(r, message.Destination); ok {
-		return family
+	if lane, ok := r.currentPlan().byDestination[message.Destination]; ok {
+		return lane.topic
 	}
 	return topicFor(envelope.Type)
 }
@@ -2892,8 +2723,8 @@ func resolveDeliveryTopic(r *Runner, envelope Envelope, message driver.InboundMe
 // resolveDeliveryPriority returns the declared priority for message's
 // destination, falling back to envelope.Priority outside declared destinations.
 func resolveDeliveryPriority(r *Runner, envelope Envelope, message driver.InboundMessage) Priority {
-	if metadata, ok := consumingDestinationMetadata(r, message.Destination); ok {
-		return metadata.priority
+	if lane, ok := r.currentPlan().byDestination[message.Destination]; ok {
+		return lane.priority
 	}
 	return envelope.Priority
 }
@@ -3164,14 +2995,6 @@ func truncateError(err error) string {
 	return value
 }
 
-func buildDestinationMetadataMap(effective driver.Capabilities, source string, sub Subscription) map[string]destinationMetadata {
-	result := make(map[string]destinationMetadata, len(sub.Topics)*len(sub.Priorities)*(1+sub.Retry.tierCount()))
-	forEachDestination(effective, source, sub, func(logical string, priority Priority, tier int, destination string) {
-		result[destination] = destinationMetadata{topic: logical, priority: priority, tier: tier}
-	})
-	return result
-}
-
 // forEachDestination walks every main (tier 0) and retry destination for sub.
 func forEachDestination(effective driver.Capabilities, source string, sub Subscription, fn func(topic string, priority Priority, tier int, destination string)) {
 	for _, topic := range sub.Topics {
@@ -3199,19 +3022,6 @@ func destinationDelays(spec driver.TopologySpec) map[string]time.Duration {
 		return nil
 	}
 	return delays
-}
-
-func subscriptionDestinations(effective driver.Capabilities, source string, sub Subscription) []string {
-	set := make(map[string]struct{})
-	forEachDestination(effective, source, sub, func(_ string, _ Priority, _ int, destination string) {
-		set[destination] = struct{}{}
-	})
-	result := make([]string, 0, len(set))
-	for name := range set {
-		result = append(result, name)
-	}
-	slices.Sort(result)
-	return result
 }
 
 func destinationScope(source string, sub Subscription) []string {

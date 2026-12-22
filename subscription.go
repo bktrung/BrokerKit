@@ -108,6 +108,9 @@ const (
 
 const retryDestinationSegment = "retry"
 
+// maxOrderedBufferEntries bounds concurrency x prefetch in ordered mode.
+const maxOrderedBufferEntries = 1 << 21
+
 // Runner executes the validated Subscription returned by Client.Subscribe.
 // Call Run once to start delivery and Drain to stop it gracefully. Its zero
 // value is not usable.
@@ -122,10 +125,9 @@ type Runner struct {
 	// teardown is the single teardown claimed for the stored consumer; cleared
 	// when a new consumer is admitted. Guarded by mu.
 	teardown *consumerTeardown
-	group    *sync.WaitGroup
 	// asyncGroup owns handler and terminal-callback goroutines. finishRunner
 	// cancels their contexts without waiting so shutdown stays bounded.
-	asyncGroup *sync.WaitGroup
+	asyncGroup sync.WaitGroup
 	// Leftover accounting belongs to the runner, not a consumer generation.
 	leftoverCount         int
 	leftoverFailed        bool
@@ -146,13 +148,12 @@ type Runner struct {
 	finished              bool
 	runErr                error
 	// recordedFailure is guarded by client.mu; a runner records at most once.
-	recordedFailure             bool
-	inflight                    *dispatch.Registry
-	destinationMetadata         map[string]destinationMetadata
-	destinationMetadataSnapshot atomic.Pointer[map[string]destinationMetadata]
-	headerMaxBytes              atomic.Int64
-	lanePlan                    []runnerLane
-	lifecycle                   *lifecycle.Machine
+	recordedFailure bool
+	inflight        *dispatch.Registry
+	// handled records that this generation settled at least one handled delivery.
+	handled   atomic.Bool
+	plan      atomic.Pointer[consumePlan]
+	lifecycle *lifecycle.Machine
 }
 
 const terminalNotificationTimeout = time.Second
@@ -163,33 +164,24 @@ type userInvocation struct {
 	leftover bool
 }
 
-// admitUserInvocation checks the leftover latch and registers work on group
-// under r.mu. Returns nil once the threshold has latched. group must be non-nil.
-func (r *Runner) admitUserInvocation(group *sync.WaitGroup) *userInvocation {
+// admitUserInvocation checks the leftover latch and registers work on
+// asyncGroup under r.mu. Returns nil once the threshold has latched.
+func (r *Runner) admitUserInvocation() *userInvocation {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.leftoverFailed {
 		return nil
 	}
-	group.Add(1)
+	r.asyncGroup.Add(1)
 	return new(userInvocation)
 }
 
-func (r *Runner) launchUserInvocation(group *sync.WaitGroup, inv *userInvocation, run func(*userInvocation)) {
+func (r *Runner) launchUserInvocation(inv *userInvocation, run func(*userInvocation)) {
 	go func() {
-		defer group.Done()
+		defer r.asyncGroup.Done()
 		defer r.completeUserInvocation(inv)
 		run(inv)
 	}()
-}
-
-func (r *Runner) startUserInvocation(group *sync.WaitGroup, run func(*userInvocation)) *userInvocation {
-	inv := r.admitUserInvocation(group)
-	if inv == nil {
-		return nil
-	}
-	r.launchUserInvocation(group, inv, run)
-	return inv
 }
 
 // markUserLeftover records user code that outlived its timeout budget, at most
@@ -330,20 +322,11 @@ func runnerNotify(r *Runner, parent context.Context, callback func(context.Conte
 	if parent == nil {
 		return
 	}
-	r.mu.Lock()
-	group := r.asyncGroup
-	if group == nil {
-		group = new(sync.WaitGroup)
-		r.asyncGroup = group
-	}
-	r.mu.Unlock()
-	notifyOwned(r, parent, callback, group, lastResortRunnerLogger(r), kind)
-}
-
-func notifyOwned(r *Runner, parent context.Context, callback func(context.Context), group *sync.WaitGroup, logger *slog.Logger, kind string) {
-	if callback == nil || group == nil || parent == nil {
+	inv := r.admitUserInvocation()
+	if inv == nil {
 		return
 	}
+	logger := lastResortRunnerLogger(r)
 	var clk clock.Clock = clock.Real{}
 	if r.client != nil && r.client.options.clock != nil {
 		clk = r.client.options.clock
@@ -356,7 +339,7 @@ func notifyOwned(r *Runner, parent context.Context, callback func(context.Contex
 	ctx := terminalCallbackContext{Context: base, deadline: deadline}
 	timer := clk.Timer(max(deadline.Sub(clk.Now()), 0))
 	done := make(chan struct{})
-	inv := r.startUserInvocation(group, func(inv *userInvocation) {
+	r.launchUserInvocation(inv, func(inv *userInvocation) {
 		defer close(done)
 		// Publish completion accounting before done: otherwise the watcher
 		// could observe expiry after callback return but before the wrapper's
@@ -373,12 +356,7 @@ func notifyOwned(r *Runner, parent context.Context, callback func(context.Contex
 		// watcher below is its only expiry, so a fake clock drives it.
 		callback(ctx) //nolint:contextcheck // the callback context is deliberate, not derived here.
 	})
-	if inv == nil {
-		timer.Stop()
-		cancel(context.Canceled)
-		return
-	}
-	group.Go(func() {
+	r.asyncGroup.Go(func() {
 		defer timer.Stop()
 		defer cancel(context.Canceled)
 		select {
@@ -593,8 +571,8 @@ func validateSubscription(cfg Config, driverName, name string, sub SubscriptionC
 			return err
 		}
 	}
-	if sub.Mode == OrderedByKey && sub.Concurrency > dispatch.MaxOrderedBufferEntries/prefetch {
-		return fmt.Errorf("brokerkit: subscriptions.%s: ordered mode needs concurrency x prefetch at most %d, got %d x %d", name, dispatch.MaxOrderedBufferEntries, sub.Concurrency, prefetch)
+	if sub.Mode == OrderedByKey && sub.Concurrency > maxOrderedBufferEntries/prefetch {
+		return fmt.Errorf("brokerkit: subscriptions.%s: ordered mode needs concurrency x prefetch at most %d, got %d x %d", name, maxOrderedBufferEntries, sub.Concurrency, prefetch)
 	}
 	if driverName == "rabbitmq" {
 		consumerTimeout, err := durationOption(cfg.Broker.DriverOptions, "rabbitmq.consumerTimeout", 90*time.Second)

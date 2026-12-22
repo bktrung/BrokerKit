@@ -165,7 +165,7 @@ own the details.
 | `internal/clock/` | Real and manually advanced clocks used to keep timing behavior testable | [`internal/clock/clock.go`](https://github.com/bktrung/brokerkit/blob/main/internal/clock/clock.go) |
 | `internal/retry/` | Backoff tiers, delay resolution, and retry sanity checks | [`internal/retry/ladder.go`](https://github.com/bktrung/brokerkit/blob/main/internal/retry/ladder.go) |
 | `internal/sched/` | Bounded weighted lanes, deadline promotion, and scheduling fairness | [`internal/sched/scheduler.go`](https://github.com/bktrung/brokerkit/blob/main/internal/sched/scheduler.go) |
-| `internal/dispatch/` | Worker pool, ordered-key routing, and in-flight delivery accounting | [`internal/dispatch/pool.go`](https://github.com/bktrung/brokerkit/blob/main/internal/dispatch/pool.go), [`internal/dispatch/registry.go`](https://github.com/bktrung/brokerkit/blob/main/internal/dispatch/registry.go) |
+| `internal/dispatch/` | In-flight delivery accounting | [`internal/dispatch/registry.go`](https://github.com/bktrung/brokerkit/blob/main/internal/dispatch/registry.go) |
 | `internal/lifecycle/` | Runner lifecycle state machine and transition validation | [`internal/lifecycle/state.go`](https://github.com/bktrung/brokerkit/blob/main/internal/lifecycle/state.go) |
 | `internal/kafka/` | Standard-library-only Kafka timeout rules shared by core configuration validation and Kafka consumer admission | [`internal/kafka/drain.go`](https://github.com/bktrung/brokerkit/blob/main/internal/kafka/drain.go) |
 | `internal/wire/` | Wire header names shared by the envelope codec and the RabbitMQ property mapping | [`internal/wire/headers.go`](https://github.com/bktrung/brokerkit/blob/main/internal/wire/headers.go) |

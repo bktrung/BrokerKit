@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -125,7 +124,7 @@ func TestReturnedLeftoverReleasesBudget(t *testing.T) {
 	client, err := New(context.Background(), testClientConfig(t), WithDriver(&dispatchDriver{conn: &dispatchConn{producer: &dispatchProducer{}}}), withClock(fake))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	runner := &Runner{client: client, asyncGroup: new(sync.WaitGroup), subscription: Subscription{Name: "returned-leftover", Concurrency: 2, HandlerTimeout: time.Minute}}
+	runner := &Runner{client: client, subscription: Subscription{Name: "returned-leftover", Concurrency: 2, HandlerTimeout: time.Minute}}
 	t.Cleanup(func() { runner.asyncGroup.Wait() })
 	abandon := func() chan struct{} {
 		t.Helper()

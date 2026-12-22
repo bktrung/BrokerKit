@@ -362,10 +362,10 @@ func TestDispatchRunawayAndRetryCopies(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 3, decoded.Attempt)
 		require.Empty(t, decoded.DeathDetails)
-		runner.destinationMetadata = map[string]destinationMetadata{dest: {topic: "orders.retry.created", priority: PriorityHigh, tier: 2}}
+		setPlanLanes(runner, map[string]runnerLane{dest: {topic: "orders.retry.created", priority: PriorityHigh, tier: 2}})
 		in := driver.InboundMessage{Destination: dest, Headers: p.messages[0].Headers}
 		require.Equal(t, schedulerLaneID("orders.retry.created", PriorityHigh, 2), deliveryLane(runner, in))
-		runner.destinationMetadata[dest] = destinationMetadata{topic: "orders.retry.created", priority: PriorityHigh, tier: 1}
+		setPlanLanes(runner, map[string]runnerLane{dest: {topic: "orders.retry.created", priority: PriorityHigh, tier: 1}})
 		require.Equal(t, schedulerLaneID("orders.retry.created", PriorityHigh, 1), deliveryLane(runner, in))
 	})
 	t.Run("runWithClockTimeout zero and negative", func(t *testing.T) {
@@ -386,12 +386,12 @@ func TestDispatchRunawayAndRetryCopies(t *testing.T) {
 		runner := &Runner{client: client, subscription: Subscription{Name: "orders", Topics: []string{"orders.created"}, Prefetch: 1, Priorities: []Priority{PriorityHigh}, Retry: RetryConfig{MaxAttempts: 3}}}
 		_, err = openRunnerConsumerForTest(runner, context.Background())
 		require.NoError(t, err)
-		require.Equal(t, 2, runner.destinationMetadata["brokerkit.test.orders.created.orders.high.retry.2"].tier)
+		require.Equal(t, 2, runner.currentPlan().byDestination["brokerkit.test.orders.created.orders.high.retry.2"].tier)
 		got := map[string]int{}
-		for d, m := range buildDestinationMetadataMap(driver.Capabilities{}, "/test/orders", Subscription{
+		for d, m := range newConsumePlan(&Runner{client: &Client{}, subscription: Subscription{
 			Name: "orders", Topics: []string{"orders.created", "payments.created"}, Priorities: []Priority{PriorityHigh, PriorityMedium},
 			Retry: RetryConfig{Tiers: []time.Duration{time.Second, 2 * time.Second}},
-		}) {
+		}}, driver.Capabilities{}, "/test/orders").byDestination {
 			if m.tier > 0 {
 				got[d] = m.tier
 			}
@@ -495,7 +495,7 @@ func TestFailedSuccessorHandoffAndRelease(t *testing.T) {
 			Destination: lowDest,
 			Headers:     headerSlice(map[string]string{"specversion": "1.0", "source": "/test/orders", "type": "orders.created.v1", "brokerkitpriority": "low"}),
 		}))
-		runner.destinationMetadata = map[string]destinationMetadata{lowDest: {topic: "orders.created", priority: PriorityLow}}
+		setPlanLanes(runner, map[string]runnerLane{lowDest: {topic: "orders.created", priority: PriorityLow}})
 		require.Equal(t, schedulerLaneID("orders.created", PriorityLow, 0), deliveryLane(runner, driver.InboundMessage{
 			Destination: lowDest,
 			Headers:     headerSlice(map[string]string{"specversion": "1.0", "id": "s", "source": "/test/orders", "type": "orders.created.v1", "brokerkitpriority": "high", "brokerkitattempt": "1"}),

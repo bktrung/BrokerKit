@@ -9,8 +9,6 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/bktrung/brokerkit/internal/dispatch"
 )
 
 func writeConfig(t *testing.T, content string) string {
@@ -176,7 +174,7 @@ func TestLoadConfigEnvOverrides(t *testing.T) {
 
 func TestLoadConfigValidationErrors(t *testing.T) {
 	t.Parallel()
-	const maxOrderedPrefetch = dispatch.MaxOrderedBufferEntries / 1024
+	const maxOrderedPrefetch = maxOrderedBufferEntries / 1024
 	for _, tc := range []struct {
 		name, yaml, want string
 		wantExact        bool
@@ -187,7 +185,7 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		{"environment spelling of unmatched policy", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders.created]\n      unmatchedPolicy: DeadLetter\n", `unsupported unmatched policy "DeadLetter"`, false},
 		{"empty topics", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders: {}\n", "subscriptions.orders.topics", false},
 		{"prefetch above ceiling", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n      prefetch: 65536\n", "brokerkit: subscriptions.orders.prefetch 65536 must be at most 65535", true},
-		{"ordered buffer above bound", fmt.Sprintf("brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n      mode: orderedByKey\n      concurrency: 1024\n      prefetch: %d\n", maxOrderedPrefetch+1), fmt.Sprintf("brokerkit: subscriptions.orders: ordered mode needs concurrency x prefetch at most %d, got 1024 x %d", dispatch.MaxOrderedBufferEntries, maxOrderedPrefetch+1), true},
+		{"ordered buffer above bound", fmt.Sprintf("brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n      mode: orderedByKey\n      concurrency: 1024\n      prefetch: %d\n", maxOrderedPrefetch+1), fmt.Sprintf("brokerkit: subscriptions.orders: ordered mode needs concurrency x prefetch at most %d, got 1024 x %d", maxOrderedBufferEntries, maxOrderedPrefetch+1), true},
 		{"unknown fairness priority", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n      fairness:\n        weights: {bogus: 99}\n", "fairness.weights.bogus", false},
 		{"rabbit tls scheme mismatch", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    tls:\n      enabled: true\n", "amqps://", false},
 		{"kafka drain too long", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [kafka://broker:9092]\n  lifecycle:\n    rebalanceDrainTimeout: 30s\n", "rebalanceDrainTimeout", false},

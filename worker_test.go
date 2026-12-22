@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -121,10 +120,11 @@ func TestLaneFullStillAppliesBackpressure(t *testing.T) {
 		capacity++
 	}
 	require.Positive(t, capacity)
-	gotLane, queued, err := enqueuePendingDelivery(runner, scheduler, &delivery{}, lane)
+	item := &delivery{lane: lane}
+	queued, err := enqueueLane(runner, scheduler, item)
 	require.NoError(t, err)
 	require.False(t, queued)
-	require.Equal(t, lane, gotLane)
+	require.Equal(t, lane, item.lane)
 	require.Equal(t, capacity, scheduler.Depth(lane))
 	require.Zero(t, scheduler.Depth(fallback))
 }
@@ -698,39 +698,6 @@ func TestRunnerOwnDrainDoesNotCountCallbackAtItsDeadline(t *testing.T) {
 	require.NoError(t, f.client.Health(context.Background()))
 }
 
-func TestUserInvocationAndGenerationGroups(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		runner := &Runner{}
-		group := new(sync.WaitGroup)
-		release := make(chan struct{})
-		defer close(release)
-		require.NotNil(t, runner.startUserInvocation(group, func(*userInvocation) { <-release }))
-		joined := make(chan struct{})
-		go func() { group.Wait(); close(joined) }()
-		synctest.Wait()
-		select {
-		case <-joined:
-			t.Fatal("group Wait returned while invocation was still running")
-		default:
-		}
-	})
-	synctest.Test(t, func(t *testing.T) {
-		runner := &Runner{}
-		release := make(chan struct{})
-		defer close(release)
-		beginRunnerGeneration(runner, func() {}).Go(func() { <-release })
-		next := beginRunnerGeneration(runner, func() {})
-		joined := make(chan struct{})
-		go func() { next.Wait(); close(joined) }()
-		synctest.Wait()
-		select {
-		case <-joined:
-		default:
-			t.Fatal("new generation group waits on previous generation")
-		}
-	})
-}
-
 func TestSettlementMarksAttemptAfterCallReturns(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -760,7 +727,7 @@ func TestSettlementMarksAttemptAfterCallReturns(t *testing.T) {
 }
 
 func openRunnerConsumerForTest(runner *Runner, ctx context.Context) (driver.Consumer, error) {
-	consumer, _, err := openRunnerConsumerWith(runner, ctx, ctx, runnerConsumerPrefetch(runner, runner.subscription.Prefetch, runnerLanePlan(runner)))
+	consumer, _, err := openRunnerConsumerWith(runner, ctx, ctx, runnerConsumerPrefetch(runner, runner.subscription.Prefetch, runner.currentPlan().lanes))
 	return consumer, err
 }
 

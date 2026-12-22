@@ -77,7 +77,7 @@ func newErrorHandlerRunner(t *testing.T, producer driver.Producer, consumer *dis
 			Name: "orders", Topics: []string{"orders.created"}, Priorities: []Priority{PriorityHigh},
 			Retry: RetryConfig{MaxAttempts: 3, Tiers: []time.Duration{time.Second}},
 		},
-		consumer: consumer, asyncGroup: new(sync.WaitGroup),
+		consumer: consumer,
 	}
 }
 

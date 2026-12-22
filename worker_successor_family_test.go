@@ -247,9 +247,7 @@ func TestSuccessorTopicIgnoresHeaderPriority(t *testing.T) {
 	if got := resolveDeliveryTopic(runner, Envelope{}, message); got != "orders.created" {
 		t.Fatalf("resolveDeliveryTopic(undecoded headers on the high destination) = %q, want orders.created", got)
 	}
-	runner.destinationMetadata = map[string]destinationMetadata{
-		message.Destination: {topic: "orders.created", priority: PriorityHigh},
-	}
+	setPlanLanes(runner, map[string]runnerLane{message.Destination: {topic: "orders.created", priority: PriorityHigh}})
 	if got := resolveDeliveryTopic(runner, Envelope{Type: "payments.charged.v1", Priority: PriorityLow}, message); got != "orders.created" {
 		t.Fatalf("resolveDeliveryTopic(mismatched header priority) = %q, want orders.created", got)
 	}

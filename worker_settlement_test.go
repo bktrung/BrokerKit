@@ -224,7 +224,7 @@ func TestRetriedDeliveryDoesNotCountAsHandled(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = client.Close(context.Background()) })
 			runner := &Runner{
-				client: client, events: make(chan runnerEvent, 8), inflight: dispatch.NewRegistry(),
+				client: client, inflight: dispatch.NewRegistry(),
 				subscription: Subscription{
 					Name: "orders", Topics: []string{"orders.created"}, Priorities: []Priority{PriorityHigh},
 					Retry: RetryConfig{MaxAttempts: 2, InitialInterval: time.Second}, HandlerTimeout: time.Second,
@@ -238,13 +238,7 @@ func TestRetriedDeliveryDoesNotCountAsHandled(t *testing.T) {
 				require.Contains(t, p.messages[0].Destination, "."+retryDestinationSegment+".")
 			}
 			require.True(t, s.acked && !s.nacked)
-			reported := 0
-			for len(runner.events) > 0 {
-				if (<-runner.events).kind == runnerEventHandledDelivery {
-					reported++
-				}
-			}
-			require.Equal(t, tc.wantHandled, reported)
+			require.Equal(t, tc.wantHandled == 1, runner.handled.Load())
 		})
 	}
 }
@@ -301,7 +295,6 @@ func TestSettlementWindowLifecycle(t *testing.T) {
 		captured := t.Context()
 		r.beginSettlementWindow(captured)
 		w := runnerSettlementContext(r, captured)
-		beginRunnerGeneration(r, func() {})
 		require.Same(t, w, runnerSettlementContext(r, captured))
 		require.NoError(t, w.Err())
 		finishRunner(r)
@@ -464,7 +457,6 @@ func TestDeferredAckRetryPreservesHandledFlag(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			client, r := newRetryBridgeRunner(t, &dispatchProducer{}, "orders.created")
 			defer func() { _ = client.Close(context.Background()) }()
-			r.events = make(chan runnerEvent, 4)
 			env := settleEnv("dh")
 			msg := retryBridgeMessage(t, env, &ackRetrySettler{})
 			state := &deliveryState{}
@@ -472,13 +464,7 @@ func TestDeferredAckRetryPreservesHandledFlag(t *testing.T) {
 			require.Equal(t, tc.wantHandled, state.handled)
 			retryDeliverySettlement(r, context.Background(), msg, state)
 			require.True(t, state.settled)
-			gotHandled := false
-			select {
-			case ev := <-r.events:
-				gotHandled = ev.kind == runnerEventHandledDelivery
-			default:
-			}
-			require.Equal(t, tc.wantHandled, gotHandled)
+			require.Equal(t, tc.wantHandled, r.handled.Load())
 		})
 	}
 }

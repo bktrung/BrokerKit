@@ -10,13 +10,6 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
-// backlogTarget is one consume destination the poll samples: the logical
-// topic and lane behind one physical destination string.
-type backlogTarget struct {
-	topic    string
-	priority Priority
-}
-
 // pollBacklog samples one runner generation's consumer backlog on the client
 // clock's ticker and records one backlog_sampled per consume destination
 // present in the result. It returns when ctx ends.
@@ -37,14 +30,7 @@ func pollBacklog(r *Runner, ctx context.Context, consumer driver.Consumer) {
 	client := r.client
 	interval := client.backlogPollInterval
 	clk := client.options.clock
-	r.mu.Lock()
-	targets := make(map[string]backlogTarget, len(r.destinationMetadata))
-	for destination, metadata := range r.destinationMetadata {
-		if metadata.tier == 0 {
-			targets[destination] = backlogTarget{topic: metadata.topic, priority: metadata.priority}
-		}
-	}
-	r.mu.Unlock()
+	lanes := r.currentPlan().byDestination
 	backlogReader, hasBacklog := consumer.(driver.BacklogReader)
 	ticker := clk.Ticker(interval)
 	defer ticker.Stop()
@@ -103,22 +89,20 @@ func pollBacklog(r *Runner, ctx context.Context, consumer driver.Consumer) {
 		}
 		now := clk.Now()
 		for _, destination := range slices.Sorted(maps.Keys(backlog)) {
-			target, ok := targets[destination]
-			if !ok {
-				continue
+			if lane, ok := lanes[destination]; ok && lane.tier == 0 {
+				client.observeRecord(backlogPoint(now, r.subscription.Name, lane, backlog[destination]))
 			}
-			client.observeRecord(backlogPoint(now, r.subscription.Name, target, backlog[destination]))
 		}
 	}
 }
 
-func backlogPoint(now time.Time, subscription string, target backlogTarget, sample driver.BacklogSample) PointEvent {
+func backlogPoint(now time.Time, subscription string, lane runnerLane, sample driver.BacklogSample) PointEvent {
 	event := PointEvent{
 		Kind:         ObserverBacklogSampled,
 		At:           now,
-		Topic:        target.topic,
+		Topic:        lane.topic,
 		Subscription: subscription,
-		Priority:     target.priority,
+		Priority:     lane.priority,
 		Backlog:      sample.Lag,
 	}
 	if sample.HeadEnqueuedAt.IsZero() {

@@ -759,3 +759,14 @@ func headerSlice(headers map[string]string) []driver.Header {
 }
 
 func headerBytes(headers map[string]string) int { return headerListOf(headers).size }
+
+// setPlanLanes publishes a plan holding only the given destinations.
+func setPlanLanes(r *Runner, lanes map[string]runnerLane) {
+	plan := &consumePlan{byDestination: map[string]runnerLane{}, headerMaxBytes: CoreMaxHeaderBytes}
+	for destination, lane := range lanes {
+		lane.destination, lane.id = destination, schedulerLaneID(lane.topic, lane.priority, lane.tier)
+		plan.byDestination[destination] = lane
+	}
+	plan.lanes = newConsumePlan(r, r.client.effective, r.client.source).lanes
+	r.plan.Store(plan)
+}

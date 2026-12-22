@@ -60,11 +60,12 @@ The main owners are:
   fetch, dispatch, and reconnect decisions;
 - [`openRunnerConsumerWith`](https://github.com/bktrung/brokerkit/blob/main/worker.go) for destinations, topology, and
   `driver.Consumer` construction;
-- [`runDispatchPipeline`](https://github.com/bktrung/brokerkit/blob/main/worker.go) for scheduler and pool coordination;
+- [`runDispatchPipeline`](https://github.com/bktrung/brokerkit/blob/main/worker.go) for the scheduler and the handler
+  workers, and [`orderedDispatch`](https://github.com/bktrung/brokerkit/blob/main/ordered_dispatch.go) for per-key order;
 - [`processDelivery`](https://github.com/bktrung/brokerkit/blob/main/worker.go) and [`dispatchMessage`](https://github.com/bktrung/brokerkit/blob/main/worker.go)
   for handler outcomes and settlement;
-- [`internal/dispatch`](https://github.com/bktrung/brokerkit/blob/main/internal/dispatch/pool.go) for the dispatch pool,
-  ordered-key routing, and the in-flight registry;
+- [`internal/dispatch`](https://github.com/bktrung/brokerkit/blob/main/internal/dispatch/registry.go) for the in-flight
+  registry;
 - [`internal/lifecycle`](https://github.com/bktrung/brokerkit/blob/main/internal/lifecycle/state.go) for runner state
   transitions and shutdown phases.
 
@@ -228,7 +229,7 @@ below fresh traffic without losing per-tier visibility.
 
 Deadline promotion chooses the lane furthest past its budget, not the lane with
 the earliest absolute deadline. `runDispatchPipeline` timestamps a delivery
-when it leaves the fetch channel; `enqueuePendingDelivery` preserves that
+when it leaves the fetch channel; `enqueueLane` preserves that
 timestamp while waiting for lane space. Broker backlog and time still in the
 fetch channel are outside this clock.
 
@@ -246,15 +247,17 @@ When a lane is full, `runDispatchPipeline` keeps one pending delivery and waits
 for worker capacity. It does not grow an unbounded in-memory queue. This is the
 second backpressure boundary after driver prefetch.
 
-## Dispatch pool, ordering, and concurrency
+## Workers, ordering, and concurrency
 
-`internal/dispatch.Pool` executes the selected work:
+`runDispatchPipeline` starts `Subscription.Concurrency` workers and asks the
+scheduler for an item only when one of them is free:
 
-- unordered mode uses a shared worker queue;
-- ordered-by-key mode hashes each message key to one worker queue;
-- equal-key work items serialize within the pool, subject to the handler
-  abandonment boundary below; and
-- different keys may execute concurrently when they map to different workers.
+- unordered mode hands every delivery straight to its lane;
+- ordered-by-key mode lets each key own one delivery at a time, in a lane or on
+  a worker, and holds later deliveries for that key in arrival order;
+- equal keys therefore serialize, subject to the handler abandonment boundary
+  below; and
+- different keys may execute concurrently on any free workers.
 
 `Subscription.Concurrency` controls the worker count and the dispatch budget.
 For total SDK admission and destination ceilings, use the
@@ -266,11 +269,11 @@ explain the operational consequence.
 
 Ordered mode is a portability contract, not a broker hint. `Subscribe` checks
 the effective capability before accepting it, and `ConsumerConfig.Exclusive`
-is set for the ordered consumer path. The pool still performs key-affine
-dispatch so the handler-side ordering invariant is visible in the core.
+is set for the ordered consumer path. The dispatch loop still serializes equal
+keys so the handler-side ordering invariant is visible in the core.
 
-The pool implementation is in
-[`internal/dispatch/pool.go`](https://github.com/bktrung/brokerkit/blob/main/internal/dispatch/pool.go). Behavioral
+The per-key queues are in
+[`ordered_dispatch.go`](https://github.com/bktrung/brokerkit/blob/main/ordered_dispatch.go). Behavioral
 coverage includes [`testkit/ordered_test.go`](https://github.com/bktrung/brokerkit/blob/main/testkit/ordered_test.go),
 [`worker_scheduling_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_scheduling_test.go), and the scheduler
 tests in [`internal/sched/scheduler_test.go`](https://github.com/bktrung/brokerkit/blob/main/internal/sched/scheduler_test.go).
@@ -581,7 +584,7 @@ When changing consume behavior, follow this order:
 2. Runner generation, topology, fetching, and lifecycle transitions in
    [`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go).
 3. Ordered dispatch and in-flight registry behavior in
-   [`internal/dispatch/pool.go`](https://github.com/bktrung/brokerkit/blob/main/internal/dispatch/pool.go) and
+   [`ordered_dispatch.go`](https://github.com/bktrung/brokerkit/blob/main/ordered_dispatch.go) and
    [`internal/dispatch/registry.go`](https://github.com/bktrung/brokerkit/blob/main/internal/dispatch/registry.go).
 4. Fairness, retry-lane weighting, and deadline promotion in
    [`internal/sched/scheduler.go`](https://github.com/bktrung/brokerkit/blob/main/internal/sched/scheduler.go).

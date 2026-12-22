@@ -2215,7 +2215,7 @@ func TestTopologyReplayAndDeclaredDestinations(t *testing.T) {
 		for dest := range cfg.PerDestination {
 			require.True(t, declared[dest], "cap keyed on undeclared %q", dest)
 		}
-		plan := runnerLanePlan(runner)
+		plan := runner.currentPlan().lanes
 		require.NotEmpty(t, plan)
 		scheduler, err := newRunnerScheduler(runner)
 		require.NoError(t, err)
@@ -2379,4 +2379,50 @@ func TestDrainingRunnerDoesNotRequestReconnect(t *testing.T) {
 	require.ErrorIs(t, client.awaitRebuild(context.Background(), errors.New("release failed"), 0, drain), errRunnerDraining)
 	require.Empty(t, client.reconnectRequests)
 	require.False(t, client.isReconnecting())
+}
+
+// A drain can arrive while the runner waits for a failed consumer's release.
+// The runner then leaves: it neither opens another consumer nor rebuilds the
+// connection, and Drain and Run report a release that failed.
+func TestDrainDuringARepairRelease(t *testing.T) {
+	refused := errors.New("release refused")
+	for _, tc := range []struct {
+		name     string
+		failures int
+		want     error
+	}{
+		{"release succeeds", 0, nil},
+		{"release fails", 1, refused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 8)}
+			client := newReconnectTestClient(t, d, nil, 0)
+			var handled atomic.Int32
+			runner := namedRunner(t, client, "orders", &handled)
+			runDone := make(chan error, 1)
+			go func() { runDone <- runner.Run(context.Background()) }()
+			consumer := waitCh(t, d.created, 2*time.Second, "consumer")
+			waitReconnectCondition(t, func() bool { return runnerState(runner) == lifecycle.Ready })
+			consumer.setFailRelease(tc.failures, refused)
+			entered, let := consumer.holdRelease()
+			t.Cleanup(let)
+			consumer.sendError(consumerTransient(d, "transient"))
+			waitSignal(t, entered, 2*time.Second, "repair release")
+
+			drainDone := make(chan error, 1)
+			go func() { drainDone <- runner.Drain(context.Background()) }()
+			waitSignal(t, runner.drainStarted, 2*time.Second, "drain")
+			let()
+
+			drainErr := waitCh(t, drainDone, 5*time.Second, "Drain")
+			runErr := waitCh(t, runDone, 5*time.Second, "Run")
+			require.ErrorIs(t, drainErr, tc.want)
+			require.ErrorIs(t, runErr, tc.want)
+			require.Empty(t, d.created, "a draining runner opened another consumer")
+			require.Equal(t, 1, d.OpenCount())
+			require.False(t, client.isReconnecting())
+			require.NoError(t, client.Close(context.Background()))
+			require.True(t, consumer.closed.Load(), "Close must finish a release the drain could not")
+		})
+	}
 }
