@@ -161,36 +161,34 @@ func TestFatalReconnectFailureRefusesPublish(t *testing.T) {
 	require.ErrorIs(t, client.requestReconnect(errors.New("retry"), 0), fatal)
 }
 
-func TestUnservedReconnectRequests(t *testing.T) {
-	t.Run("releases waiters with own error", func(t *testing.T) {
-		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 1)}
+func TestReconnectRequestAfterSupervisorExit(t *testing.T) {
+	client, cancel := newReconnectSupervisorTestClient()
+	client.current.epoch = 7
+	parked := client.attempt.done
+	cancel()
+	client.reconnectSupervisor()
+	waitSignal(t, parked, time.Second, "supervisor exit wake")
+	require.ErrorIs(t, client.requestReconnect(errors.New("failed"), 7), context.Canceled)
+	require.ErrorIs(t, client.awaitRebuild(context.Background(), errors.New("failed"), 7, nil), context.Canceled)
+}
+
+func TestReconnectRequestRacingCloseNeverStrandsAWaiter(t *testing.T) {
+	for range 3000 {
 		client, cancel := newReconnectSupervisorTestClient()
-		client.mu.Lock()
-		client.current = currentConnection{conn: &reconnectTestConn{driver: d, admin: &reconnectTestAdmin{}}, epoch: 7}
-		epoch, parked := client.epochLocked()
-		client.mu.Unlock()
-		cancel()
-		require.ErrorIs(t, client.requestReconnect(errors.New("failed"), epoch), context.Canceled)
-		waitSignal(t, parked, time.Second, "unserved wake")
-		require.ErrorIs(t, client.awaitRebuild(context.Background(), nil, epoch, nil), context.Canceled)
-	})
-	t.Run("leaves replaced claim alone", func(t *testing.T) {
-		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 1)}
-		client, cancel := newReconnectSupervisorTestClient()
-		client.mu.Lock()
-		client.current = currentConnection{conn: &reconnectTestConn{driver: d, admin: &reconnectTestAdmin{}}, epoch: 7}
-		client.mu.Unlock()
-		client.reconnectRequests <- reconnectRequest{cause: errors.New("queued"), epoch: 6}
-		reqErr := make(chan error, 1)
-		go func() { reqErr <- client.requestReconnect(errors.New("failed"), 7) }()
-		waitReconnectCondition(t, func() bool { client.mu.Lock(); defer client.mu.Unlock(); return client.conn == connReconnecting })
-		client.mu.Lock()
-		client.current = currentConnection{conn: &reconnectTestConn{driver: d, admin: &reconnectTestAdmin{}}, epoch: 8}
-		client.mu.Unlock()
-		cancel()
-		require.ErrorIs(t, waitCh(t, reqErr, 2*time.Second, "requestReconnect"), context.Canceled)
-		require.ErrorContains(t, client.Health(context.Background()), "client is reconnecting")
-	})
+		client.current.epoch = 7
+		client.options.clock = clock.NewReal()
+		client.reconnectRandom = func() float64 { return 1 }
+		go client.reconnectSupervisor()
+		done := make(chan error, 4)
+		for range cap(done) {
+			go func() { done <- client.awaitRebuild(context.Background(), errors.New("lost"), 7, nil) }()
+		}
+		cancel() // harsher than Close, which also leaves Ready under the same lock
+		for range cap(done) {
+			require.Error(t, waitCh(t, done, 5*time.Second, "awaitRebuild"))
+		}
+		<-client.supervisorDone
+	}
 }
 
 func TestReconnectAttemptCleanup(t *testing.T) {

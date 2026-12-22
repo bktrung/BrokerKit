@@ -99,7 +99,7 @@ func TestReconnectEpochAndWaiters(t *testing.T) {
 		client.reconnectRandom = func() float64 { return 1 }
 		d.setFailOpens(1)
 		client.mu.Lock()
-		epoch, parked := client.current.epoch, client.wakeLocked().done
+		epoch, parked := client.current.epoch, client.attempt.done
 		client.conn = connReconnecting
 		client.mu.Unlock()
 		require.Equal(t, uint64(1), epoch)
@@ -109,7 +109,7 @@ func TestReconnectEpochAndWaiters(t *testing.T) {
 		advanceReconnect(t, recorded, time.Second, 2)
 		waitSignal(t, parked, time.Second, "swap wake")
 		client.mu.Lock()
-		next := client.wakeLocked()
+		next := client.attempt
 		swapped := client.current.epoch
 		client.mu.Unlock()
 		require.Equal(t, uint64(2), swapped)
@@ -126,7 +126,7 @@ func TestReconnectEpochAndWaiters(t *testing.T) {
 		client.reconnectRandom = func() float64 { return 1 }
 		d.setFailOpens(1)
 		client.mu.Lock()
-		parked := client.wakeLocked()
+		parked := client.attempt
 		epoch := client.current.epoch
 		client.mu.Unlock()
 		require.NoError(t, client.requestReconnect(errors.New("transient"), epoch))
@@ -144,7 +144,7 @@ func TestReconnectEpochAndWaiters(t *testing.T) {
 	t.Run("supervisor exit wakes idle waiter", func(t *testing.T) {
 		client, cancel := newReconnectSupervisorTestClient()
 		client.mu.Lock()
-		parked := client.wakeLocked()
+		parked := client.attempt
 		epoch := client.current.epoch
 		client.mu.Unlock()
 		cancel()
@@ -192,8 +192,4 @@ func TestSubscribeAdmission(t *testing.T) {
 		release()
 		require.NoError(t, waitCh(t, closeDone, 2*time.Second, "Close"))
 	})
-}
-
-func (c *Client) epochLocked() (uint64, <-chan struct{}) {
-	return c.current.epoch, c.wakeLocked().done
 }

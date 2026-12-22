@@ -518,6 +518,7 @@ func newReconnectSupervisorTestClient() (*Client, context.CancelFunc) {
 		supervisorCtx:     ctx,
 		supervisorCancel:  cancel,
 		supervisorDone:    make(chan struct{}),
+		attempt:           &rebuildAttempt{done: make(chan struct{})},
 	}, cancel
 }
 
@@ -543,9 +544,7 @@ func assertNoRecordedFailure(t *testing.T, client *Client, name string) {
 	t.Helper()
 	client.mu.Lock()
 	defer client.mu.Unlock()
-	for _, f := range client.failedSubscriptions {
-		require.NotEqual(t, name, f.name, "unexpected failure: %v", f.err)
-	}
+	require.NotContains(t, client.failedSubscriptions, name)
 }
 
 func reconnectSub(t *testing.T, client *Client, name, topic string, fn HandlerFunc, modify ...func(*Subscription)) *Runner {
@@ -668,7 +667,7 @@ func TestRequestReconnectGuards(t *testing.T) {
 	})
 	t.Run("canceled supervisor fails waiter", func(t *testing.T) {
 		supCtx, supCancel := context.WithCancel(context.Background())
-		client := &Client{lifecycle: lifecycleIn(lifecycle.Ready), supervisorCtx: supCtx, reconnectRequests: make(chan reconnectRequest, 1)}
+		client := &Client{lifecycle: lifecycleIn(lifecycle.Ready), supervisorCtx: supCtx, reconnectRequests: make(chan reconnectRequest, 1), attempt: &rebuildAttempt{done: make(chan struct{})}}
 		supCancel()
 		waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
 		defer waitCancel()
@@ -2035,12 +2034,7 @@ func TestReconnectProtocolBehaviour(t *testing.T) {
 		require.True(t, ok && k == driver.KindFatal)
 		client.mu.Lock()
 		ex := client.reconnectErr
-		var recErr error
-		for _, f := range client.failedSubscriptions {
-			if f.name == "orders" {
-				recErr = f.err
-			}
-		}
+		recErr := client.failedSubscriptions["orders"].err
 		client.mu.Unlock()
 		require.ErrorIs(t, runErr, ex)
 		require.ErrorIs(t, recErr, ex)
@@ -2360,34 +2354,19 @@ func TestRetirementCeilingAndRetryLoop(t *testing.T) {
 	})
 }
 
-func TestWakeWaitersAndUnservedClaim(t *testing.T) {
+func TestWakeWaiters(t *testing.T) {
 	client := &Client{current: currentConnection{epoch: 1}, attempt: &rebuildAttempt{done: make(chan struct{})}}
 	errFirst := errors.New("first attempt failed")
 	client.mu.Lock()
-	first := client.wakeLocked()
+	first := client.attempt
 	client.wakeWaitersLocked(errFirst)
-	second := client.wakeLocked()
+	second := client.attempt
 	client.wakeWaitersLocked(nil)
 	client.mu.Unlock()
 	require.ErrorIs(t, first.err, errFirst)
 	require.NoError(t, second.err)
 	waitSignal(t, first.done, time.Second, "first wake")
 	waitSignal(t, second.done, time.Second, "second wake")
-
-	client2 := &Client{current: currentConnection{epoch: 3}, conn: connReconnecting, attempt: &rebuildAttempt{done: make(chan struct{})}}
-	client2.mu.Lock()
-	wake := client2.wakeLocked()
-	client2.mu.Unlock()
-	client2.releaseUnservedRequest(3, &reconnectClaim{claimed: true}, context.Canceled)
-	client2.mu.Lock()
-	conn := client2.conn
-	client2.mu.Unlock()
-	require.Equal(t, connReconnecting, conn)
-	select {
-	case <-wake.done:
-		t.Fatal("wake closed for claimed request")
-	default:
-	}
 }
 
 // A draining runner is leaving, so its failed consumer release must not rebuild

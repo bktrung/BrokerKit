@@ -26,25 +26,15 @@ const reconnectDriverInitialInterval = 500 * time.Millisecond
 
 const reconnectDriverMaxInterval = 30 * time.Second
 
-// reconnectClaim coordinates ownership of a queued reconnect request between
-// requestReconnect and reconnectSupervisor under Client.mu so a cancelled
-// caller never resets Client.conn after the supervisor has started serving it.
-type reconnectClaim struct {
-	claimed  bool
-	released bool
-}
-
 // reconnectRequest asks the supervisor to rebuild the connection at epoch.
 type reconnectRequest struct {
 	cause error
 	epoch uint64
-	claim *reconnectClaim
 }
 
-// failedSubscription records one stopped subscription by name. owner is the
-// runner that wrote the entry so a superseded runner cannot overwrite it.
+// failedSubscription records one stopped subscription. owner is the runner that
+// wrote the entry so a superseded runner cannot overwrite it.
 type failedSubscription struct {
-	name  string
 	err   error
 	owner *Runner
 }
@@ -95,7 +85,7 @@ type Client struct {
 	// blocking new successor publishes before flush/producer close.
 	producerTeardown    bool
 	runners             map[*Runner]struct{}
-	failedSubscriptions []failedSubscription
+	failedSubscriptions map[string]failedSubscription
 	unreleasedConsumers []unreleasedConsumer
 
 	current           currentConnection
@@ -221,6 +211,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Client, error) {
 		retirementWake:      make(chan struct{}, 1),
 		retirementLoopDone:  make(chan struct{}),
 		runners:             make(map[*Runner]struct{}),
+		failedSubscriptions: make(map[string]failedSubscription),
 		observerUnbind:      observerUnbind,
 	}
 	if client.observer != nil {
@@ -406,9 +397,9 @@ func (c *Client) Health(ctx context.Context) error {
 
 func failedRunnerHealthLocked(c *Client) error {
 	var errs []error
-	for _, failed := range c.failedSubscriptions {
-		if failed.err != nil {
-			errs = append(errs, fmt.Errorf("brokerkit: subscription %s failed: %w", failed.name, failed.err))
+	for _, name := range slices.Sorted(maps.Keys(c.failedSubscriptions)) {
+		if err := c.failedSubscriptions[name].err; err != nil {
+			errs = append(errs, fmt.Errorf("brokerkit: subscription %s failed: %w", name, err))
 		}
 	}
 	return errors.Join(errs...)
@@ -463,8 +454,7 @@ func (c *Client) notConsuming() error {
 	return errors.Join(errs...)
 }
 
-// recordFailedSubscription records err for name, owned by owner, keeping the
-// slice sorted by name and bounded to one entry per subscription name.
+// recordFailedSubscription records err for name, owned by owner.
 func (c *Client) recordFailedSubscription(name string, err error, owner *Runner) {
 	if c == nil || err == nil || owner == nil {
 		return
@@ -478,33 +468,15 @@ func (c *Client) recordFailedSubscription(name string, err error, owner *Runner)
 // before, and marks that runner as having recorded. The caller holds c.mu.
 func (c *Client) recordFailedSubscriptionLocked(name string, err error, owner *Runner) {
 	owner.recordedFailure = true
-	for i := range c.failedSubscriptions {
-		switch {
-		case c.failedSubscriptions[i].name == name:
-			c.failedSubscriptions[i].err = err
-			c.failedSubscriptions[i].owner = owner
-			return
-		case c.failedSubscriptions[i].name > name:
-			c.failedSubscriptions = slices.Insert(c.failedSubscriptions, i, failedSubscription{name: name, err: err, owner: owner})
-			return
-		}
-	}
-	c.failedSubscriptions = append(c.failedSubscriptions, failedSubscription{name: name, err: err, owner: owner})
+	c.failedSubscriptions[name] = failedSubscription{err: err, owner: owner}
 }
 
 // recordRunnerExitLocked records runner's exit error without overwriting a
 // newer runner's entry or re-adding a cleared name. Caller holds c.mu.
 func (c *Client) recordRunnerExitLocked(runner *Runner, err error) {
-	if !runner.recordedFailure {
-		c.recordFailedSubscriptionLocked(runner.subscription.Name, err, runner)
-		return
-	}
-	for i := range c.failedSubscriptions {
-		if c.failedSubscriptions[i].name != runner.subscription.Name || c.failedSubscriptions[i].owner != runner {
-			continue
-		}
-		c.failedSubscriptions[i].err = err
-		return
+	name := runner.subscription.Name
+	if !runner.recordedFailure || c.failedSubscriptions[name].owner == runner {
+		c.recordFailedSubscriptionLocked(name, err, runner)
 	}
 }
 
@@ -515,9 +487,7 @@ func (c *Client) clearFailedSubscription(name string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.failedSubscriptions = slices.DeleteFunc(c.failedSubscriptions, func(failed failedSubscription) bool {
-		return failed.name == name
-	})
+	delete(c.failedSubscriptions, name)
 }
 
 // Close drains active work, joins the reconnect supervisor and retired
@@ -568,9 +538,6 @@ func joinNonNil(first, second error) error {
 // context is cancelled, which beginClose did, so the barrier is also where its
 // ownership of the retirements ends.
 func (c *Client) waitForSupervisor(ctx context.Context) error {
-	if c.supervisorDone == nil {
-		return nil
-	}
 	return runWithClockTimeout(ctx, c.options.clock, c.config.Lifecycle.CloseTimeout, "reconnect", func(waitCtx context.Context) error {
 		select {
 		case <-c.supervisorDone:
@@ -602,9 +569,7 @@ func (c *Client) beginClose() ([]*Runner, bool, error) {
 	for runner := range c.runners {
 		runners = append(runners, runner)
 	}
-	if c.supervisorCancel != nil {
-		c.supervisorCancel()
-	}
+	c.supervisorCancel()
 	return runners, false, nil
 }
 
@@ -951,11 +916,9 @@ func closeDiscardedProducer(c *Client, producer driver.Producer, epoch uint64, c
 	}
 	c.mu.Lock()
 	boundedOnly := c.lifecycleLocked() == lifecycle.Closed || c.connCloseWait != nil
-	var retired *retiredConnection
+	retired := &retiredConnection{epoch: epoch, producer: producer}
 	if !boundedOnly {
-		retired = &retiredConnection{epoch: epoch, producer: producer}
 		c.retirements = append(c.retirements, retired)
-		c.retirementWakeLocked()
 	}
 	c.mu.Unlock()
 	if boundedOnly {
@@ -968,10 +931,7 @@ func closeDiscardedProducer(c *Client, producer driver.Producer, epoch uint64, c
 		}
 		return
 	}
-	c.startRetirement(context.WithoutCancel(ctx), retired)
-	if err, _ := c.joinRetirement(context.WithoutCancel(ctx), retired); err != nil {
-		lastResortClientLogger(c).Warn("brokerkit discarded producer close failed", "error", err)
-	}
+	c.teardownRegistered(ctx, retired)
 }
 
 // requestReconnectOnTransient triggers a reconnect when err signals an
