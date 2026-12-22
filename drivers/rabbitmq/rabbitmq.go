@@ -1,6 +1,7 @@
 package rabbitmq
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -593,7 +594,7 @@ func (c *conn) consumerAdmissionLocked(cfg driver.ConsumerConfig) error {
 	if cfg.Exclusive {
 		for _, destination := range cfg.Destinations {
 			for active := range c.active {
-				if active.hasDestination(destination) {
+				if active.byName[destination] != nil {
 					return classify("consumer", driver.KindFatal, fmt.Errorf("exclusive consumer refused: destination %q already has a consumer", destination))
 				}
 			}
@@ -604,7 +605,7 @@ func (c *conn) consumerAdmissionLocked(cfg driver.ConsumerConfig) error {
 			continue
 		}
 		for _, destination := range cfg.Destinations {
-			if active.hasDestination(destination) {
+			if active.byName[destination] != nil {
 				return classify("consumer", driver.KindFatal, fmt.Errorf("exclusive consumer refused: destination %q already has an exclusive consumer", destination))
 			}
 		}
@@ -747,82 +748,32 @@ func resolveConnectTimeout(connectTimeout time.Duration) time.Duration {
 	return connectTimeout
 }
 
+// dial closes the socket when ctx ends because DialConfig takes no context; that fails
+// the handshake at once, so DialConfig always returns before dial does.
 func dial(ctx context.Context, endpoint string, amqpConfig amqp.Config, connectTimeout time.Duration) (*amqp.Connection, error) {
-	timeout := resolveConnectTimeout(connectTimeout)
-	handshakeCtx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(ctx, resolveConnectTimeout(connectTimeout))
 	defer cancel()
-	deadline, _ := handshakeCtx.Deadline()
-	var mu sync.Mutex
-	var raw net.Conn
-	var abandoned bool
-	dialer := &net.Dialer{Timeout: timeout}
+	release := func() bool { return true }
 	amqpConfig.Dial = func(network, addr string) (net.Conn, error) {
-		socket, err := dialer.DialContext(handshakeCtx, network, addr)
+		socket, err := (&net.Dialer{}).DialContext(ctx, network, addr)
 		if err != nil {
 			return nil, err
 		}
-		// Bound TLS and AMQP handshakes; amqp091 clears the deadline in openComplete.
-		if err := socket.SetDeadline(deadline); err != nil {
-			_ = socket.Close()
-			return nil, err
-		}
-		mu.Lock()
-		if abandoned {
-			mu.Unlock()
-			_ = socket.Close()
-			return nil, handshakeCtx.Err()
-		}
-		raw = socket
-		mu.Unlock()
+		release = context.AfterFunc(ctx, func() { _ = socket.Close() })
 		return socket, nil
 	}
 	if amqpConfig.TLSClientConfig != nil {
 		// Clone because amqp091 mutates empty ServerName to the dialed host.
 		amqpConfig.TLSClientConfig = amqpConfig.TLSClientConfig.Clone()
 	}
-	result := make(chan *amqp.Connection, 1)
-	errResult := make(chan error, 1)
-	go func() {
-		connection, dialErr := amqp.DialConfig(endpoint, amqpConfig)
-		if dialErr != nil {
-			errResult <- dialErr
-			return
-		}
-		result <- connection
-	}()
-	select {
-	case connection := <-result:
-		mu.Lock()
-		raw = nil
-		mu.Unlock()
+	connection, err := amqp.DialConfig(endpoint, amqpConfig)
+	if release() && err == nil {
 		return connection, nil
-	case err := <-errResult:
-		mu.Lock()
-		socket := raw
-		raw = nil
-		mu.Unlock()
-		if socket != nil {
-			_ = socket.Close()
-		}
-		return nil, err
-	case <-handshakeCtx.Done():
-		mu.Lock()
-		abandoned = true
-		socket := raw
-		raw = nil
-		mu.Unlock()
-		if socket != nil {
-			_ = socket.Close()
-		}
-		go func() {
-			select {
-			case connection := <-result:
-				_ = connection.Close()
-			case <-errResult: //nolint:errcheck // handshake abandoned; late error has no caller
-			}
-		}()
-		return nil, handshakeCtx.Err()
 	}
+	if err == nil {
+		_ = connection.Close()
+	}
+	return nil, cmp.Or(ctx.Err(), err)
 }
 
 func validateEndpoint(endpoint string) error {

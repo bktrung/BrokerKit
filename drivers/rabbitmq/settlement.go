@@ -2,7 +2,7 @@ package rabbitmq
 
 import (
 	"context"
-	"sync"
+	"sync/atomic"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
@@ -10,12 +10,11 @@ import (
 )
 
 type settler struct {
-	mu          sync.Mutex
-	owner       *consumer
-	destination string
-	delivery    amqp.Delivery
-	settling    bool
-	settled     bool
+	owner        *consumer
+	lane         *lane
+	acknowledger amqp.Acknowledger
+	tag          uint64
+	settled      atomic.Bool
 	// generation and counted are guarded by owner.mu.
 	generation uint64
 	counted    bool
@@ -39,31 +38,21 @@ func (s *settler) settle(ctx context.Context, options driver.NackOptions, nack b
 	if err := ctx.Err(); err != nil {
 		return classify("settle", driver.KindTransient, err)
 	}
-	s.mu.Lock()
-	if s.settled || s.settling {
-		s.mu.Unlock()
+	if !s.settled.CompareAndSwap(false, true) {
 		return classify("settle", driver.KindFatal, driver.ErrAlreadySettled)
 	}
-	s.settling = true
-	s.mu.Unlock()
 
 	var err error
 	if nack {
-		err = s.delivery.Nack(false, options.Requeue)
+		err = s.acknowledger.Nack(s.tag, false, options.Requeue)
 	} else {
-		err = s.delivery.Ack(false)
+		err = s.acknowledger.Ack(s.tag, false)
 	}
 	if err != nil {
-		s.mu.Lock()
-		s.settling = false
-		s.mu.Unlock()
+		s.settled.Store(false)
 		return classifyAMQP("settle", driver.KindTransient, err)
 	}
 
-	s.mu.Lock()
-	s.settling = false
-	s.settled = true
-	s.mu.Unlock()
 	s.owner.release(s)
 	return nil
 }

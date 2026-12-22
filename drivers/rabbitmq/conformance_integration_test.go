@@ -53,7 +53,7 @@ func rabbitInspector(raw driver.Conn) (conformance.Inspect, error) {
 		for _, item := range active {
 			item.mu.Lock()
 			for settler := range item.settlers {
-				if settler.destination == destination {
+				if settler.lane.destination == destination {
 					unsettled++
 				}
 			}

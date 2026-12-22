@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -220,7 +221,7 @@ func assertPruneExchangePresent(t *testing.T, ctx context.Context, facade *admin
 	if err != nil {
 		t.Fatalf("listExchanges: %v", err)
 	}
-	if _, ok := findExchange(exchanges, name); ok != want {
+	if ok := slices.ContainsFunc(exchanges, func(e managementExchange) bool { return e.Name == name }); ok != want {
 		t.Fatalf("exchange %q present=%t, want %t", name, ok, want)
 	}
 }
@@ -652,7 +653,7 @@ func TestPruneGuardAndTransportErrors(t *testing.T) {
 		if del, err := facade.conn.management.deleteQueue(ctx, dest); err != nil || !del {
 			t.Fatalf("deleteQueue = (%t, %v)", del, err)
 		}
-		if reason, err := facade.pruneGuard(ctx, dest, nil); err != nil || reason != "destination disappeared before deletion" {
+		if reason, err := facade.pruneGuard(ctx, &adminChannel{admin: facade}, dest, false); err != nil || reason != "destination disappeared before deletion" {
 			t.Fatalf("pruneGuard = (%q, %v)", reason, err)
 		}
 	})

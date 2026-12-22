@@ -548,7 +548,7 @@ func amqpPublishing(message driver.OutboundMessage) (amqp.Publishing, error) {
 	publishing := amqp.Publishing{
 		DeliveryMode: amqp.Persistent,
 		Headers:      headers,
-		Body:         append([]byte(nil), message.Body...),
+		Body:         message.Body,
 	}
 	// Stored outside cloudEvents: so the transport key does not surface as a portable header.
 	if len(message.Key) > 0 {

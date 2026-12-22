@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -54,9 +55,8 @@ type consumer struct {
 	state        teardownState
 	teardownDone chan struct{} // fresh per teardown attempt; wakes waiters to re-inspect state
 
-	outstanding int
-	settlers    map[*settler]struct{}
-	admitted    int // settlers currently charged to broker prefetch windows
+	settlers map[*settler]struct{}
+	admitted int // settlers currently charged to broker prefetch windows
 
 	readers           sync.WaitGroup
 	forward           sync.WaitGroup
@@ -71,8 +71,7 @@ type lane struct {
 	channel     *amqp.Channel
 	// channelMu serializes channel RPCs (AMQP replies are uncorrelated) and guards tag.
 	channelMu       sync.Mutex
-	closeMu         sync.Mutex
-	closeOutcome    *laneCloseOutcome
+	closeDone       chan struct{} // set once closing starts; written only by the teardown owner
 	tag             string
 	prefetch        int
 	deliveriesMu    sync.Mutex // guards deliveries, staleDeliveries, draining, and generation together
@@ -82,24 +81,17 @@ type lane struct {
 	generation      uint64
 	replacedC       chan struct{}
 	pending         chan laneDelivery
-	resume          chan struct{}
 	emitting        atomic.Int32
 	// Admission fields guarded by owner.mu.
 	admissionLimit int
 	admitted       int
 	admissionWake  chan struct{}
-
-	mu     sync.Mutex
-	paused bool
+	paused         bool
 }
 
 type laneDelivery struct {
 	amqp.Delivery
 	generation uint64
-}
-
-type laneCloseOutcome struct {
-	done chan struct{}
 }
 
 var (
@@ -183,7 +175,6 @@ func newConsumer(ctx context.Context, conn *conn, cfg driver.ConsumerConfig) (*c
 			generation:     1,
 			replacedC:      make(chan struct{}, 1),
 			pending:        make(chan laneDelivery, prefetch),
-			resume:         make(chan struct{}),
 		}
 		if cfg.Prefetch <= 0 {
 			lane.admissionLimit = 0
@@ -256,59 +247,31 @@ const closeLockWait = time.Second
 func (c *consumer) closeLanesWithContext(ctx context.Context, op string) error {
 	deadline := c.clock.Now().Add(closeLockWait)
 	for _, lane := range c.lanes {
-		lane.closeMu.Lock()
-		outcome := lane.closeOutcome
-		if outcome != nil {
-			lane.closeMu.Unlock()
-			if err := waitLaneClose(ctx, outcome); err != nil {
-				return classify(op, driver.KindTransient, err)
+		if lane.closeDone == nil {
+			locked, forced := lockBeforeContext(ctx, c.clock, &lane.channelMu, deadline)
+			if !locked && !forced {
+				return classify(op, driver.KindTransient, ctx.Err())
 			}
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			lane.closeMu.Unlock()
-			return classify(op, driver.KindTransient, err)
-		}
-		locked, forced := lockBeforeContext(ctx, c.clock, &lane.channelMu, deadline)
-		if !locked && !forced {
-			err := ctx.Err()
-			lane.closeMu.Unlock()
-			if err == nil {
-				err = context.DeadlineExceeded
+			done := make(chan struct{})
+			lane.closeDone = done
+			closeFn := lane.channel.Close
+			if hook := c.channelCloseHook; hook != nil {
+				closeFn = func() error { return hook(lane) }
 			}
-			return classify(op, driver.KindTransient, err)
+			c.conn.startChannelCloseWithFinish(closeFn, func(error) {
+				if locked {
+					lane.channelMu.Unlock()
+				}
+				close(done)
+			})
 		}
-		outcome = &laneCloseOutcome{done: make(chan struct{})}
-		lane.closeOutcome = outcome
-		lane.closeMu.Unlock()
-
-		closeFn := lane.channel.Close
-		if hook := c.channelCloseHook; hook != nil {
-			closeFn = func() error { return hook(lane) }
-		}
-		finish := func(_ error) {
-			lane.closeMu.Lock()
-			if locked {
-				lane.channelMu.Unlock()
-			}
-			close(outcome.done)
-			lane.closeMu.Unlock()
-		}
-		c.conn.startChannelCloseWithFinish(closeFn, finish)
-		if err := waitLaneClose(ctx, outcome); err != nil {
-			return classify(op, driver.KindTransient, err)
+		select {
+		case <-lane.closeDone:
+		case <-ctx.Done():
+			return classify(op, driver.KindTransient, ctx.Err())
 		}
 	}
 	return nil
-}
-
-func waitLaneClose(ctx context.Context, outcome *laneCloseOutcome) error {
-	select {
-	case <-outcome.done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }
 
 func lockBeforeContext(ctx context.Context, clk clock.Clock, mu *sync.Mutex, deadline time.Time) (locked, deadlineReached bool) {
@@ -426,7 +389,7 @@ func (c *consumer) attachReplacement(lane *lane, deliveries <-chan amqp.Delivery
 func (c *consumer) releaseCancelledAdmissionsLocked(lane *lane) {
 	released := false
 	for s := range c.settlers {
-		if s.counted && s.destination == lane.destination && s.generation < lane.generation {
+		if s.counted && s.lane == lane && s.generation < lane.generation {
 			s.counted = false
 			c.admitted--
 			lane.admitted--
@@ -464,8 +427,6 @@ func (c *consumer) awaitAttachment(lane *lane, drained uint64) bool {
 		}
 		select {
 		case <-lane.replacedC:
-		case <-c.stoppedC:
-			return false
 		case <-c.forwarderStopC:
 			return false
 		}
@@ -549,9 +510,6 @@ func (c *consumer) emitMessages(lane *lane) {
 		case <-c.forwarderStopC:
 			c.release(admitted)
 			return
-		case <-c.stoppedC:
-			c.release(admitted)
-			return
 		}
 	}
 }
@@ -559,53 +517,39 @@ func (c *consumer) emitMessages(lane *lane) {
 func (c *consumer) admitMessage(lane *lane, item laneDelivery) *settler {
 	lane.emitting.Add(1)
 	defer lane.emitting.Add(-1)
-	var admitted *settler
-	for admitted == nil {
-		c.mu.Lock()
-		if c.state != teardownOpen {
-			c.mu.Unlock()
+	for {
+		if admitted, ending := c.tryAdmit(lane, item); admitted != nil || ending {
+			return admitted
+		}
+		select {
+		case <-lane.admissionWake:
+		case <-c.forwarderStopC:
 			return nil
 		}
-		lane.mu.Lock()
-		paused := lane.paused
-		var resume <-chan struct{}
-		if paused {
-			resume = lane.resume
-		}
-		lane.mu.Unlock()
-		stale := item.generation < lane.generation
-		if !paused && (stale || ((c.cfg.Prefetch <= 0 || c.admitted < c.cfg.Prefetch) &&
-			(lane.admissionLimit <= 0 || lane.admitted < lane.admissionLimit))) {
-			admitted = &settler{owner: c, destination: lane.destination, delivery: item.Delivery, generation: item.generation, counted: !stale}
-			c.settlers[admitted] = struct{}{}
-			c.outstanding++
-			if !stale {
-				c.admitted++
-				lane.admitted++
-			}
-		}
-		c.mu.Unlock()
-		if admitted == nil {
-			select {
-			case <-lane.admissionWake:
-			case <-resume:
-			case <-c.forwarderStopC:
-				return nil
-			case <-c.stoppedC:
-				return nil
-			}
-		}
 	}
-	return admitted
 }
 
-func (c *consumer) hasDestination(destination string) bool {
-	for _, lane := range c.lanes {
-		if lane.destination == destination {
-			return true
-		}
+// tryAdmit charges the delivery to the prefetch windows. A stale generation is not
+// charged because the broker already reclaimed it.
+func (c *consumer) tryAdmit(lane *lane, item laneDelivery) (admitted *settler, ending bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state != teardownOpen {
+		return nil, true
 	}
-	return false
+	stale := item.generation < lane.generation
+	full := c.cfg.Prefetch > 0 && c.admitted >= c.cfg.Prefetch ||
+		lane.admissionLimit > 0 && lane.admitted >= lane.admissionLimit
+	if lane.paused || full && !stale {
+		return nil, false
+	}
+	admitted = &settler{owner: c, lane: lane, acknowledger: item.Acknowledger, tag: item.DeliveryTag, generation: item.generation, counted: !stale}
+	c.settlers[admitted] = struct{}{}
+	if !stale {
+		c.admitted++
+		lane.admitted++
+	}
+	return admitted, false
 }
 
 var _ driver.Pauser = (*consumer)(nil)
@@ -914,7 +858,7 @@ func inboundMessageAt(destination string, delivery amqp.Delivery, settler *settl
 		Destination:      destination,
 		Key:              headerValue(delivery.Headers[partitionKeyHeader]),
 		Headers:          headers,
-		Body:             append([]byte(nil), delivery.Body...),
+		Body:             delivery.Body,
 		DeliveryCount:    deliveryCount(delivery, nativeCount),
 		ReceivedAt:       receivedAt,
 		EnqueuedAt:       enqueuedAt,
@@ -931,14 +875,9 @@ func inboundEnqueueTime(delivery amqp.Delivery, trustBrokerTimestamp bool) (time
 		}
 	}
 	if value, ok := delivery.Headers["cloudEvents:time"]; ok {
-		var raw string
-		switch v := value.(type) {
-		case string:
-			raw = v
-		case []byte:
-			raw = string(v)
-		default:
-			raw = string(headerValue(v))
+		raw, isString := value.(string)
+		if !isString {
+			raw = string(headerValue(value))
 		}
 		if timestamp, err := time.Parse(time.RFC3339Nano, raw); err == nil {
 			return timestamp, driver.EnqueueSourceProducer
@@ -952,38 +891,31 @@ func inboundEnqueueTime(delivery amqp.Delivery, trustBrokerTimestamp bool) (time
 
 func timestampInMilliseconds(value any) (int64, bool) {
 	switch value := value.(type) {
-	case int:
-		return int64(value), true
+	case string, []byte:
+		timestamp, err := strconv.ParseInt(strings.TrimSpace(string(headerValue(value))), 10, 64)
+		return timestamp, err == nil
+	default:
+		return integerValue(value)
+	}
+}
+
+// integerValue covers every integer type amqp091-go decodes from a field table.
+func integerValue(value any) (int64, bool) {
+	switch value := value.(type) {
 	case int8:
-		return int64(value), true
-	case int16:
-		return int64(value), true
-	case int32:
-		return int64(value), true
-	case int64:
-		return value, true
-	case uint:
-		if uint64(value) > uint64(^uint64(0)>>1) {
-			return 0, false
-		}
 		return int64(value), true
 	case uint8:
 		return int64(value), true
+	case int16:
+		return int64(value), true
 	case uint16:
+		return int64(value), true
+	case int32:
 		return int64(value), true
 	case uint32:
 		return int64(value), true
-	case uint64:
-		if value > uint64(^uint64(0)>>1) {
-			return 0, false
-		}
-		return int64(value), true
-	case string:
-		timestamp, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-		return timestamp, err == nil
-	case []byte:
-		timestamp, err := strconv.ParseInt(strings.TrimSpace(string(value)), 10, 64)
-		return timestamp, err == nil
+	case int64:
+		return value, true
 	default:
 		return 0, false
 	}
@@ -1052,52 +984,14 @@ func deliveryCount(delivery amqp.Delivery, nativeCount bool) int {
 		return -1
 	}
 	for _, name := range []string{"x-acquired-count", "x-delivery-count"} {
-		if count, ok := headerCount(delivery.Headers[name]); ok {
-			return count
+		if count, ok := integerValue(delivery.Headers[name]); ok {
+			return int(min(count, math.MaxInt))
 		}
 	}
 	if delivery.Redelivered {
 		return -1
 	}
 	return 0
-}
-
-const maxCount = int(^uint(0) >> 1)
-
-func headerCount(value any) (int, bool) {
-	switch count := value.(type) {
-	case int:
-		return count, true
-	case int8:
-		return int(count), true
-	case int16:
-		return int(count), true
-	case int32:
-		return int(count), true
-	case int64:
-		if count > int64(maxCount) {
-			return maxCount, true
-		}
-		return int(count), true
-	case uint:
-		if count > uint(maxCount) {
-			return maxCount, true
-		}
-		return int(count), true
-	case uint8:
-		return int(count), true
-	case uint16:
-		return int(count), true
-	case uint32:
-		return int(count), true
-	case uint64:
-		if count > uint64(maxCount) {
-			return maxCount, true
-		}
-		return int(count), true
-	default:
-		return 0, false
-	}
 }
 
 func headerValue(value any) []byte {
@@ -1108,28 +1002,6 @@ func headerValue(value any) []byte {
 		return append([]byte(nil), value...)
 	case string:
 		return []byte(value)
-	case bool:
-		return []byte(strconv.FormatBool(value))
-	case int:
-		return []byte(strconv.Itoa(value))
-	case int8:
-		return []byte(strconv.FormatInt(int64(value), 10))
-	case int16:
-		return []byte(strconv.FormatInt(int64(value), 10))
-	case int32:
-		return []byte(strconv.FormatInt(int64(value), 10))
-	case int64:
-		return []byte(strconv.FormatInt(value, 10))
-	case uint:
-		return []byte(strconv.FormatUint(uint64(value), 10))
-	case uint8:
-		return []byte(strconv.FormatUint(uint64(value), 10))
-	case uint16:
-		return []byte(strconv.FormatUint(uint64(value), 10))
-	case uint32:
-		return []byte(strconv.FormatUint(uint64(value), 10))
-	case uint64:
-		return []byte(strconv.FormatUint(value, 10))
 	default:
 		return fmt.Append(nil, value)
 	}
@@ -1161,19 +1033,9 @@ func (c *consumer) setPaused(destinations []string, paused bool) error {
 		}
 	}
 	for _, destination := range targets {
-		lane := c.byName[destination]
-		lane.mu.Lock()
-		if lane.paused == paused {
-			lane.mu.Unlock()
-			continue
-		}
-		lane.paused = paused
-		if !paused {
-			close(lane.resume)
-			lane.resume = make(chan struct{})
-		}
-		lane.mu.Unlock()
+		c.byName[destination].paused = paused
 	}
+	c.wakeAdmissionsLocked()
 	return nil
 }
 
@@ -1219,13 +1081,13 @@ func (c *consumer) stopAndWait(ctx context.Context, op string, closeLanes bool) 
 			return err
 		}
 	}
-	if err := c.waitReaders(ctx, op); err != nil {
+	if err := waitFor(ctx, op, &c.readers); err != nil {
 		return err
 	}
-	if err := c.waitForwarders(ctx, op); err != nil {
+	if err := waitFor(ctx, op, &c.forward); err != nil {
 		return err
 	}
-	return c.waitEvents(ctx, op)
+	return waitFor(ctx, op, &c.events)
 }
 
 func waitFor(ctx context.Context, op string, wg *sync.WaitGroup) error {
@@ -1240,18 +1102,6 @@ func waitFor(ctx context.Context, op string, wg *sync.WaitGroup) error {
 	case <-ctx.Done():
 		return teardownContextError(op, ctx.Err())
 	}
-}
-
-func (c *consumer) waitReaders(ctx context.Context, op string) error {
-	return waitFor(ctx, op, &c.readers)
-}
-
-func (c *consumer) waitForwarders(ctx context.Context, op string) error {
-	return waitFor(ctx, op, &c.forward)
-}
-
-func (c *consumer) waitEvents(ctx context.Context, op string) error {
-	return waitFor(ctx, op, &c.events)
 }
 
 // cancelConsumer runs outside the teardown WaitGroups because a stuck Cancel holds channelMu
@@ -1319,8 +1169,7 @@ func (c *consumer) teardown(ctx context.Context, op string) error {
 				prepared = true
 				continue
 			}
-			if c.outstanding != 0 {
-				count := c.outstanding
+			if count := len(c.settlers); count != 0 {
 				c.mu.Unlock()
 				return classify("stop", driver.KindFatal, fmt.Errorf("%w: %d outstanding messages", driver.ErrResourcesOutstanding, count))
 			}
@@ -1392,12 +1241,9 @@ func (c *consumer) release(settler *settler) {
 		return
 	}
 	delete(c.settlers, settler)
-	c.outstanding--
 	if settler.counted {
 		c.admitted--
-		if lane := c.byName[settler.destination]; lane != nil {
-			lane.admitted--
-		}
+		settler.lane.admitted--
 	}
 	c.wakeAdmissionsLocked()
 	c.mu.Unlock()

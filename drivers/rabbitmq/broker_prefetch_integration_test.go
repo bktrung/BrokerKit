@@ -84,7 +84,7 @@ func TestBrokerPrefetchHeldQuorumDeliveries(t *testing.T) {
 	default:
 	}
 	rabbitConsumer.mu.Lock()
-	outstanding := rabbitConsumer.outstanding
+	outstanding := len(rabbitConsumer.settlers)
 	rabbitConsumer.mu.Unlock()
 	if outstanding != 1 {
 		t.Fatalf("SDK-admitted unsettled deliveries = %d, want 1", outstanding)

@@ -259,7 +259,7 @@ func TestDrainJoinsForwardersBeforeReturning(t *testing.T) {
 	waitForwarderState(t, "blocked forwarder", func() bool {
 		built.mu.Lock()
 		defer built.mu.Unlock()
-		return built.outstanding == 1 && len(built.messages) == cap(built.messages)
+		return len(built.settlers) == 1 && len(built.messages) == cap(built.messages)
 	})
 	drainDone := make(chan error, 1)
 	go func() { drainDone <- cs.Drain(context.Background()) }()
@@ -315,7 +315,7 @@ func TestStopAfterFailedDrainLeavesTheConsumerRetryable(t *testing.T) {
 	}
 	built := cs.(*consumer)
 	built.mu.Lock()
-	out, stopped := built.outstanding, built.state >= teardownStopped
+	out, stopped := len(built.settlers), built.state >= teardownStopped
 	built.mu.Unlock()
 	if out != 1 || stopped || built.lanes[0].channel.IsClosed() || messagesClosed(built) {
 		t.Fatalf("bad state after failed Drain: out=%d stopped=%t", out, stopped)
@@ -411,9 +411,9 @@ func TestNewConsumerRollsBackAfterLateFailure(t *testing.T) {
 	waitForConsumerSignal(t, laneReady, "first lane construction")
 	built := <-builtC
 	l := built.lanes[0]
-	l.mu.Lock()
+	built.mu.Lock()
 	l.paused = true
-	l.mu.Unlock()
+	built.mu.Unlock()
 	for range cap(built.messages) {
 		built.messages <- driver.InboundMessage{}
 	}

@@ -224,10 +224,10 @@ func TestStopTakesOverFailedReleaseTeardown(t *testing.T) {
 	}
 	assertTeardownState(t, c, false)
 	c.mu.Lock()
-	outstanding, settlers := c.outstanding, len(c.settlers)
+	outstanding := len(c.settlers)
 	c.mu.Unlock()
-	if outstanding != 1 || settlers != 1 {
-		t.Fatalf("accounting = (%d, %d), want (1, 1)", outstanding, settlers)
+	if outstanding != 1 {
+		t.Fatalf("outstanding = %d, want 1", outstanding)
 	}
 	ctx := newTeardownWaitContext()
 	stop := startTeardownCall(t, c, calls, func() error { return c.Stop(ctx) })
@@ -238,13 +238,8 @@ func TestStopTakesOverFailedReleaseTeardown(t *testing.T) {
 	unblock()
 	waitForwarderState(t, "retained close done", func() bool {
 		l := c.lanes[0]
-		l.closeMu.Lock()
-		defer l.closeMu.Unlock()
-		if l.closeOutcome == nil {
-			return false
-		}
 		select {
-		case <-l.closeOutcome.done:
+		case <-l.closeDone:
 			return true
 		default:
 			return false
@@ -440,7 +435,7 @@ func TestReadDeliveriesDrainsSupersededChannel(t *testing.T) {
 	if _, ok := <-d2; ok {
 		t.Fatal("superseded delivery channel d2 was not drained to closure")
 	}
-	close(c.stoppedC)
+	c.stopSignals()
 	c.readers.Wait()
 }
 

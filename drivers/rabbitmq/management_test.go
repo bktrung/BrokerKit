@@ -826,3 +826,13 @@ func TestSingleActiveConsumerQueueArgumentsAndTracking(t *testing.T) {
 		}
 	})
 }
+
+func TestPruneDeletesNothingAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	a := &admin{conn: &conn{queueKind: queueKindClassic}, pruneBeforeDeleteHook: func(string) { cancel() }}
+	// A delete on this unconnected channel would panic.
+	ch := &adminChannel{admin: a, channel: &amqp.Channel{}}
+	if _, err := a.deleteQueue(ctx, ch, map[string]struct{}{"orders": {}}, "orders", false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("deleteQueue = %v, want context.Canceled", err)
+	}
+}

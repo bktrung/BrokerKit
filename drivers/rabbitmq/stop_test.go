@@ -178,11 +178,10 @@ func TestConsumerStopReleasesParkedForwarder(t *testing.T) {
 	c := newForwarderTestConsumer()
 	c.messages <- driver.InboundMessage{}
 	c.settlers[&settler{owner: c}] = struct{}{}
-	c.outstanding = 1
 	l := &lane{owner: c, destination: "stop-forwarder", pending: make(chan laneDelivery, 1)}
 	l.pending <- laneDelivery{DeliveryTag: 1, Body: []byte("parked")}
 	c.forward.Go(func() { c.emitMessages(l) })
-	waitForwarderState(t, "parked delivery", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.outstanding == 2 })
+	waitForwarderState(t, "parked delivery", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.settlers) == 2 })
 
 	result := make(chan error, 1)
 	go func() { result <- c.Stop(context.Background()) }()
@@ -192,13 +191,13 @@ func TestConsumerStopReleasesParkedForwarder(t *testing.T) {
 			t.Fatalf("Stop() = %v, want ErrResourcesOutstanding", err)
 		}
 		c.mu.Lock()
-		got := c.outstanding
+		got := len(c.settlers)
 		c.mu.Unlock()
 		if got != 1 {
 			t.Fatalf("outstanding = %d, want 1", got)
 		}
 	case <-time.After(100 * time.Millisecond):
-		close(c.stoppedC)
+		c.stopSignals()
 		<-result
 		t.Fatal("Stop() blocked waiting for parked forwarder")
 	}
@@ -211,26 +210,26 @@ func TestConsumerStoppedAndPausedForwarders(t *testing.T) {
 		l := &lane{owner: c, destination: "stopped-forwarder", pending: make(chan laneDelivery, 1)}
 		l.pending <- laneDelivery{DeliveryTag: 2, Body: []byte("stopped")}
 		c.forward.Go(func() { c.emitMessages(l) })
-		waitForwarderState(t, "settler registration", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.outstanding == 1 })
-		close(c.stoppedC)
+		waitForwarderState(t, "settler registration", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.settlers) == 1 })
+		c.stopSignals()
 		waitForwarderDone(t, c)
 		c.mu.Lock()
-		out, n := c.outstanding, len(c.settlers)
+		out := len(c.settlers)
 		c.mu.Unlock()
-		if out != 0 || n != 0 {
-			t.Fatalf("accounting = (%d, %d), want (0, 0)", out, n)
+		if out != 0 {
+			t.Fatalf("outstanding = %d, want 0", out)
 		}
 	})
 	t.Run("paused decrements emission", func(t *testing.T) {
 		c := newForwarderTestConsumer()
-		l := &lane{owner: c, destination: "paused-forwarder", pending: make(chan laneDelivery, 1), paused: true, resume: make(chan struct{})}
+		l := &lane{owner: c, destination: "paused-forwarder", pending: make(chan laneDelivery, 1), paused: true}
 		l.pending <- laneDelivery{DeliveryTag: 3, Body: []byte("paused")}
 		c.forward.Go(func() { c.emitMessages(l) })
 		waitForwarderState(t, "dequeue", func() bool { return len(l.pending) == 0 })
-		close(c.stoppedC)
+		c.stopSignals()
 		waitForwarderDone(t, c)
 		c.mu.Lock()
-		out := c.outstanding
+		out := len(c.settlers)
 		c.mu.Unlock()
 		if out != 0 || len(c.messages) != 0 {
 			t.Fatalf("outstanding=%d buffered=%d", out, len(c.messages))
@@ -408,7 +407,6 @@ func blockedReleaseFixture(t *testing.T) (*consumer, <-chan error, *sync.WaitGro
 	c.clock = clock.NewFake(time.Unix(0, 0))
 	c.conn.active = map[*consumer]struct{}{c: {}}
 	c.settlers[&settler{owner: c}] = struct{}{}
-	c.outstanding = 1
 	c.lanes = []*lane{{owner: c, destination: "release-first"}}
 	started, resume := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -519,9 +517,7 @@ func TestConsumerStopBoundsFailedReleaseTakeover(t *testing.T) {
 			if err := teardownResult(t, release); !errors.Is(err, context.Canceled) {
 				t.Fatalf("Release = %v", err)
 			}
-			l.closeMu.Lock()
-			retained := l.closeOutcome
-			l.closeMu.Unlock()
+			retained := l.closeDone
 			if retained == nil {
 				t.Fatal("failed Release did not retain lane close")
 			}
@@ -535,9 +531,7 @@ func TestConsumerStopBoundsFailedReleaseTakeover(t *testing.T) {
 				t.Fatalf("Stop = %v", err)
 			}
 			assertTeardownState(t, c, false)
-			l.closeMu.Lock()
-			same := l.closeOutcome == retained
-			l.closeMu.Unlock()
+			same := l.closeDone == retained
 			if !same || starts.Load() != 1 {
 				t.Fatal("takeover replaced or restarted retained lane close")
 			}

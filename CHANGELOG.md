@@ -60,6 +60,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   `driver.ConsumerConfig.Effective` is nil, instead of returning `driver.ErrUnsupported`.
 - The in-memory driver replays retained messages to a late `StartEarliest` group in publish order.
   Messages another group still had queued used to come first.
+- A RabbitMQ connection attempt that times out during the handshake is always a transient error. It
+  was sometimes reported as wrong credentials.
 - The driver conformance suite runs its pause and resume checks again. They were skipped for every
   driver after `Pause` and `Resume` moved to `driver.Pauser`.
 
