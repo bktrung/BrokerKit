@@ -344,3 +344,28 @@ func heldCount(c *consumer, key partitionKey) int {
 	}
 	return 0
 }
+
+func TestReadAheadPausesOnBytesAndResumesAtHalf(t *testing.T) {
+	key := partitionKey{destination: "topic", partition: 0}
+	record := func() *kgo.Record {
+		return &kgo.Record{Topic: "topic", Value: make([]byte, readAheadMaxBytes/8), Headers: []kgo.RecordHeader{{Key: "h"}}}
+	}
+	c := &consumer{pending: make(map[partitionKey][]*kgo.Record), partitionPauses: make(map[partitionKey]partitionPauseSet)}
+	paused := func(records int) bool {
+		c.pending[key] = nil
+		for range records {
+			c.pending[key] = append(c.pending[key], record())
+		}
+		c.syncReadAheadPauseLocked(key)
+		_, held := c.partitionPauses[key][partitionPauseReadAhead]
+		return held
+	}
+	for _, step := range []struct {
+		records int
+		want    bool
+	}{{7, false}, {8, true}, {7, true}, {4, true}, {3, false}, {7, false}} {
+		if got := paused(step.records); got != step.want {
+			t.Fatalf("paused=%t with %d of 8 records queued, want %t", got, step.records, step.want)
+		}
+	}
+}

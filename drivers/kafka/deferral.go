@@ -136,19 +136,53 @@ func (c *consumer) syncReadAheadPauses() {
 }
 
 func (c *consumer) syncReadAheadPauseLocked(key partitionKey) {
-	count, limit, requeued := len(c.pending[key]), c.readAheadLimit(key.destination), c.requeued[key] > 0
-	if _, held := c.partitionPauses[key][partitionPauseReadAhead]; held && (count < limit || requeued) {
+	requeued := c.requeued[key] > 0
+	_, held := c.partitionPauses[key][partitionPauseReadAhead]
+	full := c.readAheadFullLocked(key, held)
+	if held && (!full || requeued) {
 		c.setPartitionPauseReasonLocked(key, partitionPauseReadAhead, false)
 	}
-	if count >= limit && !requeued {
+	if full && !requeued {
 		c.setPartitionPauseReasonLocked(key, partitionPauseReadAhead, true)
 	}
 }
 
-const readAheadLimitNoHold = 100
+const (
+	readAheadLimitNoHold = 100
+	readAheadMaxBytes    = 4 << 20
+)
 
 func (c *consumer) readAheadLimit(destination string) int {
 	return max(c.budgets[destination], readAheadLimitNoHold)
+}
+
+// readAheadFullLocked bounds a partition's queue by record count and by bytes, so
+// large records cannot fill memory. A paused partition resumes at half the bytes:
+// each pause can make franz-go discard a fetch it has buffered.
+func (c *consumer) readAheadFullLocked(key partitionKey, held bool) bool {
+	pending := c.pending[key]
+	if len(pending) >= c.readAheadLimit(key.destination) {
+		return true
+	}
+	room := readAheadMaxBytes
+	if held {
+		room /= 2
+	}
+	for _, record := range pending {
+		room -= recordBytes(record)
+		if room <= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func recordBytes(record *kgo.Record) int {
+	size := len(record.Key) + len(record.Value)
+	for _, header := range record.Headers {
+		size += len(header.Key) + len(header.Value)
+	}
+	return size
 }
 
 func (c *consumer) syncHeadTimerLocked() {
