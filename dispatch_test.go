@@ -599,7 +599,9 @@ func TestOrderedDispatchCollidingHighPriorityRunsImmediatelyOnIdleWorker(t *test
 		return nil
 	})
 	deliveries, done := make(chan delivery, 32), make(chan error, 1)
-	go func() { done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch) }()
+	go func() {
+		done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch)
+	}()
 	deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, "k1-0", k1, PriorityLow)}
 	waitSignal(t, k1Started, 2*time.Second, "k1-0 did not start")
 	for i := 1; i <= 8; i++ {
@@ -647,7 +649,9 @@ func TestOrderedDispatchPriorityAndDeadlinePromotionWhenWorkersSaturated(t *test
 		return nil
 	})
 	deliveries, done := make(chan delivery, 32), make(chan error, 1)
-	go func() { done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch) }()
+	go func() {
+		done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch)
+	}()
 	for i := range 2 {
 		deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, fmt.Sprintf("sat-%d", i), fmt.Sprintf("sat-key-%d", i), PriorityHigh)}
 	}
@@ -700,7 +704,9 @@ func TestOrderedDispatchPriorityHighOvertakesLowWhenWorkersSaturated(t *testing.
 		return nil
 	})
 	deliveries, done := make(chan delivery, 32), make(chan error, 1)
-	go func() { done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch) }()
+	go func() {
+		done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch)
+	}()
 	for i := range 2 {
 		deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, fmt.Sprintf("sat-%d", i), fmt.Sprintf("sat-key-%d", i), PriorityHigh)}
 	}
@@ -748,7 +754,9 @@ func TestOrderedDispatchSameKeyStrictArrivalOrderAcrossMixedPriorities(t *testin
 		return nil
 	})
 	deliveries, done := make(chan delivery, 16), make(chan error, 1)
-	go func() { done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch) }()
+	go func() {
+		done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch)
+	}()
 	deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, "k1-1", "K1", PriorityLow)}
 	waitSignal(t, firstStarted, 2*time.Second, "k1-1 did not start")
 	for _, tc := range []struct {
@@ -785,7 +793,9 @@ func TestOrderedDispatchBlockedDeferredKeyNotOvertakenByHigherPriority(t *testin
 		return nil
 	})
 	deliveries, done := make(chan delivery, 16), make(chan error, 1)
-	go func() { done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch) }()
+	go func() {
+		done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch)
+	}()
 	deliveries <- delivery{id: runner.inflight.Add(), message: orderedTestMessage(t, "k1-0", "K1", PriorityHigh)}
 	waitSignal(t, k1ZeroStarted, 2*time.Second, "k1-0 did not start")
 	for _, tc := range []struct {

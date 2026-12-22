@@ -131,8 +131,8 @@ func testBrokerConfig(service, instanceID string, drainTimeout, handlerGrace, cl
 			DefaultPrefetch: 64,
 		},
 		Topology: brokerkit.TopologyConfig{
-			Policy: brokerkit.TopologyDeclare,
-			Priorities:    []brokerkit.Priority{brokerkit.PriorityMedium},
+			Policy:     brokerkit.TopologyDeclare,
+			Priorities: []brokerkit.Priority{brokerkit.PriorityMedium},
 		},
 		Codec: brokerkit.CodecConfig{
 			Default:        "json",

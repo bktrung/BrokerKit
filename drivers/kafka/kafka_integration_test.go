@@ -18,8 +18,6 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
-func capsPtr(caps driver.Capabilities) *driver.Capabilities { return &caps }
-
 func TestOpenPingClose(t *testing.T) {
 	requireBroker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -211,7 +209,7 @@ func TestKafkaGroupTimeoutsReachBrokerGroupMetadata(t *testing.T) {
 	publishKafkaMessage(t, openTestProducer(t, ctx, c, c.Capabilities()), ctx, topic, "group-timeout")
 
 	val, err := c.Consumer(ctx, driver.ConsumerConfig{
-		Group: group, Destinations: []string{topic}, Prefetch: 1, Effective: capsPtr(c.Capabilities()),
+		Group: group, Destinations: []string{topic}, Prefetch: 1, Effective: new(c.Capabilities()),
 	})
 	if err != nil {
 		t.Fatalf("Consumer: %v", err)

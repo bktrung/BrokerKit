@@ -229,8 +229,8 @@ func observerBenchmarkConfig() brokerkit.Config {
 			DefaultPrefetch: 64,
 		},
 		Topology: brokerkit.TopologyConfig{
-			Policy: brokerkit.TopologyDeclare,
-			Priorities:    []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityMedium, brokerkit.PriorityLow},
+			Policy:     brokerkit.TopologyDeclare,
+			Priorities: []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityMedium, brokerkit.PriorityLow},
 		},
 		Codec: brokerkit.CodecConfig{
 			Default:        "json",

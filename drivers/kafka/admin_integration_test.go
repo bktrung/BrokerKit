@@ -360,7 +360,7 @@ func TestPruneRefusesConnectionConsumer(t *testing.T) {
 	topic := kafkaTestTopic(t, "prune-consumer")
 	cleanupKafkaTopics(t, admin, topic)
 	createKafkaTopic(t, admin, ctx, topic, 1)
-	sub, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{topic}, Prefetch: 1, Effective: capsPtr(c.Capabilities())})
+	sub, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{topic}, Prefetch: 1, Effective: new(c.Capabilities())})
 	if err != nil {
 		t.Fatalf("Consumer: %v", err)
 	}

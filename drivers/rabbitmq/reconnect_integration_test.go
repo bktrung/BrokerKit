@@ -556,7 +556,9 @@ func TestRabbitMQPostRealDropSettlementIsTransient(t *testing.T) {
 		call func(context.Context, driver.Settler) error
 	}{
 		{name: "ack", call: func(ctx context.Context, s driver.Settler) error { return s.Ack(ctx) }},
-		{name: "nack", call: func(ctx context.Context, s driver.Settler) error { return s.Nack(ctx, driver.NackOptions{Requeue: true}) }},
+		{name: "nack", call: func(ctx context.Context, s driver.Settler) error {
+			return s.Nack(ctx, driver.NackOptions{Requeue: true})
+		}},
 	} {
 		t.Run(settle.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

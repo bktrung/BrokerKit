@@ -141,7 +141,7 @@ func TestTopologyVerifyAcceptsADeferredDestination(t *testing.T) {
 	p := openTestProducer(t, ctx, c, c.Capabilities())
 	sub, err := c.Consumer(ctx, driver.ConsumerConfig{
 		Group: group, Destinations: []string{dest}, Prefetch: 1,
-		Delays: map[string]time.Duration{dest: delay}, Effective: capsPtr(c.Capabilities()),
+		Delays: map[string]time.Duration{dest: delay}, Effective: new(c.Capabilities()),
 	})
 	if err != nil {
 		t.Fatalf("Consumer: %v", err)

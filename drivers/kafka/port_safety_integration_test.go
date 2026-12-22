@@ -187,7 +187,7 @@ func newPortFixture(t *testing.T, label string, partitions int, logger *slog.Log
 func (f *portFixture) consumerCfg(prefetch int) driver.ConsumerConfig {
 	return driver.ConsumerConfig{
 		Group: f.group, Destinations: []string{f.topic}, Prefetch: prefetch,
-		StartAt: driver.StartEarliest, Effective: capsPtr(f.conn.Capabilities()),
+		StartAt: driver.StartEarliest, Effective: new(f.conn.Capabilities()),
 	}
 }
 

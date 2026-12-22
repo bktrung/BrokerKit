@@ -169,7 +169,7 @@ func acceptanceFlowConfig() brokerkit.Config {
 			DefaultPrefetch: 8,
 		},
 		Topology: brokerkit.TopologyConfig{
-			Policy: brokerkit.TopologyDeclare,
+			Policy:     brokerkit.TopologyDeclare,
 			Priorities: []brokerkit.Priority{brokerkit.PriorityMedium},
 		},
 		Codec: brokerkit.CodecConfig{

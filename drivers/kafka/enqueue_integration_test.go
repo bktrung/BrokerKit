@@ -60,7 +60,7 @@ func TestKafkaInboundTimestampSources(t *testing.T) {
 
 			sub, err := c.Consumer(ctx, driver.ConsumerConfig{
 				Group: group, Destinations: []string{topic}, Prefetch: 1,
-				StartAt: driver.StartEarliest, Effective: capsPtr(c.Capabilities()),
+				StartAt: driver.StartEarliest, Effective: new(c.Capabilities()),
 			})
 			if err != nil {
 				t.Fatalf("Consumer: %v", err)

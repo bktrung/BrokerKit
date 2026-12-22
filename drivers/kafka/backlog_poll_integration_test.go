@@ -59,7 +59,7 @@ func TestBacklogPollDrainsEachFetchIntoPending(t *testing.T) {
 	val, err := c.Consumer(ctx, driver.ConsumerConfig{
 		Group: group, Destinations: []string{dest},
 		Prefetch: backlogPollBudget, PerDestination: map[string]int{dest: backlogPollBudget},
-		Effective: capsPtr(c.Capabilities()),
+		Effective: new(c.Capabilities()),
 	})
 	if err != nil {
 		t.Fatalf("Consumer: %v", err)
@@ -106,7 +106,7 @@ func TestBacklogPollRequeueBeatsAPendingSuccessor(t *testing.T) {
 	}
 	val, err := c.Consumer(ctx, driver.ConsumerConfig{
 		Group: group, Destinations: []string{dest},
-		Prefetch: 1, PerDestination: map[string]int{dest: 1}, Effective: capsPtr(c.Capabilities()),
+		Prefetch: 1, PerDestination: map[string]int{dest: 1}, Effective: new(c.Capabilities()),
 	})
 	if err != nil {
 		t.Fatalf("Consumer: %v", err)

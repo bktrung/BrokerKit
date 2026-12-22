@@ -248,7 +248,7 @@ func TestCustomFourthDriverExtensionTrace(t *testing.T) {
 	// Invalid custom DriverOptions fail via ConfigValidator before Open.
 	badDrv := &stubExtDriver{name: "custom"}
 	badCfg := Config{
-		Env:    "test",
+		Env:     "test",
 		Service: "orders",
 		Broker: BrokerConfig{
 			Driver:        "custom",

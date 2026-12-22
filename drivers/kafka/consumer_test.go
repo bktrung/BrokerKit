@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"reflect"
 	"runtime"
@@ -692,10 +693,7 @@ func TestConsumerRevokeWhileDrainingWaitsAndPreservesRetained(t *testing.T) {
 	s0.owner = c
 	s1.owner = c
 	c.commitFn = func(_ context.Context, points map[partitionKey]int64) map[partitionKey]error {
-		cp := make(map[partitionKey]int64, len(points))
-		for k, v := range points {
-			cp[k] = v
-		}
+		cp := maps.Clone(points)
 		commitMu.Lock()
 		committed = append(committed, cp)
 		commitMu.Unlock()

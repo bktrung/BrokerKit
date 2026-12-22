@@ -70,20 +70,20 @@ type lane struct {
 	destination string
 	channel     *amqp.Channel
 	// channelMu serializes channel RPCs (AMQP replies are uncorrelated) and guards tag.
-	channelMu    sync.Mutex
-	closeMu      sync.Mutex
-	closeOutcome *laneCloseOutcome
-	tag          string
-	prefetch     int
+	channelMu       sync.Mutex
+	closeMu         sync.Mutex
+	closeOutcome    *laneCloseOutcome
+	tag             string
+	prefetch        int
 	deliveriesMu    sync.Mutex // guards deliveries, staleDeliveries, draining, and generation together
 	deliveries      <-chan amqp.Delivery
 	staleDeliveries []<-chan amqp.Delivery
 	draining        <-chan amqp.Delivery
 	generation      uint64
-	replacedC    chan struct{}
-	pending      chan laneDelivery
-	resume       chan struct{}
-	emitting     atomic.Int32
+	replacedC       chan struct{}
+	pending         chan laneDelivery
+	resume          chan struct{}
+	emitting        atomic.Int32
 	// Admission fields guarded by owner.mu.
 	admissionLimit int
 	admitted       int

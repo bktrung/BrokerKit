@@ -325,7 +325,7 @@ func TestConsumerCommittedPrefixRestartsAtBase(t *testing.T) {
 	ctx, c1, _, topic, group := setupConsumerTopic(t, "prefix-restart", 1)
 	publishKafkaCount(t, openTestProducer(t, ctx, c1, c1.Capabilities()), ctx, topic, 3)
 
-	s1, err := c1.Consumer(ctx, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 3, Effective: capsPtr(c1.Capabilities())})
+	s1, err := c1.Consumer(ctx, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 3, Effective: new(c1.Capabilities())})
 	if err != nil {
 		t.Fatalf("Consumer 1: %v", err)
 	}
@@ -473,7 +473,7 @@ func TestConsumerExclusiveAdmissionAndRelease(t *testing.T) {
 	createKafkaTopic(t, admin, ctx, t2, 1)
 	newSub := func(t *testing.T, dests []string, excl bool) driver.Consumer {
 		t.Helper()
-		v, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: dests, Prefetch: len(dests), Exclusive: excl, Effective: capsPtr(c.Capabilities())})
+		v, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: dests, Prefetch: len(dests), Exclusive: excl, Effective: new(c.Capabilities())})
 		if err != nil {
 			t.Fatalf("Consumer(%v, excl=%t): %v", dests, excl, err)
 		}
@@ -496,7 +496,7 @@ func TestConsumerExclusiveAdmissionAndRelease(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				newSub(t, tc.a, tc.aEx)
-				v, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: tc.b, Prefetch: len(tc.b), Exclusive: tc.bX, Effective: capsPtr(c.Capabilities())})
+				v, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: tc.b, Prefetch: len(tc.b), Exclusive: tc.bX, Effective: new(c.Capabilities())})
 				if tc.refuse {
 					assertExclusiveRefused(t, err)
 					return
@@ -511,17 +511,17 @@ func TestConsumerExclusiveAdmissionAndRelease(t *testing.T) {
 	t.Run("distinct named groups allowed on same topic", func(t *testing.T) {
 		g1 := kafkaTestTopic(t, "excl-g1")
 		g2 := kafkaTestTopic(t, "excl-g2")
-		v1, err := c.Consumer(ctx, driver.ConsumerConfig{Group: g1, Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: capsPtr(c.Capabilities())})
+		v1, err := c.Consumer(ctx, driver.ConsumerConfig{Group: g1, Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: new(c.Capabilities())})
 		if err != nil {
 			t.Fatalf("Consumer(g1): %v", err)
 		}
 		t.Cleanup(func() { _ = v1.Stop(ctx) })
-		v2, err := c.Consumer(ctx, driver.ConsumerConfig{Group: g2, Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: capsPtr(c.Capabilities())})
+		v2, err := c.Consumer(ctx, driver.ConsumerConfig{Group: g2, Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: new(c.Capabilities())})
 		if err != nil {
 			t.Fatalf("Consumer(g2): %v", err)
 		}
 		t.Cleanup(func() { _ = v2.Stop(ctx) })
-		if _, err := c.Consumer(ctx, driver.ConsumerConfig{Group: g1, Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: capsPtr(c.Capabilities())}); err == nil {
+		if _, err := c.Consumer(ctx, driver.ConsumerConfig{Group: g1, Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: new(c.Capabilities())}); err == nil {
 			t.Fatal("same named group with Exclusive=true should be refused")
 		} else {
 			assertExclusiveRefused(t, err)
@@ -535,7 +535,7 @@ func TestConsumerExclusiveAdmissionAndRelease(t *testing.T) {
 		}
 		c2 := opened.(*conn)
 		t.Cleanup(func() { _ = c2.Close(ctx) })
-		v, err := c2.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: capsPtr(c2.Capabilities())})
+		v, err := c2.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: new(c2.Capabilities())})
 		if err != nil {
 			t.Fatalf("Consumer 2: %v", err)
 		}
@@ -558,7 +558,7 @@ func TestConsumerExclusiveAdmissionAndRelease(t *testing.T) {
 		var wg sync.WaitGroup
 		for range n {
 			wg.Go(func() {
-				v, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: capsPtr(c.Capabilities())})
+				v, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: new(c.Capabilities())})
 				ch <- res{v: v, err: err}
 			})
 		}
@@ -814,7 +814,7 @@ func TestConsumerRealRebalanceOwnershipTransfer(t *testing.T) {
 			client: connection.client, clientOpts: connection.clientOpts,
 			driverOptions: map[string]string{"kafka.staticMembership": "false"}, rebalanceDrainTimeout: 200 * time.Millisecond,
 			caps: connection.caps, info: connection.info, consumers: make(map[*consumer]struct{}),
-		}, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 10, Effective: capsPtr(connection.Capabilities())})
+		}, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 10, Effective: new(connection.Capabilities())})
 		if err != nil {
 			t.Fatalf("newConsumer: %v", err)
 		}
@@ -877,7 +877,7 @@ func TestConsumerRealRebalanceNoGoroutineOrTimerLeak(t *testing.T) {
 	base := runtime.NumGoroutine()
 	counts := make([]int, 4)
 	for i := range counts {
-		c2, err := c.Consumer(ctx, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 1, Effective: capsPtr(c.Capabilities())})
+		c2, err := c.Consumer(ctx, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 1, Effective: new(c.Capabilities())})
 		if err != nil {
 			t.Fatalf("Consumer C2: %v", err)
 		}
@@ -927,7 +927,7 @@ func TestConsumerStaticDrainGivesUpAssignment(t *testing.T) {
 		client: connection.client, clientOpts: connection.clientOpts,
 		driverOptions: map[string]string{"kafka.staticMembership": "true"}, rebalanceDrainTimeout: time.Second,
 		caps: connection.caps, info: connection.info, instanceID: instance, consumers: make(map[*consumer]struct{}),
-	}, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 2, Effective: capsPtr(connection.Capabilities())})
+	}, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 2, Effective: new(connection.Capabilities())})
 	if err != nil {
 		t.Fatalf("newConsumer: %v", err)
 	}

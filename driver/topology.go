@@ -25,11 +25,11 @@ const (
 
 // DestinationSpec describes one destination the core needs.
 type DestinationSpec struct {
-	Name          string        // Name is the resolved broker destination name.
-	Kind          DestKind      // Kind identifies the destination's role.
-	Durable       bool          // Durable reports whether the destination survives a broker restart.
-	Partitions    int           // Partitions sets the partition count on brokers that support partitions; other drivers ignore it.
-	Delay         time.Duration // Delay is how long after publish every message on the destination becomes due; zero means no delay.
+	Name                 string        // Name is the resolved broker destination name.
+	Kind                 DestKind      // Kind identifies the destination's role.
+	Durable              bool          // Durable reports whether the destination survives a broker restart.
+	Partitions           int           // Partitions sets the partition count on brokers that support partitions; other drivers ignore it.
+	Delay                time.Duration // Delay is how long after publish every message on the destination becomes due; zero means no delay.
 	DeadLetter           *Route        // DeadLetter is the explicit broker-side backstop route, if any.
 	DeliveryLimit        int           // DeliveryLimit is the broker backstop count; values at or below zero mean no limit.
 	SingleActiveConsumer bool          // SingleActiveConsumer requests broker-enforced single-active-consumer ordering on the destination where supported; other drivers ignore it.
