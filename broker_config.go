@@ -26,96 +26,44 @@ type BrokerConfig struct {
 	DriverOptions   map[string]string
 }
 
-// requireKnownNestedKeys checks the mapping under key. Decoding into a struct
-// ignores unknown fields, so a misspelled "enabled" would leave TLS off.
-func requireKnownNestedKeys(node *yaml.Node, key string, keys ...string) error {
-	for i := 0; i+1 < len(node.Content); i += 2 {
-		if node.Content[i].Value != key {
-			continue
-		}
-		value := node.Content[i+1]
-		if value.Kind == yaml.AliasNode {
-			value = value.Alias
-		}
-		if value.Tag == "!!null" {
-			return nil
-		}
-		if err := requireKnownKeys(value, keys...); err != nil {
-			return fmt.Errorf("broker.%s: %w", key, err)
-		}
-	}
-	return nil
-}
-
-func decodeBroker(node *yaml.Node, dst *BrokerConfig) error {
-	if err := requireKnownKeys(node, "driver", "endpoints", "connectTimeout", "maxReconnectAttempts", "defaultPrefetch", "tls", "sasl", "kafka", "rabbitmq"); err != nil {
-		return err
-	}
-	if err := requireKnownNestedKeys(node, "tls", "enabled", "caFile", "certFile", "keyFile", "serverName", "insecureSkipVerify"); err != nil {
-		return err
-	}
-	if err := requireKnownNestedKeys(node, "sasl", "mechanism", "username", "password"); err != nil {
-		return err
-	}
-	raw := struct {
-		Driver               string        `yaml:"driver"`
-		Endpoints            []string      `yaml:"endpoints"`
-		ConnectTimeout       time.Duration `yaml:"connectTimeout"`
-		MaxReconnectAttempts int           `yaml:"maxReconnectAttempts"`
-		DefaultPrefetch      int           `yaml:"defaultPrefetch"`
-		TLS                  struct {
-			Enabled            bool   `yaml:"enabled"`
-			CAFile             string `yaml:"caFile"`
-			CertFile           string `yaml:"certFile"`
-			KeyFile            string `yaml:"keyFile"`
-			ServerName         string `yaml:"serverName"`
-			InsecureSkipVerify bool   `yaml:"insecureSkipVerify"`
-		} `yaml:"tls"`
-		SASL struct {
-			Mechanism string `yaml:"mechanism"`
-			Username  string `yaml:"username"`
-			Password  string `yaml:"password"`
-		} `yaml:"sasl"`
-		Kafka    map[string]string `yaml:"kafka"`
-		RabbitMQ map[string]string `yaml:"rabbitmq"`
-	}{
-		Driver: dst.Driver, Endpoints: dst.Endpoints, ConnectTimeout: dst.ConnectTimeout,
-		MaxReconnectAttempts: dst.MaxReconnectAttempts, DefaultPrefetch: dst.DefaultPrefetch,
-		Kafka: optionSubset(dst.DriverOptions, "kafka."), RabbitMQ: optionSubset(dst.DriverOptions, "rabbitmq."),
-	}
-	raw.TLS.Enabled, raw.TLS.CAFile, raw.TLS.CertFile, raw.TLS.KeyFile, raw.TLS.ServerName, raw.TLS.InsecureSkipVerify =
-		dst.TLS.Enabled, dst.TLS.CAFile, dst.TLS.CertFile, dst.TLS.KeyFile, dst.TLS.ServerName, dst.TLS.InsecureSkipVerify
-	raw.SASL.Mechanism, raw.SASL.Username, raw.SASL.Password = dst.SASL.Mechanism, dst.SASL.Username, dst.SASL.Password
-	if err := node.Decode(&raw); err != nil {
-		return err
-	}
+func brokerFields(broker *BrokerConfig) yamlFields {
 	// Driver option keys are validated in validateConfig so Go-built configs
 	// and YAML files enforce the same rule.
-	options := make(map[string]string, len(raw.Kafka)+len(raw.RabbitMQ))
-	for key, option := range raw.Kafka {
-		options["kafka."+key] = option
-	}
-	for key, option := range raw.RabbitMQ {
-		options["rabbitmq."+key] = option
-	}
-	*dst = BrokerConfig{
-		Driver: raw.Driver, Endpoints: raw.Endpoints, ConnectTimeout: raw.ConnectTimeout,
-		MaxReconnectAttempts: raw.MaxReconnectAttempts, DefaultPrefetch: raw.DefaultPrefetch,
-		TLS:           driver.TLSConfig(raw.TLS),
-		SASL:          driver.SASLConfig(raw.SASL),
-		DriverOptions: options,
-	}
-	return nil
-}
-
-func optionSubset(options map[string]string, prefix string) map[string]string {
-	result := make(map[string]string)
-	for key, value := range options {
-		if name, ok := strings.CutPrefix(key, prefix); ok {
-			result[name] = value
+	broker.DriverOptions = make(map[string]string)
+	options := func(prefix string) func(*yaml.Node) error {
+		return func(node *yaml.Node) error {
+			var raw map[string]string
+			if err := node.Decode(&raw); err != nil {
+				return err
+			}
+			for key, value := range raw {
+				broker.DriverOptions[prefix+key] = value
+			}
+			return nil
 		}
 	}
-	return result
+	return yamlFields{
+		"driver":               yamlValue(&broker.Driver),
+		"endpoints":            yamlValue(&broker.Endpoints),
+		"connectTimeout":       yamlValue(&broker.ConnectTimeout),
+		"maxReconnectAttempts": yamlValue(&broker.MaxReconnectAttempts),
+		"defaultPrefetch":      yamlValue(&broker.DefaultPrefetch),
+		"tls": yamlFields{
+			"enabled":            yamlValue(&broker.TLS.Enabled),
+			"caFile":             yamlValue(&broker.TLS.CAFile),
+			"certFile":           yamlValue(&broker.TLS.CertFile),
+			"keyFile":            yamlValue(&broker.TLS.KeyFile),
+			"serverName":         yamlValue(&broker.TLS.ServerName),
+			"insecureSkipVerify": yamlValue(&broker.TLS.InsecureSkipVerify),
+		}.blockAt("broker.tls"),
+		"sasl": yamlFields{
+			"mechanism": yamlValue(&broker.SASL.Mechanism),
+			"username":  yamlValue(&broker.SASL.Username),
+			"password":  yamlValue(&broker.SASL.Password),
+		}.blockAt("broker.sasl"),
+		"kafka":    options("kafka."),
+		"rabbitmq": options("rabbitmq."),
+	}
 }
 
 // validateOptionKeys rejects any driver option whose prefix does not match

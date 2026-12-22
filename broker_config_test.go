@@ -339,3 +339,11 @@ func TestLoadConfigChecksNestedBrokerKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadConfigResolvesAliasedEnums(t *testing.T) {
+	path := writeConfig(t, "brokerkit:\n  env: dev\n  service: orders\n  broker: {driver: kafka, endpoints: [\"localhost:9092\"]}\n"+
+		"  subscriptions:\n    a: {topics: [a], mode: &mode orderedByKey}\n    b: {topics: [b], mode: *mode}\n")
+	cfg, err := LoadConfig(path)
+	require.NoError(t, err)
+	require.Equal(t, OrderedByKey, cfg.Subscriptions["b"].Mode)
+}

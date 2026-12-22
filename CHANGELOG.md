@@ -58,6 +58,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   dials, so a bad value is a fatal error even while the broker is unreachable.
 - The RabbitMQ consumer's `Lag` and `Backlog` use the connection's capabilities when
   `driver.ConsumerConfig.Effective` is nil, instead of returning `driver.ErrUnsupported`.
+- `Drain` and `Close` no longer sometimes return "runner cannot drain from lifecycle state starting"
+  when the connection is lost while a subscription opens its first consumer.
+- `LoadConfig` rejects a list or mapping inside `priorities`. It was silently read as `medium`.
+- Observer events and `otelkit` report the host of an endpoint without a scheme more accurately: a
+  user name in it is no longer part of `server.address`, and a path or query no longer hides it.
 - The in-memory driver replays retained messages to a late `StartEarliest` group in publish order.
   Messages another group still had queued used to come first.
 - A RabbitMQ connection attempt that times out during the handshake is always a transient error. It

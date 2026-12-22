@@ -157,10 +157,13 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Client, error) {
 		logDriverIdentityMismatch(options.logger, configuredDriverName, driverName)
 	}
 	cfg = normalizeConfig(cfg)
-	if err := validateConfigWithDriver(cfg, driverName, options.driver); err != nil {
+	if err := validateConfig(cfg, driverName, options.driver); err != nil {
 		return nil, err
 	}
 
+	if options.topologyPolicySet {
+		cfg.Topology.Policy = options.topologyPolicy
+	}
 	if _, ok := options.codecsByName[cfg.Codec.Default]; !ok {
 		return nil, fmt.Errorf("brokerkit: codec.default %q is not registered", cfg.Codec.Default)
 	}
@@ -260,13 +263,6 @@ func logDriverIdentityMismatch(logger *slog.Logger, configuredName, injectedName
 	)
 }
 
-func (c *Client) topologyPolicy() driver.TopologyPolicy {
-	if c.options.topologyPolicySet {
-		return c.options.topologyPolicy
-	}
-	return c.config.Topology.Policy
-}
-
 func (c *Client) ensurePublisherTopology(ctx context.Context) error {
 	c.mu.Lock()
 	conn := c.current.conn
@@ -276,7 +272,7 @@ func (c *Client) ensurePublisherTopology(ctx context.Context) error {
 }
 
 func (c *Client) ensurePublisherTopologyOn(ctx context.Context, conn driver.Conn, effective driver.Capabilities) error {
-	policy := c.topologyPolicy()
+	policy := c.config.Topology.Policy
 	if !c.options.publishTopicsSet || policy == driver.TopologyNone {
 		return nil
 	}
@@ -317,11 +313,7 @@ func (c *Client) Publisher() *Publisher {
 
 func (c *Client) codecForContentType(contentType string) (codec.Codec, error) {
 	if contentType == "" {
-		selected, ok := c.options.codecsByName[c.config.Codec.Default]
-		if !ok {
-			return nil, fmt.Errorf("brokerkit: codec.default %q is not registered", c.config.Codec.Default)
-		}
-		return selected, nil
+		return c.options.codecsByName[c.config.Codec.Default], nil // New checked it is registered
 	}
 	selected, ok := c.options.codecsByContentType[contentType]
 	if !ok {
@@ -929,7 +921,10 @@ func closeDiscardedProducer(c *Client, producer driver.Producer, epoch uint64, c
 		}
 		return
 	}
-	c.teardownRegistered(ctx, retired)
+	c.startRetirement(ctx, retired)
+	if err, _ := c.joinRetirement(context.WithoutCancel(ctx), retired); err != nil {
+		lastResortClientLogger(c).Warn("brokerkit discarded producer close failed", "error", err)
+	}
 }
 
 // requestReconnectOnTransient triggers a reconnect when err signals an
@@ -984,7 +979,7 @@ func driverConfig(cfg Config, logger *slog.Logger) driver.Config {
 		RebalanceDrainTimeout: cfg.Lifecycle.RebalanceDrainTimeout,
 		ConnectTimeout:        cfg.Broker.ConnectTimeout,
 		Logger:                logger,
-		DriverOptions:         cloneOptions(cfg.Broker.DriverOptions),
+		DriverOptions:         maps.Clone(cfg.Broker.DriverOptions),
 	}
 	if cfg.Broker.TLS.Enabled {
 		tls := cfg.Broker.TLS
@@ -995,13 +990,4 @@ func driverConfig(cfg Config, logger *slog.Logger) driver.Config {
 		result.SASL = &sasl
 	}
 	return result
-}
-
-func cloneOptions(values map[string]string) map[string]string {
-	if values == nil {
-		return nil
-	}
-	cloned := make(map[string]string, len(values))
-	maps.Copy(cloned, values)
-	return cloned
 }

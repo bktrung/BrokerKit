@@ -20,7 +20,7 @@ func writeConfig(t *testing.T, content string) string {
 	return path
 }
 
-func validateConfiguredConfig(cfg Config) error { return validateConfig(cfg, cfg.Broker.Driver) }
+func validateConfiguredConfig(cfg Config) error { return validateConfig(cfg, cfg.Broker.Driver, nil) }
 
 func validValidationConfig() Config {
 	cfg := defaultConfig()
@@ -182,6 +182,9 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		wantExact        bool
 	}{
 		{"unsupported mode", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders.created]\n      mode: invalid\n", "unsupported mode", false},
+		{"nested priorities", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders.created]\n      priorities: [[high, low]]\n", "cannot unmarshal", false},
+		{"environment spelling of mode", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders.created]\n      mode: ordered_by_key\n", `unsupported mode "ordered_by_key"`, false},
+		{"environment spelling of unmatched policy", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders.created]\n      unmatchedPolicy: DeadLetter\n", `unsupported unmatched policy "DeadLetter"`, false},
 		{"empty topics", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders: {}\n", "subscriptions.orders.topics", false},
 		{"prefetch above ceiling", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n      prefetch: 65536\n", "brokerkit: subscriptions.orders.prefetch 65536 must be at most 65535", true},
 		{"ordered buffer above bound", fmt.Sprintf("brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n      mode: orderedByKey\n      concurrency: 1024\n      prefetch: %d\n", maxOrderedPrefetch+1), fmt.Sprintf("brokerkit: subscriptions.orders: ordered mode needs concurrency x prefetch at most %d, got 1024 x %d", dispatch.MaxOrderedBufferEntries, maxOrderedPrefetch+1), true},
@@ -388,7 +391,7 @@ func TestValidateConfigAndSubscriptionBoundaries(t *testing.T) {
 			sub := cfg.Subscriptions["orders"]
 			tc.set(&sub)
 			cfg.Subscriptions["orders"] = sub
-			require.ErrorContains(t, validateConfig(cfg, cfg.Broker.Driver), tc.want, tc.name)
+			require.ErrorContains(t, validateConfig(cfg, cfg.Broker.Driver, nil), tc.want, tc.name)
 			require.ErrorContains(t, validateSubscription(cfg, cfg.Broker.Driver, "orders", sub), tc.want, tc.name)
 		}
 	})

@@ -1547,7 +1547,7 @@ func openRunnerConsumerWith(r *Runner, waitCtx, genCtx context.Context, prefetch
 			Err:    fmt.Errorf("brokerkit: subscription %s requests ordered_by_key, but feature is unavailable", r.subscription.Name),
 		}
 	}
-	policy := r.client.topologyPolicy()
+	policy := r.client.config.Topology.Policy
 	if conn == nil {
 		return nil, 0, errors.New("brokerkit: client is not connected")
 	}

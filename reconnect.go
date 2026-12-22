@@ -397,7 +397,7 @@ func (c *Client) ensureSubscriptionTopologiesOn(ctx context.Context, conn driver
 	if admin == nil {
 		return errors.New("brokerkit: consumer topology requires driver admin")
 	}
-	policy := c.topologyPolicy()
+	policy := c.config.Topology.Policy
 	replayCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	slots := make(chan struct{}, topologyReplayConcurrency)
@@ -532,12 +532,6 @@ func (c *Client) closeOrRetain(ctx context.Context, retired *retiredConnection) 
 	c.mu.Lock()
 	c.retirements = append(c.retirements, retired)
 	c.mu.Unlock()
-	c.teardownRegistered(ctx, retired)
-}
-
-// teardownRegistered starts the teardown of an entry already in c.retirements
-// and waits for it within CloseTimeout. A failure stays owned by the entry.
-func (c *Client) teardownRegistered(ctx context.Context, retired *retiredConnection) {
 	c.startRetirement(ctx, retired)
 	if err, _ := c.joinRetirement(context.WithoutCancel(ctx), retired); err != nil {
 		lastResortClientLogger(c).Warn("brokerkit retired teardown failed", "epoch", retired.epoch, "error", err)

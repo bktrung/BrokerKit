@@ -38,7 +38,7 @@ func TestTopologyPolicyDerivesFromOptionAndConfig(t *testing.T) {
 			}
 			client, err := New(context.Background(), cfg, opts...)
 			require.NoError(t, err)
-			require.Equal(t, test.want, client.topologyPolicy())
+			require.Equal(t, test.want, client.config.Topology.Policy)
 			require.NoError(t, client.Close(context.Background()))
 		})
 	}

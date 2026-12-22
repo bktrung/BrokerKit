@@ -508,6 +508,12 @@ func TestEndpointAddress(t *testing.T) {
 		{"h:notaport", "", 0},
 		{":5672", "", 0},
 		{"http://[::1", "", 0},
+		{"user:pw@h:5672", "h", 5672},
+		{"h:9092/path", "h", 9092},
+		{"[::1]", "::1", 0},
+		{"::1", "", 0},
+		{"2001:db8::1", "", 0},
+		{"a:9092,b:9092", "", 0},
 	} {
 		host, port := endpointAddress(tc.endpoint)
 		require.Equal(t, tc.host, host, tc.endpoint)

@@ -3,6 +3,7 @@ package brokerkit
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -408,12 +409,14 @@ func TestDiscardedProducerRetirements(t *testing.T) {
 			}
 			return nil
 		}}
-		client := newAdmissionClient(t, conn, withClock(clock.NewFake(time.Unix(960, 0))))
+		logs := newLevelRecorder()
+		client := newAdmissionClient(t, conn, withClock(clock.NewFake(time.Unix(960, 0))), WithLogger(slog.New(logs)))
 		client.mu.Lock()
 		_ = client.lifecycle.Transition(lifecycle.Draining)
 		client.producerTeardown = true
 		client.mu.Unlock()
 		closeDiscardedProducer(client, discarded, 1, context.Background())
+		require.Len(t, recordsWithMessage(logs.snapshot(), "brokerkit discarded producer close failed"), 1)
 		client.mu.Lock()
 		require.Len(t, client.retirements, 1)
 		client.mu.Unlock()

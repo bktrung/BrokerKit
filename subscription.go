@@ -1,6 +1,7 @@
 package brokerkit
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -481,43 +482,43 @@ func resolveSubscription(c *Client, sub Subscription) (SubscriptionConfig, error
 		Prefetch: sub.Prefetch, Priorities: sub.Priorities, Fairness: sub.Fairness,
 		Retry: sub.Retry, HandlerTimeout: sub.HandlerTimeout, UnmatchedPolicy: sub.UnmatchedPolicy,
 	})
-	resolved.Prefetch = resolvePrefetch(resolved.Prefetch, c.config.Broker.DefaultPrefetch)
+	resolved.Prefetch = cmp.Or(resolved.Prefetch, c.config.Broker.DefaultPrefetch)
 	return resolved, nil
 }
 
 func overlaySubscription(dst *SubscriptionConfig, src SubscriptionConfig) {
 	p := src.presence
-	if p.Topics || len(src.Topics) > 0 {
+	if p["topics"] || len(src.Topics) > 0 {
 		dst.Topics = append([]string(nil), src.Topics...)
 	}
-	if p.Mode || src.Mode != Unordered {
+	if p["mode"] || src.Mode != Unordered {
 		dst.Mode = src.Mode
 	}
-	if p.Concurrency || src.Concurrency != 0 {
+	if p["concurrency"] || src.Concurrency != 0 {
 		dst.Concurrency = src.Concurrency
 	}
-	if p.Prefetch || src.Prefetch != 0 {
+	if p["prefetch"] || src.Prefetch != 0 {
 		dst.Prefetch = src.Prefetch
 	}
-	if p.Priorities || len(src.Priorities) > 0 {
+	if p["priorities"] || len(src.Priorities) > 0 {
 		dst.Priorities = append([]Priority(nil), src.Priorities...)
 	}
 	// A YAML-named fairness or retry block is decoded over defaults, so presence
 	// replaces wholesale to preserve explicit zeros; Go structs merge partial fields.
-	if p.Fairness {
+	if p["fairness"] {
 		dst.Fairness = cloneFairness(src.Fairness)
 	} else if !fairnessZero(src.Fairness) {
 		dst.Fairness = mergeFairness(dst.Fairness, src.Fairness)
 	}
-	if p.Retry {
+	if p["retry"] {
 		dst.Retry = cloneRetry(src.Retry)
 	} else if !retryZero(src.Retry) {
 		dst.Retry = mergeRetry(dst.Retry, src.Retry)
 	}
-	if p.HandlerTimeout || src.HandlerTimeout != 0 {
+	if p["handlerTimeout"] || src.HandlerTimeout != 0 {
 		dst.HandlerTimeout = src.HandlerTimeout
 	}
-	if p.UnmatchedPolicy || src.UnmatchedPolicy != Ignore {
+	if p["unmatchedPolicy"] || src.UnmatchedPolicy != Ignore {
 		dst.UnmatchedPolicy = src.UnmatchedPolicy
 	}
 }
