@@ -210,7 +210,7 @@ func WithPublishTopics(topics ...string) Option {
 
 // WithTopology selects how the SDK handles required broker topology and
 // overrides configured topology.policy. An unsupported policy returns an error
-// when New applies this option.
+// when New applies this option. New refuses TopologyDeclare when Env is "prod".
 func WithTopology(p TopologyPolicy) Option {
 	return func(options *clientOptions) error {
 		if p < TopologyDeclare || p > TopologyNone {

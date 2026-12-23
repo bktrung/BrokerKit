@@ -9,6 +9,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- **Breaking:** `brokerkit.New` refuses `WithTopology(TopologyDeclare)` when `Env` is `prod`, as it
+  already refused `topology.policy: declare`. A production service that uses the option fails at
+  startup; create the topology beforehand and use `TopologyVerify` or `TopologyNone`. A `Config`
+  whose own policy is `declare` is now accepted in `prod` when `WithTopology` selects another policy.
 - The project is renamed from F1 to BrokerKit. The module path is now
   `github.com/bktrung/brokerkit`, replacing `github.com/bktrung/edm_sdk`, and the root package is
   `brokerkit`, so imports no longer need an alias. The `f1otel` and `f1test` subpackages are now

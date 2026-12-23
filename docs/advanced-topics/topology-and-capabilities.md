@@ -14,7 +14,7 @@ BrokerKit exposes three policies.
 | `brokerkit.TopologyVerify` | Check that required topology exists and report drift without creating it | Infrastructure is provisioned separately but startup verification is useful |
 | `brokerkit.TopologyNone` | Assume topology exists and skip publisher administration | The platform owns provisioning and checks |
 
-The effective policy follows a single precedence chain: an explicit `WithTopology` option wins, otherwise `topology.policy` applies. `LoadConfig` defaults `topology.policy` to `verify`. A `Config` built in Go has no such default: its zero `Topology.Policy` is `TopologyDeclare`, so set the field. In `prod` the field itself must not be `TopologyDeclare`, even when `WithTopology` overrides it.
+The effective policy follows a single precedence chain: an explicit `WithTopology` option wins, otherwise `topology.policy` applies. `LoadConfig` defaults `topology.policy` to `verify`. A `Config` built in Go has no such default: its zero `Topology.Policy` is `TopologyDeclare`, so set the field. In `prod` the effective policy must not be `TopologyDeclare`, whichever way it was set.
 
 ```mermaid
 flowchart TB

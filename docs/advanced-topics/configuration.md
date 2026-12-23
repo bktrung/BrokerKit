@@ -153,7 +153,7 @@ refused. The driver pages hold the full rules.
 | `topology.policy` | `verify` | `declare`, `verify`, `none` | Selects creation, verification, or no startup topology check. `declare` is refused in `prod`. |
 | `topology.priorities` | `[high, medium, low]` | `high`, `medium`, `low`, no duplicates | The priorities publisher entry points are declared for. A flat list of names; a list or mapping inside it is refused. |
 
-The `WithTopology` option overrides `topology.policy`. See [Topology and
+The `WithTopology` option overrides `topology.policy`, and the `prod` check applies to the result. See [Topology and
 capabilities](/advanced-topics/topology-and-capabilities).
 
 ## Codec

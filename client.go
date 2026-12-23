@@ -161,12 +161,12 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Client, error) {
 		logDriverIdentityMismatch(options.logger, configuredDriverName, driverName)
 	}
 	cfg = normalizeConfig(cfg)
-	if err := validateConfig(cfg, driverName, options.driver); err != nil {
-		return nil, err
-	}
-
+	// Apply the option first, so validation checks the policy that takes effect.
 	if options.topologyPolicySet {
 		cfg.Topology.Policy = options.topologyPolicy
+	}
+	if err := validateConfig(cfg, driverName, options.driver); err != nil {
+		return nil, err
 	}
 	if _, ok := options.codecsByName[cfg.Codec.Default]; !ok {
 		return nil, fmt.Errorf("brokerkit: codec.default %q is not registered", cfg.Codec.Default)

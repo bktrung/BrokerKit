@@ -44,6 +44,37 @@ func TestTopologyPolicyDerivesFromOptionAndConfig(t *testing.T) {
 	}
 }
 
+func TestProductionChecksTheEffectiveTopologyPolicy(t *testing.T) {
+	cases := []struct {
+		name    string
+		policy  TopologyPolicy
+		option  TopologyPolicy
+		wantErr string
+	}{
+		{"option cannot select declare", TopologyVerify, TopologyDeclare, "topology.policy must not be declare in prod"},
+		{"option replaces declare", TopologyDeclare, TopologyVerify, ""},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := testClientConfig(t)
+			cfg.Env = "prod"
+			cfg.Topology.Policy = test.policy
+			conn := &topologyTestConn{
+				testConn: &testConn{caps: driver.Capabilities{MaxHeaderBytes: CoreMaxHeaderBytes}},
+				admin:    &topologyRecordingAdmin{},
+			}
+			client, err := New(context.Background(), cfg, WithDriver(&topologyTestDriver{conn: conn}), WithTopology(test.option))
+			if test.wantErr != "" {
+				require.ErrorContains(t, err, test.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, test.option, client.config.Topology.Policy)
+			require.NoError(t, client.Close(context.Background()))
+		})
+	}
+}
+
 func TestPublisherTopologyPolicyUsesDerivedConfig(t *testing.T) {
 	cases := []struct {
 		name       string
