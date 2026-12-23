@@ -371,6 +371,8 @@ func TestWaitForRebalanceAssignmentError(t *testing.T) {
 	}
 }
 
+// stalledDeadlineFixture is a DeadlineFixture whose clock stands still, which is what a
+// descheduled check sees from the fixture while wall time keeps moving.
 type stalledDeadlineFixture struct{ now time.Time }
 
 func (*stalledDeadlineFixture) Consumer(context.Context, time.Duration, driver.ConsumerConfig) (driver.Consumer, error) {
@@ -380,10 +382,16 @@ func (f *stalledDeadlineFixture) Now() time.Time { return f.now }
 func (*stalledDeadlineFixture) Advance(time.Duration) {
 }
 
+// TestReceiveBeforeWaitsForTheDeliveryAfterAFixtureClockStall reproduces a deferred
+// timing failure in which nothing is late: a long deschedule spends the whole deferred
+// budget in wall time while the fixture clock stands still. A fixture deadline must
+// wait for the harness's delivery budget, not for the remainder of that instant.
 func TestReceiveBeforeWaitsForTheDeliveryAfterAFixtureClockStall(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		group := &groupContext{t: t, ctx: context.Background(), deadline: &stalledDeadlineFixture{now: realNow()}}
 		consumer := &fakeConsumer{messages: make(chan driver.InboundMessage, 1), errs: make(chan error, 1)}
+		// Lets the delivery goroutine end when the receive fails, so a failing run does
+		// not leave the bubble with a goroutine still waiting.
 		release := make(chan struct{})
 		t.Cleanup(func() { close(release) })
 		go func() {
@@ -396,6 +404,8 @@ func TestReceiveBeforeWaitsForTheDeliveryAfterAFixtureClockStall(t *testing.T) {
 			}
 		}()
 		deadline := group.deadline.Now().Add(deferredLateBound)
+		// The deschedule: wall time passes after the deadline is computed and before the
+		// wait starts, while the fixture clock stays put.
 		time.Sleep(deferredLateBound)
 		message := receiveBefore(t, group, consumer, deadline, "fixture delivery after a fixture clock stall")
 		if string(message.Body) != "released" {

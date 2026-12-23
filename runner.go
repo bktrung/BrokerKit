@@ -15,6 +15,8 @@ import (
 	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
+// runnerEvent is one report from a runner's other goroutines to the goroutine
+// calling Run, which is the only reader and the only writer of the owner's state.
 type runnerEvent struct {
 	kind runnerEventKind
 	err  error
@@ -23,11 +25,17 @@ type runnerEvent struct {
 type runnerEventKind uint8
 
 const (
+	// runnerEventConsumerError is a consumer failure a replacement may fix.
 	runnerEventConsumerError runnerEventKind = iota
+	// runnerEventConsumerReport is a non-fatal report. It is returned at shutdown
+	// only if no replacement consumer was admitted after it.
 	runnerEventConsumerReport
+	// runnerEventAbandon says a reconnect attempt is taking this runner's consumer.
 	runnerEventAbandon
 	runnerEventDrain
+	// runnerEventError is a fatal failure that survives generation replacement.
 	runnerEventError
+	// runnerEventGenError is a failure that a replacement generation clears.
 	runnerEventGenError
 )
 
@@ -35,6 +43,8 @@ func sourcePanicError(recovered any) error {
 	return fmt.Errorf("brokerkit: runner source panic: %v\n%s", recovered, debug.Stack())
 }
 
+// report hands event to the owner and blocks until it is read. A runner whose Run
+// was never called has no owner, and the event is dropped.
 func (r *Runner) report(event runnerEvent) {
 	if r.events != nil {
 		r.events <- event
@@ -47,9 +57,9 @@ type runnerOwner struct {
 	events         chan runnerEvent
 	leftoverLimit  <-chan struct{}
 	leftoverErr    error
-	consumerReport error
-	failureCause   error
-	abandoned      bool
+	consumerReport error // survives failed opens; cleared when a replacement is admitted
+	failureCause   error // this runner's own failure, the only cause it asks a rebuild for
+	abandoned      bool  // a reconnect attempt took the consumer; not a failure of this runner
 	genErr         error
 	runErr         error
 	repairs        int // same-connection repairs since a delivery was last handled
@@ -69,7 +79,9 @@ func (o *runnerOwner) beginGeneration(base context.Context, cancel context.Cance
 }
 
 // await runs one blocking step on a helper goroutine and keeps handling events
-// until it returns, so the owner never waits on the broker itself.
+// until it returns, so the owner never waits on the broker itself. A reconnect
+// attempt abandons every runner before it rebuilds, and an owner blocked in an open
+// or a rebuild wait could not receive the abandon that ends it.
 func (o *runnerOwner) await(step func()) {
 	done := make(chan struct{})
 	o.runner.asyncGroup.Go(func() {
@@ -261,12 +273,18 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		var err error
 		owner.await(func() { consumer, openedEpoch, err = openRunnerConsumerWith(r, ctx, runCtx, prefetch) })
 		if owner.leftoverErr != nil {
+			// The threshold can latch while the consumer is opening, because user
+			// goroutines reach it on their own. A failed runner starts no
+			// generation.
 			if consumer != nil {
 				owner.runErr = errors.Join(owner.runErr, releaseConsumerWithBudget(r, context.WithoutCancel(runCtx), consumer, openedEpoch, "consumer release"))
 			}
 			break
 		}
 		if owner.draining {
+			// This consumer was never admitted, so no teardown of r.consumer
+			// would reach it. Release it here, and record a failure on the owner
+			// too so a Drain caller sees it.
 			if consumer != nil {
 				if closeErr := releaseConsumerWithBudget(r, context.WithoutCancel(runCtx), consumer, openedEpoch, "consumer release"); closeErr != nil {
 					owner.runErr = errors.Join(owner.runErr, closeErr)
@@ -524,7 +542,8 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 }
 
 // recordRunExit records a stopped runner in Health, skipping caller cancels,
-// drains, and shutdowns.
+// drains, and shutdowns. The cancel is read from ctx because it can surface in err
+// as nil or as a context error, depending on which branch saw it first.
 func (r *Runner) recordRunExit(ctx context.Context, err error) {
 	if err == nil || ctx.Err() != nil {
 		return
@@ -629,6 +648,8 @@ func (r *Runner) Drain(ctx context.Context) error { //nolint:contextcheck // the
 			grace = 0
 		}
 		// Finishing the runner cancels shutdownCtx, which also ends these waits.
+		// The runner never waits for asyncGroup, so this timer cannot hold up the
+		// drain it is bounding.
 		r.asyncGroup.Go(func() {
 			elapsed := func(d time.Duration) bool {
 				timer := r.client.options.clock.Timer(d)
@@ -815,6 +836,11 @@ func contextWithOptionalTimeout(parent context.Context, timeout time.Duration) (
 // runnerSettlementContext returns the active settlement window if live,
 // otherwise fallback if live, otherwise installs a detached DrainTimeout window
 // (except during drain, where an expired window is retained).
+//
+// The new window exists because settling on a finished context would fail as a
+// cancellation the runner itself caused. A drain keeps its expired window instead:
+// a settlement past the drain deadline must be refused, not given a fresh budget on
+// every attempt.
 func runnerSettlementContext(r *Runner, fallback context.Context) context.Context {
 	r.mu.Lock()
 	window := r.settleCtx
@@ -837,7 +863,8 @@ func runnerSettlementContext(r *Runner, fallback context.Context) context.Contex
 }
 
 // beginSettlementWindow installs a detached settlement window bounded by DrainTimeout.
-// Prior windows are retired without cancelling in-flight settlements.
+// A window it replaces is not cancelled, because a settlement may still be running
+// on it; that window's own timer releases it.
 func (r *Runner) beginSettlementWindow(base context.Context) { //nolint:contextcheck // detached base prevents parent cancel from aborting settlements.
 	if base == nil {
 		base = context.Background()

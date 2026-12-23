@@ -164,8 +164,12 @@ func failedPublishIndexes(records []*kgo.Record, results kgo.ProduceResults) (ma
 	return failed, nil
 }
 
+// defaultKafkaBatchLinger equals franz-go's own default. It is passed explicitly so the value in
+// force is the driver's.
 const defaultKafkaBatchLinger = 10 * time.Millisecond
 
+// resolveCompression returns the codec preference for kafka.compression. A named codec gets no
+// fallback: a fallback could publish an encoding the operator did not choose and cannot see.
 func resolveCompression(options map[string]string) ([]kgo.CompressionCodec, error) {
 	value, ok := options["kafka.compression"]
 	if !ok {
@@ -187,6 +191,8 @@ func resolveCompression(options map[string]string) ([]kgo.CompressionCodec, erro
 	}
 }
 
+// resolveBatchLinger accepts zero, which disables lingering. It refuses a negative value instead
+// of clamping it, so a typo does not silently turn lingering off.
 func resolveBatchLinger(options map[string]string) (time.Duration, error) {
 	value, ok := options["kafka.batchLinger"]
 	if !ok {

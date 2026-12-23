@@ -58,6 +58,8 @@ func TestPublishRejectsBodyExceedingCodecLimit(t *testing.T) {
 	require.Empty(t, producer.messages)
 }
 
+// TestRetrySuccessorIgnoresCodecBodyLimit pins that the limit applies to caller publishes only. On
+// a retry copy it would lose a message the broker already accepted.
 func TestRetrySuccessorIgnoresCodecBodyLimit(t *testing.T) {
 	producer := &dispatchProducer{}
 	client, runner := newRetryBridgeRunner(t, producer, "orders.retry.created")
@@ -111,6 +113,7 @@ func TestPublishPriorityReachesDriver(t *testing.T) {
 	}
 }
 
+// blockingCodec holds a publish inside encoding: it is admitted and has not reached the driver.
 type blockingCodec struct {
 	encodeStarted     chan struct{}
 	encodeStartedOnce chan struct{}
@@ -131,6 +134,8 @@ func (c blockingCodec) Encode(v any) ([]byte, error) {
 }
 func (blockingCodec) Decode(data []byte, v any) error { return json.Unmarshal(data, v) }
 
+// TestCloseWaitsForPublishStillEncoding pins that a publish counts as in flight from its admission.
+// Otherwise Close sees an idle client and closes the connection under it.
 func TestCloseWaitsForPublishStillEncoding(t *testing.T) {
 	t.Parallel()
 	producer := &stubProducer{}

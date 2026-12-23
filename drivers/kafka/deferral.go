@@ -50,6 +50,8 @@ func (c *consumer) dueTime(record *kgo.Record) (time.Time, bool) {
 func (c *consumer) admissionLocked(record *kgo.Record) bool {
 	key := partitionKey{destination: record.Topic, partition: record.Partition}
 	requeued := c.requeued[key] > 0
+	// A requeued record was due once already, so the delay does not hold it again. A user pause
+	// below still does: a requeue does not undo it.
 	if !requeued {
 		if due, deferred := c.dueTime(record); deferred && due.After(c.currentTime()) {
 			c.setHeadHoldLocked(key, due)
@@ -124,6 +126,8 @@ func (c *consumer) resumePartitionIfFreeLocked(key partitionKey) {
 	c.client.ResumeFetchPartitions(map[string][]int32{key.destination: {key.partition}})
 }
 
+// syncReadAheadPauses reconciles every partition's read-ahead pause with its queue. It walks
+// both maps: a paused partition may have no queue left, and a queued one may not be paused yet.
 func (c *consumer) syncReadAheadPauses() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -135,6 +139,8 @@ func (c *consumer) syncReadAheadPauses() {
 	}
 }
 
+// syncReadAheadPauseLocked never holds a partition that has a requeue waiting, because the
+// redelivery has to reach the head first.
 func (c *consumer) syncReadAheadPauseLocked(key partitionKey) {
 	requeued := c.requeued[key] > 0
 	_, held := c.partitionPauses[key][partitionPauseReadAhead]
@@ -185,6 +191,8 @@ func recordBytes(record *kgo.Record) int {
 	return size
 }
 
+// syncHeadTimerLocked points the timer at the earliest hold, expired ones included. Use it when
+// a hold changes; after a fire use rearmHeadTimerLocked.
 func (c *consumer) syncHeadTimerLocked() {
 	var earliest time.Time
 	for _, due := range c.heldUntil {
@@ -232,6 +240,8 @@ func (c *consumer) armHeadTimerLocked(earliest time.Time) {
 	}
 }
 
+// headHoldLoop wakes the poll loop when the earliest held head comes due. It ends with the poll
+// loop, because nothing is left to wake then and a consumer closed without Stop would leak it.
 func (c *consumer) headHoldLoop() {
 	for {
 		c.mu.Lock()
@@ -255,7 +265,8 @@ func (c *consumer) headHoldLoop() {
 		case <-changed:
 		case <-timerC:
 			c.mu.Lock()
-			// Ignore stale buffered fires from a replaced timer.
+			// Ignore a fire buffered by a timer that was since replaced. Acting on it would stop
+			// the new timer and leave a held head with nothing to wake it.
 			if c.headTimerSet && c.headTimer.C == timerC {
 				c.headTimer.Stop()
 				c.headTimerSet = false

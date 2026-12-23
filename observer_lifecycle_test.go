@@ -198,6 +198,8 @@ func TestObserverDrain(t *testing.T) {
 
 var errBindingObserverBound = errors.New("observer already bound")
 
+// bindingObserver counts every unbind and is deliberately not idempotent, so a double release shows
+// in unbinds.
 type bindingObserver struct {
 	stubObserver
 	bindErr               error

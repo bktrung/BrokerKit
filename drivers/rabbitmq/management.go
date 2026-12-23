@@ -62,6 +62,9 @@ func invalidEndpointError(err error) error {
 	return fmt.Errorf("rabbitmq: invalid management endpoint: %w", err)
 }
 
+// managementTransport clones http.DefaultTransport while that is the standard type. An application
+// or an instrumentation library may have replaced it with another RoundTripper, which has no TLS
+// settings to change, so the fallback repeats the standard timeouts.
 func managementTransport(tlsClientConfig *tls.Config) *http.Transport {
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
@@ -322,6 +325,7 @@ func (m *managementClient) listExchanges(ctx context.Context) ([]managementExcha
 	return managementGet[[]managementExchange](ctx, m, m.exchangesPath(), "exchanges")
 }
 
+// getQueue reports the arguments the broker actually holds, which QueueDeclarePassive does not.
 func (m *managementClient) getQueue(ctx context.Context, name string) (managementQueue, error) {
 	return managementGet[managementQueue](ctx, m, m.queuePath(name), fmt.Sprintf("queue %q", name))
 }

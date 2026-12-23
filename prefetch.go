@@ -72,6 +72,10 @@ func (s laneSizing) retryWeight(priority Priority) int {
 // Clipping the product before the division instead would shrink the share of
 // any lane whose product passed the prefetch bound: 256 slots at weight 1024
 // of a total of 1024 is a share of 256, and clipped first it was 64.
+//
+// The floor matters at low concurrency, where a share is one or two slots. A window
+// that small leaves handler slots waiting a broker round trip behind their own
+// acknowledgements instead of finding work in hand.
 func (s laneSizing) capacity(weight int) int {
 	share := (s.concurrency*weight + s.totalWeight - 1) / s.totalWeight
 	return boundedMul(max(share, minimumLaneCapacity), s.factor)

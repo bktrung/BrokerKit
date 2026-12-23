@@ -125,7 +125,8 @@ func runDrain(group *groupContext) {
 	group.Check("expired stop deadline returns drain timeout", func(t *testing.T) {
 		dest := group.dest("drain.timeout")
 		_, consumer := openPair(t, group, dest, 1)
-		// Already-expired deadline probes ErrDrainTimeout identity without waiting for a flush.
+		// An already expired deadline checks the identity of ErrDrainTimeout. It does
+		// not show a Stop that expires during its final flush.
 		ctx, cancel := context.WithTimeout(group.ctx, 0)
 		defer cancel()
 		<-ctx.Done()
@@ -212,7 +213,10 @@ func runDrain(group *groupContext) {
 		ackMessage(t, group, receiveBody(t, group, openConsumer(t, group, dest, 1), string(message.Body)))
 		group.record(BehaviorEvent{ID: "drain-release-redelivery", Outcome: "redelivered", FinalDestination: dest})
 
-		// An ack of a later message must not drop an earlier unsettled one on Release.
+		// Release hands back every delivery it did not settle, so an ack of a later
+		// message must not carry an earlier unsettled one away. The acknowledged body may
+		// arrive again: a driver that commits contiguously cannot commit past the earlier
+		// one, and at-least-once delivery permits the repeat.
 		ordered := group.dest("drain.release-after-ack")
 		orderedProducer := newPlacedProducer(t, group, ordered, driver.ProducerConfig{Effective: &group.effective})
 		orderedGroup := "drain-release-after-ack-" + group.runID + "-" + group.profile.String()

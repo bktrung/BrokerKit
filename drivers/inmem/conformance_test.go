@@ -163,6 +163,7 @@ func TestInspectorSeparatesDeferredMessages(t *testing.T) {
 	ctx, raw, p := openTest(t, nil, driver.DestinationSpec{Name: dest})
 	t.Cleanup(func() { _ = p.Close(ctx); _ = raw.Close(ctx) })
 	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: dest})
+	// Redeclared with a delay, so the second message parks while the first stays ready.
 	_, err := raw.Admin().EnsureTopology(ctx, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: dest, Delay: time.Hour}}})
 	require.NoError(t, err)
 	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: dest})
@@ -249,6 +250,9 @@ func assertOnlyBacklogSkips(t *testing.T, report conformance.Report) {
 	}, skipped[conformance.ProfileStrictPortability])
 }
 
+// TestConformanceBoundedTiming runs the real bounded-lateness check in a child process,
+// because a deliberately early or late driver must fail a testing.T without failing this
+// test.
 func TestConformanceBoundedTiming(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"publication-latency", "early", "late"} {
@@ -333,6 +337,8 @@ func (p boundedTimingProducer) Publish(ctx context.Context, messages ...driver.O
 		}
 		switch p.conn.mode {
 		case "publication-latency":
+			// Publishing takes one second before the broker accepts, so the message is
+			// really due one second later than the check's first clock sample.
 			p.conn.fake.Advance(time.Second)
 		case "early":
 			p.conn.mu.Lock()
@@ -353,6 +359,8 @@ type boundedTimingFixture struct {
 }
 
 func (f boundedTimingFixture) Advance(duration time.Duration) {
+	// Advance far enough to release the late delivery, so the check rejects its
+	// ReceivedAt instead of timing out.
 	if f.mode == "late" {
 		duration += time.Second
 	}

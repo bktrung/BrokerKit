@@ -15,6 +15,8 @@ import (
 	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
+// drainProbeConsumer records ctx.Err inside Stop, because the teardown after a failed wait must not
+// inherit the context that ended the wait.
 type drainProbeConsumer struct {
 	mu                 sync.Mutex
 	stops              int
@@ -171,6 +173,7 @@ func TestDrainAfterRunBehaviours(t *testing.T) {
 		require.NoError(t, stopCtx)
 		require.Equal(t, lifecycle.Aborted, r.lifecycle.State())
 	})
+	// A release on the cancelled context would give the broker nothing back.
 	t.Run("release outlives cancelled parent", func(t *testing.T) {
 		p := newDrainProbeConsumer()
 		r, c, fake := newDrainRunner(t, p, true)
@@ -193,6 +196,7 @@ func TestDrainAfterRunBehaviours(t *testing.T) {
 		require.NoError(t, stopCtx)
 		require.Equal(t, lifecycle.Aborted, r.lifecycle.State())
 	})
+	// Only the failure path detaches from the settlement context.
 	t.Run("success-path release honours settlement context", func(t *testing.T) {
 		p := newDrainProbeConsumer()
 		p.stopStarted, p.stopHonoursContext = make(chan struct{}), true
@@ -277,6 +281,8 @@ func TestDrainAfterRunBehaviours(t *testing.T) {
 	})
 }
 
+// rebuildDrainContext blocks the rebuild waiter in Err before it can report, so Drain's event can
+// reach the owner first.
 type rebuildDrainContext struct {
 	context.Context
 	ready   func() bool
@@ -293,6 +299,8 @@ func (c *rebuildDrainContext) Err() error {
 	return c.Context.Err()
 }
 
+// newRebuildDrainObserver holds Drain after it closed drainStarted and before it sends its event,
+// so the rebuild waiter's report arrives first.
 func newRebuildDrainObserver(entered, resume chan struct{}) *stubObserver {
 	return &stubObserver{onStart: func(ctx context.Context, e StartEvent, _ Token) context.Context {
 		if e.Kind == ObserverDrain {
@@ -303,6 +311,9 @@ func newRebuildDrainObserver(entered, resume chan struct{}) *stubObserver {
 	}}
 }
 
+// startRebuildDrainRunner leaves the reconnecting state to its callers, which set it by hand with
+// no attempt behind it. A real attempt would abandon the runner and could release the consumer
+// first.
 func startRebuildDrainRunner(t *testing.T, probe *drainProbeConsumer, observer Observer, open func(context.Context) (driver.Consumer, error)) (*Runner, *Client, *rebuildDrainContext, <-chan error, <-chan struct{}) {
 	t.Helper()
 	conn := &stubConn{onConsume: func(ctx context.Context, _ driver.ConsumerConfig) (driver.Consumer, error) { return open(ctx) }}
@@ -501,6 +512,8 @@ func TestRunnerDrainDuringRebuildWait(t *testing.T) {
 }
 
 var (
+	// Distinct errors, so a caller that returns the owner's result differs from one that returns
+	// its own.
 	errTeardownStopRefused    = errors.New("consumer stop refused")
 	errTeardownReleaseRefused = errors.New("consumer release refused")
 )
@@ -515,6 +528,8 @@ func sameTeardownResult(t *testing.T, a, b error) {
 	require.ErrorIs(t, a, b)
 }
 
+// waitForTeardownJoin waits for the second clock waiter, which is the loser's own bound. If the
+// loser returns first, it went to the driver itself.
 func waitForTeardownJoin(t *testing.T, fake *clock.Fake, loser <-chan error, what string) {
 	t.Helper()
 	waitUntil(t, 2*time.Second, func() bool {
@@ -527,6 +542,8 @@ func waitForTeardownJoin(t *testing.T, fake *clock.Fake, loser <-chan error, wha
 	})
 }
 
+// TestConsumerTeardownOwnership pins that the first of Stop and Release to arrive owns the
+// teardown. The other joins it under its own budget and reports the same result.
 func TestConsumerTeardownOwnership(t *testing.T) {
 	t.Run("drain-first", func(t *testing.T) {
 		p := newDrainProbeConsumer()
@@ -576,6 +593,7 @@ func TestConsumerTeardownOwnership(t *testing.T) {
 		require.Len(t, c.unreleasedConsumers, 1)
 		require.Equal(t, epoch, c.unreleasedConsumers[0].epoch)
 	})
+	// One advance expires both budgets. The owner's call is held so it cannot finish first.
 	t.Run("loser waits within own budget", func(t *testing.T) {
 		p := newDrainProbeConsumer()
 		r, _, fake := newDrainRunner(t, p, true)
@@ -623,6 +641,8 @@ func TestConsumerTeardownOwnership(t *testing.T) {
 			})
 		}
 	})
+	// The consumer pointer is never cleared, so a late abandon still reaches a drained runner. It
+	// must report the finished teardown and not start another.
 	t.Run("abandon after terminal drain joins missed teardown", func(t *testing.T) {
 		p := newDrainProbeConsumer()
 		r, _, _ := newDrainRunner(t, p, true)

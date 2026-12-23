@@ -6,23 +6,30 @@ import (
 	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
-// workKind identifies an operation checked by Client.admit.
+// workKind identifies an operation checked by Client.admit. Each kind exists
+// because its call site needs a different combination of the client's state.
 type workKind uint8
 
 const (
-	// workPublishEntry gates PublishBatch before counting in-flight publishes.
+	// workPublishEntry gates PublishBatch before counting in-flight publishes. It
+	// needs a Ready client: once Close begins, a new application publish is refused
+	// even while the producer still stands.
 	workPublishEntry workKind = iota
-	// workPublish gates shared-producer publishes, including retry/DLQ copies during drain.
+	// workPublish gates shared-producer publishes. It admits while the producer
+	// stands, so a Close that is draining does not stop the retry or dead-letter
+	// copy a runner needs to settle the delivery it holds.
 	workPublish
 	// workSubscribe gates Client.Subscribe before and after resolving config.
 	workSubscribe
-	// workRun gates Runner.Run before it owns a consumer.
+	// workRun gates Runner.Run before it owns a consumer. It admits a connection
+	// that is being rebuilt, because the consumer open waits that attempt out.
 	workRun
 	// workConsumerAdmission gates attaching a newly opened consumer to a live epoch.
 	workConsumerAdmission
 	// workReconnect gates Client.requestReconnect.
 	workReconnect
-	// workHealth gates Client.Health.
+	// workHealth gates Client.Health. It reports a connection fault ahead of a
+	// shutdown in progress.
 	workHealth
 )
 
@@ -64,6 +71,16 @@ func (c *Client) staleClaimLocked(epoch uint64) bool {
 // admit checks whether kind may proceed under Client's independent lifecycle,
 // producerTeardown, and connection axes. A non-zero epoch rejects stale claims
 // after a connection swap. Caller holds c.mu.
+//
+// No axis implies another, so the axes cannot be folded into one state: a Close
+// that timed out after the producer teardown leaves producerTeardown set with the
+// lifecycle back in Aborted, and an exhausted reconnect leaves reconnectErr set
+// with the lifecycle still Ready.
+//
+// Publishing and subscribing differ on purpose. A successor publish is admitted
+// while Draining or Aborted, which lets a runner settle what it holds. A
+// subscribe is refused as soon as shutdown begins, because nothing would drain
+// the work it creates.
 func (c *Client) admit(kind workKind, epoch uint64) error {
 	conn := c.connStateLocked()
 	life := c.lifecycleLocked()

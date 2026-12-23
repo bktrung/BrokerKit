@@ -30,6 +30,9 @@ func (c *consumer) detachAllTrackersLocked() []*ackTracker {
 	return trackers
 }
 
+// trackerForLocked returns the partition's tracker, building one on the first record of an
+// ownership. A revoke detaches the tracker, so a new assignment never inherits the commit point
+// of an ownership that ended.
 func (c *consumer) trackerForLocked(record *kgo.Record) *ackTracker {
 	key := partitionKey{destination: record.Topic, partition: record.Partition}
 	if tracker := c.trackers[key]; tracker != nil {
@@ -43,6 +46,9 @@ func (c *consumer) trackerForLocked(record *kgo.Record) *ackTracker {
 	return tracker
 }
 
+// trackerBaseLocked returns the lowest offset this consumer still owes a delivery for. A higher
+// base would mark a queued record as already settled: deliverHead would skip it, and later
+// commits would pass over it and lose it.
 func (c *consumer) trackerBaseLocked(key partitionKey, base int64) int64 {
 	for _, pending := range c.pending[key] {
 		if pending.Offset < base {
@@ -70,6 +76,10 @@ type revokedAssignment struct {
 	tracker *ackTracker
 }
 
+// dropTracker marks one partition not owned and detaches its tracker. It releases the slots
+// nothing here can settle any more: a queued requeue will not be redelivered by this consumer,
+// and a delivery still in messages never reached a caller. A delivery the caller holds keeps its
+// slot, because its settlement is what the revoke waits for.
 func (c *consumer) dropTracker(destination string, partition int32) *ackTracker {
 	c.deliveryMu.Lock()
 	defer c.deliveryMu.Unlock()
@@ -96,6 +106,9 @@ func (c *consumer) dropTracker(destination string, partition int32) *ackTracker 
 	return tracker
 }
 
+// discardBufferedLocked removes key's unread deliveries from messages and puts the others back
+// in order. The caller holds deliveryMu, so no delivery is between its charge and its send.
+// Putting them back cannot block, because the channel held all of them a moment ago.
 func (c *consumer) discardBufferedLocked(key partitionKey) []*settler {
 	buffered := make([]*settler, 0, 1)
 	var kept []driver.InboundMessage
@@ -142,9 +155,19 @@ func (c *consumer) revokeTrackers(revoked []revokedAssignment) {
 
 var errRevokeCommitBound = errors.New("kafka: revoke commit bound expired")
 
+// commitSettledPrefix commits what each revoked ownership settled, so the next owner starts at
+// the first record this consumer did not finish. It reads the points after the wait and after
+// Drop, so settlements made during the wait are included.
+//
+// It has its own bound: rebalanceDrainTimeout is the handler wait, and a slow commit must not
+// push the callback past the rebalance timeout. A commit that fails or runs out of time is
+// reported and otherwise ignored, because the next owner redelivers from the offset the broker
+// has.
 func (c *consumer) commitSettledPrefix(ctx context.Context, revoked []revokedAssignment) {
 	points := make(map[partitionKey]int64, len(revoked))
 	for _, assignment := range revoked {
+		// A partition with no tracker delivered nothing. Sending it as offset 0 would move its
+		// committed offset back to the start.
 		if assignment.tracker != nil {
 			points[assignment.key] = assignment.tracker.CommitPoint()
 		}
@@ -171,6 +194,8 @@ func (c *consumer) commitSettledPrefix(ctx context.Context, revoked []revokedAss
 			}
 		}
 	case <-timer.C:
+		// Return on the timer without waiting for the sender. The abandoned request carries only
+		// settled offsets, so it cannot skip an unhandled record if it still lands.
 		cancel()
 		c.reportRevokeCommitExpired(points, bound)
 	}
@@ -191,6 +216,8 @@ func (c *consumer) settleBound() time.Duration {
 }
 
 // commitBound is one third of settleBound so wait+commit stays inside 80% of the group timeout.
+// It is separate from the wait because an operator sets rebalanceDrainTimeout as the time
+// handlers get.
 func (c *consumer) commitBound() time.Duration { return c.settleBound() / 3 }
 
 type partitionWarning struct {
@@ -199,12 +226,24 @@ type partitionWarning struct {
 	budget      int
 }
 
+// assignmentWarningsLocked reports, once per destination, that this member owns fewer partitions
+// than the destination has slots. Each partition has one delivery outstanding, so the extra
+// slots stay idle.
+//
+// It counts c.owned, not the callback's partitions: a cooperative rebalance names only the
+// partitions that changed hands. A cooperative rebalance can also deliver an assignment over
+// several callbacks, and nothing says whether another follows, so a member can be warned about a
+// shortfall that the next callback fills. That false positive is accepted; the alternative is
+// waiting for a round that may never come. warned is never cleared, so a group that churns does
+// not repeat the warning.
 func (c *consumer) assignmentWarningsLocked(assigned map[string][]int32) []partitionWarning {
 	if c.warned == nil {
 		c.warned = make(map[string]bool)
 	}
 	var warnings []partitionWarning
 	for destination := range assigned {
+		// A retry destination's slots wait out a delay, so its partition count is not a
+		// throughput limit worth a warning.
 		if c.warned[destination] || c.cfg.Delays[destination] > 0 {
 			continue
 		}
@@ -273,10 +312,14 @@ func (c *consumer) onPartitionsAssigned(_ context.Context, _ *kgo.Client, partit
 	c.syncHeadTimerLocked()
 	c.mu.Unlock()
 	c.assignmentMu.Unlock()
+	// Log with no lock held: the log handler is the caller's and may block, and the poll loop
+	// and every settler need c.mu.
 	c.logPartitionWarnings(warnings)
 	c.sendRebalanceError("assigned", partitions)
 }
 
+// detachPartitions pauses and disowns partitions. The franz-go pause outlives the partition's
+// entry in partitionPauses; onPartitionsAssigned resumes the fetch if the partition comes back.
 func (c *consumer) detachPartitions(partitions map[string][]int32) []revokedAssignment {
 	c.assignmentMu.Lock()
 	defer c.assignmentMu.Unlock()
@@ -290,6 +333,9 @@ func (c *consumer) detachPartitions(partitions map[string][]int32) []revokedAssi
 	return c.unown(partitions)
 }
 
+// onPartitionsRevoked disowns the partitions, waits for the deliveries callers still hold, drops
+// the trackers and commits what was settled, in that order. A delivery the wait does not reach
+// is redelivered by the next owner: at-least-once permits that duplicate, but not a loss.
 func (c *consumer) onPartitionsRevoked(ctx context.Context, _ *kgo.Client, partitions map[string][]int32) {
 	if len(partitions) == 0 {
 		return
@@ -309,6 +355,9 @@ func (c *consumer) onPartitionsRevoked(ctx context.Context, _ *kgo.Client, parti
 	c.mu.Unlock()
 }
 
+// onPartitionsLost neither waits nor commits: the coordinator is unlikely to accept this
+// member's commits any more, which is why franz-go's own default here is a no-op. The next owner
+// redelivers what was not committed.
 func (c *consumer) onPartitionsLost(_ context.Context, _ *kgo.Client, partitions map[string][]int32) {
 	if len(partitions) == 0 {
 		return

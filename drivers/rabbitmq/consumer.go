@@ -63,6 +63,8 @@ const (
 
 var consumerConstructionHook func(*consumer, consumerConstructionPhase)
 
+// newConsumer opens one channel per destination, so each lane has its own broker credit. A failure
+// partway closes the lanes already opened and joins their goroutines.
 func newConsumer(ctx context.Context, conn *conn, cfg driver.ConsumerConfig) (*consumer, error) {
 	seen := make(map[string]struct{}, len(cfg.Destinations))
 	for _, destination := range cfg.Destinations {
@@ -105,7 +107,9 @@ func newConsumer(ctx context.Context, conn *conn, cfg driver.ConsumerConfig) (*c
 			return rollback(classifyAMQP("consumer", driver.KindFatal, err))
 		}
 		tag := nextConsumerTag()
-		// Register cancel/close listeners before Consume so early shutdowns are not dropped silently.
+		// Register both listeners before Consume. A queue deleted during the attach can close the
+		// channel at once, and amqp091 closes a listener registered after that without sending it an
+		// error, so the broker's reason would be lost.
 		cancels := channel.NotifyCancel(make(chan string, 1))
 		closes := channel.NotifyClose(make(chan *amqp.Error, 1))
 		exclusive := c.consumeExclusive(destination)
@@ -162,6 +166,8 @@ func totalPrefetch(cfg driver.ConsumerConfig, brokerPrefetch int) int {
 	for index, destination := range cfg.Destinations {
 		total += effectivePrefetch(cfg, destination, index, brokerPrefetch)
 	}
+	// Broker credit can exceed what tryAdmit lets through. Charged deliveries never pass
+	// cfg.Prefetch, so a larger buffer would only waste memory.
 	if cfg.Prefetch > 0 && cfg.Prefetch < total {
 		total = cfg.Prefetch
 	}
@@ -171,6 +177,8 @@ func totalPrefetch(cfg driver.ConsumerConfig, brokerPrefetch int) int {
 	return total
 }
 
+// validateBrokerPrefetch rejects an override below any lane's SDK window, because broker credit
+// would then keep that lane from ever filling its window. Zero means no override.
 func validateBrokerPrefetch(cfg driver.ConsumerConfig, brokerPrefetch int) error {
 	if brokerPrefetch == 0 {
 		return nil
@@ -187,6 +195,8 @@ func validateBrokerPrefetch(cfg driver.ConsumerConfig, brokerPrefetch int) error
 	return nil
 }
 
+// effectivePrefetch returns the broker credit of one destination. The override applies to each
+// destination and is not a total to split. It does not widen the SDK's own lane windows.
 func effectivePrefetch(cfg driver.ConsumerConfig, _ string, index, brokerPrefetch int) int {
 	if brokerPrefetch > 0 {
 		return brokerPrefetch
@@ -194,6 +204,8 @@ func effectivePrefetch(cfg driver.ConsumerConfig, _ string, index, brokerPrefetc
 	return cfg.DestinationPrefetch(index)
 }
 
+// rollbackConstruction joins without a bound: the caller's context may already be over, and nobody
+// else holds the half-built consumer to retry its teardown.
 func (c *consumer) rollbackConstruction() error {
 	c.mu.Lock()
 	c.state = teardownStopped
@@ -258,6 +270,8 @@ func (c *consumer) Backlog(ctx context.Context) (map[string]driver.BacklogSample
 			if err := ctx.Err(); err != nil {
 				return nil, classify("backlog", driver.KindTransient, err)
 			}
+			// The head timestamp only enriches the sample. A failed read leaves it unknown and keeps
+			// the usable count, unless the caller's own context ended.
 			queue, err := c.conn.management.getQueue(ctx, lane.destination)
 			if err == nil {
 				sample.HeadEnqueuedAt, sample.HeadSource = queue.headEnqueuedAt()

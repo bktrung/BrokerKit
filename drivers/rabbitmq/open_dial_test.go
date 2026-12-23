@@ -64,6 +64,7 @@ func writeAMQPMethod(socket net.Conn, channel, class, method uint16, body []byte
 	return err
 }
 
+// connectionStartFrame is the frame the client waits for before it sends its credentials.
 func connectionStartFrame() []byte {
 	const mechanisms, locale = "PLAIN AMQPLAIN EXTERNAL", "en_US"
 	payload := []byte{0, 10, 0, 10, 0, 9, 0, 0, 0, 0}
@@ -75,6 +76,7 @@ func connectionStartFrame() []byte {
 	return append(append(frame, payload...), 0xce)
 }
 
+// dialGoroutines counts goroutines still running a closure of dial.
 func dialGoroutines() int {
 	buf := make([]byte, 1<<20)
 	return strings.Count(string(buf[:runtime.Stack(buf, true)]), "rabbitmq.dial.func")
@@ -116,6 +118,8 @@ func listenPeer(t *testing.T, onAccept func(net.Conn)) (string, func() int) {
 	return ln.Addr().String(), func() int { return int(dials.Load()) }
 }
 
+// unreachableLoopbackEndpoint returns a port that was just released, so a dial to it fails at once
+// with a transient error.
 func unreachableLoopbackEndpoint(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -127,6 +131,8 @@ func unreachableLoopbackEndpoint(t *testing.T) string {
 	return "amqp://guest:guest@" + addr + "/"
 }
 
+// refuseAfterStartOk drops the socket after connection.start-ok. amqp091 reports that as
+// ErrCredentials, the same error rejected credentials produce.
 func refuseAfterStartOk(sock net.Conn) {
 	defer sock.Close()
 	_ = sock.SetDeadline(clock.NewReal().Now().Add(time.Second))
@@ -145,6 +151,8 @@ func credentialRefusingEndpoint(t *testing.T) (string, func() int) {
 	return "amqp://guest:guest@" + addr + "/", dials
 }
 
+// vhostRefusingEndpoint accepts the credentials and answers connection.open with the
+// connection.close RabbitMQ sends for a vhost it will not open: a 530 with reason.
 func vhostRefusingEndpoint(t *testing.T, reason string) (string, func() int) {
 	t.Helper()
 	addr, dials := listenPeer(t, func(sock net.Conn) {
@@ -159,15 +167,18 @@ func vhostRefusingEndpoint(t *testing.T, reason string) (string, func() int) {
 		if _, err := readAMQPFrame(sock); err != nil {
 			return
 		}
+		// connection.tune: channel-max 0, frame-max 131072, heartbeat 0.
 		tune := binary.BigEndian.AppendUint32([]byte{0, 0}, 131072)
 		if writeAMQPMethod(sock, 0, 10, 30, append(tune, 0, 0)) != nil {
 			return
 		}
+		// tune-ok, then connection.open.
 		for range 2 {
 			if _, err := readAMQPFrame(sock); err != nil {
 				return
 			}
 		}
+		// connection.close: reply code, reply text, then connection.open (10, 40) as the failed method.
 		closing := binary.BigEndian.AppendUint16(nil, amqp.NotAllowed)
 		closing = append(append(closing, byte(len(reason))), reason...) //nolint:gosec // short test literals
 		_ = writeAMQPMethod(sock, 0, 10, 50, append(closing, 0, 10, 0, 40))
@@ -235,6 +246,7 @@ func startSilentDial(t *testing.T, scheme string, timeout time.Duration) (net.Co
 func assertSilentDialClosed(t *testing.T, server net.Conn) {
 	t.Helper()
 	_ = server.SetReadDeadline(clock.NewReal().Now().Add(500 * time.Millisecond))
+	// Read past the AMQP header or TLS ClientHello to see whether the peer has closed.
 	_, err := io.Copy(io.Discard, server)
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
@@ -249,6 +261,7 @@ func TestCanceledDialThatFailsLaterLeavesNoGoroutine(t *testing.T) {
 	if err := <-dialed; err == nil {
 		t.Fatal("dial() error = nil, want cancellation")
 	}
+	// The dial has already returned; now its socket fails as well.
 	_ = server.Close()
 	waitForDialGoroutines(t)
 }
@@ -265,6 +278,8 @@ func TestOpenRefusesUnreadableTLSMaterialAsFatal(t *testing.T) {
 	}
 }
 
+// amqp091 writes the dialed host into an empty ServerName. Open shares one TLS config across its
+// endpoints, so a dial that changed it would check later endpoints against the first one's name.
 func TestDialLeavesTheSharedTLSConfigUntouched(t *testing.T) {
 	addr, _ := listenPeer(t, func(sock net.Conn) { _ = sock.Close() })
 	shared := &tls.Config{MinVersion: tls.VersionTLS12}
@@ -310,6 +325,9 @@ func TestSilentDialCancelAndTimeout(t *testing.T) {
 	}
 }
 
+// One refused pass could be a dropped handshake, which the client reports with the same error, so
+// Open must see the refusal on every pass of its budget. The count is a literal so that a changed
+// budget fails here.
 func TestOpenGivesUpOnlyAfterTheRefusalRepeats(t *testing.T) {
 	retryWait := openRetryWait
 	openRetryWait = func(context.Context) error { return nil }
@@ -348,6 +366,8 @@ func TestOpenClassifiesAVhostRefusal(t *testing.T) {
 			waits := 0
 			openRetryWait = func(ctx context.Context) error {
 				waits++
+				// Twice the refusal budget runs back to back, so a limit wrongly treated as a refusal
+				// would end Open there. After that, wait out the timeout instead of redialing in a loop.
 				if waits <= 40 {
 					return nil
 				}
@@ -382,6 +402,7 @@ func TestOpenClassifiesAVhostRefusal(t *testing.T) {
 	}
 }
 
+// The error must name both the timeout that ended Open and the refusal that no retry repairs.
 func TestOpenJoinsAndPreservesRefusalOnTimeout(t *testing.T) {
 	t.Run("mixed endpoints stay transient", func(t *testing.T) {
 		retryWait := openRetryWait

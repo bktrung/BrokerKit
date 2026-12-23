@@ -234,6 +234,8 @@ func TestRunnerRedeliversAbandonedMessageAfterFreshConsumer(t *testing.T) {
 	require.NoError(t, client.Close(context.Background()))
 }
 
+// graceClock reports when a timer of one specific duration is armed. Counting timers would
+// not do: the runner arms others, and a count cannot tell which one appeared.
 type graceClock struct {
 	*clock.Fake
 	delay time.Duration
@@ -248,6 +250,11 @@ func (c *graceClock) Timer(d time.Duration) clock.Timer {
 	return c.Fake.Timer(d)
 }
 
+// TestDrainCompletesWithoutFiringTheHandlerGraceTimer proves that Drain costs the work and
+// not the grace delay. Finishing the runner is what ends Drain's timers, so a runner that
+// waited for them first would wait for itself until the delay was spent. The clock never
+// advances, so such a Drain fails on its context deadline. The handler is released only
+// after the timer is armed, so the runner cannot finish before the timer exists.
 func TestDrainCompletesWithoutFiringTheHandlerGraceTimer(t *testing.T) {
 	const (
 		drainTimeout = 2 * time.Second

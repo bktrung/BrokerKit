@@ -189,6 +189,9 @@ func TestCloseDoesNotWaitForHealthProbe(t *testing.T) {
 	require.NoError(t, waitCh(t, healthDone, time.Second, "health"))
 }
 
+// TestReadyRequiresEveryRunnerToConsume separates Ready from Health. Health stays nil while a
+// runner is unstarted or opening, so Ready is what tells a live client from one that can receive
+// traffic.
 func TestReadyRequiresEveryRunnerToConsume(t *testing.T) {
 	recorded := &recordingClock{Fake: clock.NewFake(time.Unix(950, 0))}
 	d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 8)}

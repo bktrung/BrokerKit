@@ -38,7 +38,8 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 		return handlerResult{stuck: true}
 	}
 	// Admit before starting ObserverProcess so a latched leftover threshold
-	// never emits a phantom Start+Abandoned pair.
+	// never emits a phantom Start+Abandoned pair. A refused delivery is requeued
+	// like a stuck one, never acknowledged or dropped.
 	invocation := r.admitUserInvocation()
 	if invocation == nil {
 		return handlerResult{stuck: true}
@@ -108,7 +109,7 @@ func invokeHandlerMessage(r *Runner, parent context.Context, handler Handler, ev
 	return result
 }
 
-// handlerCall is one handler invocation the pool worker is waiting on.
+// handlerCall is one handler invocation a dispatch worker is waiting on.
 type handlerCall struct {
 	r          *Runner
 	ctx        context.Context

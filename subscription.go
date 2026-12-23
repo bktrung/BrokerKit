@@ -128,7 +128,8 @@ type Runner struct {
 	// asyncGroup owns handler and terminal-callback goroutines. finishRunner
 	// cancels their contexts without waiting so shutdown stays bounded.
 	asyncGroup sync.WaitGroup
-	// Leftover accounting belongs to the runner, not a consumer generation.
+	// Leftover accounting belongs to the runner, not a consumer generation: a
+	// rebuilt consumer does not end its predecessor's user goroutines.
 	leftoverCount         int
 	leftoverFailed        bool
 	leftoverLimit         chan struct{}
@@ -165,7 +166,8 @@ type userInvocation struct {
 }
 
 // admitUserInvocation checks the leftover latch and registers work on
-// asyncGroup under r.mu. Returns nil once the threshold has latched.
+// asyncGroup under r.mu, so admission and the latch have one order. Returns nil
+// once the threshold has latched; work admitted before that still runs.
 func (r *Runner) admitUserInvocation() *userInvocation {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -189,11 +191,16 @@ func (r *Runner) launchUserInvocation(inv *userInvocation, run func(*userInvocat
 func (r *Runner) markUserLeftover(inv *userInvocation) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// A timeout watcher can fire just as the user code returns. If the completion
+	// takes r.mu first, returned stops a stale count here. If this call takes it
+	// first, the completion gives the count back.
 	if inv.returned || inv.leftover {
 		return
 	}
 	// Do not fail a runner that is already stopping/draining: Drain and Close
-	// abandon in-flight work on their own budget and must exit cleanly.
+	// abandon in-flight work on their own budget and must exit cleanly. Drain sets
+	// draining under r.mu before it cancels anything, so a leftover the drain
+	// itself causes is never counted.
 	if r.runnerStoppingLocked() {
 		return
 	}
@@ -210,8 +217,11 @@ func (r *Runner) markUserLeftover(inv *userInvocation) {
 }
 
 // runnerStoppingLocked reports that the runner is ending and will not consume
-// further messages. Consumer errors awaiting repair are intentionally excluded.
-// Caller holds r.mu.
+// further messages. Each check covers a stop the others miss: Drain sets draining
+// first, a run that ends on its own only moves the lifecycle, and the handler
+// contexts are the only sign that Run's context was canceled. A generation that
+// ends while the runner still expects to consume is excluded, because its
+// leftovers are what the threshold exists to count. Caller holds r.mu.
 func (r *Runner) runnerStoppingLocked() bool {
 	if r.draining {
 		return true
@@ -280,7 +290,11 @@ func runnerNotifyDiscarded(r *Runner, parent context.Context, payload Discarded)
 	runnerNotify(r, parent, func(ctx context.Context) { r.subscription.OnDiscarded(ctx, payload) }, "discarded")
 }
 
-// runnerNotifyError delivers an async error to WithErrorHandler without blocking.
+// runnerNotifyError delivers an async error to WithErrorHandler without blocking:
+// it is called on the settlement path, where a slow handler would stall a
+// delivery. With every slot taken the notification is logged and dropped. The
+// handler's deadline is advisory, since a goroutine that ignores its context
+// cannot be stopped. event is nil for an error that belongs to no message.
 func runnerNotifyError(r *Runner, parent context.Context, event *Event, cause error) {
 	if r == nil || r.client == nil || r.client.options.errorHandler == nil || cause == nil || parent == nil {
 		return

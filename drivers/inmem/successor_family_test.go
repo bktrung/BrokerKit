@@ -11,6 +11,7 @@ import (
 	"github.com/bktrung/brokerkit/internal/clock"
 )
 
+// successorFamilyDriver exposes the raw conn, so the test can see the consumer attach.
 type successorFamilyDriver struct {
 	Driver
 	conn *conn
@@ -24,6 +25,10 @@ func (d *successorFamilyDriver) Open(ctx context.Context, cfg driver.Config) (dr
 	return opened, err
 }
 
+// TestDeadLetterSuccessorReachesTheDeclaredConsumerFamily publishes a foreign event type
+// onto orders.created. It must dead-letter into the orders.created family. Deriving the
+// successor topic from the event type would target the undeclared payments.charged family,
+// which this broker refuses instead of creating, so the delivery would never settle.
 func TestDeadLetterSuccessorReachesTheDeclaredConsumerFamily(t *testing.T) {
 	ctx := t.Context()
 	broker := &successorFamilyDriver{}

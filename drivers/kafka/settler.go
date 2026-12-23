@@ -13,6 +13,9 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
+// settler settles one delivery. It keeps the tracker the delivery was admitted under. A revoke
+// drops that tracker, so a settlement that arrives after the partition moved fails with
+// ErrRevoked, even if this consumer owns the partition again.
 type settler struct {
 	owner   *consumer
 	record  *kgo.Record
@@ -58,8 +61,9 @@ func (s *settler) Ack(ctx context.Context) error {
 	return s.settle(ctx, "ack", false)
 }
 
-// Nack either commits and discards a record or requeues it at the head of its
-// partition queue.
+// Nack either commits and discards a record or requeues it at the head of its partition queue. A
+// requeue does not commit, so if this consumer loses the partition before the redelivery
+// settles, the next owner redelivers the record.
 func (s *settler) Nack(ctx context.Context, options driver.NackOptions) error {
 	return s.settle(ctx, "nack", options.Requeue)
 }
@@ -91,16 +95,21 @@ func (s *settler) settle(ctx context.Context, operation string, requeue bool) er
 	}
 	contended := c.completeSettlement(s)
 	s.mu.Unlock()
-	// handOff takes deliveryMu, which orders before s.mu's holder in dropTracker.
+	// Hand off only after s.mu is released: handOff takes deliveryMu, and a settler's lock has
+	// no place in that lock order.
 	if !contended {
 		c.handOff(s.key)
 	}
 	return nil
 }
 
-// requeue returns the record to its partition's head while this ownership still
-// holds it. The requeue and the settlement share one critical section so a
-// concurrent revoke sees either both or neither.
+// requeue returns the record to its partition's head while this ownership still holds it. In
+// every other case the offset stays uncommitted and the ownership in force fetches the record
+// itself. A copy queued here would then be admitted as a requeue with no slot behind it, and a
+// slot kept for it would never be released.
+//
+// The requeue and the settlement share one critical section so a concurrent revoke sees either
+// both or neither.
 func (c *consumer) requeue(s *settler) (contended bool) {
 	c.mu.Lock()
 	keep := !c.draining && c.owned[s.key] && c.trackers[s.key] == s.tracker
@@ -193,6 +202,9 @@ func (c *consumer) signalSettlerDoneLocked() {
 	}
 }
 
+// waitForSettlers waits until none of keys has an unsettled delivery, or until timeout.
+// Settlements signal settlerCh inside the critical section that removes the settler, so the
+// check cannot miss one.
 func (c *consumer) waitForSettlers(keys map[partitionKey]struct{}, timeout time.Duration) {
 	timer := c.clock.Timer(timeout)
 	defer timer.Stop()

@@ -14,6 +14,8 @@ import (
 )
 
 func TestConsumerAdmissionUsesRecordTimestamp(t *testing.T) {
+	// Kafka stores timestamps in whole milliseconds, so the publish happened somewhere inside
+	// the stored millisecond. Only the end of that millisecond plus the delay is never early.
 	now := time.Unix(100, 0).Add(750 * time.Microsecond)
 	key := partitionKey{destination: "retry", partition: 0}
 	c := &consumer{
@@ -44,6 +46,8 @@ func TestConsumerAdmissionUsesRecordTimestamp(t *testing.T) {
 	}
 }
 
+// A partition can be paused for read-ahead and for a delayed head at once. Clearing one reason
+// must not resume a partition the other still holds.
 func TestPartitionPauseReasonsReleaseIndependently(t *testing.T) {
 	key := partitionKey{destination: "topic", partition: 0}
 	c := &consumer{partitionPauses: make(map[partitionKey]partitionPauseSet), owned: map[partitionKey]bool{key: true}, clock: clock.NewReal()}
@@ -126,6 +130,8 @@ func TestHeadHoldTimer(t *testing.T) {
 		clk.Advance(time.Second)
 		waitState(t, "rearm wake", func() bool { return headHoldWoken(c) })
 	})
+	// An expired hold stays in heldUntil until the poll loop admits its head. The timer must arm
+	// for the next live hold, or it would fire again at once for the expired one.
 	t.Run("rearms past expired hold", func(t *testing.T) {
 		now := time.Unix(100, 0)
 		clk := clock.NewFake(now)
@@ -210,6 +216,8 @@ func TestConsumerRequeueRevokeAndReassignment(t *testing.T) {
 			}
 		})
 	}
+	// A user pause keeps the requeue in the queue with its slot. The revoke must release that
+	// slot, because this consumer will never redeliver the record.
 	t.Run("revoke releases queued requeue charge", func(t *testing.T) {
 		c, s := requeueRevokeConsumer(t, key, newAckTracker(4))
 		c.userPaused[key.destination] = true
@@ -261,6 +269,9 @@ func TestConsumerRequeueRevokeKeepsOtherPartitionCharged(t *testing.T) {
 	c.userPaused[first.destination] = true
 
 	revoked := make(chan struct{})
+	// Start a revoke in the middle of the requeue. If the requeue holds c.mu here, the revoke
+	// can only run after it, so waiting would deadlock. If it does not, the revoke runs to
+	// completion inside the gap. The totals must be right either way.
 	c.beforeRequeueCompletion = func() {
 		unlocked := c.mu.TryLock()
 		if unlocked {
@@ -299,6 +310,9 @@ func TestConsumerRequeueRevokeKeepsOtherPartitionCharged(t *testing.T) {
 	}
 }
 
+// A settlement from an ended ownership must not commit after the same partition is assigned
+// again. The settler keeps its old tracker, so a new tracker at the same or a higher offset must
+// not accept it.
 func TestConsumerRevokedSettlerCannotCommitThroughReassignedTracker(t *testing.T) {
 	key := partitionKey{destination: "topic", partition: 0}
 	for _, tc := range []struct {

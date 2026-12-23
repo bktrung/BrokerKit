@@ -213,7 +213,8 @@ func deadLetter(r *Runner, ctx context.Context, message driver.InboundMessage, e
 		attempt:     inboundAttempt,
 	}
 	if reason == ReasonDecode && envelope.ID == "" {
-		// Preserve raw headers when the envelope itself failed to decode.
+		// Preserve raw headers when the envelope itself failed to decode. They
+		// are carried as received, so no trace context is injected.
 		spec.encode = func(context.Context) (*headerList, error) {
 			var headers map[string]string
 			if state.headers != nil {
@@ -351,7 +352,9 @@ func (e *successorHandoffError) Unwrap() error {
 }
 
 // failSuccessorHandoff leaves the delivery unsettled and releases the consumer
-// so the broker redelivers it instead of risking message loss.
+// so the broker redelivers it instead of risking message loss. The original may be
+// settled only once its successor is confirmed durable, so this takes the path a
+// crash would take.
 func failSuccessorHandoff(r *Runner, ctx context.Context, op string, event *Event, cause error) {
 	failed := &successorHandoffError{op: op, cause: cause}
 	reportGenerationError(r, failed)

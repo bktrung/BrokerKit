@@ -21,6 +21,13 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
+// These tests raise a real memory alarm in the fixture container. None of them is parallel, because
+// the alarm is node-wide and blocks every publisher on the broker.
+//
+// alarmWatermark is a share of memory no running node can stay under. blockedBatchMessages times
+// blockedMessageSize is 16 MiB, more than the socket buffers on both sides hold. alarmGuardDelay
+// lifts the alarm if a call is not bounded by its deadline: without it, a channel close that the
+// blocked broker never answers would outlast the package timeout and hide which call was stuck.
 const (
 	alarmContainerEnv    = "BROKERKIT_RABBITMQ_CONTAINER"
 	containerCLIEnv      = "BROKERKIT_CONTAINER_CLI"
@@ -36,6 +43,8 @@ const (
 	unreportedBound      = 4 * time.Second
 )
 
+// requireAlarmContainer fails and does not skip, so a run that cannot raise the alarm never reports
+// success.
 func requireAlarmContainer(t *testing.T) string {
 	t.Helper()
 	container := os.Getenv(alarmContainerEnv)
@@ -65,6 +74,8 @@ func rabbitmqctl(container string, args ...string) (string, error) {
 	return strings.TrimSpace(string(output)), nil
 }
 
+// memoryWatermark reads the current setting so the test can put back exactly what it replaced. It
+// fails on an absolute watermark, which this test cannot restore.
 func memoryWatermark(t *testing.T, container string) string {
 	t.Helper()
 	status, err := rabbitmqctl(container, "status", "--formatter", "json")
@@ -88,6 +99,7 @@ func memoryWatermark(t *testing.T, container string) string {
 func raiseMemoryAlarm(t *testing.T, container string) func() {
 	t.Helper()
 	original := memoryWatermark(t, container)
+	// A killed run can leave the alarm value behind. Restoring that would block every later test.
 	if original == alarmWatermark {
 		var err error
 		if original, err = configuredMemoryWatermark(container); err != nil || original == alarmWatermark {
@@ -102,6 +114,8 @@ func raiseMemoryAlarm(t *testing.T, container string) func() {
 			}
 		})
 	}
+	// Register the restore first, so an alarm raised by a command that then reported an error is
+	// still lifted.
 	t.Cleanup(restore)
 	if _, err := rabbitmqctl(container, "set_vm_memory_high_watermark", alarmWatermark); err != nil {
 		t.Fatalf("raising memory alarm: %v", err)
@@ -117,6 +131,9 @@ func openBlockedDestination(t *testing.T, dest string) {
 	}
 }
 
+// raiseBlockedConnection publishes to trigger the notification: the broker tells a connection that
+// it is blocked only when that connection publishes under the alarm. The publish is a raw one so
+// that no code under test takes part in the setup.
 func raiseBlockedConnection(t *testing.T, ctx context.Context, publicConn driver.Conn, dest string) {
 	t.Helper()
 	rc := publicConn.(*conn)
@@ -138,6 +155,7 @@ func raiseBlockedConnection(t *testing.T, ctx context.Context, publicConn driver
 	case <-waitCtx.Done():
 		t.Fatalf("broker did not report publishing block within %s", blockNoticeTimeout)
 	}
+	// The driver's listener got the event first, but its goroutine may not have recorded it yet.
 	for deadline := time.Now().Add(blockNoticeTimeout); rc.blocked.Load() == nil && time.Now().Before(deadline); {
 		time.Sleep(blockStatePoll)
 	}
@@ -146,6 +164,8 @@ func raiseBlockedConnection(t *testing.T, ctx context.Context, publicConn driver
 	}
 }
 
+// blockedMessage sets an id because a batch without ids is published one message at a time and
+// would never fill a socket buffer.
 func blockedMessage(dest, id string) driver.OutboundMessage {
 	return driver.OutboundMessage{Destination: dest, Headers: []driver.Header{{Key: "id", Value: []byte(id)}}, Body: []byte("blocked")}
 }
@@ -168,6 +188,8 @@ func publishUnderDeadline(ctx context.Context, p driver.Producer, deadline time.
 	return time.Since(start), err
 }
 
+// openBlockedProducer must run before the alarm is raised. Cleanups run in reverse order, so its
+// close, a round trip the blocked broker cannot answer, then runs after the alarm is lifted.
 func openBlockedProducer(t *testing.T, c driver.Conn, ctx context.Context) driver.Producer {
 	t.Helper()
 	p, err := c.Producer(ctx, driver.ProducerConfig{})
@@ -178,6 +200,8 @@ func openBlockedProducer(t *testing.T, c driver.Conn, ctx context.Context) drive
 	return p
 }
 
+// assertBlockedByDeadline requires the deadline as the cause. Otherwise an unrelated transient
+// failure that returns early would pass.
 func assertBlockedByDeadline(t *testing.T, op string, err error) {
 	t.Helper()
 	if kind, ok := driver.Classify(err); err == nil || !ok || kind != driver.KindTransient || !strings.Contains(err.Error(), "blocked") || !errors.Is(err, context.DeadlineExceeded) {
@@ -196,6 +220,7 @@ func TestPingReportsBrokerPublishingBlock(t *testing.T) {
 	guard := time.AfterFunc(alarmGuardDelay, restore)
 	defer guard.Stop()
 
+	// The broker has not told this connection about the alarm yet, so this result is not asserted.
 	_ = c.Ping(ctx)
 	raiseBlockedConnection(t, ctx, c, dest)
 	if err := c.Ping(ctx); err == nil || !strings.Contains(err.Error(), "blocked") {
@@ -246,6 +271,11 @@ func TestPublishDeadlineBoundsBlockedPublish(t *testing.T) {
 	}
 }
 
+// The first publish and the batch start on connections the broker has not told about the alarm, so
+// no gate stops them and only the caller's deadline can end them. The first publish makes the
+// broker report the block on its connection, and the two cases after it must name that block. The
+// batch needs a connection of its own: on the first one the gate would stop it before its first
+// write.
 func TestPublishDeadlineBoundsPublishIntoUnreportedBlock(t *testing.T) {
 	container := requireAlarmContainer(t)
 	const firstDest, batchDest = "rabbitmq-driver-blocked-unreported", "rabbitmq-driver-blocked-midwindow"
@@ -265,6 +295,7 @@ func TestPublishDeadlineBoundsPublishIntoUnreportedBlock(t *testing.T) {
 
 	t.Run("first publish ends on deadline", func(t *testing.T) {
 		elapsed, err := publishUnderDeadline(ctx, firstProducer, unreportedDeadline, blockedMessage(firstDest, "unreported-first"))
+		// Do not require the block to be named: the broker had not reported it when this publish began.
 		if kind, ok := driver.Classify(err); elapsed > unreportedBound || err == nil || !ok || kind != driver.KindTransient || !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("first Publish elapsed=%s err=%v", elapsed, err)
 		}

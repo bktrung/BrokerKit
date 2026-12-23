@@ -21,12 +21,13 @@ type abortTeardownConsumer struct {
 	opened   chan struct{}
 	released chan struct{}
 
-	mu                      sync.Mutex
-	stopErr                 error
-	releaseErr              error
-	stopCalls               int
-	releaseCalls            int
-	stopUntilContextDone    bool
+	mu                   sync.Mutex
+	stopErr              error
+	releaseErr           error
+	stopCalls            int
+	releaseCalls         int
+	stopUntilContextDone bool
+	// A refused release leaves the consumer on the connection.
 	releaseRefusals         int
 	releaseUntilContextDone int
 	releaseOnce             sync.Once
@@ -172,6 +173,9 @@ func TestAbandonedReleaseIsBoundedByCloseTimeout(t *testing.T) {
 	require.ErrorIs(t, waitCh(t, abandoned, time.Second, "abandonForReconnect"), context.DeadlineExceeded)
 }
 
+// TestCloseRetriesAConsumerReleaseThatFailed pins that a consumer whose Release failed stays with
+// the client. Otherwise every later Close would fail with outstanding resources and nothing left to
+// release. The first Close reports the refused release and the second retries it.
 func TestCloseRetriesAConsumerReleaseThatFailed(t *testing.T) {
 	consumer := newAbortTeardownConsumer(outstandingStopError(1), nil)
 	consumer.releaseRefusals = 1
@@ -341,6 +345,7 @@ func TestCloseReleasesAConsumerThatOpenedDuringDrainAndRefusedItsRelease(t *test
 		defer runner.mu.Unlock()
 		return runner.draining
 	})
+	// Lets the drain request reach the owner before the open completes.
 	time.Sleep(20 * time.Millisecond)
 	close(openGate)
 	require.ErrorIs(t, waitCh(t, drainDone, 2*time.Second, "runner.Drain"), errAbortTeardownReleaseRefused)

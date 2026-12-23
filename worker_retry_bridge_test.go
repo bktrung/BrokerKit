@@ -407,6 +407,9 @@ func (*retryBridgeFailingProducer) Publish(context.Context, ...driver.OutboundMe
 }
 func (*retryBridgeFailingProducer) Close(context.Context) error { return nil }
 
+// TestFailedSuccessorHandoffAndRelease pins that the original stays unsettled, neither acked nor
+// nacked, until its successor is durable. The consumer is released instead, so the broker
+// redelivers the original.
 func TestFailedSuccessorHandoffAndRelease(t *testing.T) {
 	for _, kind := range []string{"retry", "dead-letter"} {
 		t.Run(kind+" leaves original unsettled", func(t *testing.T) {
@@ -456,6 +459,8 @@ func TestFailedSuccessorHandoffAndRelease(t *testing.T) {
 		require.Error(t, waitCh(t, done, time.Second, "Run"))
 		require.True(t, consumer.stopped)
 	})
+	// A transient failure on a successor publish says as much about the connection as one on a
+	// caller's publish.
 	t.Run("retry republish transient failures request reconnect", func(t *testing.T) {
 		for _, producerErr := range []bool{true, false} {
 			name := "publish failure"

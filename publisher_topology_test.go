@@ -126,6 +126,8 @@ func TestSubscriberTopologyPolicyControlsAdminCalls(t *testing.T) {
 			_, err = openRunnerConsumerForTest(runner, context.Background())
 			require.NoError(t, err)
 			require.NoError(t, client.Close(context.Background()))
+			// TopologyNone calls the admin too. The driver does no broker work under it, but the
+			// spec is how it learns a retry tier's delay.
 			require.Len(t, admin.specs, 1)
 			require.Equal(t, policy, admin.specs[0].Policy)
 		})

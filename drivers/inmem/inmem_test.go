@@ -58,6 +58,9 @@ func mustPublish(t *testing.T, ctx context.Context, p driver.Producer, msgs ...d
 	require.NoError(t, p.Publish(ctx, msgs...))
 }
 
+// receiveNow takes one delivery without waiting. The call that makes a message eligible
+// (publish, attach, settle, release) also dispatches it, so a delivery is either buffered
+// already or was never made. That keeps the tests about counts, not timing.
 func receiveNow(t *testing.T, c *conn, cs driver.Consumer) driver.InboundMessage {
 	t.Helper()
 	c.ReleaseDue()
@@ -71,6 +74,7 @@ func receiveNow(t *testing.T, c *conn, cs driver.Consumer) driver.InboundMessage
 	}
 }
 
+// requireNoDelivery runs another dispatch pass and fails if it makes a delivery.
 func requireNoDelivery(t *testing.T, c *conn, cs driver.Consumer) {
 	t.Helper()
 	c.ReleaseDue()
@@ -388,6 +392,7 @@ func TestHistoryBoundsAndClearOnDetach(t *testing.T) {
 		ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
 		t.Cleanup(func() { _ = impl.Close(ctx) })
 		cs := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 1})
+		// Paused, so nothing is dispatched: the history bound must not depend on draining.
 		require.NoError(t, cs.(driver.Pauser).Pause("orders"))
 		const overflow = 5
 		total := maxDestinationHistory + overflow

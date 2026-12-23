@@ -16,6 +16,11 @@ import (
 
 // openRunnerConsumerWith waits out any active rebuild, captures conn+epoch+caps
 // together, replays topology (including TopologyNone), and opens the consumer.
+//
+// The two contexts end different steps. A reconnect attempt that abandons this
+// runner cancels genCtx, which stops the topology call or open in flight. The wait
+// for a rebuild uses waitCtx, because it must outlive that cancel: it is waiting
+// for that same attempt.
 func openRunnerConsumerWith(r *Runner, waitCtx, genCtx context.Context, prefetch int) (driver.Consumer, uint64, error) {
 	var conn driver.Conn
 	var epoch uint64
@@ -225,6 +230,12 @@ func consumerTeardownBudget(r *Runner) (clock.Clock, time.Duration) {
 
 // teardownRunnerConsumer runs body once per consumer without holding r.mu
 // (client.mu must never be acquired under r.mu). Late callers join attempt.done.
+//
+// The drain stops the consumer; an abandon, a repair and a failed hand-off release
+// it at once. The first to arrive decides which sequence runs, and the others take
+// its result, so the driver never gets both. The attempt stays installed after it
+// completes, so a caller that arrives later still reads the result. Admitting the
+// next consumer clears it.
 func teardownRunnerConsumer(r *Runner, ctx context.Context,
 	body func(consumer driver.Consumer, epoch uint64) error,
 ) error {
@@ -260,6 +271,11 @@ func teardownRunnerConsumer(r *Runner, ctx context.Context,
 	return err
 }
 
+// releaseConsumerWithBudget bounds Release by CloseTimeout even when the driver
+// ignores ctx, so a hung Release cannot hold a reconnect open. On failure the
+// client keeps the consumer: the driver still has it registered, and its connection
+// refuses to close until a later release succeeds. ErrUnsupported is not kept,
+// because another release cannot succeed either.
 func releaseConsumerWithBudget(r *Runner, ctx context.Context, consumer driver.Consumer, epoch uint64, phase string) error {
 	phaseClock, closeTimeout := consumerTeardownBudget(r)
 	err := runWithClockTimeout(ctx, phaseClock, closeTimeout, phase, consumer.Release)
@@ -270,7 +286,9 @@ func releaseConsumerWithBudget(r *Runner, ctx context.Context, consumer driver.C
 }
 
 // stopRunnerConsumer calls Stop, falling back to Release on any Stop error so
-// outstanding deliveries return to the broker.
+// outstanding deliveries return to the broker. A driver whose Stop did not finish
+// keeps the consumer registered until Release. When Stop ran out of time, Release
+// runs detached, or the same expired context would end it too.
 func stopRunnerConsumer(r *Runner, ctx context.Context) error {
 	return teardownRunnerConsumer(r, ctx, func(consumer driver.Consumer, epoch uint64) error {
 		phaseClock, closeTimeout := consumerTeardownBudget(r)

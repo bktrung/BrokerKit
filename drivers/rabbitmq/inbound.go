@@ -38,6 +38,9 @@ func inboundMessageAt(destination string, delivery amqp.Delivery, settler *settl
 	}
 }
 
+// inboundEnqueueTime trusts timestamp_in_ms only when the operator says the broker sets it, since a
+// producer can send that header too. The CloudEvents header comes before the AMQP Timestamp
+// property because the property carries whole seconds only.
 func inboundEnqueueTime(delivery amqp.Delivery, trustBrokerTimestamp bool) (time.Time, driver.EnqueueSource) {
 	if trustBrokerTimestamp {
 		if timestamp, ok := timestampInMilliseconds(delivery.Headers["timestamp_in_ms"]); ok {
@@ -102,8 +105,11 @@ func deliveryCount(delivery amqp.Delivery, nativeCount bool) int {
 		}
 	}
 	if delivery.Redelivered {
+		// The broker redelivered but gave no count. -1 is the port's value for an unknown count; 1 would
+		// be a guess the caller could not tell from a real one.
 		return -1
 	}
+	// Quorum queues omit the header on a first delivery, so this is a real count of zero.
 	return 0
 }
 
@@ -123,6 +129,9 @@ func headerValue(value any) []byte {
 func amqpHeaders(delivery amqp.Delivery) []driver.Header {
 	headers := make([]driver.Header, 0, len(delivery.Headers)+5)
 	for key, value := range delivery.Headers {
+		// Other headers belong to the broker or this driver (x-delivery-count, x-death, the
+		// partition key). Match the prefix before trimming it, so an attribute that is itself
+		// named x-something survives.
 		name, prefixed := strings.CutPrefix(key, "cloudEvents:")
 		if !prefixed {
 			continue
@@ -138,6 +147,8 @@ func amqpHeaders(delivery amqp.Delivery) []driver.Header {
 		}
 		return false
 	}
+	// AMQP properties only fill in for a missing attribute header. They are a lossy copy: the
+	// timestamp property would silently truncate a sub-second time.
 	setProperty := func(key, value string) {
 		if value == "" || hasHeader(key) {
 			return

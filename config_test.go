@@ -106,6 +106,7 @@ brokerkit:
 		require.Equal(t, "lz4", cfg.Broker.DriverOptions["kafka.compression"])
 		require.Equal(t, "3", cfg.Broker.DriverOptions["kafka.maxExpectedInstances"])
 		require.Equal(t, 4*time.Second, cfg.Broker.ConnectTimeout)
+		// A nonzero default would start bounding Close for callers who never asked for it.
 		require.Zero(t, cfg.Lifecycle.ConsumerDrainTimeout)
 		require.Equal(t, []string{"kafka://broker:9092"}, cfg.Broker.Endpoints)
 		require.Equal(t, TopologyVerify, cfg.Topology.Policy)
@@ -397,6 +398,8 @@ func TestValidateConfigAndSubscriptionBoundaries(t *testing.T) {
 	t.Run("subscription names", func(t *testing.T) {
 		cfg := validValidationConfig()
 		sub := cfg.Subscriptions["orders"]
+		// With a dot allowed, topic "orders.created" with subscription "worker" and topic "orders"
+		// with subscription "created.worker" would name one queue.
 		for _, name := range []string{"created.worker", "billing/worker", "billing worker"} {
 			require.ErrorContains(t, validateSubscription(cfg, cfg.Broker.Driver, name, sub), name)
 		}
@@ -517,8 +520,13 @@ func TestAutomaticPrefetchAndFairnessBounds(t *testing.T) {
 		priorities  []Priority
 		want        int
 	}{
+		// ceil(256*1024/1024) * 2. Clipping the product before the division would give a smaller
+		// share.
 		{"product past bound", 256, map[Priority]int{PriorityMedium: 1024}, []Priority{PriorityMedium}, 512},
+		// Two lanes of ceil(1024*40000/80000) * 2.
 		{"total weight past bound", 1024, map[Priority]int{PriorityHigh: 40000, PriorityLow: 40000}, []Priority{PriorityHigh, PriorityLow}, 2048},
+		// (ceil(80/13) + ceil(40/13) + max(ceil(10/13), 3)) * 2, where 3 is the minimum lane
+		// capacity.
 		{"uneven weights round up", 10, map[Priority]int{PriorityHigh: 8, PriorityMedium: 4, PriorityLow: 1}, []Priority{PriorityHigh, PriorityMedium, PriorityLow}, 28},
 	} {
 		s := validValidationConfig().Subscriptions["orders"]

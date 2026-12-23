@@ -105,6 +105,8 @@ func TestOpenRefusesInvalidEndpointsAndSASL(t *testing.T) {
 	}
 }
 
+// kafkaOptionCases sets every option to a value other than its default, so an option that is
+// parsed but never passed to the client fails.
 var kafkaOptionCases = []struct {
 	name  string
 	key   string
@@ -165,6 +167,8 @@ func TestKafkaOptionsValidationAndDefaults(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
+			// Nothing listens on this port, so an error that names the option shows that Open
+			// refused it before it dialed.
 			_, err := (Driver{}).Open(ctx, driver.Config{
 				Endpoints: []string{"localhost:1"}, ClientID: "brokerkit-kafka-options-test",
 				DriverOptions: map[string]string{tc.key: tc.bad},
@@ -175,6 +179,7 @@ func TestKafkaOptionsValidationAndDefaults(t *testing.T) {
 			requireClassified(t, err, driver.KindFatal)
 		})
 	}
+	// Zero is a valid linger: it sends each batch at once.
 	t.Run("batchLinger zero and negative", func(t *testing.T) {
 		if got := newKafkaOptionClient(t, map[string]string{"kafka.batchLinger": "0s"}).OptValues(kgo.ProducerLinger); !reflect.DeepEqual(got, []any{time.Duration(0)}) {
 			t.Fatalf("batchLinger=0s got %v, want 0", got)
@@ -233,6 +238,8 @@ func TestKafkaGroupTimeoutsReachBrokerGroupMetadata(t *testing.T) {
 	}
 }
 
+// kafkaGroupMetadata reads the group's stored state from __consumer_offsets, because describing
+// a group does not return its members' timeouts.
 func kafkaGroupMetadata(t *testing.T, parent context.Context, admin *kadm.Client, group string) kmsg.GroupMetadataValue {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
@@ -273,6 +280,9 @@ func kafkaGroupMetadata(t *testing.T, parent context.Context, admin *kadm.Client
 		fetches.EachRecord(func(r *kgo.Record) {
 			var k kmsg.GroupMetadataKey
 			var m kmsg.GroupMetadataValue
+			// Offset commits share this topic and also parse as group metadata. The protocol
+			// type and the member list tell them apart. The topic keeps older generations until
+			// compaction, so the last match is the current one.
 			if k.ReadFrom(r.Key) == nil && k.Group == group && m.ReadFrom(r.Value) == nil && m.ProtocolType == "consumer" && len(m.Members) > 0 {
 				latest, found = m, true
 			}

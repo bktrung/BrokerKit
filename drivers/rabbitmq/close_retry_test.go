@@ -129,6 +129,8 @@ func TestConcurrentCloseJoinsRunningAttempt(t *testing.T) {
 		obs := &closeObservedCtx{Context: joinCtx, doneObserved: make(chan struct{})}
 		joined := make(chan error, 1)
 		go func() { joined <- c.Close(obs) }()
+		// Close asks for Done only after it has joined the running attempt, so from here on the
+		// second caller is known to be waiting.
 		waitCloseSignal(t, obs.doneObserved)
 		waitCloseSignal(t, barrier.entered)
 		assertChannelOpenTransient(t, channelOpenOutcome(t, result), context.DeadlineExceeded)
@@ -180,6 +182,7 @@ func TestCloseJoinsTransportShutdownBeforeDetachedWork(t *testing.T) {
 	cancel()
 	assertChannelOpenTransient(t, channelOpenOutcome(t, result), context.Canceled)
 	once.Do(func() { close(release) })
+	// The detached work is done, but a retry must still wait for the transport to close.
 	waitCloseSignal(t, finished)
 	retryCtx, cancelRetry := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancelRetry()

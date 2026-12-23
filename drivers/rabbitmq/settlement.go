@@ -17,7 +17,9 @@ type settler struct {
 	mu           sync.Mutex
 	settled      bool             // guarded by mu
 	write        *settlementWrite // guarded by mu; set until a caller has its outcome
-	// generation and counted are guarded by owner.mu.
+	// generation is the lane generation that received the delivery. counted tells whether it still
+	// holds a place in the prefetch windows; that ends when it settles or when the broker cancels
+	// its consumer. Both are guarded by owner.mu.
 	generation uint64
 	counted    bool
 }

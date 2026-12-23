@@ -9,7 +9,9 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
-// forEachDestination walks every main (tier 0) and retry destination for sub.
+// forEachDestination walks every main (tier 0) and retry destination for sub. It
+// is the one walk behind the consume plan, so the lanes, their caps, and the
+// consumer's destination list cannot drift apart.
 func forEachDestination(effective driver.Capabilities, source string, sub Subscription, fn func(topic string, priority Priority, tier int, destination string)) {
 	for _, topic := range sub.Topics {
 		logical := topicFor(topic)

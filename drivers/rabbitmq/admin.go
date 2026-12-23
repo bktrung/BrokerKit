@@ -26,6 +26,8 @@ var (
 	_ driver.Maintenance = (*admin)(nil)
 )
 
+// admission refuses an operation on a closed connection up front, including the operations that go
+// to the management API and never open a channel.
 func (a *admin) admission(ctx context.Context, operation string) error {
 	if err := ctx.Err(); err != nil {
 		return classify(operation, driver.KindTransient, err)
@@ -177,8 +179,10 @@ func (a *admin) pruneExchange(ctx context.Context, exchanges []managementExchang
 	return "", nil
 }
 
-// pruneQueue checks the destination and its parking queue before deleting either,
-// and returns why the destination was kept, or "" once both are deleted.
+// pruneQueue checks the destination and its parking queue before deleting either, and returns why
+// the destination was kept, or "" once both are deleted. The parking queue is looked up by name,
+// whether or not this connection declared a delay, so messages parked by an earlier declaration
+// still guard the destination.
 func (a *admin) pruneQueue(ctx context.Context, ch *adminChannel, queues map[string]struct{}, name string) (string, error) {
 	if reason, err := a.pruneGuard(ctx, ch, name, false); reason != "" || err != nil {
 		return reason, err
@@ -249,7 +253,9 @@ func queuePruneReason(name string, ready, consumers int64, auxiliary bool) strin
 }
 
 // deleteQueue relies on broker preconditions for classic queues. Quorum queues lack
-// conditional delete, so repeating the guard only narrows the race window.
+// conditional delete, so repeating the guard only narrows the race window: a message published or a
+// consumer attached between the guard and the delete is lost with the queue. Using one channel for
+// both does not help, because it orders nothing against other channels.
 func (a *admin) deleteQueue(ctx context.Context, ch *adminChannel, queues map[string]struct{}, name string, parking bool) (string, error) {
 	if a.pruneBeforeDeleteHook != nil {
 		a.pruneBeforeDeleteHook(name)

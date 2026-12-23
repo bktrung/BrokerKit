@@ -371,6 +371,8 @@ func TestPruneRefusesConnectionConsumer(t *testing.T) {
 	}
 }
 
+// kafkaBrokerWrites counts requests written to the broker. It lets a test prove that a call sent
+// nothing.
 type kafkaBrokerWrites struct{ requests atomic.Int64 }
 
 func (c *kafkaBrokerWrites) OnBrokerWrite(kgo.BrokerMetadata, int16, int, time.Duration, time.Duration, error) {
@@ -399,6 +401,8 @@ func TestEnsureTopologyUnderTopologyNoneRecordsDelaysWithoutContactingTheBroker(
 		t.Fatalf("TopologyNone = (%#v, %v) writes=%d", diff, err, counter.requests.Load()-before)
 	}
 
+	// Positive control: the same counter must move when a call does reach the broker. Otherwise
+	// a hook that never fires would also read zero above.
 	created := kafkaTestTopic(t, "none-delay-control")
 	cleanupKafkaTopics(t, kadm.NewClient(cl), created)
 	before = counter.requests.Load()
@@ -505,6 +509,8 @@ func TestPublicSubscriptionRejectsCompactingRetryBeforeConsumption(t *testing.T)
 	adminCtx, c, admin := openKafkaAdminTest(t)
 	topic := kafkaTestTopic(t, "public-compacting-retry")
 	gn := kafkaTestTopic(t, "public-compacting-retry-group")
+	// The retry topic name contains both the topic and the group, and Kafka limits a topic name
+	// to 249 characters. Keep only the unique end of the group name.
 	group := "compaction-" + gn[len(gn)-16:]
 	main := fmt.Sprintf("brokerkit.test.%s.medium", topic)
 	compactingRetry := fmt.Sprintf("brokerkit.test.%s.%s.medium.retry.1", topic, group)

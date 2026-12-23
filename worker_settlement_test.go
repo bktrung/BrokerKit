@@ -14,6 +14,7 @@ import (
 	"github.com/bktrung/brokerkit/internal/wire"
 )
 
+// scriptedNackSettler fails a nack before recording it, so the driver still owns the delivery.
 type scriptedNackSettler struct {
 	mu          sync.Mutex
 	failFirst   int
@@ -80,6 +81,7 @@ func (s *contextCheckingSettler) Nack(ctx context.Context, opt driver.NackOption
 	return s.scriptedNackSettler.Nack(ctx, opt)
 }
 
+// ackRetrySettler fails its first Ack and every Nack, so only a retry in kind settles the delivery.
 type ackRetrySettler struct {
 	mu        sync.Mutex
 	ackCalls  int
@@ -207,6 +209,8 @@ func TestObserverSettleContextIsolation(t *testing.T) {
 	})
 }
 
+// TestRetriedDeliveryDoesNotCountAsHandled matters because a handled delivery restores the runner's
+// repair budget. Publishing a retry copy is not useful work and must not restore it.
 func TestRetriedDeliveryDoesNotCountAsHandled(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -243,6 +247,8 @@ func TestRetriedDeliveryDoesNotCountAsHandled(t *testing.T) {
 }
 
 func TestSettlementWindowLifecycle(t *testing.T) {
+	// Cancelling a window a settlement has captured would turn a settle about to reach the driver
+	// into a failure the runner caused itself.
 	t.Run("drain setup keeps installed window live", func(t *testing.T) {
 		_, r, c := newSettlementOrderingRunner(t)
 		fb, cancel := context.WithCancel(context.Background())
@@ -264,6 +270,8 @@ func TestSettlementWindowLifecycle(t *testing.T) {
 		require.NotSame(t, first, second)
 		require.NoError(t, second.Err())
 	})
+	// A cleanup goroutine holds the window's value and not the field, so replacing the field must
+	// leave the old window running to its own deadline.
 	t.Run("replacing live window drops without canceling", func(t *testing.T) {
 		_, r, _ := newSettlementOrderingRunner(t)
 		r.client.config.Lifecycle.DrainTimeout = time.Minute
@@ -279,6 +287,7 @@ func TestSettlementWindowLifecycle(t *testing.T) {
 		require.Error(t, cur.Err())
 		require.NoError(t, retired.Err())
 	})
+	// A runner that was healthy for longer than DrainTimeout must still drain on a live window.
 	t.Run("drain window computed at drain start", func(t *testing.T) {
 		_, r, _ := newSettlementOrderingRunner(t)
 		r.client.config.Lifecycle.DrainTimeout = 30 * time.Millisecond
@@ -302,6 +311,8 @@ func TestSettlementWindowLifecycle(t *testing.T) {
 }
 
 func TestCleanupSettlementAccounting(t *testing.T) {
+	// The in-flight count may reach zero only once the driver no longer owns the delivery.
+	// Otherwise a drain finishes early.
 	t.Run("retries unsettled nack and keeps inflight until settled", func(t *testing.T) {
 		_, r, _ := newSettlementOrderingRunner(t)
 		var lenDuring int
@@ -331,6 +342,7 @@ func TestCleanupSettlementAccounting(t *testing.T) {
 		require.Zero(t, r.inflight.Len())
 		require.NoError(t, r.inflight.WaitZero(context.Background()))
 	})
+	// The driver never accepts this nack, and a drain must still terminate.
 	t.Run("removes delivery only when budget exhausts", func(t *testing.T) {
 		_, r, _ := newSettlementOrderingRunner(t)
 		s := &scriptedNackSettler{failFirst: 99}
@@ -349,6 +361,7 @@ func TestCleanupSettlementAccounting(t *testing.T) {
 		}
 		require.Zero(t, r.inflight.Len())
 	})
+	// A delivery whose hand-over was cancelled gets the same bounded cleanup.
 	t.Run("cancel path requeues until settled", func(t *testing.T) {
 		_, r, _ := newSettlementOrderingRunner(t)
 		s := &scriptedNackSettler{failFirst: 1}

@@ -11,8 +11,10 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
-// requestLeave starts the one bounded group leave this consumer makes. It never
-// blocks, so callers may hold c.mu.
+// requestLeave starts the one bounded group leave this consumer makes. It never blocks, so
+// callers may hold c.mu. It must stay asynchronous: rebalance callbacks reach it, and the leave
+// waits for the group loop, which waits for the callback to return. The leave runs once, so
+// every later wait sees the same outcome.
 func (c *consumer) requestLeave() {
 	if !c.leaveRequested.CompareAndSwap(false, true) {
 		return
@@ -25,6 +27,10 @@ func (c *consumer) requestLeave() {
 	}()
 }
 
+// waitForLeave waits for the leave. finished means the leave is over and leaveErr is its
+// outcome. Not finished means ctx ended first and the leave is still running, so a later call
+// can observe it. The error alone cannot tell the two apart: the leave has its own timeout, so a
+// finished leave can also fail with a context error.
 func (c *consumer) waitForLeave(ctx context.Context) (finished bool, leaveErr error) {
 	c.requestLeave()
 	select {
@@ -32,7 +38,8 @@ func (c *consumer) waitForLeave(ctx context.Context) (finished bool, leaveErr er
 		return true, c.leaveErr
 	case <-ctx.Done():
 	}
-	// Prefer a completed leave over a simultaneous ctx cancellation.
+	// Both cases can be ready when the leave finishes as ctx ends, and select picks at random.
+	// Prefer the finished leave: reporting ctx instead would skip the teardown it allows.
 	select {
 	case <-c.leaveDone:
 		return true, c.leaveErr
@@ -50,6 +57,9 @@ func (c *consumer) leaveGroup(ctx context.Context) error {
 	} else {
 		err = c.leaveDynamic(ctx)
 	}
+	// The coordinator does not know this member: it expired, or shutdown came before its join
+	// completed, as in a rolling deploy. That is the state a leave wants. Other codes stay
+	// errors, including FENCED_INSTANCE_ID.
 	if errors.Is(err, kerr.UnknownMemberID) {
 		return nil
 	}
@@ -82,6 +92,8 @@ func (c *consumer) beginDrain(ctx context.Context, operation string) (alreadySto
 	if !c.draining {
 		c.draining = true
 		c.cancelPoll()
+		// Pause before waiting for the poll loop, so a poll that races the cancel does not pick
+		// up more records.
 		c.client.PauseFetchTopics(c.destinations...)
 	}
 	pollDone := c.pollDone
@@ -106,6 +118,11 @@ func (c *consumer) waitStopDone(ctx context.Context, operation string) (bool, er
 	}
 }
 
+// completeShutdown closes the consumer once its leave has finished, even when the leave failed.
+// The broker expires the member on its session timeout anyway, and the leave is not retried, so
+// staying registered would only make conn.Close refuse forever. The leave error still reaches
+// the caller. If another caller already stopped the consumer, this returns nil after that stop
+// completes.
 func (c *consumer) completeShutdown(ctx context.Context, operation string, leaveErr error) error {
 	c.mu.Lock()
 	if c.stopped {
@@ -144,6 +161,8 @@ func (c *consumer) Drain(ctx context.Context) error {
 	return err
 }
 
+// drain is Drain's body. leaveFinished tells a leave that reached an outcome from a wait that
+// ctx ended. False with a nil error means it waited on no leave.
 func (c *consumer) drain(ctx context.Context) (leaveFinished bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, classify("drain", driver.KindTransient, err)
@@ -181,6 +200,9 @@ func (c *consumer) Stop(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return stopContextError(err)
 	}
+	// A drain whose leave finished with an error goes on to teardown; see completeShutdown. Any
+	// other drain error returns here and keeps the consumer registered, so a later Stop or
+	// Release can complete the leave.
 	drainFinished, drainErr := c.drain(ctx)
 	if drainErr != nil && !drainFinished {
 		if errors.Is(drainErr, context.DeadlineExceeded) && !errors.Is(drainErr, driver.ErrDrainTimeout) {

@@ -17,6 +17,9 @@ import (
 	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
+// attemptGate holds one driver call open, so a test can move the client's state while an attempt is
+// inside the driver. Unarmed it passes calls through: arm it after the client's own connection has
+// opened.
 type attemptGate struct {
 	mu               sync.Mutex
 	entered, release chan struct{}
@@ -42,6 +45,8 @@ func (g *attemptGate) hold() {
 	}
 }
 
+// attemptConn records ctx.Err at each Close, which tells a close that could reach the driver from
+// one that could not.
 type attemptConn struct {
 	driver.Conn
 	raw           *reconnectTestConn
@@ -161,6 +166,8 @@ func TestFatalReconnectFailureRefusesPublish(t *testing.T) {
 	require.ErrorIs(t, client.requestReconnect(errors.New("retry"), 0), fatal)
 }
 
+// TestReconnectRequestAfterSupervisorExit pins that a request no supervisor will serve fails with
+// an error instead of leaving its caller waiting.
 func TestReconnectRequestAfterSupervisorExit(t *testing.T) {
 	client, cancel := newReconnectSupervisorTestClient()
 	client.current.epoch = 7
@@ -192,6 +199,8 @@ func TestReconnectRequestRacingCloseNeverStrandsAWaiter(t *testing.T) {
 }
 
 func TestReconnectAttemptCleanup(t *testing.T) {
+	// Close begins while the attempt is inside Open. The attempt must close the new connection
+	// itself, because nothing else owns it.
 	t.Run("refused by closing client closes connection on live context", func(t *testing.T) {
 		recorded := &recordingClock{Fake: clock.NewFake(time.Unix(910, 0))}
 		gate := &attemptGate{}
@@ -223,6 +232,7 @@ func TestReconnectAttemptCleanup(t *testing.T) {
 		require.Equal(t, epoch, client.current.epoch)
 		client.mu.Unlock()
 	})
+	// Without this every failed attempt would leak a live connection.
 	t.Run("failed topology closes replacement before backoff", func(t *testing.T) {
 		recorded := &recordingClock{Fake: clock.NewFake(time.Unix(920, 0))}
 		d := &attemptDriver{
@@ -245,6 +255,8 @@ func TestReconnectAttemptCleanup(t *testing.T) {
 		require.Len(t, d.opened(), 2)
 		require.True(t, d.opened()[1].closed())
 	})
+	// Shutdown ends the supervisor while the attempt is inside the driver. On the supervisor's
+	// context, a driver that returns early when cancelled would leave the old connection up.
 	t.Run("retired connection closed on context supervisor cannot cancel", func(t *testing.T) {
 		recorded := &recordingClock{Fake: clock.NewFake(time.Unix(930, 0))}
 		gate := &attemptGate{}
@@ -271,6 +283,9 @@ func TestReconnectAttemptCleanup(t *testing.T) {
 	})
 }
 
+// TestHungReplacementCloseKeepsSupervisorBounded covers a replacement whose Close ignores its
+// context. The bound frees the supervisor. It ends neither the raw Close nor the client's ownership
+// of that connection.
 func TestHungReplacementCloseKeepsSupervisorBounded(t *testing.T) {
 	fake := clock.NewFake(time.Unix(950, 0))
 	recorded := &recordingClock{Fake: fake, timerStarted: make(chan time.Duration, 32)}
@@ -315,6 +330,8 @@ func TestHungReplacementCloseKeepsSupervisorBounded(t *testing.T) {
 	waitReconnectCondition(t, func() bool { return recorded.sleepCount() >= 2 })
 	require.ErrorIs(t, closeCtx.Err(), context.Canceled)
 	require.False(t, repl.closed.Load())
+	// Stop the supervisor first, so the bound below belongs to the pending raw Close and not to the
+	// wait for the supervisor.
 	client.supervisorCancel()
 	waitForSignal(t, client.supervisorDone, "reconnect supervisor")
 	for len(recorded.timerStarted) > 0 {

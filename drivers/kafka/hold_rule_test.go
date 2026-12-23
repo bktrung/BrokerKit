@@ -25,6 +25,8 @@ func TestConsumerHoldRule(t *testing.T) {
 		if got := c.deliverHead(key); got != headDelivered {
 			t.Fatalf("deliverHead = %v, want headDelivered", got)
 		}
+		// The queue advances by reslicing, so the popped slot must be cleared or the backing
+		// array would keep the record alive.
 		if orig[0] != nil || len(c.pending[key]) != 2 || c.pending[key][0] != second || c.pending[key][1] != third {
 			t.Fatalf("slot=%v pending=%v", orig[0], c.pending[key])
 		}
@@ -89,6 +91,8 @@ func TestConsumerHoldRule(t *testing.T) {
 	})
 }
 
+// This settles a delivery while a revoke detaches the same tracker. It has no assertion of its
+// own: the race detector is the check, so run it with -race.
 func TestSettlementDoesNotRaceADrainingRevoke(t *testing.T) {
 	for range 20 {
 		c, key := newHoldRuleConsumer(t, holdRuleBudget)

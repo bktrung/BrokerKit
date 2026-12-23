@@ -106,7 +106,8 @@ func runConsume(group *groupContext) {
 		publishPlacedCount(t, group, producerA, a, 4)
 		publishPlacedCount(t, group, producerB, b, 4)
 		held := []driver.InboundMessage{receiveMessage(t, group, consumer), receiveMessage(t, group, consumer)}
-		// Only Messages and held settlers prove SDK admission cap when transport credit differs.
+		// Broker transport credit may exceed SDK admission, so only Messages and the
+		// settlers held here prove this cap.
 		assertNoDelivery(t, group, consumer, "delivery beyond aggregate Prefetch=2")
 		for range 6 {
 			ackMessage(t, group, held[0])
@@ -358,8 +359,9 @@ func runConsume(group *groupContext) {
 			driver.OutboundMessage{Destination: dest, Key: []byte(placementKey(0)), Body: []byte("shared")},
 			driver.OutboundMessage{Destination: dest, Key: []byte(placementKey(1)), Body: []byte("keyed")},
 		)
-		// Hold all deliveries until both groups receive both bodies so one group's
-		// settlement cannot release a key claim for the other.
+		// Settle nothing until every group has received every body. Settling releases a
+		// group's claim on the key, and a driver that keeps one claim per key instead of
+		// one per group reaches the other group only after that release.
 		var held []driver.InboundMessage
 		for _, consumer := range consumers {
 			held = append(held, receiveEveryBody(t, group, consumer, []string{"shared", "keyed"})...)
@@ -471,6 +473,10 @@ func assertErrorsOpen(t *testing.T, consumer driver.Consumer, msg string) {
 	}
 }
 
+// receiveEveryBody receives until every wanted body has arrived and returns each
+// delivery unsettled. Delivery is at-least-once, so it accepts repeats. The caller
+// settles, because settling here would release a key claim that the other group's
+// delivery must not depend on.
 func receiveEveryBody(t *testing.T, group *groupContext, consumer driver.Consumer, wanted []string) []driver.InboundMessage {
 	t.Helper()
 	remaining := make(map[string]bool, len(wanted))
@@ -495,12 +501,23 @@ func publishCount(t *testing.T, group *groupContext, producer driver.Producer, d
 	mustPublishMsgs(t, group, producer, messages...)
 }
 
+// placementPartitions is the partition count for checks that need several records of
+// one destination unsettled at once. A driver that admits one delivery per partition
+// can hold n records only when they lie on n partitions.
 const placementPartitions = 4
 
+// placementKey returns the key of the index-th placed record. A batch without keys may
+// all go to one partition, so records that must lie apart need distinct keys that also
+// hash apart. The murmur2 hash Kafka clients use by default puts key-0 to key-3 on
+// four different partitions of four, the first three on three of three, and the first
+// two on two of two. Check that again before changing the key format.
 func placementKey(index int) string {
 	return fmt.Sprintf("key-%d", index%placementPartitions)
 }
 
+// newPlacedProducer declares destination with placementPartitions partitions, then
+// returns a producer for it. Call it before anything else creates the destination: a
+// later declaration does not change the partition count of an existing one.
 func newPlacedProducer(t *testing.T, group *groupContext, destination string, config driver.ProducerConfig) driver.Producer {
 	t.Helper()
 	warmTopology(t, group, driver.TopologySpec{
@@ -510,6 +527,8 @@ func newPlacedProducer(t *testing.T, group *groupContext, destination string, co
 	return newProducer(t, group, destination, config)
 }
 
+// publishPlacedCount is publishCount with keys that spread the records over the
+// partitions newPlacedProducer declared.
 func publishPlacedCount(t *testing.T, group *groupContext, producer driver.Producer, destination string, count int) {
 	t.Helper()
 	messages := make([]driver.OutboundMessage, count)

@@ -16,9 +16,10 @@ import (
 	"github.com/bktrung/brokerkit/internal/clock"
 )
 
-// deadlineFixture models a Kafka consumer that dies before committing by
-// releasing and reopening the consumer on the same group when Advance expires
-// any outstanding delivery.
+// deadlineFixture models an ack deadline, which Kafka does not have, as a consumer that dies
+// before committing. When Advance expires any outstanding delivery, it releases the consumer and
+// reopens it on the same group. The release gives back every unsettled record, not only the
+// expired one.
 type deadlineFixture struct {
 	conn        *conn
 	mu          sync.Mutex

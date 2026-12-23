@@ -12,6 +12,10 @@ import (
 	"github.com/bktrung/brokerkit"
 )
 
+// TestOrderedByKeyHandlesALaterSameKeyMessageBeforeARetry pins the retry limit of ordered
+// mode. A's original is acked as soon as its retry copy is stored, which releases the key
+// while the copy waits out its tier. B, on the same key, is therefore handled before the
+// retry, and the order is A, B, A.
 func TestOrderedByKeyHandlesALaterSameKeyMessageBeforeARetry(t *testing.T) {
 	var mu sync.Mutex
 	var handled []string

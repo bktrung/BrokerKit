@@ -11,13 +11,22 @@ import (
 // each retries under its own context.
 var errCommitAbandoned = errors.New("kafka: offset commit abandoned by its sender")
 
-// commitSender sends one batched offset commit request and returns per-partition errors.
+// commitSender sends one batched offset commit request and returns per-partition errors. A
+// partition missing from the result committed.
 type commitSender func(ctx context.Context, points map[partitionKey]int64) map[partitionKey]error
 
-// offsetCommitter coalesces concurrent offset commits into one in-flight
-// request without a background goroutine: whichever caller takes the turn sends
-// everything queued. franz-go forbids concurrent CommitOffsetsSync calls. The
-// zero value is ready for concurrent use.
+// offsetCommitter coalesces concurrent offset commits into one in-flight request without a
+// background goroutine: whichever caller takes the turn sends everything queued. franz-go runs
+// one CommitOffsetsSync at a time, so one request per settlement would put all of a consumer's
+// settlements in a line, each behind a broker round trip. Batching needs no timer or size limit:
+// a batch is what arrived during one round trip, so it is one point at low load and grows with
+// load.
+//
+// A Kafka commit is cumulative, so a batch carries only the highest point per partition. Every
+// point is a record its caller already handled, so sending one whose caller stopped waiting is
+// safe. A lower point that lands after a higher one only causes redelivery.
+//
+// The zero value is ready for concurrent use.
 type offsetCommitter struct {
 	mu    sync.Mutex
 	queue []*commitWaiter
@@ -72,7 +81,8 @@ func (o *offsetCommitter) commit(ctx context.Context, key partitionKey, tracker 
 	}
 }
 
-// sendDirect sends points in turn, bypassing the queue and its revocation check.
+// sendDirect sends points in turn, bypassing the queue and its revocation check. The revoke path
+// needs this because it commits what a tracker settled after dropping that tracker.
 func (o *offsetCommitter) sendDirect(ctx context.Context, points map[partitionKey]int64, send commitSender) map[partitionKey]error {
 	turn := o.turnChan()
 	select {

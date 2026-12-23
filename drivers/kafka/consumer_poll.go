@@ -15,6 +15,10 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
+// claimPollWake registers cancel as the interrupt for the poll about to start, or reports that a
+// wake is already pending. A wake can land after flushPending and before this call. Without the
+// pending flag it would be lost, and the loop would block on a broker that has nothing left to
+// send while it still holds the records the wake was for.
 func (c *consumer) claimPollWake(cancel context.CancelFunc) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -26,12 +30,16 @@ func (c *consumer) claimPollWake(cancel context.CancelFunc) bool {
 	return false
 }
 
+// releasePollWake forgets the interrupt. A wake that races this call cancels a poll that has
+// already returned, which is harmless.
 func (c *consumer) releasePollWake() {
 	c.mu.Lock()
 	c.pollCancel = nil
 	c.mu.Unlock()
 }
 
+// wakePollLocked makes the loop run another admission pass. It never blocks: a wake that finds
+// no poll in flight is kept for the next one.
 func (c *consumer) wakePollLocked() {
 	c.pollWakePending = true
 	if c.pollCancel != nil {
@@ -96,10 +104,10 @@ func (c *consumer) handleFetches(fetches kgo.Fetches, bounded bool) bool {
 	return true
 }
 
-// flushPending offers every queued partition head once, round-robin from after
-// lastAdmitted so contended slots stay fair. One pass is enough: a delivered
-// partition admits nothing more until it settles, and settlement hands off or
-// wakes the loop.
+// flushPending offers every queued partition head once, in key order starting after
+// lastAdmitted. Map order would share a contended slot only on average; this order gives every
+// waiting partition a turn before any gets a second one. One pass is enough: a delivered
+// partition admits nothing more until it settles, and settlement hands off or wakes the loop.
 func (c *consumer) flushPending() bool {
 	c.mu.Lock()
 	keys := c.flushKeys[:0]
@@ -142,6 +150,9 @@ func (c *consumer) isRecordStaleLocked(record *kgo.Record) bool {
 	return !c.owned[partitionKey{destination: record.Topic, partition: record.Partition}]
 }
 
+// releaseSlotsLocked returns admission slots. It reports whether that freed a slot other
+// partitions may be waiting for, because the total or the destination's budget was full. In that
+// case it has already woken the poll loop, since any partition may be the one that was refused.
 func (c *consumer) releaseSlotsLocked(destination string, slots int) (contended bool) {
 	charged := c.unsettled[destination]
 	slots = min(slots, charged)
@@ -162,14 +173,24 @@ type headOutcome uint8
 
 const (
 	headHeld headOutcome = iota
+	// headSkipped: the offset was already committed, so the record left the queue without a
+	// delivery or a slot.
 	headSkipped
 	headDelivered
 	headStopped
 )
 
-// deliverHead runs admission, queue pop, charge, and channel send under
-// deliveryMu so poll loop and handOff preserve per-partition order and never
-// race channel close.
+// deliverHead is the one admission step. The poll loop and settling callers (handOff) both run
+// it.
+//
+// Admission, the queue pop and the charge share one critical section, which keeps partition
+// order. If the pop came first: the poll loop pops record 1 and unlocks; a settling caller pops
+// record 2, sees no delivery outstanding, takes deliveryMu first and delivers record 2 before
+// record 1. Here the second caller finds record 1 still queued, or already charged.
+//
+// The send happens under deliveryMu so teardown cannot close the channel under it. Every message
+// in the channel holds a slot and the channel is sized to the admission budget, so the send does
+// not wait for a reader.
 func (c *consumer) deliverHead(key partitionKey) headOutcome {
 	c.deliveryMu.Lock()
 	defer c.deliveryMu.Unlock()
@@ -186,6 +207,8 @@ func (c *consumer) deliverHead(key partitionKey) headOutcome {
 	}
 	record := records[0]
 	if c.isRecordStaleLocked(record) {
+		// All records in this queue are of one partition, so a stale head makes the whole queue
+		// stale. The partition's next owner fetches them again.
 		delete(c.pending, key)
 		c.clearHeadHoldLocked(key)
 		c.mu.Unlock()
@@ -198,6 +221,7 @@ func (c *consumer) deliverHead(key partitionKey) headOutcome {
 	if len(records) == 1 {
 		delete(c.pending, key)
 	} else {
+		// Do not let the backing array retain the delivered record and its fetch data.
 		records[0] = nil
 		c.pending[key] = records[1:]
 	}
@@ -225,6 +249,8 @@ func (c *consumer) deliverHead(key partitionKey) headOutcome {
 	c.mu.Unlock()
 	select {
 	case <-c.forwarderStopC:
+		// This message never reached a caller, so nothing else can release its slot, including
+		// one kept from a requeue.
 		c.abortSettler(s)
 		return headStopped
 	case c.messages <- message:
@@ -232,9 +258,18 @@ func (c *consumer) deliverHead(key partitionKey) headOutcome {
 	}
 }
 
-// handOff emits key's next record directly from the settling goroutine.
-// Callers skip handOff when releaseSlotsLocked reported contention so the poll
-// loop arbitrates fairly across waiting partitions.
+// handOff emits key's next record from the goroutine that just settled the partition, which is
+// the event that made it admissible. Waking the poll loop instead would cost a cancelled fetch
+// wait and a full pass per settlement.
+//
+// Callers skip handOff when releaseSlotsLocked reported contention. Otherwise a busy partition
+// can starve the rest: A holds the last slot and has a backlog, and B's head was refused for
+// want of it. A's Ack frees the slot and wakes the loop, but the settling goroutine admits A's
+// next record before the loop returns from its poll, so B is refused again for as long as A has
+// records. The loop visits partitions in turn, so it decides who gets a contended slot.
+//
+// The read-ahead pause is reconciled here too, because the loop may stay parked in its poll
+// while handoffs drain the queue of a paused partition.
 func (c *consumer) handOff(key partitionKey) {
 	if c.deliverNext(key) == headStopped {
 		return

@@ -11,6 +11,9 @@ import (
 	"github.com/bktrung/brokerkit/internal/clock"
 )
 
+// armingClock reports every timer the pump arms, after registering it, so a test can read
+// the arms. With an unbuffered arms channel the pump and the test run in lockstep. Closing
+// stop releases a pump blocked on a report nobody will read.
 type armingClock struct {
 	*clock.Fake
 	arms chan time.Duration
@@ -26,8 +29,15 @@ func (c *armingClock) Timer(d time.Duration) clock.Timer {
 	return timer
 }
 
+// pumpWatchdog bounds the waits here, so a pump that sleeps without a timer fails the test
+// instead of hanging it.
 const pumpWatchdog = 2 * time.Second
 
+// awaitArm requires the pump's next arm to be want, allowing one stale arm first. A pass
+// reads the clock and its deadline under c.mu but arms after unlocking, so a pass that
+// straddles Advance arms a duration measured from the old time. The pump runs one pass at a
+// time, so at most one arm is stale: the test wakes the pump after it, and the next arm
+// comes from a fresh pass. A fresh zero-length arm is the spin these tests guard against.
 func awaitArm(t *testing.T, clk *armingClock, c *conn, want time.Duration) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), pumpWatchdog)
@@ -51,6 +61,9 @@ func awaitArm(t *testing.T, clk *armingClock, c *conn, want time.Duration) {
 	}
 }
 
+// receivePumped waits for a delivery while answering the pump's arms. Any arm may be stale,
+// as awaitArm explains, and would sleep past the due time, so each one wakes the pump to
+// recompute.
 func receivePumped(t *testing.T, clk *armingClock, c *conn, cs driver.Consumer, what string) driver.InboundMessage {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), pumpWatchdog)
@@ -95,7 +108,10 @@ func TestPump_DoesNotRearmZeroTimerForIneligibleDueMessage(t *testing.T) {
 				msg := receivePumped(t, clk, c, consumers[0], "g1 to receive a's message")
 				require.Equal(t, []byte("a"), msg.Body)
 				require.NoError(t, msg.Settle.Ack(ctx))
+				// Ack dispatches under the connection lock, so a second copy would be here.
 				require.Empty(t, consumers[0].Messages())
+				// The settle woke the pump, which must not spin on the copy that only the
+				// departed g2 is owed.
 				awaitArm(t, clk, c, 9*time.Second)
 				return mustConsumer(t, ctx, c, driver.ConsumerConfig{Group: "g2", Destinations: []string{"a"}, Prefetch: 1, StartAt: driver.StartEarliest, Effective: testCapsPtr()})
 			},

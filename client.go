@@ -97,7 +97,11 @@ type Client struct {
 	supervisorCtx     context.Context
 	supervisorCancel  context.CancelFunc
 	supervisorDone    chan struct{}
-	// attempt is the active rebuild-attempt wake; attemptErr caches the last outcome.
+	// attempt is the wake that rebuild waiters park on; attemptErr caches the last
+	// outcome. The wake is released and replaced when the connection is swapped and
+	// when an attempt ends without a swap. A waiter captures it under mu with the
+	// epoch and compares epochs after it fires: a moved epoch is a new connection,
+	// and an unchanged one means the attempt ended without one.
 	attempt    *rebuildAttempt
 	attemptErr error
 
@@ -176,6 +180,8 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Client, error) {
 		}
 		observerUnbind = unbind
 	}
+	// One rollback covers every later return, so a failed New never keeps the
+	// observer from a Client built after it.
 	constructed := false
 	defer func() {
 		if !constructed && observerUnbind != nil {
@@ -230,6 +236,8 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Client, error) {
 		}
 	}
 	client.limits = limitsFor(driverName, connection.BrokerInfo(), effective)
+	// The client's lifecycle stays Ready until Close. Reconnecting and Failed are
+	// runner states: a connection being rebuilt is tracked by the connection axis.
 	_ = client.lifecycle.Transition(lifecycle.Ready)
 	logCapabilities(client)
 	if err := client.ensurePublisherTopology(ctx); err != nil {
@@ -399,7 +407,14 @@ func failedRunnerHealthLocked(c *Client) error {
 }
 
 // Ready returns nil only when Health returns nil and every registered
-// subscription runner has entered lifecycle.Ready.
+// subscription's runner has started Run and admitted a consumer. Otherwise the
+// error names the subscriptions that are not consuming, joined with Health's
+// error.
+//
+// Ready is stricter than Health. Health does not wait for a runner to open its
+// first consumer, so it can pass while Ready fails. Ready fails again while a
+// runner waits for a reconnect. With no registered subscriptions, Ready and
+// Health agree. A nil Client returns an error.
 func (c *Client) Ready(ctx context.Context) error {
 	if c == nil {
 		return fmt.Errorf("brokerkit: client is not connected")
@@ -458,7 +473,10 @@ func (c *Client) recordFailedSubscription(name string, err error, owner *Runner)
 }
 
 // recordFailedSubscriptionLocked writes an entry a runner has not written
-// before, and marks that runner as having recorded. The caller holds c.mu.
+// before, and marks that runner as having recorded. A fatal consumer error is
+// recorded early and the runner's exit is recorded again; both land on the one
+// entry of that name, so the map is bounded by the subscription names. The caller
+// holds c.mu.
 func (c *Client) recordFailedSubscriptionLocked(name string, err error, owner *Runner) {
 	owner.recordedFailure = true
 	c.failedSubscriptions[name] = failedSubscription{err: err, owner: owner}
@@ -484,9 +502,19 @@ func (c *Client) clearFailedSubscription(name string) {
 }
 
 // Close drains active work, joins the reconnect supervisor and retired
-// teardowns, and releases the current producer and connection. Retrying Close
-// after a failure rejoins pending calls and keeps any ObserverBinder binding
-// until terminal shutdown succeeds.
+// teardowns, and releases the current producer and connection. New work is
+// refused from the moment it begins. A concurrent call returns an error, and a
+// nil or fully closed Client returns nil.
+//
+// Each wait is bounded by ctx and its own Lifecycle timeout, so the total can
+// exceed one CloseTimeout. A wait that expires, a retired teardown that fails, or
+// a connection that fails to close leaves the Client retryable. Retrying Close
+// rejoins calls that are still running instead of starting them twice, and gives
+// each failed teardown one new attempt. An error from a runner that has stopped
+// or from the producer's own close is returned without keeping the Client open.
+//
+// Terminal shutdown releases an [ObserverBinder] binding so the observer can be
+// bound to a new Client; a Close that leaves the Client retryable keeps it.
 func (c *Client) Close(ctx context.Context) error {
 	if c == nil {
 		return nil
@@ -547,7 +575,8 @@ func (c *Client) waitForSupervisor(ctx context.Context) error {
 }
 
 // beginClose enters Draining and cancels the supervisor. Already-closed
-// clients return alreadyClosed=true; concurrent Close calls are rejected.
+// clients return alreadyClosed=true; concurrent Close calls are rejected. An
+// Aborted client proceeds: its Close failed part way, and a retry drains again.
 func (c *Client) beginClose() ([]*Runner, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -566,6 +595,8 @@ func (c *Client) beginClose() ([]*Runner, bool, error) {
 	return runners, false, nil
 }
 
+// failClose ends a Close attempt that could not finish. Admission stays shut, and
+// whatever the attempt did not release stays owned, so a later Close continues it.
 func (c *Client) failClose(err error) error {
 	c.mu.Lock()
 	_ = c.lifecycle.Transition(lifecycle.Aborted)
@@ -573,6 +604,9 @@ func (c *Client) failClose(err error) error {
 	return err
 }
 
+// drainRunners waits for every runner to drain. ConsumerDrainTimeout bounds the
+// wait because a driver call that hangs before a runner finishes would otherwise
+// hold Close open; zero leaves ctx as the only bound.
 func (c *Client) drainRunners(ctx context.Context, runners []*Runner) error {
 	return runWithClockTimeout(ctx, c.options.clock, c.config.Lifecycle.ConsumerDrainTimeout, "consumer drain", func(drainCtx context.Context) error {
 		runnerErrors := make(chan error, len(runners))
@@ -603,8 +637,10 @@ func allRunnersExited(runners []*Runner) bool {
 	return true
 }
 
-// publishQuiescence waits until activePublishes reaches zero, re-checking
-// under c.mu after each idle generation closes. onQuiescent runs under c.mu.
+// publishQuiescence waits until activePublishes reaches zero. It re-checks under
+// c.mu after each idle generation closes, because a successor publish can start
+// the next one at once. onQuiescent runs under c.mu at the moment zero is
+// observed, so the caller can bar further publishes in the same step.
 func (c *Client) publishQuiescence(waitCtx context.Context, onQuiescent func()) error {
 	for {
 		c.mu.Lock()
@@ -743,6 +779,9 @@ func (c *Client) closeResources(ctx context.Context) error {
 	if producer != nil {
 		err, resolved := c.closeHandle(ctx, &c.producerCloseWait, producer.Close)
 		if !resolved {
+			// The driver contract forbids closing a connection before its
+			// producers are closed, so the connection stays untouched while
+			// this call is still running. A retried Close rejoins the call.
 			if c.options.logger != nil {
 				c.options.logger.Warn("brokerkit producer close did not return in time", "error", err)
 			}
@@ -786,8 +825,14 @@ func (c *Client) closeConnection(ctx context.Context, conn driver.Conn, producer
 }
 
 func (c *Client) finishClose(producerCloseErr error) error {
-	// Keep lifecycle in Draining until unbind returns so a concurrent Close
-	// cannot report success and let a new Client call BindClient while held.
+	// Keep the lifecycle in Draining until unbind returns. Moving to Closed first
+	// opens this interleaving: this goroutine sets Closed and releases mu; a second
+	// Close finds Closed and returns nil; its caller builds a new Client with the
+	// same observer, and BindClient refuses it because the binding is still held.
+	//
+	// unbind is user code, so it runs outside mu. It does not wait for observer
+	// calls in flight: a publish finishing on another goroutine may still deliver
+	// its Finish afterwards, and dropping that would break the Start/Finish pair.
 	c.mu.Lock()
 	unbind := c.observerUnbind
 	c.observerUnbind = nil
@@ -822,6 +867,11 @@ type producerResult struct {
 // sharedProducer returns the client's shared producer, building it outside c.mu
 // if absent. onProducer runs under c.mu upon admission so publish accounting
 // cannot race Close's publish-idle check.
+//
+// Building reaches the broker, so admission is checked again before the producer
+// is installed: one built across a swap or while Close tore the producer down is
+// closed instead. Of two concurrent builders, one installs and the other's
+// producer is closed.
 func (c *Client) sharedProducer(ctx context.Context, kind workKind, claim uint64, onProducer func(*Client)) producerResult {
 	c.mu.Lock()
 	if err := c.admit(kind, claim); err != nil {
@@ -928,8 +978,18 @@ func closeDiscardedProducer(c *Client, producer driver.Producer, epoch uint64, c
 }
 
 // requestReconnectOnTransient triggers a reconnect when err signals an
-// unhealthy connection at epoch. Caller-canceled errors and PublishErrors
-// without a driver-classified transient cause are ignored.
+// unhealthy connection at epoch.
+//
+// A PublishError counts only when a failed message carries a cause the driver
+// itself classified transient. PublishError.Kind cannot decide this: it counts an
+// unclassified cause as transient, which is a retry hint for the caller and says
+// nothing about the connection.
+//
+// A canceled call that reports that same cancellation is ignored, so a shutdown
+// that cancels its publishes does not start a reconnect. Any other error from a
+// canceled call still counts, because the connection may have been broken before
+// the caller gave up. So does an expired deadline the driver classified transient:
+// a broker that stopped confirming is what runs a publish out of time.
 func requestReconnectOnTransient(ctx context.Context, c *Client, err error, epoch uint64) {
 	if c == nil || err == nil {
 		return

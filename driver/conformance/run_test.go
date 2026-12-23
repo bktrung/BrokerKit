@@ -16,6 +16,9 @@ func reclaimGroup(name string) manifestEntry {
 	}}
 }
 
+// TestRunReportsADestinationTheReclaimDidNotDelete uses a driver that reports a delete
+// and keeps the destination. The reclaim's own account cannot see that; only a read
+// taken after it can.
 func TestRunReportsADestinationTheReclaimDidNotDelete(t *testing.T) {
 	useOnlyGroups(t, reclaimGroup("reclaim.survivor"))
 	conn := newFakeConn(fakeOptions{keepOnPrune: "survivor"})
@@ -50,6 +53,9 @@ func TestRunReportsFailedDestinationRead(t *testing.T) {
 	}
 }
 
+// TestRunKeepsADestinationTheFixtureCarriedBeforeIt covers a fixture with history. The
+// seeded name shares its first component with the run's own, and the connection answers
+// a scoped scan, so only the missing run id keeps it out of the reclaim.
 func TestRunKeepsADestinationTheFixtureCarriedBeforeIt(t *testing.T) {
 	useOnlyGroups(t, reclaimGroup("reclaim.fresh"))
 	const seeded = "reclaim.seeded.history"
@@ -61,6 +67,9 @@ func TestRunKeepsADestinationTheFixtureCarriedBeforeIt(t *testing.T) {
 	}
 }
 
+// TestRunLooksForSurvivorsAfterItReclaims pins the order. A survivor read registered as
+// a second cleanup would run first under LIFO and report every destination the reclaim
+// is about to delete.
 func TestRunLooksForSurvivorsAfterItReclaims(t *testing.T) {
 	useOnlyGroups(t, reclaimGroup("reclaim.order"))
 	conn := newFakeConn(fakeOptions{})
@@ -81,6 +90,7 @@ func TestRunLooksForSurvivorsAfterItReclaims(t *testing.T) {
 			}
 		}
 	}
+	// One read per profile: a survivor check that read nothing would pass the loop below.
 	if len(describes) != 2 {
 		t.Fatalf("read %d destinations back, want 2: events=%v", len(describes), conn.adminEvents)
 	}

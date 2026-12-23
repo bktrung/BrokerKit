@@ -117,6 +117,8 @@ func awaitTeardownWait(t *testing.T, ctx *teardownWaitContext, result <-chan err
 	awaitTeardownSignal(t, ctx.arrived, result, "context-aware wait")
 }
 
+// requireTeardownPending needs no wait: its caller has already seen the call reach the wait that
+// only the end of the teardown attempt can end.
 func requireTeardownPending(t *testing.T, name string, result <-chan error) {
 	t.Helper()
 	select {
@@ -126,6 +128,10 @@ func requireTeardownPending(t *testing.T, name string, result <-chan error) {
 	}
 }
 
+// teardownWaitContext closes arrived when a teardown call first asks for Done, which is where it
+// starts to wait, and expires only when the test says so. postDrainForConsumer makes it expire at
+// the first Err check after that consumer's drain has closed stoppedC. holdBeforeDrain stops the
+// call at its second Err check, after Stop has looked at the state and before Drain takes mu.
 type teardownWaitContext struct {
 	context.Context
 	arrived, expired     chan struct{}
@@ -237,6 +243,8 @@ func TestConsumerStoppedAndPausedForwarders(t *testing.T) {
 	})
 }
 
+// The consumer stays registered until the first Release ends. A second one that reported success
+// early would let the caller close a connection that still refuses to close.
 func TestSecondReleaseWaitsForTheReleaseInProgress(t *testing.T) {
 	c := newForwarderTestConsumer()
 	c.forward.Add(1)
@@ -323,6 +331,9 @@ func TestConsumerAdmissionRefillsOnlyAfterSettlement(t *testing.T) {
 	}
 }
 
+// With a window of 1, the held delivery stands for a handler past the broker's consumer timeout.
+// The broker took it back, so it must not block the replacement's first delivery, and settling it
+// late must not free a place it no longer holds.
 func TestConsumerReattachReleasesCancelledAdmission(t *testing.T) {
 	c := newForwarderTestConsumer()
 	c.cfg.Prefetch = 1
@@ -372,6 +383,9 @@ func TestConsumerReattachReleasesCancelledAdmission(t *testing.T) {
 	}
 }
 
+// blockedStopFixture leaves a Stop holding the teardown inside closeLanesWithContext. The lane is
+// added after Drain has copied the empty lane list, so Drain sends no Cancel. The lane's channelMu
+// is held and the clock is frozen, so the lock wait never reaches its forced close.
 func blockedStopFixture(t *testing.T) (*consumer, <-chan error, *sync.WaitGroup, func(), *atomic.Int32) {
 	t.Helper()
 	c := newForwarderTestConsumer()
@@ -623,6 +637,7 @@ func TestConsumerStopKeepsSuccessfulDrainCloseUnbounded(t *testing.T) {
 	c.forward.Go(func() { c.emitMessages(&lane{owner: c, pending: make(chan laneDelivery)}) })
 	stop := startTeardownCall(t, c, &calls, func() error { return c.Stop(ctx) })
 	awaitTeardownSignal(t, exiting, stop, "Drain stopping forwarder")
+	// Drain has already copied its lanes, so this one gets no Cancel, only the final close.
 	c.mu.Lock()
 	c.lanes = []*lane{{owner: c, destination: "post-drain-close"}}
 	c.mu.Unlock()

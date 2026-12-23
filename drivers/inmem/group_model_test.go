@@ -10,6 +10,8 @@ import (
 	"github.com/bktrung/brokerkit/internal/clock"
 )
 
+// TestReleaseAfterLaterAckRedeliversEarlierDelivery proves that settlement never moves a
+// group's position: acking the later of two messages must not lose the earlier one.
 func TestReleaseAfterLaterAckRedeliversEarlierDelivery(t *testing.T) {
 	ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
 	cfg := driver.ConsumerConfig{
@@ -38,6 +40,9 @@ func TestReleaseAfterLaterAckRedeliversEarlierDelivery(t *testing.T) {
 	closeTest(t, ctx, impl, p, rejoined)
 }
 
+// TestTwoGroupsEachReceiveKeyedMessageOnce proves that key affinity is per group: the
+// first group's holder can neither take a second copy nor withhold the message from the
+// second group.
 func TestTwoGroupsEachReceiveKeyedMessageOnce(t *testing.T) {
 	ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
 	g1 := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "orders.first", Destinations: []string{"orders"}, Prefetch: 2, StartAt: driver.StartEarliest})
@@ -57,6 +62,8 @@ func TestTwoGroupsEachReceiveKeyedMessageOnce(t *testing.T) {
 	closeTest(t, ctx, impl, p, g1, g2)
 }
 
+// TestDetachedGroupReceivesMessageAckedWhileAway proves that a named group stays a member
+// after it detaches, so the attached group's ack does not retire a message it is owed.
 func TestDetachedGroupReceivesMessageAckedWhileAway(t *testing.T) {
 	ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
 	cfg := driver.ConsumerConfig{Group: "orders.reporter", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartEarliest}
@@ -78,6 +85,9 @@ func TestDetachedGroupReceivesMessageAckedWhileAway(t *testing.T) {
 	closeTest(t, ctx, impl, p, reader, rejoined)
 }
 
+// TestLatestGroupDoesNotHoldBackEarlierMessage proves that retirement ignores a group
+// whose floor is above the message. That group can never be given the message, so waiting
+// for it would keep the message queued for the life of the connection.
 func TestLatestGroupDoesNotHoldBackEarlierMessage(t *testing.T) {
 	ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
 	earlier := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "orders.earlier", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartEarliest})
@@ -116,6 +126,8 @@ func TestPruneDropsReplayHistoryAndMembership(t *testing.T) {
 	require.NoError(t, receiveNow(t, impl, reader).Settle.Ack(ctx))
 	require.NoError(t, reader.Stop(ctx))
 
+	// Published with nothing attached, then purged: the queue is empty, which is what Prune requires,
+	// and orders.reader is still a member.
 	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("pruned")})
 	_, err := maint.Purge(ctx, "orders")
 	require.NoError(t, err)
@@ -132,6 +144,8 @@ func TestPruneDropsReplayHistoryAndMembership(t *testing.T) {
 	})
 	requireNoDelivery(t, impl, recreated)
 
+	// A membership that survived Prune would make orders.reader a group this message
+	// waits for, and the depth below would stay at one.
 	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("after-prune")})
 	msg := receiveNow(t, impl, recreated)
 	require.Equal(t, "after-prune", string(msg.Body))
@@ -146,6 +160,9 @@ func TestPruneDropsReplayHistoryAndMembership(t *testing.T) {
 	closeTest(t, ctx, impl, p, recreated)
 }
 
+// TestRequeueBeforeAnotherGroupReceivesKeepsOneQueuedCopy requeues a message that is still
+// queued for another group. A second entry would never be retired, so the destination must
+// end empty.
 func TestRequeueBeforeAnotherGroupReceivesKeepsOneQueuedCopy(t *testing.T) {
 	ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
 	holder := mustConsumer(t, ctx, impl, driver.ConsumerConfig{
@@ -153,6 +170,8 @@ func TestRequeueBeforeAnotherGroupReceivesKeepsOneQueuedCopy(t *testing.T) {
 		StartAt: driver.StartEarliest, Effective: &driver.Capabilities{LagQueryable: true},
 	})
 	other := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "orders.other", Destinations: []string{"orders"}, Prefetch: 2, StartAt: driver.StartEarliest})
+	// The paused group is still a member that lacks the message, so the message stays
+	// queued while the holder has it.
 	require.NoError(t, other.(driver.Pauser).Pause("orders"))
 	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("contended")})
 

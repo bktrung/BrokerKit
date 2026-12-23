@@ -54,8 +54,7 @@ const (
 // capabilityRequired reports whether a capability the connected driver reports
 // as unavailable is one the loaded configuration asks for, which is the case
 // that logs a warning rather than an information line. Ordered delivery is the
-// one: the core emulates it, so a subscription that asked for it runs on a
-// promise the driver does not make.
+// one: Subscribe refuses an ordered subscription on a driver without it.
 //
 // The reported feature is a string because FeatureStatus.Feature is the public
 // name a caller reads, so the comparison converts the declared name here, in

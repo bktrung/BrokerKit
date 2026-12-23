@@ -37,6 +37,10 @@ func (c *backlogBufferCounter) count() int {
 	return c.buffered
 }
 
+// franz-go discards the records it has buffered for a paused topic and fetches them again on
+// resume. If the consumer paused at its budget with records still in the client, the client
+// would buffer the backlog many times over. A small budget against a long backlog makes that
+// visible in the count of buffered records.
 func TestBacklogPollDrainsEachFetchIntoPending(t *testing.T) {
 	ctx, c, admin := openKafkaAdminTest(t)
 	dest := kafkaTestTopic(t, "backlog-poll")
@@ -88,6 +92,8 @@ func TestBacklogPollDrainsEachFetchIntoPending(t *testing.T) {
 	}
 }
 
+// With a budget of one, the second record is already queued when the first is requeued. The
+// requeue must still come out first.
 func TestBacklogPollRequeueBeatsAPendingSuccessor(t *testing.T) {
 	ctx, c, admin := openKafkaAdminTest(t)
 	dest := kafkaTestTopic(t, "backlog-requeue")

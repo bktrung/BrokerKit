@@ -7,8 +7,13 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
-// runOrdering checks per-key receipt order, capping unsettled counts via
-// deliveryCeiling when the driver is partition-bound and key-ordered.
+// runOrdering checks per-key receipt order. Checks that need several same-key
+// records unsettled at once take the count from deliveryCeiling, because one key
+// reaches one partition and a partition-bound driver admits one of them.
+//
+// That lowers coverage: such a driver has no prefetch window for one key, so this
+// group does not show that order survives a window there. It still shows that the
+// records of a key arrive in publish order, one at a time.
 func runOrdering(group *groupContext) {
 	group.Check("initial same-key prefetch retains receipt order", func(t *testing.T) {
 		dest := group.dest("ordering.initial")
@@ -30,7 +35,9 @@ func runOrdering(group *groupContext) {
 		outstanding := deliveryCeiling(group.factoryCapabilities, 1, 3)
 		waitForSaturation(t, group, dest, outstanding, len(bodies)-outstanding)
 		first := receiveMessages(t, group, consumer, outstanding)
-		// Settle the newest delivery first to exercise irregular refill ordering.
+		// Settle the newest delivery first and the rest in receipt order, so the window
+		// refills irregularly. A driver that admits one delivery has no window to refill;
+		// settling that delivery admits the next.
 		ackMessage(t, group, first[len(first)-1])
 		settleMessages(t, group, first[:len(first)-1])
 		remaining := receiveMessagesWithin(t, group, consumer, len(bodies)-outstanding, outstanding)
@@ -149,6 +156,9 @@ func assertOrderedBodies(t *testing.T, group *groupContext, consumer driver.Cons
 	assertBodies(t, receiveMessagesWithin(t, group, consumer, len(want), ceiling), want...)
 }
 
+// receiveMessagesWithin returns count deliveries in receipt order. It settles each time
+// ceiling deliveries are in hand, so a driver that admits one delivery per partition is
+// never asked to hold more than it can. A ceiling of count or more holds them all.
 func receiveMessagesWithin(t *testing.T, group *groupContext, consumer driver.Consumer, count, ceiling int) []driver.InboundMessage {
 	t.Helper()
 	messages := make([]driver.InboundMessage, 0, count)

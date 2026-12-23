@@ -362,12 +362,17 @@ func newPublishClientWithConn(t *testing.T, conn *publishConn, opts ...Option) *
 	return client
 }
 
+// quiescePublishClient closes the client and joins its supervisor. Close cancels the supervisor
+// without joining it, and the supervisor logs through this client's logger, so reading the log
+// after Close alone would race.
 func quiescePublishClient(t *testing.T, client *Client) {
 	t.Helper()
 	require.NoError(t, client.Close(context.Background()))
 	<-client.supervisorDone
 }
 
+// reconnectRequested must be called after quiescePublishClient. A request the supervisor never took
+// is still queued, and one it took is in the log, so the two checks cover both orders.
 func reconnectRequested(client *Client, logs string) bool {
 	select {
 	case <-client.reconnectRequests:

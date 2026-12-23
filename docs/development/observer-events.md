@@ -132,9 +132,9 @@ This page is generated from BrokerKit's observer event vocabulary in [`observer.
 | `Topic` | `string` | Topic is the logical topic. Set for delivery received when its destination is known to the consumer generation; set for retry scheduled, dead-letter decided, dead-letter published, dead-letter failed, poison rejected, backlog sampled and deadline promoted; zero for unknown destinations, connection lost, connection restored and driver selected. |
 | `Subscription` | `string` | Subscription names the subscription. Set for delivery received, retry scheduled, dead-letter kinds, poison rejected, backlog sampled and deadline promoted; zero otherwise. |
 | `ConsumerGroup` | `string` | ConsumerGroup names the consumer group. Set for delivery received where a group applies; zero otherwise. |
-| `EventType` | `string` | EventType is the event type. Set for delivery received, retry scheduled, dead-letter kinds and poison rejected; zero otherwise. |
+| `EventType` | `string` | EventType is the event type. Set for retry scheduled, dead-letter kinds and poison rejected; zero otherwise. |
 | `Priority` | `Priority` | Priority is the delivery lane. Set for delivery received when its destination maps to one priority; set for retry scheduled, dead-letter kinds, poison rejected, backlog sampled and deadline promoted; the zero value, PriorityMedium, for unknown destinations, connection lost, connection restored and driver selected. |
-| `Attempt` | `int` | Attempt is the one-based attempt. Set for delivery received, retry scheduled, dead-letter kinds and poison rejected; zero otherwise. |
+| `Attempt` | `int` | Attempt is the one-based attempt. Set for retry scheduled, dead-letter kinds and poison rejected; zero otherwise. |
 | `Destination` | `string` | Destination is the physical destination. Set for delivery received, retry scheduled, dead-letter kinds and poison rejected; zero otherwise. |
 | `MessageID` | `string` | MessageID is the envelope ID. Set for delivery received, retry scheduled, dead-letter kinds and poison rejected; zero otherwise. |
 | `CorrelationID` | `string` | CorrelationID is the workflow correlation ID. Set for delivery received, retry scheduled, dead-letter kinds and poison rejected; zero otherwise. |

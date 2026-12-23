@@ -35,6 +35,9 @@ func buildConsumerClientOpts(connection *conn, parsedOpts parsedOptions, cfg dri
 		kgo.DisableAutoCommit(),
 		consumerStartOffset(cfg.StartAt),
 		kgo.Balancers(balancer),
+		// A partition that becomes fetchable can wait this long behind an empty fetch already in
+		// flight to the same broker. franz-go defaults to 5s, too long for a client that
+		// multiplexes destinations.
 		kgo.FetchMaxWait(parsedOpts.fetchMaxWait),
 		kgo.BlockRebalanceOnPoll(),
 		kgo.OnPartitionsAssigned(func(ctx context.Context, cl *kgo.Client, partitions map[string][]int32) {
@@ -54,6 +57,9 @@ func buildConsumerClientOpts(connection *conn, parsedOpts parsedOptions, cfg dri
 }
 
 const (
+	// These are passed to franz-go explicitly so the values in force are the driver's.
+	// defaultKafkaSessionTimeout must match the fallback in the root config validation, which
+	// checks lifecycle.rebalanceDrainTimeout against it.
 	defaultKafkaFetchMaxWait                = 50 * time.Millisecond
 	maxKafkaFetchMaxWait                    = time.Duration(math.MaxInt32) * time.Millisecond
 	defaultKafkaFetchMaxBytes         int32 = 50 << 20
@@ -63,6 +69,8 @@ const (
 	fetchMaxWaitOption                      = "kafka.fetchMaxWait"
 )
 
+// resolveFetchMaxBytes refuses values above 32 bits because the wire field is an int32 and would
+// wrap to a negative limit.
 func resolveFetchMaxBytes(options map[string]string) (int32, error) {
 	value, ok := options["kafka.fetchMaxBytes"]
 	if !ok {
@@ -75,6 +83,8 @@ func resolveFetchMaxBytes(options map[string]string) (int32, error) {
 	return int32(bytes), nil
 }
 
+// resolveFetchMaxWait accepts whole milliseconds in the int32 wire range, so a bad value cannot
+// silently become zero or wrap.
 func resolveFetchMaxWait(options map[string]string) (time.Duration, error) {
 	value, ok := options[fetchMaxWaitOption]
 	if !ok {
@@ -102,6 +112,8 @@ func resolveSessionTimeout(options map[string]string) (time.Duration, error) {
 	return timeout, nil
 }
 
+// validateDrainTimeout rejects a revoke wait that could outlive either group timeout. Callers
+// that use the driver directly need the check the root configuration also makes.
 func validateDrainTimeout(opts parsedOptions, drainTimeout time.Duration) error {
 	if kafkarules.ExceedsKafkaDrainBound(drainTimeout, opts.sessionTimeout) {
 		return fmt.Errorf(

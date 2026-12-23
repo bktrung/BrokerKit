@@ -170,6 +170,8 @@ func (a *admin) Purge(ctx context.Context, name string) (int64, error) {
 	}
 	n := int64(len(item.messages))
 	item.messages = nil
+	// A group that joins later from earliest is served from history, so keeping it
+	// would bring every purged message back.
 	delete(a.conn.history, name)
 	return n, nil
 }
@@ -202,6 +204,8 @@ func (a *admin) Prune(ctx context.Context, names []string) ([]driver.PruneResult
 		}
 		delete(a.conn.destinations, name)
 		delete(a.conn.history, name)
+		// Membership ends with the destination. A name left behind would make a recreated
+		// destination wait for a group that is not attached to it.
 		for _, group := range a.conn.groups {
 			delete(group.members, name)
 			delete(group.positions, name)

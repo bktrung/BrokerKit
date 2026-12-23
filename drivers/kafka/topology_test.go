@@ -310,6 +310,8 @@ func topologyWireAdmin(
 	describe func(*kmsg.DescribeConfigsRequest) []byte,
 ) *admin {
 	t.Helper()
+	// Kafka 2.0 has no flexible request versions, so the handler needs no tagged fields. It
+	// answers only the requests that topology code sends. It is not a broker emulator.
 	versions := kversion.FromString("2.0.0")
 	versions.SetMaxKeyVersion(18, -1)
 	versions.SetMaxKeyVersion(3, 4)

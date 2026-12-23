@@ -13,6 +13,8 @@ import (
 	"github.com/bktrung/brokerkit/internal/clock"
 )
 
+// A leave is not retried after it fails, and the broker expires the member by itself. Teardown
+// must still finish and report the error, or the connection could never close.
 func TestTeardownAfterAFailedLeave(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -59,6 +61,7 @@ func TestTeardownAfterAFailedLeave(t *testing.T) {
 	}
 }
 
+// UNKNOWN_MEMBER_ID means the member is already gone, which is what a leave wants.
 func TestReleaseTreatsUnknownMemberAsLeft(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -100,6 +103,8 @@ func TestReleaseTreatsUnknownMemberAsLeft(t *testing.T) {
 	}
 }
 
+// A caller that stops waiting has not ended the leave. The consumer stays registered so a later
+// call can wait for the result and finish the teardown.
 func TestTeardownKeepsConsumerWhenCallerContextEndsFirst(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -188,6 +193,7 @@ func TestWaitForLeavePrefersAFinishedOutcome(t *testing.T) {
 	close(c.leaveDone)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
+	// Both channels are ready and select picks one at random, so one pass could succeed by luck.
 	for i := range 100 {
 		if finished, err := c.waitForLeave(ctx); !finished || !errors.Is(err, wantErr) {
 			t.Fatalf("iter %d: waitForLeave = (%t, %v), want (true, %v)", i, finished, err, wantErr)
@@ -210,6 +216,8 @@ func newLeaveTestConnection(string) *conn {
 	return &conn{consumers: make(map[*consumer]struct{})}
 }
 
+// newLeaveTestConsumer builds a consumer with no poll loop, so pollDone starts closed. Its
+// client never dials.
 func newLeaveTestConsumer(t *testing.T, connection *conn, destination string, budget int) *consumer {
 	t.Helper()
 	client, err := kgo.NewClient(kgo.SeedBrokers("localhost:1"), noDialKafkaOption())

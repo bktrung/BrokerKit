@@ -166,6 +166,7 @@ func (h *levelRecorder) snapshot() []slog.Record {
 	return append([]slog.Record(nil), h.records...)
 }
 
+// waitFor skips other messages, because client construction logs through the same handler.
 func (h *levelRecorder) waitFor(t *testing.T, msg string) {
 	t.Helper()
 	deadline := time.After(time.Second)
@@ -269,6 +270,9 @@ func pipelineTestSubscription(handler func(context.Context, *Event) error) Subsc
 	}
 }
 
+// TestFetchRunnerDrainsWhenCancelledDuringHandOver cancels while the fetch loop is blocked inside
+// enqueueDelivery. Returning from there without the drain would leave handed-over messages
+// unsettled and make Stop fail.
 func TestFetchRunnerDrainsWhenCancelledDuringHandOver(t *testing.T) {
 	_, runner, consumer := newSettlementOrderingRunner(t)
 	settler := &scriptedNackSettler{}
@@ -277,11 +281,14 @@ func TestFetchRunnerDrainsWhenCancelledDuringHandOver(t *testing.T) {
 	require.NoError(t, err)
 	consumer.messages <- driver.InboundMessage{Destination: "brokerkit.test.orders.created.medium", Headers: headerSlice(headers), Body: []byte(`{}`), Settle: settler}
 
+	// Never read, so the hand-over blocks.
 	dispatchCh := make(chan delivery)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- fetchRunner(runner, ctx, dispatchCh) }()
+	// The in-flight entry is added just before the blocked send. Cancelling earlier would test the
+	// loop's own cancel case instead.
 	waitUntil(t, time.Second, func() bool { return runner.inflight.Len() == 1 })
 	cancel()
 	require.NoError(t, waitCh(t, done, time.Second, "fetchRunner"))
@@ -296,6 +303,9 @@ func TestFetchRunnerDrainsWhenCancelledDuringHandOver(t *testing.T) {
 	require.Zero(t, runner.inflight.Len())
 }
 
+// TestRetryAndDeadLetterCopiesBothUnencodableDropOnce uses a header cap the original just fits. The
+// retry copy adds a due time and the dead-letter copy adds death headers that are never shed, so
+// neither fits. The message is dropped with one report and its original acked.
 func TestRetryAndDeadLetterCopiesBothUnencodableDropOnce(t *testing.T) {
 	recorder := newErrorHandlerRecorder()
 	consumer := newDispatchConsumer()
@@ -309,6 +319,8 @@ func TestRetryAndDeadLetterCopiesBothUnencodableDropOnce(t *testing.T) {
 		Type: "orders.created.v1", Priority: PriorityHigh, Attempt: 1, PartitionKey: strings.Repeat("k", 2000),
 	}
 	msg := retryBridgeMessage(t, env, settler)
+	// Sized from the envelope, because a constant would drift with header names and the time
+	// format. The search starts at 1 because a non-positive cap means the maximum.
 	limit := sort.Search(CoreMaxHeaderBytes, func(n int) bool {
 		_, err := env.EncodeHeaders(n + 1)
 		return err == nil
@@ -319,6 +331,7 @@ func TestRetryAndDeadLetterCopiesBothUnencodableDropOnce(t *testing.T) {
 	retryCopy.MaxAttempts = effectiveMaxAttempts(env.MaxAttempts, runner.subscription.Retry.MaxAttempts)
 	due := runner.client.options.clock.Now().UTC().Add(time.Second)
 	retryCopy.DueTime = &due
+	// Guards the premise: if the copy did encode, the call below would take the publish path.
 	_, err := retryCopy.EncodeHeaders(limit)
 	require.ErrorIs(t, err, ErrEnvelopeTooLarge)
 
@@ -565,6 +578,7 @@ func TestCallbackBurstStopsNewUserWorkAtThreshold(t *testing.T) {
 	waitSignal(t, callbackReturned, time.Second, "first callback return")
 	waitSignal(t, callbackReturned, time.Second, "second callback return")
 
+	// Leftovers that return must not reopen admission, even on a live parent context.
 	runnerNotifyDiscarded(f.runner, context.Background(), Discarded{})
 	dispatchMessage(f.runner, context.Background(), leftoverMessage(t, "after-threshold", &dispatchSettler{}), &Envelope{}, new(bool), &deliveryState{})
 	joined := make(chan struct{})
@@ -616,6 +630,8 @@ func TestLeftoversSurviveConsumerGenerationRebuild(t *testing.T) {
 	assertLeftoverFailure(t, f)
 }
 
+// TestCallbackCancelledByRepairIsNotCounted pins that only a callback still running at its own
+// deadline is a leftover.
 func TestCallbackCancelledByRepairIsNotCounted(t *testing.T) {
 	callbackStarted, callbackCancelled, release := make(chan struct{}, 2), make(chan struct{}, 2), make(chan struct{})
 	sub := pipelineTestSubscription(func(context.Context, *Event) error { return Drop(errors.New("discard")) })
@@ -649,6 +665,8 @@ func TestCallbackCancelledByRepairIsNotCounted(t *testing.T) {
 	require.NoError(t, f.client.Health(context.Background()))
 }
 
+// TestCallbackOutlivingItsDeadlineAfterCancellationIsCounted pins that a callback is counted when
+// its deadline passes and not when it is cancelled.
 func TestCallbackOutlivingItsDeadlineAfterCancellationIsCounted(t *testing.T) {
 	callbackStarted, release := make(chan struct{}, 2), make(chan struct{})
 	sub := pipelineTestSubscription(func(context.Context, *Event) error { return Drop(errors.New("discard")) })
@@ -673,6 +691,7 @@ func TestCallbackOutlivingItsDeadlineAfterCancellationIsCounted(t *testing.T) {
 	assertLeftoverFailure(t, f)
 }
 
+// blockingStopConsumer holds the end-of-run drain open while the test advances the clock.
 type blockingStopConsumer struct {
 	*laneRepairConsumer
 	stopStarted chan struct{}
@@ -689,6 +708,8 @@ func (c *blockingStopConsumer) Stop(ctx context.Context) error {
 	return c.laneRepairConsumer.Stop(ctx)
 }
 
+// TestRunnerOwnDrainDoesNotCountCallbackAtItsDeadline covers the drain at the end of a run. That
+// drain sets only the owner's flag, so the lifecycle state is the only sign the runner is ending.
 func TestRunnerOwnDrainDoesNotCountCallbackAtItsDeadline(t *testing.T) {
 	callbackStarted, release := make(chan struct{}, 2), make(chan struct{})
 	sub := pipelineTestSubscription(func(context.Context, *Event) error { return Drop(errors.New("discard")) })
@@ -869,6 +890,8 @@ func TestTerminalCallbackBodies(t *testing.T) {
 			want := append([]byte(nil), tc.body...)
 			require.True(t, dispatchMessage(runner, context.Background(), terminalBodyMessage(t, tc.env, tc.headers, tc.body, &dispatchSettler{}), &Envelope{}, new(bool), &deliveryState{}))
 			waitSignal(t, done, time.Second, tc.name+" callback")
+			// A driver may recycle the buffer once the delivery is settled, so the callback must
+			// hold a copy.
 			for i := range tc.body {
 				tc.body[i] = 'X'
 			}
@@ -877,6 +900,8 @@ func TestTerminalCallbackBodies(t *testing.T) {
 	}
 }
 
+// TestDispatchSettlesHandlerAfterParentCancellationDuringDrain pins that a parent cancelled during
+// a drain does not turn a running handler into a stuck delivery.
 func TestDispatchSettlesHandlerAfterParentCancellationDuringDrain(t *testing.T) {
 	client, err := New(context.Background(), testClientConfig(t), WithDriver(&stubDriver{}))
 	require.NoError(t, err)

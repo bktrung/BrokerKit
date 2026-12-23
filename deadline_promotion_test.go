@@ -176,6 +176,9 @@ func TestPromotionThroughRunnerScheduler(t *testing.T) {
 	require.Equal(t, 2, ev.LaneDepth)
 }
 
+// promotionRelayDriver reports each message its consumer hands over. The core reads them in channel
+// order, so later handoffs prove the loop has already queued the low head before the test releases
+// the handler.
 type promotionRelayDriver struct {
 	driver.Driver
 	relayed chan struct{}
@@ -283,6 +286,8 @@ func (c *promotionRelayConsumer) drain() {
 	}
 }
 
+// promotionDispatchRig is a real runner on a fake clock. Its handler blocks while a backlog builds,
+// and then each call advances the clock.
 type promotionDispatchRig struct {
 	client  *Client
 	ctx     context.Context
@@ -429,6 +434,8 @@ func promotionPoints(rec *stubObserver) []PointEvent {
 	return rec.pointsOf(ObserverDeadlinePromoted)
 }
 
+// TestPromotionDispatchLoopWithoutObserverStillDrains covers the loop without its event limiter,
+// which it builds only for an observer. A promotion there must not panic or stall.
 func TestPromotionDispatchLoopWithoutObserverStillDrains(t *testing.T) {
 	rig := newPromotionDispatchRig(t, nil)
 	rig.runPhase(t, 8)

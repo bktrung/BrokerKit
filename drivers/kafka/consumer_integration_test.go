@@ -183,6 +183,8 @@ func TestConsumerRequeueRedeliversInRun(t *testing.T) {
 
 	first := receiveKafkaMessage(t, sub)
 	want := append([]byte(nil), first.Body...)
+	// A handler may change the body it was given. The redelivery must still carry the original
+	// bytes.
 	for i := range first.Body {
 		first.Body[i] = 'x'
 	}
@@ -206,6 +208,8 @@ func TestConsumerRequeueRedeliversInRun(t *testing.T) {
 	}
 }
 
+// The second control record arrives while the deferred one is held. It shows that the consumer
+// is still reading, so the silence after it comes from the hold.
 func TestConsumerDefersFutureRecordWithPositiveControl(t *testing.T) {
 	ctx, c, admin := openKafkaAdminTest(t)
 	deferred, control, group := kafkaTestTopic(t, "def-ctrl"), kafkaTestTopic(t, "def-pos"), kafkaTestTopic(t, "def-grp")
@@ -287,6 +291,8 @@ func TestConsumerLoneDeferredRecordArrivesAtDueTime(t *testing.T) {
 	}
 }
 
+// One partition, so both records share a queue. The requeued record must go back to the front of
+// it.
 func TestConsumerRequeueIsDeliveredAheadOfTheQueuedRecords(t *testing.T) {
 	ctx, c, _, topic, group := setupConsumerTopic(t, "def-requeue", 1)
 	const delay = 500 * time.Millisecond
@@ -330,6 +336,7 @@ func TestConsumerCommittedPrefixRestartsAtBase(t *testing.T) {
 		t.Fatalf("Consumer 1: %v", err)
 	}
 	ackOrFatal(t, ctx, receiveKafkaMessage(t, s1))
+	// Closing the client under the consumer stands in for a crash: no drain and no final commit.
 	s1.(*consumer).client.Close()
 
 	opened, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{kafkaEndpoint}, ClientID: "brokerkit-kafka-prefix-restart"})
@@ -648,6 +655,9 @@ func TestConsumerPrefetchBound(t *testing.T) {
 	}
 }
 
+// A partition carries one unsettled delivery at a time, so a share of three needs three
+// partitions. The second destination must drain completely while the first still holds its one
+// slot, which shows that neither share borrows from the other.
 func TestConsumerPerDestinationShareRefillsOnSettlement(t *testing.T) {
 	const (
 		secondParts   = 3
@@ -773,6 +783,8 @@ func TestConsumerDrainSaturatedEmitDoesNotDeliverAfterDrain(t *testing.T) {
 	p := openTestProducer(t, ctx, c, c.Capabilities())
 	sub := openTestConsumer(t, ctx, c, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 1})
 	cc := sub.(*consumer)
+	// Fill the channel so the next delivery blocks in its send. Drain must stop that send, not
+	// wait for a reader or let the record out later.
 	cc.messages <- driver.InboundMessage{Destination: topic, Body: []byte("prefilled")}
 	publishKafkaMessage(t, p, ctx, topic, "parked-record")
 	waitForKafkaConsumerState(t, cc, "sender parked mid-send", func() bool {
@@ -797,6 +809,9 @@ func TestConsumerDrainSaturatedEmitDoesNotDeliverAfterDrain(t *testing.T) {
 	}
 }
 
+// Each partition has a settled record followed by an unsettled one. After the rebalance the new
+// owner must start at exactly the unsettled record, the old owner must be refused for it, and
+// the partition that did not move must still settle its held delivery.
 func TestConsumerRealRebalanceOwnershipTransfer(t *testing.T) {
 	ctx, connection, _, topic, group := setupConsumerTopic(t, "rebalance-real", 2)
 	manual := newManualPartitionClient(t, connection)
@@ -875,6 +890,7 @@ func TestConsumerRealRebalanceNoGoroutineOrTimerLeak(t *testing.T) {
 	waitOwned(c1, "C1 join")
 	time.Sleep(100 * time.Millisecond)
 	base := runtime.NumGoroutine()
+	// A leak adds goroutines in every cycle. Counts that go up and down are only noise.
 	counts := make([]int, 4)
 	for i := range counts {
 		c2, err := c.Consumer(ctx, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 1, Effective: new(c.Capabilities())})
@@ -920,6 +936,9 @@ func staticGroupAssignment(t *testing.T, ctx context.Context, admin *kadm.Client
 	return false, 0
 }
 
+// A drained static member stops polling, but its client keeps heartbeating. Unless the drain
+// gives up the assignment, nobody reads those partitions until the client closes and the session
+// expires.
 func TestConsumerStaticDrainGivesUpAssignment(t *testing.T) {
 	ctx, connection, admin, topic, group := setupConsumerTopic(t, "static-drain", 2)
 	const instance = "static-drain-member"
@@ -938,6 +957,8 @@ func TestConsumerStaticDrainGivesUpAssignment(t *testing.T) {
 			t.Errorf("Release: %v", err)
 		}
 	})
+	// The member must hold a partition first, or the check after the drain would pass without
+	// testing anything.
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		if _, assigned := staticGroupAssignment(t, ctx, admin, group, instance); assigned > 0 {
@@ -953,6 +974,8 @@ func TestConsumerStaticDrainGivesUpAssignment(t *testing.T) {
 	if err := c.Drain(dCtx); err != nil {
 		t.Fatalf("Drain: %v", err)
 	}
+	// A wrong re-join would follow the next heartbeat. The client sends one every 3s, so this
+	// window covers several.
 	for until := time.Now().Add(10 * time.Second); time.Now().Before(until); time.Sleep(250 * time.Millisecond) {
 		if present, assigned := staticGroupAssignment(t, ctx, admin, group, instance); present && assigned > 0 {
 			t.Fatalf("drained static member reassigned %d partitions", assigned)
@@ -967,6 +990,8 @@ func TestConsumerBudgetRefusedRecordsResumeOnAck(t *testing.T) {
 	cleanupKafkaGroups(t, admin, group)
 	createKafkaTopic(t, admin, ctx, ready, 1)
 	createKafkaTopic(t, admin, ctx, parked, 1)
+	// Long enough that the parked record never comes due and its partition stays held
+	// throughout.
 	const parkedDelay = time.Hour
 	if _, err := c.Admin().EnsureTopology(ctx, driver.TopologySpec{
 		Destinations: []driver.DestinationSpec{{Name: parked, Delay: parkedDelay}, {Name: ready}}, Effective: c.Capabilities(),
@@ -983,6 +1008,8 @@ func TestConsumerBudgetRefusedRecordsResumeOnAck(t *testing.T) {
 	if err := sub.(driver.Pauser).Pause(ready); err != nil {
 		t.Fatalf("Pause: %v", err)
 	}
+	// The records arrive while the destination is paused and its budget is one, so after the
+	// resume each Ack has to admit the next.
 	publishKafkaCount(t, p, ctx, ready, 4)
 	if err := sub.(driver.Pauser).Resume(ready); err != nil {
 		t.Fatalf("Resume: %v", err)

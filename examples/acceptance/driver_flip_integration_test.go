@@ -74,6 +74,14 @@ type flipRun struct {
 	summary      string
 }
 
+// TestDriverFlipAcceptance runs the same publisher and consumer binaries against each driver
+// with the same corpus, then compares the two runs. It needs two brokers, so an environment
+// gate guards it in addition to the build tag.
+//
+// The vector is ordered by corpus position, not by arrival. Neither driver promises order
+// across messages in the default mode, and a partition-bound consumer interleaves
+// partitions that a single queue does not. Arrival order is reported separately, so a
+// difference stays visible.
 func TestDriverFlipAcceptance(t *testing.T) {
 	if os.Getenv(flipGateEnv) != "1" {
 		t.Skipf("driver-flip acceptance: set %s=1, or run make test-driver-flip, to perform the run", flipGateEnv)
@@ -106,6 +114,8 @@ func TestDriverFlipAcceptance(t *testing.T) {
 	}
 	t.Logf("DRIVER-FLIP image (built once, run by both drivers)\n%s", digests.String())
 
+	// Unique per invocation, so a repeated run cannot read an earlier run's messages or
+	// a Kafka group's committed offsets. Both drivers share it to keep inputs comparable.
 	ns := strings.ToLower(filepath.Base(filepath.Dir(t.TempDir())))
 	topic, sub, env := "acceptance.flip."+ns, "acceptance-flip-"+ns, "acceptance"
 	specs := []flipSpec{
@@ -115,6 +125,8 @@ func TestDriverFlipAcceptance(t *testing.T) {
 	runs := make([]flipRun, 0, len(specs))
 	for _, spec := range specs {
 		conn, ctx, cancel := openFlipConn(t, t.Context(), spec, "brokerkit-driver-flip-capabilities", flipStepTimeout)
+		// Compare the connection's capabilities, not the driver's ceiling: a connection
+		// may reduce what the driver advertises, and Client.Limits() reports the reduced set.
 		spec.caps = conn.Capabilities()
 		closeErr := conn.Close(ctx)
 		cancel()
@@ -147,6 +159,9 @@ func runFlipDriver(t *testing.T, spec flipSpec, binDir, outDir, env, topic, sub 
 		"BROKERKIT_ACCEPTANCE_SUBSCRIPTION="+sub,
 		"BROKERKIT_ACCEPTANCE_COUNT="+strconv.Itoa(corpus),
 	)
+	// The consumer starts first and publishing waits for its deployment. Subscribe returns
+	// before the destinations exist, and a broker that fans out at publish time refuses a
+	// publish that arrives earlier, so the readiness line alone is not a barrier.
 	consumer := startService(t, spec.name+" consumer", filepath.Join(binDir, "consumer"), childEnv, corpus,
 		"CONSUMER_READY ", filepath.Join(outDir, "consumer-"+spec.name+".log"))
 	waitForService(t, consumer, "CONSUMER_READY", flipStepTimeout)
@@ -180,6 +195,8 @@ func runFlipDriver(t *testing.T, spec flipSpec, binDir, outDir, env, topic, sub 
 	if eh != nil || er != nil || ed != nil {
 		t.Fatalf("%s: CONSUMER_SUMMARY missing counts: %s", spec.name, summary)
 	}
+	// These counts prove that the retry and dead-letter paths ran. Without them, two runs
+	// that both delivered nothing would have equal vectors.
 	if h != corpus-1 || r != 1 || d != 1 {
 		t.Errorf("%s: summary %q, want handled=%d retried=1 dead_lettered=1", spec.name, summary, corpus-1)
 	}
@@ -241,6 +258,7 @@ func startService(t *testing.T, name, path string, env []string, corpus int, rea
 			_ = cmd.Process.Kill()
 			<-p.done
 		}
+		// Written from cleanup, so a failed run still leaves what the service printed.
 		if err := os.WriteFile(logPath, []byte(p.output()+"\n"), 0o600); err != nil {
 			t.Logf("%s: write log %s: %v", name, logPath, err)
 		}
@@ -300,6 +318,9 @@ func stopService(t *testing.T, p *serviceProcess, timeout time.Duration) {
 	}
 }
 
+// waitForCorpus waits for one terminal event per corpus message. It fails on a stall as well
+// as on the timeout: a consumer that stopped looks like a slow one, and waiting out the full
+// timeout for every stalled run would make the check unusable.
 func waitForCorpus(t *testing.T, p *serviceProcess, timeout time.Duration) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
@@ -334,6 +355,11 @@ func openFlipConn(t *testing.T, parent context.Context, spec flipSpec, clientID 
 	return conn, ctx, cancel
 }
 
+// waitForDeployment waits until every destination the consumer declares exists and, on a
+// broker that routes at publish time, every publish lane is bound to its entry point. The
+// driver declares destinations before bindings, so a publish that starts once the
+// destinations exist can still reach an entry point with no queue bound to it. The
+// verification only reads; the consumer's own declaration does the creating.
 func waitForDeployment(t *testing.T, spec flipSpec, topo flipTopology, timeout time.Duration) {
 	t.Helper()
 	conn, ctx, cancel := openFlipConn(t, t.Context(), spec, "brokerkit-driver-flip-topology", timeout)
@@ -432,6 +458,8 @@ func parseConsumerRun(t *testing.T, lines []string, corpus int) (conformance.Beh
 	return vector, arrival, limits, summary
 }
 
+// parseFields reads key=value fields. The error field ends the parse, because its value
+// contains spaces.
 func parseFields(line string) map[string]string {
 	fields := make(map[string]string, 8)
 	for field := range strings.FieldsSeq(line) {
@@ -444,6 +472,8 @@ func parseFields(line string) map[string]string {
 	return fields
 }
 
+// vectorFieldDiff lists every differing message, because BehaviorVector.Diff reports only
+// the first.
 func vectorFieldDiff(a, b conformance.BehaviorVector) []string {
 	var lines []string
 	if len(a) != len(b) {
@@ -529,6 +559,9 @@ func reportArrivalOrder(t *testing.T, first, second flipRun) {
 	t.Logf("DRIVER-FLIP arrival order length differs: %s=%d %s=%d", first.spec.name, len(first.arrivalOrder), second.spec.name, len(second.arrivalOrder))
 }
 
+// flipTopologyFor names every destination and entry point one run uses, so the harness can
+// wait for them and later delete exactly those. It repeats the core's naming, so it must
+// change when that does.
 func flipTopologyFor(caps driver.Capabilities, env, topic, sub string) flipTopology {
 	var topo flipTopology
 	dlq := fmt.Sprintf("brokerkit.%s.%s.dlq.%s", env, topic, sub)
@@ -555,6 +588,7 @@ func flipTopologyFor(caps driver.Capabilities, env, topic, sub string) flipTopol
 
 func purgeFlipDestinations(t *testing.T, spec flipSpec, destinations []string) {
 	t.Helper()
+	// Cleanup runs after the test context is cancelled, so it needs its own.
 	ctx, cancel := context.WithTimeout(context.Background(), flipStepTimeout)
 	defer cancel()
 	conn, err := spec.driver.Open(ctx, driver.Config{Endpoints: []string{spec.endpoint}, ClientID: "brokerkit-driver-flip-cleanup", ConnectTimeout: 10 * time.Second})
@@ -575,6 +609,8 @@ func purgeFlipDestinations(t *testing.T, spec flipSpec, destinations []string) {
 			t.Logf("cleanup %s: purge %s: %v", spec.name, dest, err)
 		}
 	}
+	// A consumer group can hold membership briefly after its process exits, and Prune
+	// refuses until that clears.
 	for attempt := 0; attempt < flipPruneAttempts && len(existing) > 0; attempt++ {
 		results, err := maintenance.Prune(ctx, existing)
 		if err != nil {

@@ -236,7 +236,7 @@ type ConsumerConfig struct {
 	// destinations when positive. The core always supplies a positive budget:
 	// automatic sizing uses the sum of lane capacities, and explicit budgets
 	// are capped by that sum. Broker/client transport read-ahead is separate.
-	// In ordered mode, the effective prefetch is also the worker queue depth.
+	// In ordered mode it also bounds the deliveries waiting behind their key.
 	Prefetch int
 	// PerDestination gives an additional admission ceiling for each physical
 	// destination. Its entries may sum above Prefetch; both bounds apply.

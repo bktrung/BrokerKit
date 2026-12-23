@@ -16,6 +16,8 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
+// oversizedBodyBytes is one byte over RabbitMQ's default max_message_size, which the fixture keeps.
+// The driver declares no limit of its own.
 const oversizedBodyBytes = (1 << 24) + 1
 
 func openProducerFixture(t *testing.T, ctx context.Context, queue string) (driver.Conn, *amqp.Channel) {
@@ -149,6 +151,9 @@ func TestProducerBatchReturnFromBrokerFailsOnlyItsOwnIndex(t *testing.T) {
 	}
 }
 
+// A length limit of one with reject-publish makes the broker nack for real. The queue is classic
+// because a quorum queue applies the limit to committed messages, so it could accept a whole batch
+// in flight.
 func TestProducerNegativeConfirmFailsItsOwnIndex(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -200,6 +205,8 @@ func TestProducerSizeRefusal(t *testing.T) {
 		if kind, ok := driver.Classify(pubErr.Failed[2]); !ok || kind != driver.KindTransient {
 			t.Fatalf("failed[2] = %v, want transient", pubErr.Failed[2])
 		}
+		// A quorum queue commits asynchronously, so the close can beat this message's confirmation.
+		// Transient is then correct, but too large never is, because its size was fine.
 		if f, failed := pubErr.Failed[0]; failed {
 			if kind, ok := driver.Classify(f); !ok || kind == driver.KindTooLarge {
 				t.Fatalf("failed[0] = %v, must never be too large", f)
@@ -239,6 +246,9 @@ func TestProducerSizeRefusal(t *testing.T) {
 	})
 }
 
+// A basic.return names its message only by id, so two messages without one must never be in flight
+// on one channel. The attempts repeat because the failure is a race between two broker frames: a
+// return for a later message arriving before an earlier message's confirmation.
 func TestProducerBatchWithoutMessageIDsFailsOnlyItsOwnIndex(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -277,6 +287,8 @@ func TestProducerBatchWithoutMessageIDsFailsOnlyItsOwnIndex(t *testing.T) {
 	}
 }
 
+// A message that fails to encode is never published, so no confirmation for it will come. Waiting
+// for one per message, and not one per successful publish, would block until the context ends.
 func TestProducerBatchLocalEncodingFailureDoesNotStall(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -343,6 +355,9 @@ func TestProducerPublishesToDeclaredFanoutExchange(t *testing.T) {
 	}
 }
 
+// The broker only answers 312 NO_ROUTE, and under TopologyNone the operator must create the parking
+// queue, so the error has to say which queue and with which arguments. Creating it while the
+// service runs is enough; no restart is needed.
 func TestProducerParkingFailureNamesMissingQueue(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -376,11 +391,15 @@ func TestProducerParkingFailureNamesMissingQueue(t *testing.T) {
 	if err := p.Publish(ctx, parked); err != nil {
 		t.Fatalf("Publish after park created: %v", err)
 	}
+	// A missing queue that is not a parking queue must keep the broker's own failure.
 	if err := p.Publish(ctx, driver.OutboundMessage{Destination: dest + "-missing", Body: []byte("missing")}); !errors.As(err, &pubErr) || strings.Contains(pubErr.Failed[0].Error(), "parking destination") {
 		t.Fatalf("missing non-parking destination = %v", err)
 	}
 }
 
+// The loop reads parkArguments itself, so an argument added there must show up in the message.
+// Durability is a declare flag and not in that table, so its wording is checked separately: a
+// non-durable parking queue loses every parked message on a broker restart.
 func TestParkingFailureRendersEveryDeclareArgument(t *testing.T) {
 	const dest = "orders.deferred"
 	cause := classify("publish", driver.KindNotFound, errors.Join(driver.ErrDestinationMissing, errors.New("rabbitmq: publish returned by broker: 312 NO_ROUTE")))

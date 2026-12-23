@@ -14,6 +14,8 @@ import (
 	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
+// newBudgetTestClient returns a client whose runner looks like one that wedged inside Run: it has
+// started and its done channel never closes. The returned func releases it.
 func newBudgetTestClient(t *testing.T) (*Client, *Runner, *clock.Fake, func()) {
 	t.Helper()
 	fake := clock.NewFake(time.Unix(0, 0))
@@ -32,6 +34,8 @@ func newBudgetTestClient(t *testing.T) (*Client, *Runner, *clock.Fake, func()) {
 	return client, runner, fake, release
 }
 
+// TestZeroConsumerDrainTimeoutLeavesTheCallerContextAsTheOnlyBound pins that zero disables the
+// bound. There is no hidden fallback, and the caller's context must still end the wait.
 func TestZeroConsumerDrainTimeoutLeavesTheCallerContextAsTheOnlyBound(t *testing.T) {
 	client, runner, fake, release := newBudgetTestClient(t)
 	client.config.Lifecycle.ConsumerDrainTimeout = 0
@@ -61,12 +65,17 @@ func TestZeroConsumerDrainTimeoutLeavesTheCallerContextAsTheOnlyBound(t *testing
 	require.ErrorIs(t, waitCh(t, cancelled, 2*time.Second, "drainRunners caller ctx"), context.DeadlineExceeded)
 }
 
+// TestCloseConsumerDrainBudgetIsThePublicContract covers the budget expiring against a wedged
+// runner. Close names the phase and the deadline, admission stays shut, and no driver teardown has
+// started. A retried Close finishes the same work once.
 func TestCloseConsumerDrainBudgetIsThePublicContract(t *testing.T) {
 	client, runner, fake, release := newBudgetTestClient(t)
 	client.config.Lifecycle.ConsumerDrainTimeout = 5 * time.Second
 	client.mu.Lock()
 	client.runners[runner] = struct{}{}
 	client.mu.Unlock()
+	// The first publish creates the producer. Without it the close counts below would observe
+	// nothing.
 	_, err := client.Publisher().Publish(context.Background(), "orders.created", "payload")
 	require.NoError(t, err)
 	producer := client.producerHandle.(*dispatchProducer)

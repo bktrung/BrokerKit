@@ -40,6 +40,8 @@ func (c *Client) observeRecord(event PointEvent) {
 	})
 }
 
+// callObserver runs one observer call and contains its panic, so an observer
+// cannot change a message's outcome.
 func callObserver(c *Client, kind ObserverKind, phase string, call func(Observer)) {
 	if c == nil || c.observer == nil {
 		return

@@ -29,6 +29,8 @@ func newWatcherFixture(t *testing.T) *watcherFixture {
 	return fx
 }
 
+// shutDown follows the client's order on a channel shutdown: the close reason first, then the
+// returns.
 func (f *watcherFixture) shutDown(reason *amqp.Error) {
 	if reason != nil {
 		f.closes <- reason
@@ -44,6 +46,8 @@ func mustRegister(t *testing.T, w *publishWatcher, ids ...string) {
 	}
 }
 
+// answerSettle has the state answer a settle directly, as if the request had won the watcher's
+// select over events that are already buffered.
 func answerSettle(returns chan amqp.Return, closes chan *amqp.Error, id string) watcherReply {
 	state := watcherState{registered: map[string]*watcherRegistration{id: {}}, returns: returns, closes: closes}
 	req := watcherRequest{op: watchSettle, ids: []string{id}, reply: make(chan watcherReply, 1)}
@@ -75,6 +79,7 @@ func TestPublishWatcherFilesReturnUnderOwnID(t *testing.T) {
 	}
 }
 
+// The refusal must reserve none of the ids, so a waiting call does not hold up others.
 func TestPublishWatcherRefusesHeldID(t *testing.T) {
 	fx := newWatcherFixture(t)
 	defer fx.shutDown(nil)
@@ -98,6 +103,8 @@ func TestPublishWatcherRefusesHeldID(t *testing.T) {
 	mustRegister(t, fx.watcher, "shared")
 }
 
+// A settle can find the closed return stream and the buffered reason together. Stopping at the
+// closed stream would report a refused message as a lost channel.
 func TestPublishWatcherReportsClose(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -125,6 +132,8 @@ func TestPublishWatcherReportsClose(t *testing.T) {
 	}
 }
 
+// The watcher must outlive the channel until its last call has settled, or that call could not ask
+// for the returns filed under its ids.
 func TestPublishWatcherClosedLifecycle(t *testing.T) {
 	fx := newWatcherFixture(t)
 	mustRegister(t, fx.watcher, "last")
@@ -152,6 +161,9 @@ func TestPublishWatcherClosedLifecycle(t *testing.T) {
 	}
 }
 
+// The publish path relies on this. With recovery off, a channel shutdown resolves every pending
+// confirmation and closes the return stream. With it on, the client keeps both open across a
+// reconnect, and a call would wait for a confirmation that never comes. The core owns reconnection.
 func TestAMQPConfigLeavesRecoveryOff(t *testing.T) {
 	cfg, err := makeAMQPConfig(driver.Config{Endpoints: []string{defaultRabbitMQEndpoint}})
 	if err != nil || cfg.Recovery != nil {

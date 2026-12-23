@@ -15,6 +15,7 @@ import (
 	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
+// laneRepairReleaseGate is shared by every consumer the driver opened.
 type laneRepairReleaseGate struct {
 	started, held chan struct{}
 	once          sync.Once
@@ -481,6 +482,7 @@ func TestLaneRepairLifecycle(t *testing.T) {
 		fifth.sendError(transientLaneError(d))
 		waitReconnectCondition(t, func() bool { return d.openCount() >= 2 })
 	})
+	// The repair owns the consumer's teardown, so the drain joins it: one Release and no Stop.
 	t.Run("drain joins repair release instead of stopping", func(t *testing.T) {
 		d := &laneRepairDriver{created: make(chan *laneRepairConsumer, 16), releaseGate: &laneRepairReleaseGate{started: make(chan struct{}), held: make(chan struct{})}}
 		client := newLaneRepairClient(t, d)
@@ -494,6 +496,8 @@ func TestLaneRepairLifecycle(t *testing.T) {
 		require.Equal(t, int32(1), failed.releaseCalls.Load())
 		drained := make(chan error, 1)
 		go func() { drained <- runner.Drain(context.Background()) }()
+		// The owner installs the settlement window while it handles the drain. Opening the gate
+		// earlier could let the repair start a new generation before the drain is handled.
 		waitReconnectCondition(t, func() bool { runner.mu.Lock(); defer runner.mu.Unlock(); return runner.settleCtx != nil })
 		require.Empty(t, drained)
 		once.Do(func() { close(d.releaseGate.held) })

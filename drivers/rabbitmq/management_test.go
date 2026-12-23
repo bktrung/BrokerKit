@@ -18,6 +18,7 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
+// newManagementClient builds the management client that a connection to endpoint would use.
 func newManagementClient(endpoint string, cfg driver.Config) (*managementClient, error) {
 	resolved, err := resolveEndpoint(endpoint, cfg)
 	if err != nil {
@@ -204,6 +205,9 @@ func TestManagementClientPort(t *testing.T) {
 	}
 }
 
+// The expected vhosts are written out, so an upgrade that changes how the AMQP library parses an
+// endpoint fails here and names the spelling that moved. The management client must always address
+// the vhost the AMQP connection itself uses.
 func TestManagementClientVhostDerivationAndValidation(t *testing.T) {
 	cases := []struct {
 		name, endpoint, want, wantErr string
@@ -238,6 +242,7 @@ func TestManagementClientVhostDerivationAndValidation(t *testing.T) {
 	}
 	for _, bad := range []struct{ name, endpoint string }{
 		{"invalid syntax", "://invalid"},
+		// net/url accepts this one and the AMQP parser does not.
 		{"whitespace rejected by AMQP parser", "amqp://fake-user:fake-pass@localhost:5672/order s"},
 		{"missing host", "amqp://fake-user:fake-pass@"},
 		{"opaque", "amqp:fake-user:fake-pass@"},
@@ -313,6 +318,8 @@ func TestManagementClientTLSAndCredentials(t *testing.T) {
 	}
 }
 
+// An unreachable management API is a likely reason for a first deployment to fail, and this message
+// is all the operator gets. The endpoint is built from a URL with credentials, which must not leak.
 func TestManagementUnavailableNamesPurposeEndpointAndAction(t *testing.T) {
 	cause := errors.New("management endpoint is unreachable")
 	for _, cfg := range []driver.Config{{}, {DriverOptions: map[string]string{managementPortOption: "18080"}}} {

@@ -188,6 +188,8 @@ func TestPollKafkaBacklogErrorHandling(t *testing.T) {
 func TestKafkaBacklogProbeOwnership(t *testing.T) {
 	t.Parallel()
 	probes := kafkaTestBacklogProbes()
+	// A read whose context ends must not wait for the probe that owns the client. That owner may
+	// be stuck on an unreachable partition for much longer than the caller allows.
 	t.Run("gives up while held", func(t *testing.T) {
 		c := &consumer{conn: &conn{clientOpts: []kgo.Opt{noDialKafkaOption()}}, pollCtx: t.Context(), backlogProbeToken: make(chan struct{}, 1)}
 		c.backlogProbeToken <- struct{}{}
@@ -206,6 +208,8 @@ func TestKafkaBacklogProbeOwnership(t *testing.T) {
 	})
 	t.Run("returns token when already canceled", func(t *testing.T) {
 		c := &consumer{conn: &conn{clientOpts: []kgo.Opt{noDialKafkaOption()}}, pollCtx: t.Context(), backlogProbeToken: make(chan struct{}, 1)}
+		// The token is free and the context has ended, so select picks a branch at random. The
+		// loop covers the branch that takes the token, which must give it back without probing.
 		for i := range 50 {
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
@@ -234,6 +238,7 @@ func TestKafkaBacklogProbeOwnership(t *testing.T) {
 		done := make(chan struct{})
 		go func() { defer close(done); _, _ = c.probeBacklog(ctx, probes) }()
 		select {
+		// A new client shows that the probe took the token and started.
 		case <-created:
 		case <-time.After(time.Second):
 			t.Fatal("probe client not created")

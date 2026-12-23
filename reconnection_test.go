@@ -20,19 +20,20 @@ import (
 )
 
 type reconnectTestDriver struct {
-	mu                   sync.Mutex
-	opens                int
-	failOpens            int
-	openErr              error
-	failConsumers        int
-	consumerErr          error
-	publishErr           error
-	consumerOpenHook     func(context.Context, string) error
-	connections          []*reconnectTestConn
-	created              chan *reconnectTestConsumer
-	prefetches           []int
-	consumerConfigs      []driver.ConsumerConfig
-	refuseTopology       func(driver.TopologySpec) error
+	mu               sync.Mutex
+	opens            int
+	failOpens        int
+	openErr          error
+	failConsumers    int
+	consumerErr      error
+	publishErr       error
+	consumerOpenHook func(context.Context, string) error
+	connections      []*reconnectTestConn
+	created          chan *reconnectTestConsumer
+	prefetches       []int
+	consumerConfigs  []driver.ConsumerConfig
+	refuseTopology   func(driver.TopologySpec) error
+	// Holds the first connection's Close, like a teardown hung on a dead broker.
 	firstCloseGate       chan struct{}
 	firstCloseEntered    atomic.Bool
 	newConnCloseFailures int
@@ -116,12 +117,13 @@ func (d *reconnectTestDriver) connCount() int {
 }
 
 type reconnectTestConn struct {
-	driver                   *reconnectTestDriver
-	admin                    *reconnectTestAdmin
-	closed                   atomic.Bool
-	producer                 atomic.Int32
-	openConsumers            atomic.Int32
-	openAtClose              atomic.Int32
+	driver        *reconnectTestDriver
+	admin         *reconnectTestAdmin
+	closed        atomic.Bool
+	producer      atomic.Int32
+	openConsumers atomic.Int32
+	openAtClose   atomic.Int32
+	// Real drivers refuse to close a connection that still carries a consumer.
 	refuseCloseWithConsumers atomic.Bool
 	producerCloseCalls       atomic.Int32
 	closeCalls               atomic.Int32
@@ -180,6 +182,8 @@ func (c *reconnectTestConn) Consumer(ctx context.Context, cfg driver.ConsumerCon
 		return nil, &driver.Error{Driver: c.driver.Name(), Op: "consumer", K: driver.KindTransient, Err: errors.New("connection closed")}
 	}
 	consumer := &reconnectTestConsumer{conn: c, group: cfg.Group, messages: make(chan driver.InboundMessage, 8), errors: make(chan error, 8)}
+	// Counted before the consumer is handed out, so whoever receives it already sees it in the
+	// count.
 	c.openConsumers.Add(1)
 	select {
 	case c.driver.created <- consumer:
@@ -751,6 +755,7 @@ func TestReconnectStartLogging(t *testing.T) {
 		waitReconnectCondition(t, func() bool { return recorded.sleepCount() == 1 })
 		results := make(chan error, 8)
 		for range 8 {
+			// Requested while the attempt is in flight, so every caller joins that attempt.
 			require.NoError(t, client.requestReconnect(cause, 0))
 			go func() { results <- client.awaitRebuild(context.Background(), nil, 0, nil) }()
 		}
@@ -841,6 +846,7 @@ func TestConsumerErrorsAndSevereReader(t *testing.T) {
 		default:
 		}
 	})
+	// The reader must keep draining Errors after a severe report, or the later fatal never arrives.
 	t.Run("severe keeps error reader alive", func(t *testing.T) {
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 1)}
 		rec := newErrorHandlerRecorder()
@@ -925,6 +931,7 @@ func holdRetirementProducer(t *testing.T, conn *reconnectTestConn) (<-chan struc
 	return entered, release
 }
 
+// waitRetirementScheduled waits for the state from which the retry loop registers its timer.
 func waitRetirementScheduled(t *testing.T, client *Client) {
 	t.Helper()
 	waitReconnectCondition(t, func() bool {
@@ -1390,6 +1397,8 @@ func TestRunnerRepairsAndPreservesOwner(t *testing.T) {
 }
 
 func TestConsumerOpenAndSwapContainment(t *testing.T) {
+	// The supervisor is parked in its backoff and the current connection is still the one it will
+	// retire, so a consumer opened now would land there.
 	t.Run("runner started during reconnect opens on replacement", func(t *testing.T) {
 		fake := clock.NewFake(time.Unix(400, 0))
 		recorded := &recordingClock{Fake: fake, sleepStarted: make(chan chan struct{}, 4)}
@@ -1412,6 +1421,9 @@ func TestConsumerOpenAndSwapContainment(t *testing.T) {
 		require.Zero(t, d.connAt(0).openAtClose.Load())
 		require.Empty(t, done)
 	})
+	// The open straddles the start of the reconnect. The hook requests the reconnect and waits for
+	// its backoff, which follows the abandon, so the abandon has already passed this runner and
+	// nothing but the runner itself would release the consumer.
 	t.Run("consumer opened as reconnect begins is released", func(t *testing.T) {
 		fake := clock.NewFake(time.Unix(400, 0))
 		recorded := &recordingClock{Fake: fake, sleepStarted: make(chan chan struct{}, 4)}
@@ -1448,6 +1460,8 @@ func TestConsumerOpenAndSwapContainment(t *testing.T) {
 		failing.sendError(consumerTransient(d, "disconnected"))
 		repl := waitCh(t, d.created, 2*time.Second, "replacement")
 		require.Same(t, retiring, repl.conn)
+		// Wait until the runner has either released or adopted the consumer, so the count below
+		// reflects its decision and not goroutine order.
 		waitReconnectCondition(t, func() bool {
 			if retiring.openConsumers.Load() == 0 {
 				return true
@@ -1469,6 +1483,9 @@ func TestConsumerOpenAndSwapContainment(t *testing.T) {
 		require.False(t, gateFailed.Load())
 		require.Empty(t, done)
 	})
+	// The swap is installed from inside the open: after the runner captured its connection and
+	// epoch, and before the consumer is admitted. The runner repairs this discard itself, so it is
+	// a debug entry and not a Health failure.
 	t.Run("consumer opened after swap is released and debug-logged", func(t *testing.T) {
 		var output logSink
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 8)}
@@ -1557,6 +1574,8 @@ func TestPublishDuringReconnectAndStaleEpoch(t *testing.T) {
 		require.Zero(t, old.producer.Load())
 		require.Zero(t, repl.producer.Load())
 	})
+	// If the second publish were counted it would hold the reconnect's quiescence wait open, and
+	// callers retrying in a loop could keep the reconnect from ever finishing.
 	t.Run("started during reconnect refused at entry", func(t *testing.T) {
 		cf := blockingCodec{encodeStarted: make(chan struct{}), encodeStartedOnce: make(chan struct{}), encodeRelease: make(chan struct{})}
 		recorded := &recordingClock{Fake: clock.NewFake(time.Unix(160, 0))}
@@ -1580,6 +1599,9 @@ func TestPublishDuringReconnectAndStaleEpoch(t *testing.T) {
 		require.ErrorIs(t, waitCh(t, first, time.Second, "first publish"), errClientReconnecting)
 		waitReconnectCondition(t, func() bool { return recorded.sleepCount() == 1 })
 	})
+	// A cancellation says nothing about the connection, so an application shutting down must not
+	// start a reconnect. An expired deadline does count, because a broker that stopped confirming
+	// causes it. A transport error counts even when the caller has also cancelled.
 	t.Run("caller cancellation vs transport failure", func(t *testing.T) {
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 4)}
 		client := newReconnectTestClient(t, d, &recordingClock{Fake: clock.NewFake(time.Unix(500, 0))}, 0)
@@ -1829,6 +1851,8 @@ func TestSubscriptionFailureRecording(t *testing.T) {
 			assertNoRecordedFailure(t, c, "orders")
 		})
 	})
+	// The failed runner's teardown is held while a second runner of the same name starts. The late
+	// exit must neither mark the live name failed nor overwrite a newer failure.
 	t.Run("late exit does not restore failure cleared or replaced", func(t *testing.T) {
 		for _, replace := range []bool{false, true} {
 			name := "cleared"
@@ -1904,6 +1928,8 @@ func TestReconnectProtocolBehaviour(t *testing.T) {
 			require.Contains(t, sink.String(), want)
 		}
 	})
+	// The runner's own repair cannot open, and the first replacement connection fails too. The
+	// rebuild must still report the runner's cause.
 	t.Run("survives failed replacement", func(t *testing.T) {
 		fake := clock.NewFake(time.Unix(810, 0))
 		recorded := &recordingClock{Fake: fake, sleepStarted: make(chan chan struct{}, 4)}
@@ -1932,6 +1958,7 @@ func TestReconnectProtocolBehaviour(t *testing.T) {
 		waitReconnectCondition(t, func() bool { return handled.Load() == 1 })
 		require.NoError(t, client.Health(context.Background()))
 	})
+	// This runner starts during a rebuild and waits for it. Draining must end that wait.
 	t.Run("drain ends reconnect wait before consumer opens", func(t *testing.T) {
 		recorded := &recordingClock{Fake: clock.NewFake(time.Unix(820, 0)), sleepStarted: make(chan chan struct{}, 4)}
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 8)}
@@ -1993,6 +2020,7 @@ func TestReconnectProtocolBehaviour(t *testing.T) {
 		require.Empty(t, done["causing"])
 		require.Empty(t, done["victim"])
 	})
+	// No rebuild is left to wait for.
 	t.Run("supervisor exit stops waiting runners", func(t *testing.T) {
 		recorded := &recordingClock{Fake: clock.NewFake(time.Unix(840, 0)), sleepStarted: make(chan chan struct{}, 4)}
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 8)}
@@ -2041,6 +2069,8 @@ func TestReconnectProtocolBehaviour(t *testing.T) {
 		require.ErrorIs(t, client.Health(context.Background()), ex)
 		require.NotEqual(t, lifecycle.Ready, runnerState(runner))
 	})
+	// The connection refuses Close while it carries a consumer, so the reconnect waits for the
+	// release and retries one that failed.
 	t.Run("retired close waits for abandoned release and retries failed release", func(t *testing.T) {
 		for _, failFirst := range []bool{false, true} {
 			name := "holds release"
@@ -2070,6 +2100,8 @@ func TestReconnectProtocolBehaviour(t *testing.T) {
 					t.Cleanup(release)
 					consumers["causing"].sendError(consumerTransient(d, "disconnected"))
 					waitSignal(t, entered, 2*time.Second, "release held")
+					// The backoff starts only after the release returns, so a reconnect that runs
+					// ahead shows here.
 					require.Zero(t, recorded.sleepCount())
 					require.Equal(t, int32(1), retiring.openConsumers.Load())
 					release()
@@ -2086,6 +2118,9 @@ func TestReconnectProtocolBehaviour(t *testing.T) {
 }
 
 func TestTopologyReplayAndDeclaredDestinations(t *testing.T) {
+	// A handler still running at the swap publishes its retry copy on the new connection before its
+	// runner reopens there. A driver learns delayed destinations only from EnsureTopology on that
+	// connection. This runner never runs, so only the reconnect can make that call.
 	t.Run("replays subscription topology on replacement", func(t *testing.T) {
 		recorded := &recordingClock{Fake: clock.NewFake(time.Unix(510, 0)), sleepStarted: make(chan chan struct{}, 4)}
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 4)}
@@ -2114,6 +2149,7 @@ func TestTopologyReplayAndDeclaredDestinations(t *testing.T) {
 			require.True(t, ok, "missing %q", name)
 		}
 	})
+	// The gate holds every replay, so a serial replay never reaches the second one.
 	t.Run("replays topologies concurrently", func(t *testing.T) {
 		const subs = 6
 		recorded := &recordingClock{Fake: clock.NewFake(time.Unix(530, 0)), sleepStarted: make(chan chan struct{}, 4)}
@@ -2152,6 +2188,8 @@ func TestTopologyReplayAndDeclaredDestinations(t *testing.T) {
 		d.connAt(1).admin.mu.Unlock()
 		require.Equal(t, subs, replays)
 	})
+	// One refused subscription must not keep the whole client off the new connection. Its own
+	// runner reports the refusal when it reopens.
 	t.Run("installs replacement when one topology is refused", func(t *testing.T) {
 		recorded := &recordingClock{Fake: clock.NewFake(time.Unix(520, 0)), sleepStarted: make(chan chan struct{}, 4)}
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 4)}
@@ -2188,6 +2226,9 @@ func TestTopologyReplayAndDeclaredDestinations(t *testing.T) {
 			require.True(t, ok, "missing %q", dest.Name)
 		}
 	})
+	// The capabilities change during the open's topology call. Caps and lanes must come from the
+	// plan made with the captured connection, or they would name destinations the consumer was
+	// never given.
 	t.Run("consumer caps and scheduler lanes match declared destinations", func(t *testing.T) {
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 4)}
 		client := newReconnectTestClient(t, d, clock.NewReal(), 0)
@@ -2232,6 +2273,9 @@ func TestTopologyReplayAndDeclaredDestinations(t *testing.T) {
 }
 
 func TestRetirementCeilingAndRetryLoop(t *testing.T) {
+	// Each reconnect retires one connection whose close fails. At the ceiling an attempt is refused
+	// before it opens anything. Releasing one later lowers the count but does not clear the failed
+	// state.
 	t.Run("ceiling refuses ninth reconnect and retry releases without recovering", func(t *testing.T) {
 		client, d, recorded := newRetirementTestClientWithCloseTimeout(t, time.Minute)
 		armRetirementFailures(d, 1000)
@@ -2295,6 +2339,8 @@ func TestRetirementCeilingAndRetryLoop(t *testing.T) {
 		driveRetirementReconnect(t, client, recorded)
 		waitHeldRetirements(t, client, 1)
 		step := 100 * time.Millisecond
+		// Each retry is scheduled from the time its failure is recorded. Advancing before that
+		// would move the deadline instead of expiring it.
 		waitRetirementScheduled(t, client)
 		recorded.Advance(step)
 		waitReconnectCondition(t, func() bool { return initial.closeCalls.Load() >= 2 })
@@ -2311,6 +2357,7 @@ func TestRetirementCeilingAndRetryLoop(t *testing.T) {
 		recorded.Advance(step)
 		waitReconnectCondition(t, func() bool { return initial.closeCalls.Load() >= 4 })
 	})
+	// Close must join the held retry and not start a second close beside it.
 	t.Run("never closes one connection concurrently", func(t *testing.T) {
 		client, d, recorded := newRetirementTestClient(t)
 		armRetirementFailures(d, 1000)

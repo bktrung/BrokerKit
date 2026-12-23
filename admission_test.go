@@ -29,6 +29,10 @@ var (
 	admitKindNames = []string{"publish-entry", "publish", "subscribe", "run", "consumer-admission", "reconnect", "health"}
 )
 
+// TestAdmitReproducesEachCallSitePredicate pins the answer each kind of work gets in every stored
+// client state. An empty want admits. claim is the epoch the caller captured, zero if it holds
+// none. A connected client is on epoch 1 here, so claim 2 stands for a connection that is not the
+// current one.
 func TestAdmitReproducesEachCallSitePredicate(t *testing.T) {
 	t.Parallel()
 	ex := admitTestExhaustion.Error()
@@ -46,22 +50,32 @@ func TestAdmitReproducesEachCallSitePredicate(t *testing.T) {
 		{"ready-live", lifecycle.Ready, connLive, true, nil, false, 0, [7]string{}},
 		{"ready-live-current-claim", lifecycle.Ready, connLive, true, nil, false, 1, [7]string{}},
 		{"ready-live-stale-claim", lifecycle.Ready, connLive, true, nil, false, 2, [7]string{"", admitPubReconn, "", "", admitConsReconn, "", ""}},
+		// The retained reconnect error is read before the claim, so a publish reports the
+		// exhaustion its caller can act on and not a swap that never happened.
 		{"ready-live-failed-stale", lifecycle.Ready, connLive, true, admitTestExhaustion, false, 2, [7]string{ex, ex, "", "", admitConsReconn, ex, ex}},
+		// A successor publish is still allowed during a drain, so here only the claim refuses it.
 		{"draining-live-stale", lifecycle.Draining, connLive, true, nil, false, 2, [7]string{admitClosed, admitPubReconn, admitClosing, admitClosing, admitConsReconn, admitClosing, admitClosing}},
+		// The torn-down producer is read before the claim, so a successor publish reports a closed
+		// client and not a reconnect it could wait out.
 		{"aborted-live-torn-stale", lifecycle.Aborted, connLive, true, nil, true, 2, [7]string{admitClosed, admitClosed, admitClosing, admitClosing, admitConsReconn, admitClosing, admitClosing}},
 		{"closed-live-stale", lifecycle.Closed, connLive, true, nil, false, 2, [7]string{admitClosed, admitClosed, admitClosed, admitClosing, admitConsReconn, admitClosing, admitClosed}},
 		{"ready-live-failed", lifecycle.Ready, connLive, true, admitTestExhaustion, false, 0, [7]string{ex, ex, "", "", "", ex, ex}},
 		{"ready-live-reconnecting", lifecycle.Ready, connReconnecting, true, nil, false, 0, [7]string{admitPubReconn, admitPubReconn, "", "", admitConsReconn, "", admitReconn}},
+		// The window in a failing attempt after the exhaustion error is recorded and before the
+		// attempt ends.
 		{"ready-live-reconn-failed", lifecycle.Ready, connReconnecting, true, admitTestExhaustion, false, 0, [7]string{ex, ex, "", "", admitConsReconn, ex, ex}},
 		{"draining-live", lifecycle.Draining, connLive, true, nil, false, 0, [7]string{admitClosed, "", admitClosing, admitClosing, "", admitClosing, admitClosing}},
 		{"draining-live-torn", lifecycle.Draining, connLive, true, nil, true, 0, [7]string{admitClosed, admitClosed, admitClosing, admitClosing, "", admitClosing, admitClosing}},
 		{"draining-live-failed", lifecycle.Draining, connLive, true, admitTestExhaustion, false, 0, [7]string{admitClosed, ex, admitClosing, admitClosing, "", admitClosing, ex}},
+		// A Close that failed part way. The producer may or may not be torn down by then, so both
+		// forms have a row.
 		{"aborted-live", lifecycle.Aborted, connLive, true, nil, false, 0, [7]string{admitClosed, "", admitClosing, admitClosing, "", admitClosing, admitClosing}},
 		{"aborted-live-torn", lifecycle.Aborted, connLive, true, nil, true, 0, [7]string{admitClosed, admitClosed, admitClosing, admitClosing, "", admitClosing, admitClosing}},
 		{"aborted-live-failed", lifecycle.Aborted, connLive, true, admitTestExhaustion, false, 0, [7]string{admitClosed, ex, admitClosing, admitClosing, "", admitClosing, ex}},
 		{"closed-live", lifecycle.Closed, connLive, true, nil, false, 0, [7]string{admitClosed, admitClosed, admitClosed, admitClosing, "", admitClosing, admitClosed}},
 		{"closed-live-torn", lifecycle.Closed, connLive, true, nil, true, 0, [7]string{admitClosed, admitClosed, admitClosed, admitClosing, "", admitClosing, admitClosed}},
 		{"closed-live-failed", lifecycle.Closed, connLive, true, admitTestExhaustion, false, 0, [7]string{admitClosed, admitClosed, admitClosed, admitClosing, "", admitClosing, admitClosed}},
+		// Built by hand: New never returns a client without a connection.
 		{"no-connection", lifecycle.Ready, connLive, false, nil, false, 0, [7]string{admitClosed, admitClosed, admitClosed, admitClosing, "", "", admitNoConn}},
 		{"no-connection-aborted", lifecycle.Aborted, connLive, false, nil, false, 0, [7]string{admitClosed, admitClosed, admitClosed, admitClosing, "", admitClosing, admitNoConn}},
 	}
@@ -107,6 +121,8 @@ func TestReconnectEpochAndWaiters(t *testing.T) {
 		go func() { done <- client.reconnectOnce(context.Background(), errors.New("transient")) }()
 		advanceReconnect(t, recorded, 500*time.Millisecond, 1)
 		advanceReconnect(t, recorded, time.Second, 2)
+		// Read the epoch on the wake itself, before joining reconnectOnce. Joining first would
+		// order the read after the swap and hide an epoch that moves only after the wake.
 		waitSignal(t, parked, time.Second, "swap wake")
 		client.mu.Lock()
 		next := client.attempt
@@ -119,6 +135,8 @@ func TestReconnectEpochAndWaiters(t *testing.T) {
 		waitSignal(t, next.done, time.Second, "attempt end wake")
 		require.NoError(t, next.err)
 	})
+	// A failed attempt still owes its waiters a wake. The epoch stays, so the waiter finds the
+	// retained error instead of waiting for a connection that is not coming.
 	t.Run("exhaustion wakes waiter with epoch unchanged", func(t *testing.T) {
 		recorded := &recordingClock{Fake: clock.NewFake(time.Unix(700, 0))}
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 8)}
@@ -141,6 +159,8 @@ func TestReconnectEpochAndWaiters(t *testing.T) {
 		k, ok := driver.Classify(parked.err)
 		require.True(t, ok && k == driver.KindFatal)
 	})
+	// A waiter parked with no attempt in flight has no attempt end to wait for, so the supervisor
+	// must wake it on the way out.
 	t.Run("supervisor exit wakes idle waiter", func(t *testing.T) {
 		client, cancel := newReconnectSupervisorTestClient()
 		client.mu.Lock()
@@ -159,6 +179,7 @@ func TestReconnectEpochAndWaiters(t *testing.T) {
 }
 
 func TestSubscribeAdmission(t *testing.T) {
+	// Subscribe needs no live connection: the runner waits for one before it opens a consumer.
 	t.Run("admitted while connection failed", func(t *testing.T) {
 		recorded := &recordingClock{Fake: clock.NewFake(time.Unix(800, 0))}
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 8)}
@@ -175,6 +196,7 @@ func TestSubscribeAdmission(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, r)
 	})
+	// Close has already collected the runners it drains, so nothing would drain one created now.
 	t.Run("refused while close is draining", func(t *testing.T) {
 		client, runner, _, release := newBudgetTestClient(t)
 		client.mu.Lock()

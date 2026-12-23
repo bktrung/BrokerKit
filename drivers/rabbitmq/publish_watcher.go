@@ -6,11 +6,20 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
-// publishWatcher owns basic.return and channel-close events for one publish channel.
-// amqp091-go dispatches a message's return before its confirm from the single reader
-// goroutine, so draining both streams before answering any request ensures settle sees
-// every return for resolved confirmations. Duplicate live MessageIds on one channel are
-// refused because basic.return carries no delivery tag.
+// publishWatcher owns basic.return and channel-close events for one publish channel. Confirms need
+// no owner, because the client routes each one to its DeferredConfirmation. basic.return carries no
+// delivery tag, only the MessageId, so calls sharing the channel register their ids first and
+// duplicate live MessageIds on one channel are refused.
+//
+// amqp091-go dispatches a message's return before its confirm from the single reader goroutine, so
+// draining both streams before answering any request ensures settle sees every return for resolved
+// confirmations. Without the drain: the reader buffers return R for message M and then acks M; the
+// call waiting on M wakes and asks to settle; the watcher's select finds R and the request both
+// ready and may take the request first. The call would then report an unroutable message as
+// published.
+//
+// done closes when the watcher exits: its channel has closed and no ids are registered. shut closes
+// once the watcher has seen the channel close and has read the reason, if there is one.
 type publishWatcher struct {
 	requests chan watcherRequest
 	done     chan struct{}
@@ -31,6 +40,8 @@ type watcherRequest struct {
 	reply chan watcherReply
 }
 
+// watcherReply answers a register or a settle. For a register, live is false when the channel has
+// closed, and busy closes when the call holding one of the ids releases it.
 type watcherReply struct {
 	live     bool
 	busy     <-chan struct{}
@@ -86,6 +97,8 @@ func (w *publishWatcher) register(ids []string) (busy <-chan struct{}, live bool
 	return reply.busy, true
 }
 
+// settle releases ids and reports their returns and whether the channel closed. The returns are
+// complete only for messages whose confirm has already resolved.
 func (w *publishWatcher) settle(ids []string) watcherReply {
 	reply, served := w.ask(watchSettle, ids)
 	if !served {
@@ -127,6 +140,7 @@ func (s *watcherState) takeReturn(item amqp.Return, ok bool) {
 		s.markClosed()
 		return
 	}
+	// A return for an id nobody holds belongs to a call that has already left.
 	if registration := s.registered[item.MessageId]; registration != nil && registration.returned == nil {
 		registration.returned = returnedPublishError(item)
 	}
@@ -233,6 +247,7 @@ func (s *watcherState) unregister(ids []string) {
 	}
 }
 
+// closeError falls back to ErrClosed for a close without a reason, such as a clean shutdown.
 func (s *watcherState) closeError() error {
 	if s.closeReason != nil {
 		return classifyPublishClose(s.closeReason)

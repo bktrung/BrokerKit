@@ -123,6 +123,8 @@ type probeRetryBudgetContext struct {
 
 func (c *probeRetryBudgetContext) Deadline() (time.Time, bool) {
 	if c.calls == 0 {
+		// The first Deadline call comes from the retry budget's WithTimeout, so this
+		// is the end of that budget plus a margin of one retry delay.
 		*c.loopDeadline = realNow().Add(pruneRetryBudget + pruneRetryDelay)
 	}
 	c.calls++

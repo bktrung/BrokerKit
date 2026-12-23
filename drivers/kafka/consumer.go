@@ -22,6 +22,13 @@ type partitionKey struct {
 	partition   int32
 }
 
+// consumer delivers at most one unsettled record per partition; settlers holds it. unsettled
+// counts the admission slots in use per destination and admitted is their sum. A requeued record
+// keeps the slot of the delivery it repeats, and requeued counts those records, so whatever
+// drops one must release its slot.
+//
+// pending holds records franz-go has already handed over and will not offer again. Every event
+// that can make a refused head admissible must hand it off or wake the poll loop.
 type consumer struct {
 	conn             *conn
 	client           *kgo.Client
@@ -43,7 +50,9 @@ type consumer struct {
 	userPaused       map[string]bool
 	unsettled        map[string]int
 	admitted         int
-	// partitionPauses unifies read-ahead and head-hold pauses per partition.
+	// partitionPauses is the only source of partition fetch pauses. Read-ahead and head-hold
+	// share one set so that releasing one reason cannot reopen a partition still held for the
+	// other.
 	partitionPauses         map[partitionKey]partitionPauseSet
 	pending                 map[partitionKey][]*kgo.Record
 	heldUntil               map[partitionKey]time.Time
@@ -69,6 +78,10 @@ type consumer struct {
 	backlogClient           *kgo.Client
 	backlogPartitions       map[string][]int32
 	// Lock order: assignmentMu -> deliveryMu -> c.mu.
+	//
+	// assignmentMu keeps Release and the rebalance callbacks from interleaving partition by
+	// partition. deliveryMu covers admission through the send on messages, so teardown cannot
+	// close the channel under a sender.
 	assignmentMu      sync.Mutex
 	deliveryMu        sync.Mutex
 	mu                sync.Mutex
@@ -126,6 +139,8 @@ func newConsumer(ctx context.Context, connection *conn, cfg driver.ConsumerConfi
 	if drainTimeout == 0 {
 		drainTimeout = defaultKafkaRebalanceDrainTimeout
 	}
+	// The revoke wait holds the whole group's rebalance open. Refuse a wait that does not fit
+	// the group timeouts here, not as a lost assignment on the first rebalance.
 	if err := validateDrainTimeout(parsedOpts, drainTimeout); err != nil {
 		return nil, classify("consumer", driver.KindFatal, err)
 	}
@@ -177,7 +192,8 @@ func newConsumer(ctx context.Context, connection *conn, cfg driver.ConsumerConfi
 		cancelPoll()
 		return nil, classify("consumer", driver.KindFatal, err)
 	}
-	// kgo.NewClient starts group goroutines immediately; publish client under c.mu.
+	// kgo.NewClient already started the group goroutines, and onPartitionsAssigned reads
+	// c.client under this lock.
 	c.mu.Lock()
 	c.client = client
 	c.mu.Unlock()
@@ -189,7 +205,14 @@ func newConsumer(ctx context.Context, connection *conn, cfg driver.ConsumerConfi
 		}
 	}()
 	c.leaveStatic = func(ctx context.Context, group, instanceID string) error {
-		// Stop the group loop before issuing admin LeaveGroup so it cannot re-join.
+		// Stop this member's group loop first, then remove the member by instance ID.
+		// LeaveGroupContext is the only call that stops the loop without closing the client, and
+		// for a static member it normally sends no LeaveGroup request, so the admin call does
+		// the removal. In the other order the loop can re-join with the same instance ID and
+		// hold the partitions while nothing polls them.
+		//
+		// If the stop fails, do not send the admin leave anyway, for the same reason. The broker
+		// then expires the member on its session timeout, and the caller sees the error.
 		if err := client.LeaveGroupContext(ctx); err != nil {
 			return err
 		}
@@ -264,7 +287,8 @@ func (c *consumer) setUserPaused(destinations []string, paused bool) error {
 	return nil
 }
 
-// Lag returns total group lag per subscribed topic.
+// Lag returns the lag per subscribed topic, summed over all partitions. It is the whole group's
+// lag, not only this member's share.
 func (c *consumer) Lag(ctx context.Context) (map[string]int64, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, classify("lag", driver.KindTransient, err)
@@ -337,6 +361,8 @@ func (c *conn) reserveConsumer(csm *consumer) error {
 	if c.consumers == nil {
 		c.consumers = make(map[*consumer]struct{})
 	}
+	// The conflict check and the insert share one critical section. Otherwise two constructors
+	// could both read the registry before either adds its exclusive claim.
 	for active := range c.consumers {
 		if !csm.cfg.Exclusive && !active.cfg.Exclusive {
 			continue
@@ -376,7 +402,9 @@ func (c *consumer) sendError(err error) {
 			return
 		default:
 		}
-		// Evict the oldest error unless it is fatal and the new one is not.
+		// Evict the oldest error to make room, unless it is fatal and the new one is not: the
+		// core fails the subscription only on a fatal error, so a lesser one must not push it
+		// out.
 		select {
 		case evicted := <-c.errors:
 			if evictedKind, ok := driver.Classify(evicted); ok && evictedKind == driver.KindFatal && kind != driver.KindFatal {

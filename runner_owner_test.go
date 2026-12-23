@@ -65,6 +65,8 @@ func (c *ownerProbeConsumer) counts() (int, int) {
 	return c.stops, c.releases
 }
 
+// ownerPanicMessagesConsumer panics inside a source goroutine, after a release, so the runner is
+// already serving.
 type ownerPanicMessagesConsumer struct {
 	*ownerProbeConsumer
 	release <-chan struct{}
@@ -162,6 +164,8 @@ func waitOwnerReady(t *testing.T, runner *Runner) {
 	})
 }
 
+// TestThreeRequestsToEndLeaveOneDrain holds Stop while the other requests to end arrive. A second
+// teardown would take work back after the first handed it away.
 func TestThreeRequestsToEndLeaveOneDrain(t *testing.T) {
 	consumer := newOwnerProbeConsumer()
 	consumer.stopStarted = make(chan struct{})
@@ -180,6 +184,7 @@ func TestThreeRequestsToEndLeaveOneDrain(t *testing.T) {
 	go func() { defer requests.Done(); run.cancel() }()
 	go func() { secondDone <- run.runner.Drain(context.Background()) }()
 
+	// Gives a wrong second teardown time to reach the consumer.
 	deadline := time.Now().Add(200 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		stops, releases := consumer.counts()
@@ -202,6 +207,8 @@ func TestThreeRequestsToEndLeaveOneDrain(t *testing.T) {
 	require.Equal(t, lifecycle.Closed, state)
 }
 
+// TestPanickingSourceEndsTheGeneration pins that a source reports its end from a deferred function.
+// Reported only on the success path, a panic would never arrive and the runner would wait forever.
 func TestPanickingSourceEndsTheGeneration(t *testing.T) {
 	release := make(chan struct{})
 	run := startOwnerRunner(t, &ownerPanicMessagesConsumer{ownerProbeConsumer: newOwnerProbeConsumer(), release: release})
@@ -213,6 +220,9 @@ func TestPanickingSourceEndsTheGeneration(t *testing.T) {
 	require.Contains(t, []lifecycle.State{lifecycle.Closed, lifecycle.Failed}, state)
 }
 
+// TestLateSettlementAfterTheDrainDeadlineIsRefused pins that a late settlement is refused with the
+// deadline and never with a cancellation, which a driver reports as transient and the runner would
+// retry against itself.
 func TestLateSettlementAfterTheDrainDeadlineIsRefused(t *testing.T) {
 	consumer := newOwnerProbeConsumer()
 	consumer.stopStarted = make(chan struct{})

@@ -133,7 +133,8 @@ func (c *consumer) Release(ctx context.Context) error {
 	return nil
 }
 
-// detachLocked removes the consumer from its destinations.
+// detachLocked removes the consumer from its destinations. Replay history stays, so a
+// group that joins later from earliest still receives it.
 // Caller must hold c.conn.mu.
 func (c *consumer) detachLocked() {
 	for _, name := range c.destinations {

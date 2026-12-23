@@ -54,6 +54,8 @@ func runDispatchPipeline(r *Runner, ctx context.Context, deliveries <-chan deliv
 		ordered = &orderedDispatch{queues: make(map[string][]*delivery)}
 		place = func(item *delivery) (bool, error) { return ordered.admit(r, scheduler, item) }
 	}
+	// Unordered deliveries wait only in bounded lanes. Ordered ones also wait behind
+	// their key, outside any lane, so their total needs a bound of its own.
 	maxPipeline := max(prefetch, concurrency)
 
 	var limiter *promotionLimiter
@@ -297,8 +299,8 @@ func fallbackDeliveryLane(r *Runner) string {
 	return ""
 }
 
-// fetchRunner reads the consumer and closes dispatch on exit so the pipeline
-// always terminates.
+// fetchRunner reads the consumer and closes dispatch on exit, a panic included, so
+// the pipeline always terminates: it reads the channel until it is closed.
 func fetchRunner(r *Runner, ctx context.Context, dispatch chan<- delivery) error {
 	defer close(dispatch)
 	r.mu.Lock()

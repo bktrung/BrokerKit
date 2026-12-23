@@ -20,9 +20,14 @@ var reconnectPolicy = retry.Config{
 }
 
 const (
-	// retirementCeiling caps owned failed retirements before reconnect is refused.
+	// retirementCeiling caps the retired connections and producers the client may
+	// still own when it reconnects. A broker that refuses to close them would
+	// otherwise leak handles without bound. At the ceiling the client gives up the
+	// connection and stays failed until a restart, even if the handles are released
+	// later.
 	retirementCeiling = 8
-	// maxRetirementRetryInterval caps doubling retry backoff.
+	// maxRetirementRetryInterval caps doubling retry backoff, so a handle is
+	// released soon after the broker recovers.
 	maxRetirementRetryInterval = time.Minute
 )
 
@@ -162,7 +167,8 @@ func (c *Client) finishReconnectLocked(err error) {
 }
 
 // reconnectRefusedAtCeiling latches reconnectErr and returns it once failed
-// retirements reach retirementCeiling.
+// retirements reach retirementCeiling. It is checked before every Open, because a
+// replacement that fails its topology setup can become one more retirement.
 func (c *Client) reconnectRefusedAtCeiling() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -271,6 +277,10 @@ func (c *Client) reconnectOnce(ctx context.Context, cause error) error {
 
 // awaitRebuild optionally requests a reconnect for epoch and waits on the
 // rebuild wake until it ends, ctx cancels, or drain closes.
+//
+// A nil cause requests nothing: the caller was abandoned by an attempt already in
+// flight, or its connection was replaced while it was not looking. A zero epoch is
+// a caller that holds no connection and only needs a live one.
 func (c *Client) awaitRebuild(ctx context.Context, cause error, epoch uint64, drain <-chan struct{}) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -378,10 +388,20 @@ func (c *Client) abandonRunners(ctx context.Context) {
 	}
 }
 
-// ensureSubscriptionTopologiesOn replays every subscription topology on conn
-// before swap so in-flight handlers route retry/DLQ copies properly.
+// topologyReplayConcurrency bounds parallel topology replays. Replaying serially
+// makes downtime grow with the subscription count, and every replay opens broker
+// resources on the new connection.
 const topologyReplayConcurrency = 4
 
+// ensureSubscriptionTopologiesOn replays every subscription topology on conn
+// before the swap. A driver can learn a retry destination's delay only from
+// EnsureTopology on that same connection. A handler still running at the swap
+// publishes its retry copy on the new connection before its runner reopens, and
+// without this replay that copy would be routed without its delay.
+//
+// A non-transient refusal is logged and skipped, which leaves that subscription to
+// fail its own reopen. Any other failure ends the attempt: it stops further replays
+// and cancels those in flight, because the connection is about to be discarded.
 func (c *Client) ensureSubscriptionTopologiesOn(ctx context.Context, conn driver.Conn, effective driver.Capabilities) error {
 	c.mu.Lock()
 	runners := make([]*Runner, 0, len(c.runners))
@@ -443,7 +463,8 @@ func (c *Client) ensureSubscriptionTopologiesOn(ctx context.Context, conn driver
 	return failed
 }
 
-// retiredConnection stays owned until teardown succeeds. Guarded by c.mu.
+// retiredConnection stays owned until teardown succeeds. A zero retryAt means no
+// retry is scheduled: an attempt is running or none has failed. Guarded by c.mu.
 type retiredConnection struct {
 	epoch    uint64
 	producer driver.Producer
@@ -507,6 +528,8 @@ func (c *Client) retirementRetryLoop() {
 		c.mu.Unlock()
 
 		if !scheduled {
+			// Nothing is held, or an attempt is still running and wakes the
+			// loop when it completes.
 			select {
 			case <-c.retirementWake:
 			case <-ctx.Done():
@@ -565,6 +588,8 @@ func (c *Client) startRetirementLocked(ctx context.Context, retired *retiredConn
 		c.mu.Lock()
 		attempt.err = err
 		close(attempt.done)
+		// An attempt the retry loop started has no joiner. Without this wake its
+		// result would wait for an unrelated change to the list.
 		c.retirementWakeLocked()
 		c.mu.Unlock()
 	}()
@@ -784,8 +809,10 @@ func (r *Runner) transitionToReconnecting() {
 }
 
 // drainAfterRun waits for in-flight deliveries within DrainTimeout and stops
-// or releases the consumer within CloseTimeout. On wait timeout, release runs
-// on a detached context so redelivery still occurs.
+// or releases the consumer within CloseTimeout. The teardown runs even when the
+// wait fails, because a consumer left open keeps redelivering work nothing
+// settles. It is then detached from the context that ended the wait, or it would
+// return at once.
 func (r *Runner) drainAfterRun(runCtx context.Context) error {
 	shutdownCtx := runnerSettlementContext(r, runCtx)
 	machine := r.lifecycle

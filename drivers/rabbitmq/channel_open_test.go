@@ -19,6 +19,9 @@ import (
 
 const channelOpenTestLimit = 100 * time.Millisecond
 
+// channelOpenPeer completes the client's handshake but answers channel.open only when a test does
+// so. It answers and records channel closes, so a test can see that a late channel was really
+// closed.
 type channelOpenPeer struct {
 	socket      net.Conn
 	writeMu     sync.Mutex
@@ -74,6 +77,9 @@ func newChannelOpenPeer(t *testing.T, wrap ...func(net.Conn) net.Conn) (*conn, *
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), channelOpenTestLimit)
 	defer cancel()
+	// heartbeat=0 must be in the URI: a zero in Config selects the client's default. With heartbeats
+	// on, the last handshake frame can queue a read-deadline reset that lands after CloseDeadline has
+	// set its own bound and replaces it with a longer one.
 	raw, dialErr := amqp.DialConfig("amqp://guest:guest@"+ln.Addr().String()+"/?heartbeat=0", amqp.Config{
 		Dial: func(network, address string) (net.Conn, error) {
 			sock, err := (&net.Dialer{}).DialContext(ctx, network, address)

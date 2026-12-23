@@ -94,6 +94,8 @@ func TestSettlementWakeAndPartialPasses(t *testing.T) {
 	})
 }
 
+// Drain must not return while a settling caller is still handing over the next record, and
+// nothing may be handed over after it returns.
 func TestDrainFencesSettlementHandoff(t *testing.T) {
 	c, key := newHoldRuleConsumer(t, holdRuleBudget)
 	c.commitFn = commitNothing
@@ -103,6 +105,7 @@ func TestDrainFencesSettlementHandoff(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), holdRuleTimeout)
 	defer cancel()
 
+	// Holding deliveryMu stands in for a handOff that has admitted a record and is sending it.
 	c.deliveryMu.Lock()
 	locked := true
 	defer func() {
@@ -124,6 +127,7 @@ func TestDrainFencesSettlementHandoff(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("Drain did not stop forwarders")
 	}
+	// Drain gives no signal that it is blocked on deliveryMu, so give it time to return wrongly.
 	timer := c.clock.Timer(50 * time.Millisecond)
 	defer timer.Stop()
 	select {
@@ -165,6 +169,9 @@ func TestDrainFencesSettlementHandoff(t *testing.T) {
 	}
 }
 
+// The poll loop and the settling caller both deliver from one queue. If choosing a record and
+// sending it were two steps, one of them could send the second record before the first. Run it
+// with -race.
 func TestHandOffKeepsPartitionOrderAgainstTheLoop(t *testing.T) {
 	const records = 50
 	c, key := newHoldRuleConsumer(t, holdRuleBudget)
@@ -335,6 +342,8 @@ func TestAggregateAdmission(t *testing.T) {
 				_ = held.Settle.Nack(context.Background(), driver.NackOptions{Requeue: true})
 				_ = c.Resume(first.destination)
 			}
+			// With no buffer and no receiver, the stop branch of the send is the only one that
+			// can run.
 			c.messages = make(chan driver.InboundMessage)
 			c.stopForwarders()
 			if c.deliverHead(first) != headStopped || c.admitted != 0 || c.unsettled[first.destination] != 0 || heldCount(c, first) != 0 {
@@ -347,6 +356,12 @@ func TestAggregateAdmission(t *testing.T) {
 	}
 }
 
+// assertWaitingPartitionServed gives busy a backlog and waiting one record, with a single slot
+// between them, and checks that waiting is served within two settlements.
+//
+// An Ack frees the slot and then hands over its own partition's next record before the poll loop
+// runs. Without the contention check, busy would take the slot back every time and waiting would
+// be served only after busy's queue ran dry.
 func assertWaitingPartitionServed(t *testing.T, c *consumer, busy, waiting partitionKey) {
 	t.Helper()
 	recs := make([]*kgo.Record, 0, 9)

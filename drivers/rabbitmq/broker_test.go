@@ -44,8 +44,8 @@ var brokerProbe struct {
 	reason string
 }
 
-// requireBroker probes the RabbitMQ fixture once per package and fails the
-// calling test when it is unreachable.
+// requireBroker probes the RabbitMQ fixture once per package and fails the calling test when it is
+// unreachable. It never skips, so a missing fixture cannot look like a pass.
 func requireBroker(t *testing.T) {
 	t.Helper()
 	brokerProbe.once.Do(func() {

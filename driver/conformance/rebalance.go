@@ -132,7 +132,10 @@ func runRebalance(group *groupContext) {
 		if secondOutstanding > secondPrefetch {
 			t.Fatalf("second consumer held %d unsettled messages, prefetch=%d", secondOutstanding, secondPrefetch)
 		}
-		// Settle revoked copies and redeliveries together so a revoked slot cannot deadlock capacity.
+		// Settle revoked copies and redeliveries in one loop: a revoked copy keeps its
+		// slot until it is settled, so a redelivery may have no free capacity before then.
+		// The drained view also ends the loop, because a revoked ack does not prove that
+		// its record will be redelivered.
 		settled := 0
 		for _, message := range initial {
 			if settleBeforeOwnershipTransfer(t, group, message) {
@@ -177,6 +180,9 @@ func runRebalance(group *groupContext) {
 		joining := newRebalanceConsumer(t, group, dest, 1)
 		waitForRebalanceAssignment(t, group, joining)
 
+		// A revoked ack does not prove that the record is unsettled: its offset may have
+		// been committed for the new owner. Accept a redelivery to either consumer or a
+		// drained destination.
 		if !settleBeforeOwnershipTransfer(t, group, old) {
 			waitFor(t, group, "a revoked pre-change delivery to settle or be redelivered", func() (bool, string) {
 				view := inspectDestination(t, group, dest)
@@ -348,6 +354,8 @@ func assertBoundedTransfer(t *testing.T, group *groupContext, consumer driver.Co
 	}
 }
 
+// rebalancePartitionCount must equal the number of keys placementKey cycles over: the
+// checks publish one record per key and need several unsettled at once.
 const rebalancePartitionCount = placementPartitions
 
 func newRebalanceProducer(t *testing.T, group *groupContext, destination string, config driver.ProducerConfig) driver.Producer {
@@ -357,6 +365,9 @@ func newRebalanceProducer(t *testing.T, group *groupContext, destination string,
 	}, config)
 }
 
+// publishRebalanceCount keys each message so that a partition-bound driver places them
+// on distinct partitions. The partitions, not the sum of the consumers' prefetch
+// budgets, limit how much such a driver may hold unsettled.
 func publishRebalanceCount(t *testing.T, group *groupContext, producer driver.Producer, destination string, count int) {
 	t.Helper()
 	messages := make([]driver.OutboundMessage, count)
@@ -370,10 +381,15 @@ func publishRebalanceCount(t *testing.T, group *groupContext, producer driver.Pr
 	mustPublishMsgs(t, group, producer, messages...)
 }
 
+// rebalanceGroupName returns the consumer group of the running check. Each check has
+// its own group, so a member that fails to leave cannot hold up a later check, and the
+// consumers of one check share it.
 func rebalanceGroupName(group *groupContext, t *testing.T) string {
 	return "conformance.rebalance." + group.runID + "." + group.profile.String() + "." + rebalanceCheckScope(t)
 }
 
+// rebalanceCheckScope returns the last element of the subtest name, which is the check
+// name, mapped to characters a group identifier accepts.
 func rebalanceCheckScope(t *testing.T) string {
 	name := t.Name()
 	if _, last, found := strings.CutLast(name, "/"); found {

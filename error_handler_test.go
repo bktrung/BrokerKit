@@ -15,6 +15,8 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
+// errorHandlerRecorder records calls that arrive on the handler's own goroutine, so wait with
+// waitForCall before reading the count.
 type errorHandlerRecorder struct {
 	mu    sync.Mutex
 	calls []struct {
@@ -109,6 +111,8 @@ func TestErrorHandlerReceivesDriverError(t *testing.T) {
 	require.ErrorIs(t, call.err, driverErr)
 }
 
+// TestErrorHandlerReceivesSuccessorHandoffFailure pins that the report is the core's own hand-off
+// error. It must not claim a classified driver failure when the cause has none.
 func TestErrorHandlerReceivesSuccessorHandoffFailure(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -150,6 +154,8 @@ func TestErrorHandlerReceivesSuccessorHandoffFailure(t *testing.T) {
 	}
 }
 
+// TestErrorHandlerNotInvokedForHandlerError pins that a handler error takes only the retry path.
+// Reporting it here as well would report one failure twice.
 func TestErrorHandlerNotInvokedForHandlerError(t *testing.T) {
 	t.Parallel()
 	recorder := newErrorHandlerRecorder()
@@ -162,6 +168,8 @@ func TestErrorHandlerNotInvokedForHandlerError(t *testing.T) {
 	envelope := Envelope{SpecVersion: "1.0", ID: "handler-error", Source: "/test/orders", Type: "orders.created.v1", Priority: PriorityHigh, Attempt: 1}
 	require.True(t, dispatchMessage(runner, context.Background(), retryBridgeMessage(t, envelope, &dispatchSettler{}), &Envelope{}, new(bool), &deliveryState{}))
 	require.Len(t, producer.messages, 1)
+	// Correct code starts no notification at all, so the window is only there to catch a wrong
+	// asynchronous one.
 	requireNoSignal(t, recorder.notified, 50*time.Millisecond, "error handler was invoked for a handler error")
 	require.Zero(t, recorder.count())
 }
@@ -263,6 +271,10 @@ func TestErrorHandlerSlotFreesAfterHandlerReturns(t *testing.T) {
 	})
 }
 
+// TestFailedReleaseAfterAHandoffFailureEndsTheGeneration covers a consumer that refuses its
+// release. A released consumer closes its stream and so ends the generation. This one stays open
+// and still holds the delivery, so the generation must be cancelled and the client must keep the
+// consumer to release it later.
 func TestFailedReleaseAfterAHandoffFailureEndsTheGeneration(t *testing.T) {
 	t.Parallel()
 	client, runner := newErrorHandlerRunner(t, nil, newDispatchConsumer(), func(context.Context, *Event, error) {})

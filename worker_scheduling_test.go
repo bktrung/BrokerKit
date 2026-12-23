@@ -21,12 +21,19 @@ import (
 )
 
 const (
-	schedulingWindow           = 100
-	schedulingBacklog          = 200
-	schedulingPace             = 50 * time.Microsecond
-	schedulingShareTolerance   = 5
+	schedulingWindow  = 100
+	schedulingBacklog = 200
+	// Slower than the feed's refill, so both lanes stay backlogged. Unpaced, the window would
+	// measure the feed and not the scheduler.
+	schedulingPace = 50 * time.Microsecond
+	// A deficit round is 9 picks, 8 of them favoured. 100 picks are 11 rounds and one more, so the
+	// favoured share is 88 or 89 depending on where the cursor starts.
+	schedulingShareTolerance = 5
+	// Larger than the low budget and far below the high one, so only the low item can be promoted.
 	schedulingPromotionAdvance = 200 * time.Millisecond
-	schedulingPromotionBound   = 6
+	// The feed can take two dispatches to place the low item, and promotion follows on the pick
+	// after the advance. Without promotion the item waits for the high lane's 8-pick round.
+	schedulingPromotionBound = 6
 )
 
 func TestRunnerSchedulerWeightedShare(t *testing.T) {
@@ -79,10 +86,14 @@ func TestRunnerSchedulerPromotesOverdueLowPriorityWork(t *testing.T) {
 			if position.Add(1) <= schedulingPromotionBound {
 				dispatched <- event.Priority()
 			}
+			// The next pick runs after this handler returns, so the low item becomes overdue after
+			// it is queued and before that pick.
 			fake.Advance(schedulingPromotionAdvance)
 			return nil
 		},
 	)
+	// The high lane must hold a whole round. If it ran dry, an unpromoted low item could arrive
+	// early.
 	sub.Fairness.PrefetchFactor = 4
 	runner, err := client.Subscribe(ctx, sub)
 	require.NoError(t, err)
@@ -392,6 +403,9 @@ func publishPriorityBatch(t *testing.T, client *brokerkit.Client, ctx context.Co
 	publishMessages(t, client, ctx, messages)
 }
 
+// publishMessages retries only the messages that failed. A publish before the runner declares its
+// topology fails per message with no batch error, so an unchecked result would lose messages
+// silently.
 func publishMessages(t *testing.T, client *brokerkit.Client, ctx context.Context, messages []brokerkit.Message) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)

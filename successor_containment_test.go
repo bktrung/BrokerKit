@@ -177,6 +177,8 @@ func (c *successorContainment) waitReport(t *testing.T) (*Event, error) {
 	return c.recorder.calls[0].event, c.recorder.calls[0].err
 }
 
+// TestSuccessorContainmentDropsAndContinues pins that a copy which can never be published is
+// dropped and reported and its original acked, so one message cannot stop the subscription.
 func TestSuccessorContainmentDropsAndContinues(t *testing.T) {
 	t.Parallel()
 	cause := errors.New("message body exceeds the broker size limit")
@@ -216,6 +218,8 @@ func TestSuccessorContainmentDropsAndContinues(t *testing.T) {
 			sc := newContainment(t, tc.headerMax, tc.refusals...)
 			env := containmentEnv(tc.eventID)
 			if tc.headerMax > 0 {
+				// The partition key is never shed from the headers, so this copy cannot fit the cap
+				// on any redelivery.
 				env.PartitionKey = strings.Repeat("k", 2000)
 			}
 			s := sc.deliver(t, env)
@@ -238,6 +242,8 @@ func TestSuccessorContainmentDropsAndContinues(t *testing.T) {
 	}
 }
 
+// TestTransientSuccessorRefusalStillStopsTheSubscription pins that a refusal which can heal is a
+// problem of the destination and not of the message: stop and report it, never drop.
 func TestTransientSuccessorRefusalStillStopsTheSubscription(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ name, dest, id string }{

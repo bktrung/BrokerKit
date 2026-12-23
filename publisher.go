@@ -192,6 +192,8 @@ func (p *Publisher) publishBatchInto(ctx context.Context, messages []Message, re
 		_, err := c.publishAdmitted(ctx, ctx, epoch, effective, messages, results)
 		return err
 	}
+	// The observer runs only after c.mu is released, because recording a panic in
+	// it takes c.mu.
 	observeCtx, token := c.observeStart(ctx, StartEvent{
 		Kind:      ObserverPublish,
 		At:        c.options.clock.Now(),
@@ -234,7 +236,9 @@ func (c *Client) publishAdmitted(ctx, observeCtx context.Context, epoch uint64, 
 
 	// The call is already counted in Close's idle wait, so the lifecycle may
 	// have moved to Draining by now; only a closed client or a failed or
-	// replaced connection stops it here.
+	// replaced connection stops it here. The producer teardown cannot: it is set
+	// only once no publish is in flight, and this one was counted before this
+	// check. Counting it later would lose that guarantee.
 	shared := c.sharedProducer(ctx, workPublish, epoch, nil)
 	if shared.refused != nil {
 		clear(results)

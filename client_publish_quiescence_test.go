@@ -43,6 +43,8 @@ func (p *flightCountingProducer) Close(context.Context) error {
 	return nil
 }
 
+// parkedRunner holds Close in the runner drain. Admission is closed by then, and the publish-idle
+// wait has not run.
 func parkedRunner(t *testing.T, client *Client) *Runner {
 	t.Helper()
 	runner := &Runner{client: client, subscription: Subscription{Name: "orders"}, started: true, done: make(chan struct{})}
@@ -68,6 +70,9 @@ func assertNotDone(t *testing.T, done <-chan error, what string) {
 	}
 }
 
+// TestCloseDoesNotCloseProducerWhileSuccessorPublishInFlight covers a worker that publishes a
+// successor after Close began. Close must read the idle state when it waits: a value captured while
+// nothing was publishing would make the wait a no-op.
 func TestCloseDoesNotCloseProducerWhileSuccessorPublishInFlight(t *testing.T) {
 	producer := &flightCountingProducer{publishStarted: make(chan struct{}), publishRelease: make(chan struct{})}
 	client := newPublishClientWithConn(t, &publishConn{producer: producer, info: driver.BrokerInfo{Kind: "test", Version: "1"}})
@@ -98,6 +103,9 @@ func TestCloseDoesNotCloseProducerWhileSuccessorPublishInFlight(t *testing.T) {
 	producer.mu.Unlock()
 }
 
+// TestPublishQuiescenceAndWaitSpansLateGenerations pins that neither wait reports idle while a
+// newer publish generation is live. The Close wait also bars admission in the same critical section
+// that observes zero, so no publish slips in before the producer teardown.
 func TestPublishQuiescenceAndWaitSpansLateGenerations(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -116,7 +124,11 @@ func TestPublishQuiescenceAndWaitSpansLateGenerations(t *testing.T) {
 			client.mu.Unlock()
 			done := make(chan error, 1)
 			go func() { done <- tc.waitFn(client) }()
+			// Lets the waiter observe generation A first. This only strengthens detection: a
+			// correct wait passes in either order.
 			time.Sleep(5 * time.Millisecond)
+			// End A and begin B in one critical section, as back-to-back publishes can. A waiter
+			// that trusts one captured channel wakes here while B is live.
 			client.mu.Lock()
 			close(idleA)
 			client.publishIdle = make(chan struct{})
@@ -134,6 +146,9 @@ func TestPublishQuiescenceAndWaitSpansLateGenerations(t *testing.T) {
 	}
 }
 
+// TestFailedCloseKeepsProducerTeardownBarrierSet pins that a failed Close leaves publishes refused.
+// Once idle was observed the producer may be half torn down, so a late successor is refused and its
+// original is redelivered. A retried Close must still be accepted.
 func TestFailedCloseKeepsProducerTeardownBarrierSet(t *testing.T) {
 	connErr := errors.New("conn close failed")
 	conn := &failingCloseConn{publishConn{info: driver.BrokerInfo{Kind: "test", Version: "1"}}, connErr}

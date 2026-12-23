@@ -22,6 +22,8 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
+// deleteQueue lives in the tests because the driver deletes queues only through Prune, over AMQP
+// and behind its guards.
 func (m *managementClient) deleteQueue(ctx context.Context, name string) (bool, error) {
 	resp, err := m.do(ctx, http.MethodDelete, m.queuePath(name))
 	if err != nil {
@@ -387,6 +389,9 @@ func TestPruneDeletesQueueWhoseConsumerJustDetached(t *testing.T) {
 			ctx, _, facade := setupPruneTest(t, kind, driver.DestinationSpec{Name: dest, Durable: true})
 			ch, tag := attachPruneConsumer(t, ctx, dest)
 			waitForPruneManagementConsumer(t, ctx, facade, dest)
+			// Cancel, do not close the channel. A quorum queue keeps counting the consumer of a
+			// closed channel until the queue process handles it, so Prune could still refuse.
+			// Cancel is acknowledged only once the count no longer includes the consumer.
 			if err := ch.Cancel(tag, false); err != nil {
 				t.Fatalf("Cancel: %v", err)
 			}
@@ -550,6 +555,8 @@ func TestConcurrentAdminOperationsDoNotCrossReplies(t *testing.T) {
 		}
 	}
 	names, rev := []string{first, second}, []string{second, first}
+	// The many round trips can outlast the setup budget on a busy machine. This test checks that
+	// replies are not crossed, not how fast they arrive.
 	loopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	type result struct {
@@ -680,6 +687,8 @@ func TestPruneGuardAndTransportErrors(t *testing.T) {
 	})
 }
 
+// A passive declare needs no configure permission, so the prune guard passes and only the delete
+// reports the 403. It must stay a permission error, not a transient one the core would retry.
 func TestPruneRefusesQueueDeleteWithoutConfigurePermission(t *testing.T) {
 	requireBroker(t)
 	const user, password, dest = "t089-prune-403-user", "t089-prune-403-password", "t089-prune-403-queue" //nolint:gosec // fixture credentials
@@ -714,6 +723,8 @@ func TestPruneRefusesQueueDeleteWithoutConfigurePermission(t *testing.T) {
 	}
 }
 
+// A failed attempt must not end the connect while another endpoint, or the same one after its
+// refusal clears, can still serve it.
 func TestOpenStillConnectsWhenEarlierAttemptsFail(t *testing.T) {
 	requireBroker(t)
 	for _, tc := range []struct {
@@ -744,6 +755,9 @@ func TestOpenStillConnectsWhenEarlierAttemptsFail(t *testing.T) {
 	}
 }
 
+// clearingEndpoint refuses the first connections the way rejected credentials look to the client,
+// then relays every later one to the fixture broker. It listens on plaintext loopback, so an amqps
+// fixture endpoint is not supported.
 func clearingEndpoint(t *testing.T, refusals int) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

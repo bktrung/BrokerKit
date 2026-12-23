@@ -413,8 +413,8 @@ type PointEvent struct {
 	// ConsumerGroup names the consumer group. Set for delivery received where
 	// a group applies; zero otherwise.
 	ConsumerGroup string
-	// EventType is the event type. Set for delivery received, retry
-	// scheduled, dead-letter kinds and poison rejected; zero otherwise.
+	// EventType is the event type. Set for retry scheduled, dead-letter kinds
+	// and poison rejected; zero otherwise.
 	EventType string
 	// Priority is the delivery lane. Set for delivery received when its
 	// destination maps to one priority; set for retry scheduled, dead-letter
@@ -422,8 +422,8 @@ type PointEvent struct {
 	// value, PriorityMedium, for unknown destinations, connection lost,
 	// connection restored and driver selected.
 	Priority Priority
-	// Attempt is the one-based attempt. Set for delivery received, retry
-	// scheduled, dead-letter kinds and poison rejected; zero otherwise.
+	// Attempt is the one-based attempt. Set for retry scheduled, dead-letter
+	// kinds and poison rejected; zero otherwise.
 	Attempt int
 	// Destination is the physical destination. Set for delivery received,
 	// retry scheduled, dead-letter kinds and poison rejected; zero otherwise.

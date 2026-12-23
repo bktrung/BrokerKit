@@ -38,9 +38,16 @@ func realTimer(duration time.Duration) *time.Timer {
 	return time.NewTimer(duration)
 }
 
-// deliveryCeiling caps unsettled deliveries on one destination for a driver
-// that declares both ScalingPartitionBound and OrderedByKey (where key count
-// bounds partition count). Other drivers keep want unchanged.
+// deliveryCeiling returns how many of want deliveries a driver may hold unsettled
+// at once when a check's traffic reaches the given number of partitions. Only
+// ScalingPartitionBound says one consumer holds one delivery per partition, and only
+// OrderedByKey lets a key count stand for a partition count, so a driver that lacks
+// either declaration keeps want.
+//
+// Checks derive their count here because the port does not expose a partition count.
+// Asking for more than the placement allows would fail on the placement, not on the
+// behavior under test. Some callers compare the result with the inspector for
+// equality, so partitions must be exact and at least one.
 func deliveryCeiling(capabilities driver.Capabilities, partitions, want int) int {
 	if capabilities.OrderedByKey && capabilities.ConsumerScaling == driver.ScalingPartitionBound {
 		return min(want, partitions)
@@ -222,8 +229,10 @@ func runProfile(
 	if err != nil {
 		t.Fatalf("inspect baseline: %v", err)
 	}
-	// Partition-bound drivers cap unsettled deliveries per partition, and the
-	// probe creates a destination by name alone (potentially one partition).
+	// A partition-bound driver decides this destination's partition count, and one
+	// partition cannot admit a second record before the first settles. Such a driver is
+	// asked for one record. That loses coverage: only two records show that Ready and
+	// Unsettled are sums.
 	n := 2
 	if factoryCapabilities.ConsumerScaling == driver.ScalingPartitionBound {
 		n = 1
@@ -285,8 +294,9 @@ func runProfile(
 	profileFailed := false
 	named := make(map[string]struct{})
 	// Registered before any check runs so reclaim and survivor verification run
-	// on pass, fatal failure, or panic. Keep both inside one cleanup because
-	// t.Cleanup is LIFO.
+	// on pass, fatal failure, or panic. Keep both inside one cleanup: t.Cleanup is
+	// LIFO, so a read registered as a second cleanup would run before the reclaim and
+	// report every destination the reclaim is about to delete.
 	t.Cleanup(func() {
 		destinations := slices.Sorted(maps.Keys(named))
 		for _, err := range reclaim(ctx, conn, runID, destinations) {
@@ -353,14 +363,18 @@ func runProfile(
 }
 
 // reclaim deletes every destination the profile named or the broker still holds
-// for runID, and returns what it could not delete.
+// for runID, and returns what it could not delete. Purge alone is not enough: it
+// empties a destination and keeps it, and Prune is the port's only delete. A killed
+// process leaves its destinations behind, and no later run removes them, because
+// they could belong to a run that is still using them.
 func reclaim(ctx context.Context, conn driver.Conn, runID string, named []string) []error {
 	var errs []error
 	pending, err := runDestinations(ctx, conn, runID, named)
 	if err != nil {
 		errs = append(errs, err)
 	}
-	// Retry prune refusals across passes to honor dependency order.
+	// A destination that others are bound to is refused until they are gone, so retry
+	// the refusals after each pass that deletes something.
 	for len(pending) > 0 {
 		var next []string
 		var refused []error
@@ -382,7 +396,10 @@ func reclaim(ctx context.Context, conn driver.Conn, runID string, named []string
 }
 
 // unreclaimedDestinations reports the profile's destinations that still exist
-// after reclaim. Drivers without Maintenance are skipped.
+// after reclaim. reclaim cannot tell a driver that deleted a destination from one
+// that only said so; this read can. Every candidate carries runID, so what a shared
+// fixture held before the run is never reported. A driver without Maintenance cannot
+// delete, so it reports nothing.
 func unreclaimedDestinations(ctx context.Context, conn driver.Conn, runID string, named []string) ([]string, error) {
 	admin := conn.Admin()
 	if _, ok := admin.(driver.Maintenance); !ok {
@@ -396,6 +413,7 @@ func unreclaimedDestinations(ctx context.Context, conn driver.Conn, runID string
 			continue
 		}
 		if describeErr != nil {
+			// The run cannot claim to have removed a destination the broker cannot answer for.
 			err = errors.Join(err, fmt.Errorf("describe %q after reclaim: %w", destination, describeErr))
 			continue
 		}
@@ -406,7 +424,9 @@ func unreclaimedDestinations(ctx context.Context, conn driver.Conn, runID string
 
 // runDestinations returns named plus every destination the broker holds under
 // the same head.runID. scopes, so one a check derived from a scope prefix is
-// reclaimed too. When the scan fails it returns named with the error.
+// reclaimed too. The scopes come from the names because the run id follows each
+// name's own first component, so no single prefix covers a run. When the scan fails
+// it returns named with the error.
 func runDestinations(ctx context.Context, conn driver.Conn, runID string, named []string) ([]string, error) {
 	var scopes []string
 	for _, destination := range named {
@@ -595,8 +615,8 @@ func (r Report) WriteJSON(w io.Writer) error {
 	return encoder.Encode(r)
 }
 
-// WriteMarkdown writes the driver name, capability results, and pending groups
-// as Markdown, and returns any writer error.
+// WriteMarkdown writes the driver name and capability results as Markdown, and
+// returns any writer error.
 func (r Report) WriteMarkdown(w io.Writer) error {
 	if _, err := fmt.Fprintf(w, "# Conformance report: %s\n\n", r.Driver); err != nil {
 		return err

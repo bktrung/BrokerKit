@@ -50,6 +50,7 @@ func runTopology(group *groupContext) {
 		if !containsName(diff.ExistingDestinations, name) {
 			t.Fatalf("ExistingDestinations=%v, want %q", diff.ExistingDestinations, name)
 		}
+		// The destination must still work, which proves the repeat call tore nothing down.
 		mustPublish(t, group, openProducer(t, group, name), name)
 		waitForView(t, group, "destination to accept a publish after the repeat call", name, func(v BrokerView) bool { return v.Ready == 1 })
 		group.record(BehaviorEvent{ID: "topology-idempotent", Outcome: "existing", FinalDestination: name})
@@ -97,6 +98,8 @@ func runTopology(group *groupContext) {
 		inSpec, droppedInScope, sibling := group.dest("topology.orphan.over.sub1.main"), group.dest("topology.orphan.over.sub1.retry"), group.dest("topology.orphan.over.sub2.main")
 		seedDestinations(t, group, admin, maintenance, nil, inSpec, droppedInScope, sibling)
 		diff := mustScanOrphans(t, group, admin, inSpec, []string{group.dest("topology.orphan.over.sub1.")})
+		// The dropped destination in scope proves the scan ran, so the absent sibling
+		// is an exclusion and not an empty result.
 		if _, ok := findOrphan(diff.Orphaned, droppedInScope); !ok {
 			t.Fatalf("Orphaned=%v, want %q (in scope, dropped)", diff.Orphaned, droppedInScope)
 		}
@@ -117,7 +120,9 @@ func runTopology(group *groupContext) {
 		if _, ok := findOrphan(diff.Orphaned, continuation); ok {
 			t.Fatalf("Orphaned=%v, %q must not match the scope by same-token continuation", diff.Orphaned, continuation)
 		}
-		// Without the trailing separator, plain prefix matching includes continuation.
+		// Without the trailing separator the same prefix must match worker-v2.main too.
+		// That proves the exclusion above is plain prefix matching, not a driver that
+		// parses components. The caller's trailing separator is what makes a scope safe.
 		unbounded := mustEnsureTopology(t, group, admin, driver.TopologySpec{
 			Destinations: []driver.DestinationSpec{{Name: inSpec}},
 			Scope:        []string{group.dest("topology.orphan.boundary.worker")},
@@ -134,6 +139,7 @@ func runTopology(group *groupContext) {
 		kept, dropped := group.dest("topology.orphan.noscan.kept"), group.dest("topology.orphan.noscan.dropped")
 		scope := []string{group.dest("topology.orphan.noscan.")}
 		seedDestinations(t, group, admin, maintenance, scope, kept, dropped)
+		// With a scope the orphan is reported, so there is one for the disabled scan to miss.
 		control := mustEnsureTopology(t, group, admin, driver.TopologySpec{
 			Destinations: []driver.DestinationSpec{{Name: kept}},
 			Scope:        scope,
@@ -198,6 +204,8 @@ func runTopology(group *groupContext) {
 	})
 
 	group.Check("Prune refuses an empty destination whose park still holds messages", func(t *testing.T) {
+		// The ready queue is empty while the park is not, so this catches a driver that
+		// checks only the ready queue and deletes the parked messages.
 		checkPruneRefusal(t, group, group.dest("topology.prune.park"), group.dest("topology.prune.park.eligible"), "topology-prune-park-guard", false, func(t *testing.T, parked string) {
 			mustPublish(t, group, newDeferredProducer(t, group, parked, topologyParkDelay), parked)
 			waitForView(t, group, "deferred message to land in the park", parked, func(v BrokerView) bool { return v.Ready == 0 && v.Auxiliary == 1 })
@@ -250,12 +258,16 @@ func runTopology(group *groupContext) {
 		maintenance, admin := group.maintenance(t), group.conn.Admin()
 		name, newName := group.dest("topology.cancel"), group.dest("topology.cancel.new")
 		seedDestinations(t, group, admin, maintenance, nil, name)
+		// newName must never exist, so a missing-destination error is expected here.
 		t.Cleanup(func() { _, _ = maintenance.Purge(group.ctx, newName) })
+		// An empty destination could not tell a refused Purge from one that had nothing to do.
 		mustPublish(t, group, openProducer(t, group, name), name)
 		waitForView(t, group, "seeded message to land before the cancelled calls", name, func(v BrokerView) bool { return v.Ready == 1 })
 
 		ctx, cancel := context.WithCancel(group.ctx)
 		cancel()
+		// No earlier call has seen newName, so a driver that creates it and only then
+		// checks its context leaves it behind and fails the lookup below.
 		_, err := admin.EnsureTopology(ctx, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: newName}}, Effective: group.effective})
 		assertCancelled(t, "EnsureTopology", err)
 		_, err = admin.DescribeTopology(ctx, []string{name})
@@ -303,6 +315,8 @@ func checkPruneRefusal(t *testing.T, group *groupContext, target, eligible, even
 	if err != nil {
 		t.Fatalf("Prune() error = %v, want nil", err)
 	}
+	// The eligible destination is deleted by the same call, so the refusal above is
+	// not a Prune that did nothing.
 	if !deleted.Deleted {
 		t.Fatalf("Prune(%q)=%+v, want deleted", eligible, deleted)
 	}
@@ -374,7 +388,9 @@ func cleanupTopologyDestinations(t *testing.T, admin driver.Admin, maintenance d
 }
 
 // cleanupTopologyDestinationsIfPresent reclaims only destinations that still
-// exist at cleanup time (unlike cleanupTopologyDestinations, absence passes).
+// exist at cleanup time (unlike cleanupTopologyDestinations, absence passes). A
+// passing prune check has already deleted its eligible destination, so only a check
+// that ends early leaves it behind.
 func cleanupTopologyDestinationsIfPresent(t *testing.T, admin driver.Admin, maintenance driver.Maintenance, ctx context.Context, names ...string) {
 	t.Helper()
 	t.Cleanup(func() {
@@ -477,6 +493,10 @@ func runTopologyPolicyChecks(group *groupContext) {
 			}
 		}
 
+		// Delay is a port-level marker, not a broker argument, so a driver may check
+		// only that the destination exists, verify the auxiliary behind it, or report
+		// drift. Only refusing the destination fails. This comes before the drift
+		// attempt, which returns early on a driver that fails verification.
 		deferred := group.dest("topology.verify.deferred")
 		deferredSpec := driver.DestinationSpec{Name: deferred, Delay: topologyParkDelay}
 		mustEnsureTopology(t, group, admin, driver.TopologySpec{Destinations: []driver.DestinationSpec{deferredSpec}, Effective: group.effective}, "EnsureTopology(seed deferred)")

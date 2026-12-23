@@ -406,7 +406,8 @@ func evaluateCleanupPolicies(names []string, configs kadm.ResourceConfigs) error
 // between start and end offset snapshots.
 var errOffsetSnapshotMismatch = errors.New("kafka: topic partition set changed between offset snapshots")
 
-// describeTopology reports retained records (end - start) per topic.
+// describeTopology reports retained records (end - start) per topic. That is not consumer lag:
+// it has no consumer group to measure against.
 func (a *admin) describeTopology(ctx context.Context, names []string) (driver.TopologyState, error) {
 	if len(names) == 0 {
 		return driver.TopologyState{Depth: make(map[string]int64)}, nil

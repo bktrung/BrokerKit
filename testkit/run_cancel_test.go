@@ -11,6 +11,10 @@ import (
 	"github.com/bktrung/brokerkit"
 )
 
+// TestCancellingRunCancelsHandlersWithoutGrace pins the hard stop: cancelling Run's context
+// ends a running handler's context without waiting for HandlerGrace. The grace is five
+// seconds on a fake clock this test never advances, so a stop that honored it would block.
+// Runner.Drain is the graceful stop.
 func TestCancellingRunCancelsHandlersWithoutGrace(t *testing.T) {
 	c := NewClient(t, quietLogger())
 	ctx, cancel := context.WithCancel(context.Background())

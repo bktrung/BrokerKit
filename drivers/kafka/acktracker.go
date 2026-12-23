@@ -50,7 +50,9 @@ func (t *ackTracker) Ack(offset int64, commit func(int64) error) error {
 	return nil
 }
 
-// Drop revokes this tracker without waiting for an in-flight commit.
+// Drop revokes this tracker without waiting for an in-flight commit. It only rejects later
+// settlements: CommitPoint still reports what this ownership settled, which the revoke then
+// commits.
 func (t *ackTracker) Drop() {
 	t.mu.Lock()
 	t.revoked = true

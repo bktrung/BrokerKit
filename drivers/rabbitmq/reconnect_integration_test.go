@@ -221,6 +221,8 @@ func cleanupRabbitTestQueues(t *testing.T, capture *captureRabbitDriver, prefixe
 	}
 }
 
+// rabbitManagementPort derives the port as the driver does. A test that puts the AMQP port behind a
+// proxy must pass it to the driver.
 func rabbitManagementPort(t *testing.T) int {
 	t.Helper()
 	parsed, err := url.Parse(defaultEndpoint)
@@ -280,6 +282,8 @@ func (p *rabbitResetProxy) endpoint(t *testing.T) string {
 	return parsed.String()
 }
 
+// reset drops every connection with an RST, because SO_LINGER is zero. A plain Close would send a
+// FIN, which reads as a clean shutdown. The listener stays open so the driver can reconnect.
 func (p *rabbitResetProxy) reset() {
 	p.mu.Lock()
 	pairs := append([][2]net.Conn(nil), p.pairs...)
@@ -390,6 +394,8 @@ func TestRabbitMQCoreReconnectsAfterRealConnectionDeath(t *testing.T) {
 	}
 }
 
+// A reset socket reaches the driver as a client-side close. The management API closes in the tests
+// above arrive as a server frame and take the other path.
 func TestRabbitMQCoreReconnectsAfterSocketReset(t *testing.T) {
 	requireBroker(t)
 	seq := rabbitReconnectSequence.Add(1)
@@ -416,6 +422,7 @@ func TestRabbitMQCoreReconnectsAfterSocketReset(t *testing.T) {
 	waitRabbit(t, func() bool { return handled.Load() == 1 })
 	proxy.reset()
 	select {
+	// A fatal error would end the runner, and the wait below would then only report a timeout.
 	case resetErr := <-errs:
 		if kind, ok := driver.Classify(resetErr); !ok || kind != driver.KindTransient {
 			t.Fatalf("reset error = %v (kind=%v, ok=%t), want transient", resetErr, kind, ok)
@@ -439,6 +446,7 @@ func TestRabbitMQCoreReconnectsAfterSocketReset(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("Run() did not return after Close")
 	}
+	// The attempt count also catches a reconnect that shutdown cancelled before its dial finished.
 	if len(capture.connections()) != 2 || capture.openAttempts() != 2 {
 		t.Fatalf("connections=%d attempts=%d, want 2, 2", len(capture.connections()), capture.openAttempts())
 	}
@@ -545,7 +553,7 @@ func TestRabbitMQCoreRebuildsAfterLaneChannelClosure(t *testing.T) {
 }
 
 // TestRabbitMQPostRealDropSettlementIsTransient documents the real AMQP
-// post-connection-drop settlement contract (settlement.go:60): unlike the
+// post-connection-drop settlement contract: unlike the
 // synthetic FaultConnectionDrop injector (which triggers ErrAlreadySettled /
 // KindFatal), calling Ack or Nack on a delivery after the underlying TCP socket
 // drops returns a classified KindTransient error.

@@ -23,6 +23,8 @@ import (
 
 var documentedOptionKey = regexp.MustCompile(`^broker\.(kafka|rabbitmq)\.([A-Za-z]+)$`)
 
+// acceptedOptionKeys reads the keys from the switch that decides them, so a key counts as accepted
+// even when no other file spells it.
 func acceptedOptionKeys(t *testing.T, function string) []string {
 	t.Helper()
 	file, err := parser.ParseFile(token.NewFileSet(), "broker_config.go", nil, 0)
@@ -77,6 +79,8 @@ func documentedOptionKeys(t *testing.T, page string) map[string][]string {
 	return documented
 }
 
+// TestDriverOptionsDocumented compares in both directions. A documented key the driver refuses
+// fails at startup, and an accepted key the page omits can be found only by guessing.
 func TestDriverOptionsDocumented(t *testing.T) {
 	for _, d := range []struct{ name, function, page string }{
 		{"kafka", "validKafkaOption", "docs/drivers/kafka.md"},
@@ -95,6 +99,8 @@ func TestDriverOptionsDocumented(t *testing.T) {
 	}
 }
 
+// TestUnknownAndRemovedDriverOptionsFailToLoad pins that a key no resolver reads fails the load.
+// Accepting it would silently ignore a setting the operator believes is on.
 func TestUnknownAndRemovedDriverOptionsFailToLoad(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ driver, endpoint, key, val string }{
@@ -126,6 +132,10 @@ func TestUnknownAndRemovedDriverOptionsFailToLoad(t *testing.T) {
 	})
 }
 
+// TestNewDriverOptionsValidation covers a Config built in Go, which skips LoadConfig. New must
+// refuse unread keys too, or a misspelled key opens cleanly with the driver's default. A key
+// carries its driver's name, so another broker's key, an unscoped key and any key on inmem are read
+// by nobody.
 func TestNewDriverOptionsValidation(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

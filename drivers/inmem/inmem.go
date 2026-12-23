@@ -24,10 +24,16 @@ type Driver struct {
 }
 
 const (
+	// These limits exercise limit reporting and enforcement. They do not reflect the
+	// capacity of the in-memory store.
 	maxMessageBytes = 1 << 20
 	maxHeaderBytes  = 64 << 10
 
-	// maxDestinationHistory bounds replay history retained for late-attaching groups.
+	// maxDestinationHistory bounds the messages a destination retains to replay for a
+	// group that joins from earliest after they left the queue. Groups that have already
+	// joined are served from the queue, not from history. Without a bound, continuous
+	// publishing grows it for the life of the connection. At the cap the oldest entry is
+	// evicted first, as on a broker with bounded retention.
 	maxDestinationHistory = 10000
 )
 
@@ -42,7 +48,9 @@ func NewShared() Driver {
 	return Driver{shared: &sharedBroker{}}
 }
 
-// init registers a fake-clock driver factory for tests in this module.
+// init registers a fake-clock driver factory for tests in this module. The clock type is
+// internal, so New cannot accept one, and deferred delivery must share the test's clock
+// or advancing it releases nothing.
 func init() {
 	testhook.RegisterDriver(func(c clock.Clock) driver.Driver { return Driver{clock: c} })
 }
@@ -65,6 +73,9 @@ func (d Driver) Capabilities() driver.Capabilities {
 		MaxHeaderBytes:      maxHeaderBytes,
 	}
 	if d.minimal {
+		// minimal weakens declarations so the capability suite runs the denied side of each
+		// one. ScalingPartitionBound is declared only to run that branch: dispatch does not
+		// enforce it, so the checks must use one consumer.
 		caps.OrderedByKey = false
 		caps.ConsumerScaling = driver.ScalingPartitionBound
 		caps.MaxMessageBytes = 0
@@ -217,7 +228,9 @@ func (c *sharedConn) isClosed() bool {
 	return c.closed
 }
 
-// Admin returns the topology administration surface for this handle.
+// Admin returns the topology administration surface for this handle. Its operations
+// refuse once this handle closes, even while other handles keep the shared connection
+// open.
 func (c *sharedConn) Admin() driver.Admin {
 	return &admin{conn: c.Conn.(*conn), handle: c}
 }
@@ -312,11 +325,17 @@ type destination struct {
 	delayChanged bool
 }
 
+// affinityKey identifies one group's key affinity on one destination. A single holder per
+// key would give the message twice to the holder's group and withhold it from the others.
 type affinityKey struct {
 	group string
 	key   string
 }
 
+// groupState is one named group's claim on destinations. positions holds the sequence
+// floor set when the group joined a destination; settlement never moves it. members
+// outlives the group's consumers, so a message the group has not received is not retired
+// by the groups that are still attached.
 type groupState struct {
 	positions map[string]uint64
 	members   map[string]bool
@@ -413,6 +432,9 @@ func (c *conn) Consumer(ctx context.Context, cfg driver.ConsumerConfig) (driver.
 	return c.newConsumer(ctx, cfg, 0)
 }
 
+// newConsumer creates a consumer. A positive ackDeadline requeues a delivery left
+// unsettled for that long, in place of a broker's consumer timeout. Only the conformance
+// deadline fixture sets one.
 func (c *conn) newConsumer(ctx context.Context, cfg driver.ConsumerConfig, ackDeadline time.Duration) (driver.Consumer, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, classify("consumer", driver.KindTransient, err)
@@ -516,12 +538,15 @@ func (c *conn) replayHistoryLocked(group string, destinations []string, startAft
 			}
 			deliveredGroups := make(map[string]bool, len(c.groups))
 			for existing, state := range c.groups {
+				// This group never joined the destination, so the copy must not wait for it.
 				if !state.members[name] {
 					continue
 				}
 				deliveredGroups[existing] = existing != group
 			}
-			// Mark the anonymous group delivered because replay serves only a new named group.
+			// Replay serves only a new named group, and the loop above does not cover the
+			// anonymous group. Leaving it unmarked would offer the copy to an attached
+			// ungrouped consumer that already received the original.
 			deliveredGroups[""] = true
 			dest.messages = append(dest.messages, &queuedMessage{
 				message:         cloneOutbound(original.message),
@@ -538,6 +563,8 @@ func (c *conn) replayHistoryLocked(group string, destinations []string, startAft
 }
 
 // recordHistoryLocked appends entry to destination's replay history, evicting the oldest entry at capacity.
+// Eviction re-slices, so a publish at capacity copies the history only when append runs
+// out of backing array, not every time.
 func (c *conn) recordHistoryLocked(destination string, entry *queuedMessage) {
 	entry.enqueuedAt = c.clock.Now()
 	entries := c.history[destination]
@@ -655,6 +682,9 @@ func (c *conn) pump() {
 // nextDueAtLocked returns the earliest future timer wake time for deferred
 // messages, retry backoffs, and ack deadlines. Past-due messages are skipped
 // because dispatchAtLocked(now) just attempted every eligible non-full consumer.
+// Counting one that no consumer can take would arm a zero-length timer on every pass.
+// Skipping it is safe only because every change that can make it takeable (attach,
+// resume, settle, stop, release, requeue) dispatches and calls signalWake under c.mu.
 func (c *conn) nextDueAtLocked(now time.Time) (time.Time, bool) {
 	var next time.Time
 	for _, dest := range c.destinations {
@@ -781,7 +811,9 @@ restore:
 }
 
 // requeueLocked inserts message at its ascending sequence position unless it is
-// already present in the destination queue.
+// already present in the destination queue. A message stays queued while any member
+// group still lacks it, so a requeue can find it there. A second entry would never
+// leave: once every group holds the message, no consumer is eligible for the extra copy.
 func (d *destination) requeueLocked(message *queuedMessage) {
 	if slices.Contains(d.messages, message) {
 		return
@@ -877,7 +909,8 @@ func (c *conn) destinationNamesLocked() []string {
 }
 
 // selectConsumer picks the next consumer message can be handed to now. Groups are
-// tried in attach order; a key held by one consumer goes only to that consumer.
+// tried in attach order; a key held by one consumer goes only to that consumer. A holder
+// that cannot take the message makes only its own group wait, not the groups behind it.
 func (d *destination) selectConsumer(message *queuedMessage, now time.Time) *consumer {
 	for i, first := range d.order {
 		group := first.cfg.Group
@@ -914,6 +947,11 @@ func (d *destination) selectConsumer(message *queuedMessage, now time.Time) *con
 }
 
 // messageComplete reports whether every group with a claim on dest has received message.
+// A named group keeps its claim after its consumers leave, so the message waits for it. A
+// group whose floor is at or above the message has no claim: visible never offers it the
+// message, so waiting for it would strand the message for the life of the connection. The
+// anonymous group counts only while an ungrouped consumer is attached. A destination with
+// no claim at all retires nothing.
 func (c *conn) messageComplete(dest *destination, message *queuedMessage) bool {
 	groups := 0
 	for name, group := range c.groups {

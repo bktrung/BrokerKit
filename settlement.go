@@ -8,6 +8,9 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
+// settlementOperation is the settlement call last made for a delivery. Zero means
+// none was made, which is how a failed successor hand-off leaves its delivery, and
+// the deferred retry then leaves it alone.
 type settlementOperation uint8
 
 const (
@@ -24,11 +27,13 @@ type deliveryState struct {
 	poisonDrop     *poisonDropReport
 	discard        Discarded
 	discardPending bool
-	processCtx     context.Context
+	processCtx     context.Context // set when observed; parents the successor publish's span
 	headerMaxBytes int
 	headers        map[string]string
 }
 
+// The retry budget is small and fixed so a drain stays bounded even when every
+// settlement call keeps failing.
 const (
 	settlementRetryAttempts = 3
 	settlementRetryBackoff  = 20 * time.Millisecond
@@ -36,6 +41,8 @@ const (
 
 // retryDeliverySettlement retries an unsettled delivery's last operation in
 // kind within settlementRetryAttempts; a failed ack also attempts a requeue nack.
+// The driver keeps a delivery whose settlement call failed, so giving up after one
+// attempt would let a drain read zero in flight for work the driver still holds.
 func retryDeliverySettlement(r *Runner, ctx context.Context, message driver.InboundMessage, state *deliveryState) {
 	// The requeue fallback records a nack in state.operation, so the round's
 	// operation and handled bit are fixed here to keep retrying a failed ack

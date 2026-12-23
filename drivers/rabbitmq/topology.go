@@ -19,8 +19,10 @@ type bindingKey struct {
 	destination string
 }
 
-// recordDelays updates delayed destination routing only after TopologyDeclare succeeds
-// or under TopologyNone; never on read-only TopologyVerify or failed declares.
+// recordDelays updates delayed destination routing only after TopologyDeclare succeeds or under
+// TopologyNone; never on read-only TopologyVerify or failed declares. Under TopologyNone the
+// operator provisions the parking queues, but publishes still have to be routed to them. The first
+// spec for a name wins, as it does when the queues are declared.
 func (c *conn) recordDelays(destinations []driver.DestinationSpec) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -76,6 +78,8 @@ func hasDriftedArgument(drifted []driver.ArgumentDrift, name string) bool {
 }
 
 func (a *admin) ensureTopology(ctx context.Context, spec driver.TopologySpec) (driver.TopologyDiff, error) {
+	// Refuse such a delay before recording anything, under every policy. No message expiration can
+	// carry it, so the message would be released early.
 	for _, destination := range spec.Destinations {
 		if destination.Delay > 0 && !parkDelayFits(destination.Delay) {
 			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindFatal,
@@ -270,12 +274,17 @@ func (a *admin) currentBindings(ctx context.Context) (map[bindingKey]struct{}, e
 	return actual, nil
 }
 
+// managementUnavailable names the endpoint it tried, because that address is usually derived and
+// not configured. Without it, a disabled plugin, a firewall or another port looks like a broker
+// that is down.
 func (a *admin) managementUnavailable(purpose string, err error) error {
 	return fmt.Errorf("rabbitmq: %s requires the management API at %s (enable the RabbitMQ management plugin, or set rabbitmq.managementPort when management does not listen on the AMQP port plus 10000): %w", purpose, a.conn.management.baseURL, err)
 }
 
 // argumentDrift compares declared arguments against the management API snapshot because
-// QueueDeclarePassive ignores argument differences. Only keys present in want are checked.
+// QueueDeclarePassive ignores argument differences. Only keys present in want are checked, so
+// arguments the broker adds are not drift. A failed read is an error, never an empty result:
+// TopologyVerify must not report a clean diff for something it did not check.
 func (a *admin) argumentDrift(ctx context.Context, name string, want amqp.Table) ([]driver.ArgumentDrift, error) {
 	if len(want) == 0 {
 		return nil, nil
@@ -310,7 +319,8 @@ func (a *admin) argumentDrift(ctx context.Context, name string, want amqp.Table)
 	return drifted, nil
 }
 
-// argumentValuesEqual compares numeric values across Go integer types and JSON float64.
+// argumentValuesEqual compares numeric values across Go integer types and JSON float64. A plain
+// equality check would report every integer argument as drifted.
 func argumentValuesEqual(want, got any) bool {
 	wantNumber, wantIsNumber := toFloat64(want)
 	gotNumber, gotIsNumber := toFloat64(got)
@@ -399,6 +409,8 @@ func (a *admin) scanOrphansOn(ctx context.Context, ch *adminChannel, spec driver
 					if util.MatchesScope(parent, spec.Scope) {
 						add(parent, queue.totalMessages())
 					} else {
+						// The parent is outside the caller's scope, so report the parking queue under
+						// its own name rather than name a queue the caller excluded.
 						add(queue.Name, queue.totalMessages())
 					}
 				}
@@ -445,6 +457,8 @@ func validateExchange(exchange driver.ExchangeSpec) error {
 
 const consumerTimeoutOption = "rabbitmq.consumerTimeout"
 
+// resolveConsumerTimeout returns zero for an absent option. The driver then declares no
+// x-consumer-timeout and the broker's own timeout stays in force.
 func resolveConsumerTimeout(options map[string]string) (time.Duration, error) {
 	configured, present := options[consumerTimeoutOption]
 	if !present {
@@ -516,6 +530,7 @@ func parkQueueParts(name string) (destination string, ok bool) {
 	return destination, ok && destination != ""
 }
 
+// parkingOf takes c.mu for reading, so the caller must not hold it.
 func (c *conn) parkingOf(destination string) (string, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -525,8 +540,16 @@ func (c *conn) parkingOf(destination string) (string, bool) {
 	return parkQueueName(destination), true
 }
 
-// parkArguments uses per-message expiration rather than a queue TTL so delay changes reuse the queue.
-// Quorum queues require x-dead-letter-strategy and x-overflow together for at-least-once dead-lettering.
+// Quorum queues require x-dead-letter-strategy and x-overflow together for at-least-once
+// dead-lettering. Dropping either loses retries silently here, because dead-lettering is how a
+// parked message comes back. Classic queues do not support it, so the delay path is at-most-once
+// there. parkArguments uses per-message expiration rather than a queue TTL so delay changes reuse
+// the queue. A queue's arguments are fixed at declare, so a TTL could not follow a changed delay.
+//
+// RabbitMQ expires a message only at the head of its queue. Messages on one destination normally
+// carry the same delay, so none waits behind a message that is due later. Right after a delay is
+// lowered, or while a rolling deploy publishes both delays, a new message can wait behind an old
+// one, for at most the old delay.
 func parkArguments(destination string, kind queueKind) amqp.Table {
 	args := amqp.Table{
 		"x-queue-type":              string(kind),
@@ -640,6 +663,9 @@ func (a *admin) declareQueueOn(ctx context.Context, ch *adminChannel, name strin
 	return nil
 }
 
+// queueFlags returns the durable, autoDelete and exclusive declare flags. A quorum queue is always
+// durable and the broker refuses a non-durable one, so kind overrides the request; declareQueueOn
+// reports that upgrade.
 func queueFlags(durable bool, kind queueKind) (bool, bool, bool) {
 	if kind == queueKindQuorum || durable {
 		return true, false, false

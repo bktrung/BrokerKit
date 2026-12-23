@@ -52,6 +52,8 @@ func runSettle(group *groupContext) {
 		producer, consumer := openPair(t, group, dest, 2)
 		mustPublish(t, group, producer, dest)
 		mustNack(t, group, receiveMessage(t, group, consumer), driver.NackOptions{})
+		// The control message proves that dispatch is live for this destination while
+		// the discarded one stays absent.
 		mustPublish(t, group, producer, dest)
 		control := receiveMessage(t, group, consumer)
 		waitForStable(t, group, "discarded message to stay absent", func() (bool, string) {
@@ -80,6 +82,8 @@ func runSettle(group *groupContext) {
 		mustPublish(t, group, producer, dest)
 		message := receiveMessage(t, group, consumer)
 		ackMessage(t, group, message)
+		// A clean Stop requires zero outstanding messages, so this reaches the message
+		// only through its already-settled path, not a stop while unsettled.
 		if err := consumer.Stop(group.ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -217,6 +221,7 @@ func runSettle(group *groupContext) {
 			view := inspectDestination(t, group, dest)
 			return view.Unsettled == 1, fmt.Sprintf("view=%+v", view)
 		})
+		// A live ack must still succeed, which proves the cancelled one settled nothing.
 		ackMessage(t, group, message)
 		group.record(BehaviorEvent{ID: "cancel-ack", Outcome: "cancelled", FinalDestination: dest})
 	})
@@ -233,6 +238,8 @@ func runSettle(group *groupContext) {
 			view := inspectDestination(t, group, dest)
 			return view.Unsettled == 1, fmt.Sprintf("view=%+v", view)
 		})
+		// A live nack must still succeed and redeliver, which proves the cancelled one
+		// settled nothing.
 		mustNack(t, group, message, driver.NackOptions{Requeue: true})
 		ackMessage(t, group, receiveMessage(t, group, consumer))
 		group.record(BehaviorEvent{ID: "cancel-nack", Outcome: "cancelled", AttemptCount: 2, FinalDestination: dest})
@@ -253,7 +260,9 @@ func checkNoRedeliveryAfter(t *testing.T, group *groupContext, dest, eventID, ou
 }
 
 // assertDoubleSettlement checks that a second settlement returns fatal
-// ErrAlreadySettled without altering the broker view produced by the first.
+// ErrAlreadySettled without altering the broker view produced by the first. The
+// caller states wantAfterFirst, because a baseline read back from the broker could
+// already include an effect of the second.
 func assertDoubleSettlement(t *testing.T, group *groupContext, dest string, first, second func(driver.InboundMessage) error, wantAfterFirst BrokerView) {
 	t.Helper()
 	producer, consumer := openPair(t, group, dest, 1)
@@ -268,6 +277,8 @@ func assertDoubleSettlement(t *testing.T, group *groupContext, dest string, firs
 		got := inspectDestination(t, group, dest)
 		return got == wantAfterFirst, fmt.Sprintf("view=%+v, want=%+v", got, wantAfterFirst)
 	})
+	// A requeuing first settlement leaves a redelivered copy; settle it so the
+	// consumer can stop.
 	if wantAfterFirst.Unsettled > 0 {
 		ackMessage(t, group, receiveMessage(t, group, consumer))
 	}

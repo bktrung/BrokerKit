@@ -78,6 +78,8 @@ func TestProducerCallsShareChannels(t *testing.T) {
 	}
 }
 
+// A caller that gives up costs only its own call. Each message has its own confirmation, so a later
+// call on the same channel cannot read one that belongs to the cancelled call.
 func TestProducerCancelledPublishKeepsItsChannel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -128,6 +130,7 @@ func TestProducerClosedChannelIsReplaced(t *testing.T) {
 	if err := closed.channel.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// Calls go round robin, so this many reach the slot whose channel closed.
 	for i := range calls {
 		if err := p.Publish(ctx, outbound(queue, fmt.Sprintf("replaced-%d", i), "replaced")); err != nil {
 			t.Fatalf("Publish %d: %v", i, err)
@@ -146,6 +149,10 @@ func TestProducerClosedChannelIsReplaced(t *testing.T) {
 	awaitUnconfirmedDeliveries(t, ctx, deliveries, calls)
 }
 
+// Half the calls go to a missing queue, and each call must be told its own outcome. In the
+// shared-id case every message has the same id, as a retry copy has the id of its original, so two
+// of them on one channel would let a return fail the wrong call. The rounds repeat because the
+// scheduler and the broker decide which calls share a channel and how returns and acks interleave.
 func TestProducerReturnsAndSharedIDKeepEachCallsOutcome(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -184,6 +191,9 @@ func TestProducerReturnsAndSharedIDKeepEachCallsOutcome(t *testing.T) {
 	}
 }
 
+// The broker closes a shared channel for one call's bad message. That call fails with the broker's
+// reason, and the calls beside it are published again on another channel. Bystanders send batches
+// so that some are in flight when a channel closes.
 func TestProducerSharedChannelFaultIsolation(t *testing.T) {
 	t.Run("size refusal", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -238,6 +248,8 @@ func assertBystandersPublished(t *testing.T, ctx context.Context, queue string, 
 			}
 		}
 	}
+	// A republished message may also have reached the queue before the close, so duplicates are fine
+	// and only missing messages fail.
 	received := make(map[string]bool, bystanders*batch)
 	for len(received) < bystanders*batch {
 		d := mustReceiveAMQP(t, ctx, deliveries)

@@ -217,12 +217,15 @@ func (c *consumer) probeBacklog(ctx context.Context, probes map[string][]backlog
 	}()
 
 	select {
+	// The token gives one probe at a time the shared backlog client. It is a channel and not a
+	// mutex so a sampler with a deadline can give up waiting.
 	case c.backlogProbeToken <- struct{}{}:
 	case <-probeCtx.Done():
 		return nil, nil
 	}
 	defer func() { <-c.backlogProbeToken }()
-	// Recheck after acquiring the token so a canceled caller never starts a probe.
+	// select picks at random when the token and the context are ready together. Recheck, so a
+	// caller that has given up never starts a probe.
 	if probeCtx.Err() != nil {
 		return nil, nil
 	}
@@ -326,6 +329,8 @@ func pollKafkaBacklog(ctx context.Context, client kafkaBacklogFetcher, wanted ma
 				break
 			}
 		}
+		// A partition that keeps failing makes every poll return non-empty, so polling on after
+		// an error without progress could loop forever.
 		if hasUnscopedError || (len(seen) == prevSeen && len(batch.Errors()) != 0) {
 			break
 		}
@@ -335,7 +340,8 @@ func pollKafkaBacklog(ctx context.Context, client kafkaBacklogFetcher, wanted ma
 
 func (c *consumer) closeBacklogClient() {
 	if token := c.backlogProbeToken; token != nil {
-		// Teardown cancels pollCtx first, ending any active probe so it releases token.
+		// This send needs no context: Stop and Release cancel pollCtx before teardown, which
+		// ends any active probe and makes it return the token.
 		token <- struct{}{}
 		defer func() { <-token }()
 	}

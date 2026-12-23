@@ -57,8 +57,12 @@ func runDeferred(group *groupContext) {
 		consumer := deferredConsumer(t, group, []string{name}, map[string]time.Duration{name: deferredDelay}, 1)
 		earliestDue := deferredNow(group).Add(deferredDelay)
 		mustPublish(t, group, producer, name, []byte("bounded")...)
+		// Acceptance can happen anywhere inside Publish. Bracket it, so publication
+		// latency does not spend the driver's lateness allowance.
 		latestDue := deferredNow(group).Add(deferredDelay)
 		latestDelivery := latestDue.Add(deferredLateBound)
+		// Half the bound leaves room for the ReceivedAt check to reject a late driver,
+		// instead of comparing the fixture's release instant with itself.
 		advanceDeferredTo(group, latestDue.Add(deferredLateBound/2))
 		message := receiveBefore(t, group, consumer, latestDelivery, "bounded deferred delivery")
 		if message.ReceivedAt.Before(earliestDue) || message.ReceivedAt.After(latestDelivery) {
@@ -69,11 +73,16 @@ func runDeferred(group *groupContext) {
 	})
 
 	group.Check("destination delay delivers a destination's messages in publish order", func(t *testing.T) {
+		// A driver owes publish order only within one partition, so this destination has
+		// one. The warm-up declares the same count, because the first declaration fixes it.
 		name := group.dest(publishOrderName)
 		producer := newDeferredProducerFor(t, group, driver.DestinationSpec{
 			Name: name, Partitions: publishOrderPartitions, Delay: deferredDelay,
 		})
 		consumer := deferredConsumer(t, group, []string{name}, map[string]time.Duration{name: deferredDelay}, publishOrderCount)
+		// Each message is due one delay after its own publish, so due times never
+		// decrease and publish order is owed. A driver that releases a later message
+		// first fails here even when every message arrives at an acceptable time.
 		for i := range publishOrderCount {
 			mustPublish(t, group, producer, name, fmt.Appendf(nil, "order-%02d", i)...)
 		}
@@ -121,6 +130,8 @@ func runDeferred(group *groupContext) {
 		consumer := deferredConsumer(t, group, []string{name}, nil, 1)
 		publishedAt := deferredNow(group)
 		mustPublish(t, group, producer, name, []byte("zero")...)
+		// Only a broker suite reads this deadline. With a fixture clock receiveBefore
+		// waits waitTimeout itself, so both give this delivery the same time.
 		message := receiveBefore(t, group, consumer, realNow().Add(waitTimeout), "zero-value delivery")
 		if string(message.Body) != "zero" {
 			t.Fatalf("body=%q, want zero", message.Body)
@@ -207,6 +218,7 @@ func runDeferred(group *groupContext) {
 		if message.Destination != name || message.ReceivedAt.Before(due) {
 			t.Fatalf("delivery=%+v, want destination %q at or after %s", message, name, due)
 		}
+		// DeliveryCount counts redeliveries from zero, so the first delivery reports zero.
 		if group.effective.NativeDeliveryCount && message.DeliveryCount != 0 {
 			t.Fatalf("parked delivery count=%d, want zero redeliveries for one delivery", message.DeliveryCount)
 		}
@@ -239,6 +251,9 @@ func newDeferredProducerFor(t *testing.T, group *groupContext, spec driver.Desti
 	return newProducerForSpec(t, group, spec, driver.ProducerConfig{Effective: &group.effective})
 }
 
+// deferredConsumer builds a consumer whose delays give each deferred destination's
+// declared delay. A destination absent from delays defers nothing, which is what a
+// control destination needs.
 func deferredConsumer(t *testing.T, group *groupContext, destinations []string, delays map[string]time.Duration, prefetch int) driver.Consumer {
 	t.Helper()
 	return newConsumerFor(t, group, driver.ConsumerConfig{
@@ -265,6 +280,9 @@ func advanceDeferredTo(group *groupContext, target time.Time) {
 	}
 }
 
+// assertNoDeliveryBefore asserts silence for the stability window or until due,
+// whichever ends first. A delivery after due is on time, and a slow Publish that
+// spends part of the delay must not turn it into an early one.
 func assertNoDeliveryBefore(t *testing.T, group *groupContext, consumer driver.Consumer, due time.Time, what string) {
 	t.Helper()
 	window := min(group.stabilityWindow, due.Sub(deferredNow(group)))
@@ -276,8 +294,11 @@ func assertNoDeliveryBefore(t *testing.T, group *groupContext, consumer driver.C
 
 func receiveBefore(t *testing.T, group *groupContext, consumer driver.Consumer, deadline time.Time, what string) driver.InboundMessage {
 	t.Helper()
-	// Fixture deadlines use virtual time already advanced past due, so use waitTimeout
-	// rather than wall-clock time.Until(deadline).
+	// A broker deadline is wall-clock time, so its remainder is a real budget. A
+	// fixture deadline is an instant the caller has already advanced the fixture clock
+	// past, so the delivery is owed and only the hand-over takes wall time. Using
+	// time.Until there would let a deschedule before this wait shrink the budget to
+	// nothing on a loaded machine.
 	timeout := waitTimeout
 	if group.deadline == nil {
 		timeout = time.Until(deadline)

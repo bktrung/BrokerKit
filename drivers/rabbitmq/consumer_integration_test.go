@@ -471,6 +471,9 @@ func TestNewConsumerRejectsDuplicateDestinationWithoutLeaking(t *testing.T) {
 	}
 }
 
+// The queue is declared here with a one-second x-consumer-timeout, so the cancel is the broker's
+// own decision and does not depend on what the driver declares. Without the cancel handling the
+// lane stops delivering and reports nothing.
 func TestConsumerReestablishesAfterServerCancel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -484,6 +487,8 @@ func TestConsumerReestablishesAfterServerCancel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Release and not Stop, because the "held" delivery is never settled on purpose: holding it past
+	// the timeout is what makes the broker cancel the consumer.
 	t.Cleanup(func() { _ = cs.Release(context.Background()) })
 	mustPublishOne(t, ctx, ch, queue, "held")
 	firstCtx, firstCancel := context.WithTimeout(ctx, 5*time.Second)
@@ -501,6 +506,7 @@ func TestConsumerReestablishesAfterServerCancel(t *testing.T) {
 	case <-repCtx.Done():
 		t.Fatal("timed out waiting for cancel notification")
 	}
+	// The broker requeued "held" when it cancelled the consumer, so it can arrive before "after".
 	mustPublishOne(t, ctx, ch, queue, "after")
 	afterCtx, afterCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer afterCancel()
@@ -515,6 +521,8 @@ func TestConsumerReestablishesAfterServerCancel(t *testing.T) {
 	}
 }
 
+// Only a server cancel earns a replacement consumer. A reader that waited for one after its channel
+// died would stay parked until teardown.
 func TestConsumerLaneEndsWhenChannelDies(t *testing.T) {
 	queue, c := purgeAdmissionQueue(t)
 	cs, err := c.Consumer(context.Background(), driver.ConsumerConfig{Destinations: []string{queue}, Prefetch: 1})
@@ -544,6 +552,8 @@ func TestConsumerReattachFailureIsAGenerationEndingSignal(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cs.Release(context.Background()) })
+	// Hold the lane's channel lock across the delete, so the reattach can only run once the queue is
+	// gone. The cancel is still reported, because that happens before the lock is needed.
 	l := cs.(*consumer).lanes[0]
 	l.channelMu.Lock()
 	if _, err := ch.QueueDelete(queue, false, false, false); err != nil {
@@ -555,6 +565,7 @@ func TestConsumerReattachFailureIsAGenerationEndingSignal(t *testing.T) {
 	if kind, ok := driver.Classify(err); err == nil || !ok || kind != driver.KindNotification {
 		t.Fatalf("first report = %v, want notification", err)
 	}
+	// The failed reattach and the channel close it causes come from two watchers in no fixed order.
 	scanCtx, scanCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer scanCancel()
 	var failure error
@@ -619,6 +630,8 @@ func TestRabbitMQCoreRebuildsTheConsumerWhenAReattachedDestinationReturns(t *tes
 	waitRabbit(t, func() bool { return handledDeleted.Load() == 1 && handledSibling.Load() == 1 })
 	deletedLane := rabbitLaneFor(t, live, deleted)
 	ch := rabbitRawChannel(t)
+	// Let the reattach run only after the delete has finished. If they overlap, the broker can report
+	// the deletion on the lane's channel instead, and the test would not cover the reattach report.
 	deletedLane.channelMu.Lock()
 	_, err = ch.QueueDelete(deletedLane.destination, false, false, false)
 	deletedLane.channelMu.Unlock()
@@ -645,6 +658,9 @@ func TestRabbitMQCoreRebuildsTheConsumerWhenAReattachedDestinationReturns(t *tes
 	}
 }
 
+// The client under test uses TopologyNone, so the rebuild declares nothing and the reopen meets the
+// broker's own not-found. Under Declare the rebuild would recreate the queue, and under Verify it
+// would fail earlier with the driver's message.
 func TestRabbitMQCoreFailsTheSubscriptionWhenTheReattachedDestinationStaysGone(t *testing.T) {
 	requireBroker(t)
 	seq := rabbitReconnectSequence.Add(1)
@@ -658,6 +674,7 @@ func TestRabbitMQCoreFailsTheSubscriptionWhenTheReattachedDestinationStaysGone(t
 			Handlers: map[string]brokerkit.Handler{topic: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error { return nil })},
 		}
 	}
+	// This client only creates the topology and tells the test which queue the topic resolves to.
 	declCapture := &captureRabbitDriver{base: Driver{}}
 	declClient := newRabbitClient(t, newRabbitBrokerConfig("reattach", fmt.Sprint(seq), defaultEndpoint, 3, 1, nil), declCapture, []string{"brokerkit.test." + topic})
 	declRunner, err := declClient.Subscribe(context.Background(), sub())
@@ -684,6 +701,7 @@ func TestRabbitMQCoreFailsTheSubscriptionWhenTheReattachedDestinationStaysGone(t
 	go func() { runDone <- runner.Run(context.Background()) }()
 	goneLane := rabbitLaneFor(t, waitRabbitActiveConsumer(t, capture), topic)
 	ch := rabbitRawChannel(t)
+	// Same ordering of the delete before the reattach as in the test above.
 	goneLane.channelMu.Lock()
 	_, err = ch.QueueDelete(queue, false, false, false)
 	goneLane.channelMu.Unlock()
@@ -711,6 +729,8 @@ func TestRabbitMQCoreFailsTheSubscriptionWhenTheReattachedDestinationStaysGone(t
 	}
 }
 
+// AMQP does not correlate replies, so a Close that overlaps Drain's basic.cancel on one channel
+// could lose its close-ok to the Cancel and then wait forever.
 func TestReleaseRacingDrainCancellationAlwaysReturns(t *testing.T) {
 	queue, c := purgeAdmissionQueue(t)
 	for round := range 100 {
@@ -774,6 +794,7 @@ func TestConsumerLaneCloseMeasurements(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = cs.Release(context.Background()) })
 			l := cs.(*consumer).lanes[0]
+			// Separate listeners, so an event the driver's own watchers already took is still seen here.
 			cancels := l.channel.NotifyCancel(make(chan string, 1))
 			closes := l.channel.NotifyClose(make(chan *amqp.Error, 1))
 			publish := func(body string) driver.InboundMessage {
@@ -785,6 +806,8 @@ func TestConsumerLaneCloseMeasurements(t *testing.T) {
 				return m
 			}
 			msg := publish("before")
+			// Hold back the reattach until the actions below are done. Its 404 would otherwise hide what
+			// they cause.
 			l.channelMu.Lock()
 			locked := true
 			defer func() {
@@ -840,6 +863,8 @@ func TestConsumerLaneCloseMeasurements(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("no channel close")
 			}
+			// amqp091 delivers a cancel before it handles a later frame, so a value buffered here after
+			// the close proves that the cancel came first, whatever the scheduling.
 			tag, cancelled := <-cancels
 			cancelled = cancelled && tag != ""
 			wantCode := 404

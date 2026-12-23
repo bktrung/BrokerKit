@@ -21,6 +21,11 @@ import (
 	"github.com/bktrung/brokerkit/internal/sched"
 )
 
+// TestPendingDeliveryKeepsItsChannelEnqueueStamp pins that the promotion budget starts when a
+// delivery leaves the fetch channel. One delivery is dispatched, three fill the lane and the fifth
+// waits in the pending slot, so its reported wait must include that time. The pending delivery
+// names a type no lane feeds: its fallback warning is logged after the stamp and shows when the
+// clock can move.
 func TestPendingDeliveryKeepsItsChannelEnqueueStamp(t *testing.T) {
 	const holdDuration, handlerAdvance, deliveries = 30 * time.Minute, 20 * time.Second, 5
 	start := time.Unix(0, 0)
@@ -364,6 +369,8 @@ func (c *dispatchConn) Close(context.Context) error {
 
 func (c *dispatchConn) closeCount() int { c.mu.Lock(); defer c.mu.Unlock(); return c.closeCalls }
 
+// dispatchAdmin is a no-op. The consumer path requires a non-nil Admin, so tests that are not about
+// topology use this one.
 type dispatchAdmin struct{}
 
 func (*dispatchAdmin) EnsureTopology(context.Context, driver.TopologySpec) (driver.TopologyDiff, error) {

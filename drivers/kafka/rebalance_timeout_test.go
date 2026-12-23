@@ -79,6 +79,8 @@ func TestConsumerRevokeCommitIsBatchedAndBounded(t *testing.T) {
 			userPaused: make(map[string]bool),
 		}, clk, s
 	}
+	// Advancing the fake clock before the timer is armed would not fire it, and the test would
+	// hang.
 	waitWaiter := func(t *testing.T, clk *clock.Fake) {
 		t.Helper()
 		guard := clock.NewReal().Timer(time.Second)
@@ -113,6 +115,8 @@ func TestConsumerRevokeCommitIsBatchedAndBounded(t *testing.T) {
 			}
 		}
 	}
+	// Partition 3 has no tracker, so the revoke has nothing to commit for it and must not report
+	// it.
 	parts := map[string][]int32{"topic": {0, 1, 2, 3}}
 	t.Run("bound ends batched request", func(t *testing.T) {
 		const drain, bound = 300 * time.Millisecond, 100 * time.Millisecond
@@ -146,6 +150,7 @@ func TestConsumerRevokeCommitIsBatchedAndBounded(t *testing.T) {
 		}
 		assertExpired(t, c, 3)
 	})
+	// The commit gets a third of the drain bound. A bound of 2ns rounds that down to zero.
 	t.Run("zero commit room starts no request", func(t *testing.T) {
 		c, clk, _ := newConsumer(t, 2*time.Nanosecond)
 		calls := 0

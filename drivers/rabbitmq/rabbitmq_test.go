@@ -29,6 +29,7 @@ func TestDetachedWorkAfterShutdownRunsInline(t *testing.T) {
 					t.Fatal(err)
 				}
 				release, returned, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				// Lets the inline work finish, so the goroutines below can exit.
 				defer close(release)
 				go func() {
 					switch name {
@@ -187,6 +188,7 @@ func TestOpenAllowsAmqpsEndpoint(t *testing.T) {
 					t.Fatal("Open() refused the amqps endpoint before dialing")
 				}
 			}
+			// The dial is the proof. Stop the handshake retries.
 			cancel()
 			<-opened
 		})
@@ -253,6 +255,7 @@ func TestClassifyAMQPTransportLoss(t *testing.T) {
 	}
 }
 
+// Every row carries the missing-exchange reason because closeBlame needs it. The others ignore it.
 func TestAMQPErrorCodeClassifiers(t *testing.T) {
 	const reason = "NOT_FOUND - no exchange 'events' in vhost '/'"
 	for _, tc := range []struct {
@@ -321,6 +324,8 @@ func TestSizeRefusalLimit(t *testing.T) {
 	}
 }
 
+// "neighbour unconfirmed" is the race a quorum queue produces: the close overtakes the confirmation
+// of a good message in front of the refused one.
 func TestCloseBlame(t *testing.T) {
 	const limit = 1 << 10
 	sizeClose := classifyPublishClose(&amqp.Error{Code: 406, Server: true, Reason: fmt.Sprintf("PRECONDITION_FAILED - message size %d is larger than configured max size %d", limit+1, limit)})
@@ -475,6 +480,8 @@ func TestOpenRejectsMismatchedVhostAndSASLWithoutMechanism(t *testing.T) {
 	}
 }
 
+// assertOpenSASL reads connection.start-ok from the socket Open really dials, and stops there so
+// that it does not have to imitate a broker any further.
 func assertOpenSASL(t *testing.T, settings *driver.SASLConfig) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -512,6 +519,8 @@ func assertOpenSASL(t *testing.T, settings *driver.SASLConfig) {
 	}
 	cancel()
 	<-result
+	// start-ok holds class and method, the client-properties table, the mechanism as a short string,
+	// the response as a long string, and the locale.
 	offset := 8 + int(binary.BigEndian.Uint32(frame.payload[4:8]))
 	mechLen := int(frame.payload[offset])
 	mechanism := string(frame.payload[offset+1 : offset+1+mechLen])
@@ -523,6 +532,7 @@ func assertOpenSASL(t *testing.T, settings *driver.SASLConfig) {
 	case "plain":
 		expected = &amqp.PlainAuth{Username: settings.Username, Password: settings.Password}
 	case "amqplain":
+		// AMQPLAIN is a field table, and map iteration makes its byte order vary.
 		fields := bytes.NewReader([]byte(response))
 		id := make(map[string]string, 2)
 		for fields.Len() > 0 {

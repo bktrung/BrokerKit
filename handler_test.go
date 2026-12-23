@@ -143,6 +143,8 @@ func TestReturnedLeftoverReleasesBudget(t *testing.T) {
 	}
 	first := abandon()
 	first <- struct{}{}
+	// Joining the released invocation proves it has returned its budget, without polling a private
+	// counter.
 	runner.asyncGroup.Wait()
 	abandon()
 	handled := false

@@ -171,7 +171,8 @@ type conn struct {
 	closeFault            atomic.Bool
 	closing               bool
 	closed                bool
-	// maintenanceGate serializes destructive metadata sequences across admin facades.
+	// maintenanceGate serializes destructive metadata sequences. It is on the conn because Admin
+	// returns a new facade per call, so a mutex on admin would not coordinate them.
 	maintenanceGate chan struct{}
 }
 
@@ -217,6 +218,8 @@ func (Driver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) 
 	if err := ctx.Err(); err != nil {
 		return nil, classify("open", driver.KindTransient, err)
 	}
+	// Resolve every option before dialing, so a bad value is reported by its key and not as a
+	// later connection or group failure.
 	parsedOpts, err := parseOptions(cfg.DriverOptions)
 	if err != nil {
 		return nil, classify("open", driver.KindFatal, err)
@@ -237,7 +240,9 @@ func (Driver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) 
 		defer cancel()
 	}
 
-	// Keep all-ISR acknowledgements explicit; idempotent writes stay enabled by default.
+	// Durability must not depend on franz-go defaults, and no test here can observe a
+	// leader-only acknowledgement during a broker failure, so keep all-ISR acknowledgements
+	// explicit. Idempotent writes stay enabled by default.
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.Endpoints...),
 		kgo.ClientID(cfg.ClientID),
@@ -265,6 +270,8 @@ func (Driver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) 
 	opts = append(opts, kgo.ProducerBatchMaxBytesFn(func(string) int32 {
 		return producerBatchBytes.Load()
 	}))
+	// Consumer options go in the shared list because each consumer clones it for the client that
+	// owns its group.
 	opts = append(opts, parsedOpts.consumerOpts()...)
 	// Keep producer opts off opts: franz-go compacts the codec slice in place,
 	// and consumers clone opts concurrently.
@@ -422,6 +429,8 @@ func kafkaBareRecordBatchBytes(bodyBytes int) int {
 	return kafkaV2RecordBatchBaseBytes + kafkaPositiveVarintLen(recordLength) + recordLength
 }
 
+// brokerCapabilities adds the broker's size limit to the driver's capabilities. Kafka reports no
+// header limit, so MaxHeaderBytes stays undeclared.
 func brokerCapabilities(maxMessageBytes int) driver.Capabilities {
 	caps := Driver{}.Capabilities()
 	caps.MaxMessageBytes = maxMessageBytes
@@ -521,8 +530,10 @@ func validateKafkaSessionTimeout(timeout time.Duration, settings brokerConfig) e
 	return nil
 }
 
-// kafkaSoftwareVersion normalizes version to Kafka's accepted
-// ClientSoftwareVersion pattern (alphanumeric, '.', '-').
+// kafkaSoftwareVersion normalizes version to Kafka's accepted ClientSoftwareVersion pattern
+// (alphanumeric, '.', '-', with an alphanumeric first and last character). A broker refuses the
+// whole ApiVersions request otherwise, so "(devel)" becomes "devel" and "v1.2.3+dirty" becomes
+// "v1.2.3-dirty".
 func kafkaSoftwareVersion(version string) string {
 	mapped := strings.Map(func(r rune) rune {
 		switch {
@@ -557,6 +568,7 @@ func apiVersions(ctx context.Context, client *kgo.Client) (*kmsg.ApiVersionsResp
 	return versions, nil
 }
 
+// brokerInfo leaves Version empty because Kafka does not report a release string.
 func brokerInfo(metadata kadm.Metadata, versions *kmsg.ApiVersionsResponse) driver.BrokerInfo {
 	info := driver.BrokerInfo{
 		Kind:  "kafka",

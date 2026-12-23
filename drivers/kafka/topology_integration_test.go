@@ -125,6 +125,8 @@ func TestTopologyVerifyRejectsUnsupportedDeliveryLimit(t *testing.T) {
 	requireClassified(t, err, driver.KindFatal)
 }
 
+// Kafka stores no delay on a topic, so TopologyVerify cannot check it. The consumer applies the
+// delay itself, and the record must not arrive early.
 func TestTopologyVerifyAcceptsADeferredDestination(t *testing.T) {
 	ctx, c, admin := openKafkaAdminTest(t)
 	dest, group := kafkaTestTopic(t, "verify-deferred"), kafkaTestTopic(t, "verify-deferred-group")

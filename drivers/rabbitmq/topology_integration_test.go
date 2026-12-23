@@ -128,6 +128,7 @@ func TestVerifyTopologyReportsArgumentDrift(t *testing.T) {
 	if !found {
 		t.Fatalf("Drifted = %+v, want x-delivery-limit 3->7 on %q", diff.Drifted, drifted)
 	}
+	// A matching queue must report no drift, or the check could simply always fail.
 	cleanSpec := driver.TopologySpec{Policy: driver.TopologyDeclare, Destinations: []driver.DestinationSpec{{Name: clean, Durable: true, DeliveryLimit: 7}}}
 	mustEnsureTopology(t, ctx, c, cleanSpec)
 	cleanSpec.Policy = driver.TopologyVerify
@@ -136,6 +137,8 @@ func TestVerifyTopologyReportsArgumentDrift(t *testing.T) {
 	}
 }
 
+// The arguments are read back through the management API, because an AMQP passive declare does not
+// report them. A queue TTL would cap every message's wait and could not follow a changed delay.
 func TestEnsureTopologyParkQueueArguments(t *testing.T) {
 	t.Run("quorum", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -177,6 +180,8 @@ func TestEnsureTopologyParkQueueArguments(t *testing.T) {
 	})
 }
 
+// The parking queue is declared by hand without the two at-least-once arguments, so TopologyVerify
+// must catch a queue that this driver did not declare.
 func TestVerifyTopologyReportsDriftOnStaleParkQueue(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -189,6 +194,7 @@ func TestVerifyTopologyReportsDriftOnStaleParkQueue(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Check the setup, so a mistake in it cannot make the drift check pass for the wrong reason.
 	stale, err := mustManagement(t).getQueue(ctx, park)
 	if err != nil {
 		t.Fatal(err)
@@ -211,6 +217,9 @@ func TestVerifyTopologyReportsDriftOnStaleParkQueue(t *testing.T) {
 	}
 }
 
+// RabbitMQ answers x-consumer-timeout on a classic queue with a 406 that closes the channel, so a
+// missing kind check would fail the classic case at the declare. The unset case guards against a
+// driver default, which would cancel consumers nobody asked to bound.
 func TestEnsureTopologyDeclaresConsumerTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()

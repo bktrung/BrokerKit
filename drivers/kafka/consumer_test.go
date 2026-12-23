@@ -79,6 +79,9 @@ func TestAssignmentWarnings(t *testing.T) {
 			t.Fatalf("warnings = %+v, want orders 1/4", ws)
 		}
 	})
+	// A cooperative rebalance can hand out partitions in two rounds, so the first round can look
+	// short of a budget that the second one fills. The warning may be early then, but it must
+	// not repeat.
 	t.Run("warns once across two rounds", func(t *testing.T) {
 		c := &consumer{
 			clock:   clock.NewReal(),
@@ -248,6 +251,8 @@ func TestConsumerRevokeAndLostBounds(t *testing.T) {
 			t.Fatalf("Ack after bound = %v, want ErrRevoked", err)
 		}
 	})
+	// A lost partition already belongs to someone else, so there is nothing to wait for. The 5s
+	// drain bound would show up if the callback waited.
 	t.Run("lost drops immediately", func(t *testing.T) {
 		c, key, tr := newRevokeTestConsumer(t, 2, 5*time.Second)
 		c.settlers[key] = &settler{owner: c, record: &kgo.Record{Topic: "topic", Partition: 0}, tracker: tr, key: key}
@@ -355,6 +360,8 @@ func TestConsumerStaleRecordFencing(t *testing.T) {
 			t.Fatalf("stale record leaked: queued=%d msgs=%d", len(queuedRecords(c, key)), len(c.messages))
 		}
 	})
+	// A record of a partition this consumer does not own must not create a tracker. The next
+	// assignment would inherit its commit point.
 	t.Run("unassigned record cannot revive", func(t *testing.T) {
 		rec := &kgo.Record{Topic: "topic", Partition: 0, Offset: 7}
 		c := newAdmissionTestConsumer(1, 1)
@@ -607,7 +614,7 @@ func TestConsumerRevokeWhileDrainingWaitsAndPreservesRetained(t *testing.T) {
 		t.Fatal("left prematurely")
 	}
 
-	// Settle s0: Ack must succeed (not ErrRevoked) because dropTracker no longer tombstones draining settlers.
+	// The revoke waits for s0 before it drops the tracker for good, so this Ack must succeed.
 	if err := s0.Ack(context.Background()); err != nil {
 		t.Fatalf("s0.Ack during draining revoke = %v, want nil", err)
 	}
@@ -658,6 +665,7 @@ func TestWaitForSettlersWakesOnDetachAllTrackers(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() {
+		// The fake clock never advances, so only the detach signal can end this wait.
 		c.waitForSettlers(map[partitionKey]struct{}{key: {}}, 25*time.Second)
 		close(done)
 	}()
@@ -683,6 +691,8 @@ func TestWaitForSettlersWakesOnDetachAllTrackers(t *testing.T) {
 
 func TestConsumerCommitOffsetSkipsRevokedWaiterAfterOffsetSem(t *testing.T) {
 	var offsetCommits atomic.Int32
+	// Kafka 2.0 has no flexible request versions, so the fixture can parse frames without tagged
+	// fields. Version -1 turns ApiVersions off, so the client uses these limits as they are.
 	versions := kversion.FromString("2.0.0")
 	versions.SetMaxKeyVersion(18, -1)
 	versions.SetMaxKeyVersion(3, 4)
@@ -789,7 +799,7 @@ func TestConsumerCommitOffsetSkipsRevokedWaiterAfterOffsetSem(t *testing.T) {
 	}
 	c.commitFn = c.sendCommits
 	turn := c.committer.turnChan()
-	// Hold offsetSem so commitOffset blocks after claiming the round.
+	// Hold the turn so commitOffset queues its commit and waits.
 	turn <- struct{}{}
 	key := partitionKey{destination: "topic", partition: 0}
 	tr := newAckTracker(0)
@@ -797,13 +807,13 @@ func TestConsumerCommitOffsetSkipsRevokedWaiterAfterOffsetSem(t *testing.T) {
 	go func() {
 		errCh <- c.commitOffset(context.Background(), key, tr, 42)
 	}()
-	// Wait until the round is claimed (o.sending == true) so the goroutine is blocked on offsetSem.
+	// Wait until the commit is queued behind the held turn.
 	waitForKafkaConsumerState(t, c, "commit round claimed", func() bool {
 		c.committer.mu.Lock()
 		defer c.committer.mu.Unlock()
 		return len(c.committer.queue) == 1
 	})
-	// Revoke tracker while blocked on offsetSem, then release offsetSem.
+	// Revoke the tracker while its commit waits, then let the commit take the turn.
 	tr.Drop()
 	<-turn
 	if err := <-errCh; !errors.Is(err, ErrRevoked) {
@@ -812,7 +822,8 @@ func TestConsumerCommitOffsetSkipsRevokedWaiterAfterOffsetSem(t *testing.T) {
 	if got := offsetCommits.Load(); got != 0 {
 		t.Fatalf("OffsetCommit RPCs = %d, want 0", got)
 	}
-	// Detached commitSettledPrefix still sends directly via sendCommits.
+	// The revoke path commits what a dropped tracker had settled, so sendCommits itself must not
+	// check for a revoke.
 	res := c.sendCommits(context.Background(), map[partitionKey]int64{key: 7})
 	if res[key] != nil || offsetCommits.Load() != 1 {
 		t.Fatalf("sendCommits res=%v rpcs=%d, want nil and 1 RPC", res[key], offsetCommits.Load())
@@ -962,6 +973,8 @@ func TestRevokeWhileDrainingCommitsBeforeUnreadDeliveriesLeave(t *testing.T) {
 		}
 		return nil
 	}
+	// The revoke discards this unread delivery, which leaves nothing outstanding. That is what
+	// starts the leave of a draining consumer, so it must not happen before the commit.
 	unread := &settler{owner: c, record: &kgo.Record{Topic: "topic", Offset: 1}, tracker: tracker, key: key}
 	c.mu.Lock()
 	c.draining = true

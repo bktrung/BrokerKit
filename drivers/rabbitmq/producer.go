@@ -18,8 +18,12 @@ import (
 	"github.com/bktrung/brokerkit/internal/wire"
 )
 
-// publishChannelCount sets the number of shared confirm-mode channels per producer
-// to keep quorum queue commit pipelines saturated under high offered load.
+// publishChannelCount sets the number of shared confirm-mode channels per producer to keep quorum
+// queue commit pipelines saturated under high offered load. The broker works through each channel's
+// publishes in order. At 100k offered messages per second against one quorum queue, 16 channels
+// published about 45k per second and 4 about 32k. Below saturation the two measured the same. The
+// count does not bound the messages in flight, because calls share channels. A slot opens its
+// channel on first use.
 const publishChannelCount = 16
 
 type publishChannel struct {
@@ -35,6 +39,8 @@ type producer struct {
 	next    atomic.Uint64
 	opening [publishChannelCount]chan struct{} // per-slot open token; channel so waits honor ctx
 
+	// mu guards the fields below and is never held across a broker round trip. idle closes when
+	// active returns to zero, which is what Close waits for.
 	mu       sync.Mutex
 	closed   bool
 	channels [publishChannelCount]*publishChannel
@@ -50,6 +56,8 @@ func newProducer(ctx context.Context, conn *conn, cfg driver.ProducerConfig) (*p
 	for slot := range p.opening {
 		p.opening[slot] = make(chan struct{}, 1)
 	}
+	// Open the first channel now, so a connection that cannot provide a confirm-mode channel fails
+	// here and not at the first publish.
 	channel, err := p.openChannel(ctx)
 	if err != nil {
 		return nil, err
@@ -58,6 +66,9 @@ func newProducer(ctx context.Context, conn *conn, cfg driver.ProducerConfig) (*p
 	return p, nil
 }
 
+// openChannel waits out a known block first, because a blocking broker does not answer Confirm. It
+// registers no confirmation listener: each publish waits on its own DeferredConfirmation, and a
+// listener nobody reads would stall the client's frame reader.
 func (p *producer) openChannel(ctx context.Context) (*publishChannel, error) {
 	if err := p.conn.awaitUnblocked(ctx); err != nil {
 		return nil, classify("producer", driver.KindTransient, err)
@@ -86,6 +97,7 @@ func (p *producer) openChannel(ctx context.Context) (*publishChannel, error) {
 }
 
 // Publish sends messages in argument order and waits for broker confirmations.
+// Concurrent calls may overlap; each keeps the order of its own messages.
 func (p *producer) Publish(ctx context.Context, msgs ...driver.OutboundMessage) error {
 	if err := ctx.Err(); err != nil {
 		return classify("publish", driver.KindTransient, err)
@@ -162,13 +174,24 @@ type publishConfirmation interface {
 	WaitContext(ctx context.Context) (bool, error)
 }
 
+// maxRepublishes bounds how often other calls' messages may close the channel under one segment
+// before it fails transient.
+//
+// maxSegmentMessages bounds memory: a segment encodes every message, about 3 KiB each plus a copy
+// of the body, before it writes the first. The cost is one confirm round trip per 4096 messages.
 const (
 	maxRepublishes     = 8
 	maxSegmentMessages = 4096
 )
 
 // publishSegment encodes up to maxSegmentMessages with distinct MessageIds so
-// basic.return can attribute each return unambiguously, preserving per-call order.
+// basic.return can attribute each return unambiguously, preserving per-call order. The next segment
+// starts only after this one is decided, so the order holds even when it uses another channel. The
+// core stamps a unique id on every message, so its calls split only at the size bound. Messages
+// without an id go one per segment.
+//
+// It returns how many messages it consumed. An error means nothing after those was published, and
+// the caller fails the rest with it.
 func (p *producer) publishSegment(ctx context.Context, msgs []driver.OutboundMessage, base int, failed map[int]error) (int, error) {
 	var pending []outboundMessage
 	seen := make(map[string]struct{})
@@ -176,6 +199,7 @@ func (p *producer) publishSegment(ctx context.Context, msgs []driver.OutboundMes
 	for offset, message := range msgs[base:] {
 		publishing, err := amqpPublishing(message)
 		if err != nil {
+			// Only this message fails; the ones around it still publish.
 			failed[base+offset] = err
 			consumed = offset + 1
 			continue
@@ -298,9 +322,13 @@ type segmentWriter struct {
 	err      error
 }
 
+// run stops at the first message that does not go out. Skipping it would put the later ones on the
+// broker ahead of it.
 func (w *segmentWriter) run(ctx context.Context, c *conn, items []outboundMessage, send func(outboundMessage) (publishConfirmation, error)) error {
 	for index, item := range items {
 		// Gate each message because PublishWithDeferredConfirmWithContext only checks ctx on entry.
+		// A batch that began before an alarm must not keep writing into it. Waiting for the unblock
+		// also avoids the retry storm that failing every publish during an alarm would cause.
 		if err := c.awaitUnblocked(ctx); err != nil {
 			return classify("publish", driver.KindTransient, err)
 		}
@@ -343,8 +371,16 @@ type segmentOutcome struct {
 }
 
 // decide awaits confirms, settles resolved ids with the watcher, and classifies outcomes.
-// Undecided tail messages are republished on another channel only when the close blames
-// a named cause belonging to another caller's message.
+//
+// A confirm that resolves without an ack on a closed channel is undecided, not refused: when a
+// channel shuts down, the client resolves every confirm it still holds as not acked. Acks it had
+// read before that are already resolved.
+//
+// Undecided messages, with the unwritten ones behind them, are republished on another channel only
+// when the close names a cause that belongs to another caller's message, or is a permission refusal
+// that cannot be pinned on this one. A republished message may already have reached the queue. That
+// duplicate is allowed by at-least-once and is the same one a retrying caller would make. They must
+// be the tail of what was written: republishing one behind an acked message would reorder the call.
 func (p *producer) decide(ctx context.Context, channel *publishChannel, written, unwritten []outboundMessage, result writeResult, failed map[int]error) segmentOutcome {
 	writeErr := result.err
 	var waitErr error
@@ -371,6 +407,7 @@ func (p *producer) decide(ctx context.Context, channel *publishChannel, written,
 			unresolved = append(unresolved, item.confirm)
 		}
 	}
+	// Prefer the write's error: it can name the broker block that holds up the messages in flight too.
 	if (waitErr != nil && writeErr != nil) || result.abandoned {
 		waitErr = writeErr
 	}
@@ -378,6 +415,9 @@ func (p *producer) decide(ctx context.Context, channel *publishChannel, written,
 		settled = append(settled, messageIDs(unwritten)...)
 	}
 	// Wait for the close notification before settling so the watcher reports the close reason.
+	// The client marks a channel closed first and sends the notification only after taking the
+	// channel's lock, so a publish holding that lock can fail with ErrClosed before the watcher
+	// has heard anything.
 	if errors.Is(writeErr, amqp.ErrClosed) {
 		select {
 		case <-channel.watcher.shut:
@@ -422,6 +462,8 @@ func (p *producer) decide(ctx context.Context, channel *publishChannel, written,
 	}
 
 	undecided = append(undecided, unwritten...)
+	// Everything was decided before the close, so it costs this call nothing. The next segment
+	// reserves an open channel.
 	if len(undecided) == 0 {
 		return segmentOutcome{}
 	}
@@ -458,6 +500,12 @@ func (p *producer) decide(ctx context.Context, channel *publishChannel, written,
 
 // releaseWhenResolved holds abandoned ids until their confirms resolve so a delayed
 // basic.return cannot be misattributed to a later caller reusing the same MessageId.
+//
+// The race: call A publishes X, its context ends, and it frees X's id. Call B publishes a retry
+// copy, which keeps the same id. The broker then returns A's X, and the watcher files that return
+// under B, so B reports a routed message as unroutable. The broker sends a return before the ack of
+// the same message, so once A's confirm has resolved, its return is already with the watcher and is
+// dropped together with the id.
 func (c *publishChannel) releaseWhenResolved(conn *conn, ids []string, confirms []publishConfirmation) {
 	work := func() {
 		for _, confirm := range confirms {
@@ -470,6 +518,10 @@ func (c *publishChannel) releaseWhenResolved(conn *conn, ids []string, confirms 
 	}
 }
 
+// reserve picks the channel a segment runs on and registers its ids there. It passes over a channel
+// on which another call holds one of the ids and waits only when every usable channel does. A
+// failed open is reported only when no slot has a usable channel. Finding every channel closed
+// twice in a row means the connection is not keeping channels open, so the segment fails transient.
 func (p *producer) reserve(ctx context.Context, ids []string) (*publishChannel, error) {
 	start := p.next.Add(1)
 	deadRounds := 0
@@ -534,7 +586,9 @@ func (p *producer) channelIn(ctx context.Context, slot int) (*publishChannel, er
 	if err != nil {
 		return nil, err
 	}
-	// Re-check closed under mu so a channel opened concurrently with Close cannot leak.
+	// Re-check closed under mu so a channel opened concurrently with Close cannot leak. Close sets
+	// closed before it empties the slots, so a slot filled before that is one Close sees, and a
+	// channel that arrives later is closed here.
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -555,6 +609,8 @@ func (p *producer) slotChannel(slot int) (channel *publishChannel, closed bool) 
 	return p.channels[slot], false
 }
 
+// retire empties the slot of a channel that has closed. There is nothing to close, and the watcher
+// ends once the calls registered on it have settled.
 func (p *producer) retire(slot int, channel *publishChannel) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -564,7 +620,15 @@ func (p *producer) retire(slot int, channel *publishChannel) {
 }
 
 // closeBlame identifies messages blamed by a size-refusal 406, a missing-exchange 404,
-// or an exchange/queue ACCESS_REFUSED 403.
+// or an exchange/queue ACCESS_REFUSED 403. named is false when the close names no message.
+//
+// The size check blames every message over the limit, not only the one that closed the channel, and
+// never one at or under it. A quorum queue commits asynchronously, so the close can overtake the
+// confirm of a good message in front of the refused one, and that message must not be blamed.
+//
+// A 404 never blames a message sent through the default exchange: that exchange always exists, and
+// the broker returns a message to a missing queue instead of closing the channel. The prefix checks
+// include the text after the name because a name can contain quotes of its own.
 func closeBlame(closeErr error) (blamed func(outboundMessage) bool, named bool) {
 	if limit, refused := sizeRefusalLimit(closeErr); refused {
 		return func(message outboundMessage) bool { return len(message.publishing.Body) > limit }, true
@@ -596,6 +660,9 @@ const (
 	refusedQueuePrefix    = "ACCESS_REFUSED - access to queue '"
 )
 
+// target trusts message.EntryPoint for fan-out. The core has already resolved that, and a second
+// lookup in this driver's own state could disagree with what the core declared. A message to a
+// delayed destination goes to its parking queue and carries the delay as its expiration.
 func (p *producer) target(message driver.OutboundMessage) (exchange, routingKey, expiration string) {
 	p.conn.mu.RLock()
 	delay, isDeferred := p.conn.deferred[message.Destination]
@@ -609,6 +676,8 @@ func (p *producer) target(message driver.OutboundMessage) (exchange, routingKey,
 	return "", message.Destination, ""
 }
 
+// maxParkDelayMillis is the longest message expiration RabbitMQ accepts. maxShortStringBytes is the
+// AMQP short-string limit, whose length prefix is one byte.
 const (
 	maxParkDelayMillis  int64 = 2147483647
 	parkingSuffix             = ".park"
@@ -623,6 +692,11 @@ func returnedPublishError(returned amqp.Return) error {
 	return classify("publish", driver.KindFatal, reason)
 }
 
+// parkingFailure names the missing parking queue and how to create it, because the broker's own
+// answer is a 312 NO_ROUTE that names no queue. The arguments are rendered from parkArguments, so
+// the text cannot tell an operator to create a queue that TopologyVerify would then report as
+// drift. Durability is a declare flag and not an argument, so the text says it in words. The error
+// kind is unchanged.
 func parkingFailure(routingKey string, kind queueKind, err error) error {
 	destination, isParking := parkQueueParts(routingKey)
 	if !isParking || !errors.Is(err, driver.ErrDestinationMissing) {
@@ -694,7 +768,10 @@ func amqpPublishing(message driver.OutboundMessage) (amqp.Publishing, error) {
 		}
 	}
 	// Reject oversized AMQP short-string properties before writing; amqp091-go otherwise
-	// drops the entire connection mid-frame during header serialization.
+	// drops the entire connection mid-frame during header serialization. That would fail every
+	// call on the connection with an error that reads transient, so the caller would retry forever.
+	// KindTooLarge says the message can never be accepted. The error leaves out the value, which
+	// may be sensitive.
 	for _, property := range [...]struct{ name, value string }{
 		{"CorrelationId", publishing.CorrelationId},
 		{"MessageId", publishing.MessageId},
@@ -711,6 +788,7 @@ func amqpPublishing(message driver.OutboundMessage) (amqp.Publishing, error) {
 }
 
 // Close stops new publishes, waits for active work, and closes the producer's channels.
+// The context bounds these waits.
 func (p *producer) Close(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return classify("producer.close", driver.KindTransient, err)
@@ -724,6 +802,8 @@ func (p *producer) Close(ctx context.Context) error {
 	idle := p.idle
 	p.mu.Unlock()
 
+	// Let publishes in flight finish while their channels are open. If ctx ends first, the closes
+	// below resolve every confirm they still wait on.
 	if idle != nil {
 		select {
 		case <-idle:
@@ -745,6 +825,7 @@ func (p *producer) Close(ctx context.Context) error {
 	return nil
 }
 
+// startChannelCloses takes each channel out of its slot, so each close starts exactly once.
 func (p *producer) startChannelCloses() []<-chan error {
 	p.mu.Lock()
 	var channels []*publishChannel

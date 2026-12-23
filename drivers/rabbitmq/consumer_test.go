@@ -110,6 +110,7 @@ func messagesClosed(c *consumer) bool {
 	}
 }
 
+// Each case blocks one of the three teardown joins, so nothing else can hold Release back.
 func TestReleaseBoundsEachTeardownJoinAndLeavesNoLeak(t *testing.T) {
 	for _, join := range teardownJoins() {
 		t.Run(join.name, func(t *testing.T) {
@@ -151,6 +152,9 @@ func TestReleaseBoundsEachTeardownJoinAndLeavesNoLeak(t *testing.T) {
 	}
 }
 
+// A Release that timed out must leave the consumer registered and Messages open. If the retry
+// reported a release that never happened, the connection's Close would meet an outstanding
+// consumer.
 func TestReleaseRetriesTheTeardownAfterAFailedAttempt(t *testing.T) {
 	c := newForwarderTestConsumer()
 	c.conn.active = map[*consumer]struct{}{c: {}}
@@ -245,6 +249,8 @@ func TestStopTakesOverFailedReleaseTeardown(t *testing.T) {
 			return false
 		}
 	})
+	// The lane close alone is not enough: Stop must also join the watcher that the failed Release
+	// left behind.
 	awaitTeardownWait(t, ctx, stop)
 	assertTeardownState(t, c, false)
 	releaseJoin()
@@ -259,6 +265,8 @@ func TestStopTakesOverFailedReleaseTeardown(t *testing.T) {
 	}
 }
 
+// newConsumer registers the listener before Consume, so a close can be buffered before watchClose
+// runs. The registration order itself is not covered here; that needs a broker.
 func TestWatchCloseReportsBufferedClose(t *testing.T) {
 	c := &consumer{errors: newErrorBuffer(), stoppedC: make(chan struct{})}
 	t.Cleanup(c.errors.close)
@@ -292,6 +300,7 @@ func TestLockBeforeContextAcquiresLockReleasedDuringFinalSleep(t *testing.T) {
 		result <- struct{ locked, reached bool }{locked, reached}
 	}()
 	waitForwarderState(t, "lane lock backoff timer", func() bool { return fake.NumWaiters() == 1 })
+	// The lock is released inside the 1ms sleep, and the sleep ends past the deadline.
 	fake.Advance(250 * time.Microsecond)
 	unlock()
 	fake.Advance(750 * time.Microsecond)
@@ -305,6 +314,8 @@ func TestLockBeforeContextAcquiresLockReleasedDuringFinalSleep(t *testing.T) {
 	}
 }
 
+// Transient makes the core rebuild the generation; a permanent kind would fail the subscription. The
+// broker's own diagnosis must still be readable in the error.
 func TestReestablishFailureReportsGenerationSignal(t *testing.T) {
 	for _, tc := range []struct {
 		name, reason string

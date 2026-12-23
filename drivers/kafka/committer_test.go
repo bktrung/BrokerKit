@@ -11,6 +11,8 @@ import (
 	"github.com/bktrung/brokerkit/internal/clock"
 )
 
+// gatedSender holds the first request open until gate closes, so a test can line up the commits
+// that must share the next one. Later requests return at once.
 type gatedSender struct {
 	gate, started chan struct{}
 	once          sync.Once
@@ -54,6 +56,8 @@ func (g *gatedSender) sent() []map[partitionKey]int64 {
 	return append([]map[partitionKey]int64(nil), g.rounds...)
 }
 
+// waitRound waits until the queued points satisfy ready. Its bound turns a commit that never
+// queues into a failure instead of a hang.
 func waitRound(t *testing.T, o *offsetCommitter, ready func(map[partitionKey]int64) bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -136,6 +140,9 @@ func TestCommitter(t *testing.T) {
 			}
 		}
 	})
+	// The caller that holds the turn sends the whole queue under its own context. If that
+	// context ends, only its own commit may fail: the others go back in the queue and are sent
+	// again.
 	t.Run("sender cancellation does not fail others", func(t *testing.T) {
 		var o offsetCommitter
 		s := newGatedSender()
@@ -221,6 +228,9 @@ func TestCommitter(t *testing.T) {
 			t.Fatalf("rounds = %v, want 1", rounds)
 		}
 	})
+	// Both p1 waiters are queued when the old ownership is revoked. The batch takes the highest
+	// point per partition, so without the revocation check it would send 99 and move the new
+	// ownership past records it never handled.
 	t.Run("revoked waiter excluded and fails with ErrRevoked", func(t *testing.T) {
 		var o offsetCommitter
 		s := newGatedSender()

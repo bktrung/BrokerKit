@@ -95,6 +95,8 @@ func capabilitiesForQueueKind(kind queueKind) driver.Capabilities {
 
 // Capabilities reports the default RabbitMQ capabilities for quorum queues.
 // Classic queues report no native delivery counts or native dead-letter queues.
+// NativeDelay is false because the driver emulates a delay: the message waits in a parking queue
+// until its expiration passes.
 func (Driver) Capabilities() driver.Capabilities {
 	return driver.Capabilities{
 		PerMessageAck:       true,
@@ -108,8 +110,14 @@ func (Driver) Capabilities() driver.Capabilities {
 	}
 }
 
-// openRefusalPasses absorbs transient handshake drops reported as synthetic 403s
-// (~5s at 250ms per pass) before returning a persistent permission refusal.
+// openRefusalPasses is how many consecutive passes every endpoint may refuse a dial, for a reason
+// retrying cannot repair, before Open returns that refusal. One refused pass proves nothing:
+// amqp091-go reports a socket that dies during authentication or connection.open as a 403 it makes
+// up itself, and it does not advertise authentication_failure_close, without which the broker drops
+// the socket on bad credentials instead of saying why. Rejected credentials therefore look like a
+// handshake cut off by a broker restart or a load-balancer reset. At 250ms per pass the budget is
+// about 5s, which outlasts those events without spending the whole connect timeout on a refusal
+// that will not change.
 const openRefusalPasses = 20
 
 var openRetryWait = func(ctx context.Context) error {
@@ -169,6 +177,9 @@ func (Driver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) 
 		}
 		endpoints[index] = resolved
 	}
+	// refusal is kept apart from lastErr and is not reset per pass. A pass that saw both keeps
+	// retrying for the endpoint that may come back, while an Open that runs out of time still
+	// names the refusal, which no retry repairs, even if the last pass never reached that endpoint.
 	var lastErr, refusal error
 	refusedPasses := 0
 	for {
@@ -212,8 +223,16 @@ func (Driver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) 
 	}
 }
 
-// classifyOpen treats broker-sent 530 missing/refused vhost responses as permission errors
-// while keeping connection-limit 530s transient.
+// classifyOpen decides a 530 the broker sent in reply to connection.open by its text, because the
+// code alone is ambiguous. These two are permission refusals that retrying cannot repair:
+//
+//	NOT_ALLOWED - vhost <name> not found
+//	NOT_ALLOWED - access to vhost '<name>' refused for user '<user>'
+//
+// A vhost at its connection limit gets the second text followed by ": connection limit (<n>) is
+// reached". That clears when other connections close, so it stays transient. An unknown 530 also
+// stays transient: the worst case is waiting out the timeout, not giving up on a broker that would
+// have let Open in.
 func classifyOpen(err error) error {
 	if amqpErr, ok := errors.AsType[*amqp.Error](err); ok && amqpErr.Server && amqpErr.Code == amqp.NotAllowed {
 		reason := amqpErr.Reason
@@ -226,6 +245,8 @@ func classifyOpen(err error) error {
 	return classifyAMQP("open", driver.KindTransient, err)
 }
 
+// openCause prefers the refusal over a more recent transient error from another endpoint, because
+// the refusal is the one cause the caller can act on.
 func openCause(refusal, lastErr error) error {
 	if refusal != nil {
 		return refusal
@@ -266,15 +287,25 @@ type conn struct {
 	singleActive         map[string]struct{}
 	durabilityUpgrades   map[string]struct{}
 	// blocked is outside mu so Ping and publish never queue behind write locks.
-	blocked     atomic.Pointer[blockedState]
-	blockMu     sync.Mutex
-	blockWatch  sync.WaitGroup
+	blocked atomic.Pointer[blockedState]
+	// blockMu serializes block transitions, so a waiter that holds a state always holds the
+	// channel that the end of that state closes.
+	blockMu    sync.Mutex
+	blockWatch sync.WaitGroup
+	// detachMu gates registration on detachWatch, not the work or the join. Without the gate:
+	// a producer Close times out while Publish still resolves confirmations, conn.Close starts
+	// Wait, and Publish then adds a worker as the last one calls Done, so Wait panics or
+	// returns without joining it. detaching refuses every registration after that point.
 	detachMu    sync.Mutex
 	detaching   bool
 	detachDone  chan struct{}
 	detachWatch sync.WaitGroup
 }
 
+// blockedState is the broker's latest connection.blocked notification. It is replaced as a whole,
+// never changed, so a reader sees a reason and a channel that belong together. cleared closes on
+// connection.unblocked or when the connection closes, so no waiter is left behind. The reason only
+// goes into error text: nothing may branch on which resource the broker ran out of.
 type blockedState struct {
 	reason  string
 	cleared chan struct{}
@@ -287,9 +318,15 @@ func (s *blockedState) message() string {
 	return "rabbitmq: connection blocked by broker: " + s.reason
 }
 
-// blockedEventBuffer avoids stalling amqp091-go's frame reader on block transitions.
+// blockedEventBuffer keeps amqp091-go's frame reader from stalling on block transitions. The reader
+// sends each notification itself, waits up to 5s on a full channel, and then drops it. A stall
+// holds up the whole connection, and a dropped unblock would leave a healthy connection looking
+// blocked for good.
 const blockedEventBuffer = 4
 
+// startDetached runs work on a goroutine that Close joins. It returns false once shutdown has
+// sealed registration; the caller must then refuse its operation or run the work inline, which
+// cannot block for long because the transport is already closed.
 func (c *conn) startDetached(work func()) bool {
 	c.detachMu.Lock()
 	defer c.detachMu.Unlock()
@@ -300,10 +337,15 @@ func (c *conn) startDetached(work func()) bool {
 	return true
 }
 
+// startChannelClose closes channel off the caller's goroutine. Channel.Close waits for close-ok,
+// and a broker that has stopped reading the connection never sends it, so a caller whose context
+// has ended must not be held by it.
 func (c *conn) startChannelClose(channel *amqp.Channel) <-chan error {
 	return c.startChannelCloseWithFinish(channel.Close, nil)
 }
 
+// startChannelCloseWithFinish runs finish on the same tracked goroutine as closeFn, so a lane close
+// has released channelMu and published its completion before conn.Close stops waiting.
 func (c *conn) startChannelCloseWithFinish(closeFn func() error, finish func(error)) <-chan error {
 	done := make(chan error, 1)
 	work := func() {
@@ -319,6 +361,10 @@ func (c *conn) startChannelCloseWithFinish(closeFn func() error, finish func(err
 	return done
 }
 
+// waitDetached seals registration once the transport is shut down and joins the tracked work. One
+// waiter goroutine survives a caller's deadline, and a retry joins it. No opener slips past the
+// seal: openChannel registers while holding c.mu for reading, so Close cannot set closing until
+// that registration is done, and once closing is set an opener is refused before it registers.
 func (c *conn) waitDetached(ctx context.Context) error {
 	c.detachMu.Lock()
 	start := c.detachDone == nil
@@ -351,8 +397,10 @@ type channelOpenResult struct {
 	err     error
 }
 
-// openChannel bounds caller wait on amqp091's contextless Channel RPC.
-// An unbuffered send ensures a late open after ctx cancel is closed by the worker.
+// openChannel bounds the caller's wait on amqp091's contextless Channel RPC, not the RPC itself.
+// Exactly one side owns the opened channel. The unbuffered send hands it over only to a caller that
+// is still receiving; if ctx ended first, the worker closes the late channel. With a buffered send
+// that late channel would have no owner.
 func (c *conn) openChannel(ctx context.Context) (*amqp.Channel, error) {
 	c.mu.RLock()
 	if err := c.channelOpenErrorLocked(ctx); err != nil {
@@ -368,6 +416,8 @@ func (c *conn) openChannel(ctx context.Context) (*amqp.Channel, error) {
 			err = c.channelOpenErrorLocked(ctx)
 			c.mu.RUnlock()
 			if err != nil {
+				// Close inline: this worker is already registered, and shutdown could seal the gate
+				// before a second registration.
 				_ = channel.Close()
 				channel = nil
 			}
@@ -390,6 +440,8 @@ func (c *conn) openChannel(ctx context.Context) (*amqp.Channel, error) {
 		if opened.err != nil {
 			return nil, opened.err
 		}
+		// Close may have started after the worker's own check. This side owns the channel now, so it
+		// closes it.
 		c.mu.RLock()
 		err := c.channelOpenErrorLocked(ctx)
 		c.mu.RUnlock()
@@ -413,6 +465,9 @@ func (c *conn) channelOpenErrorLocked(ctx context.Context) error {
 	return nil
 }
 
+// awaitChannelClose waits for a close startChannelClose began, for as long as ctx allows. The
+// result channel is buffered, so a close that ends after its caller left still exits, and its error
+// is dropped on purpose.
 func (c *conn) awaitChannelClose(ctx context.Context, done <-chan error) error {
 	select {
 	case err := <-done:
@@ -422,6 +477,8 @@ func (c *conn) awaitChannelClose(ctx context.Context, done <-chan error) error {
 	}
 }
 
+// watchBlocks is the only reader of the notify channel. amqp091 closes that channel when the
+// connection shuts down, which ends this goroutine.
 func (c *conn) watchBlocks(events <-chan amqp.Blocking) {
 	for event := range events {
 		if event.Active {
@@ -430,9 +487,12 @@ func (c *conn) watchBlocks(events <-chan amqp.Blocking) {
 		}
 		c.unblock()
 	}
+	// The connection is gone, so no unblock can arrive any more. Release the waiters here.
 	c.unblock()
 }
 
+// block keeps the cleared channel when a block repeats, so waiters parked on the first notification
+// are not orphaned by the newer reason.
 func (c *conn) block(reason string) {
 	c.blockMu.Lock()
 	defer c.blockMu.Unlock()
@@ -450,10 +510,15 @@ func (c *conn) unblock() {
 	if current == nil {
 		return
 	}
+	// Clear the state before closing the channel, so a woken waiter re-reads it as unblocked and
+	// does not park again on a channel that never closes twice.
 	c.blocked.Store(nil)
 	close(current.cleared)
 }
 
+// awaitUnblocked returns nil once the broker is not blocking publishers, or when the connection
+// closes under the block. If ctx ends first, the error names the block and wraps ctx's error. It
+// re-reads the state after each wake because a second block may already have started.
 func (c *conn) awaitUnblocked(ctx context.Context) error {
 	for {
 		state := c.blocked.Load()
@@ -505,6 +570,9 @@ func (c *conn) log() *slog.Logger {
 	return c.logger
 }
 
+// reportDurabilityUpgrade warns once per destination that the queue is durable although the spec
+// asked for non-durable. Quorum queues are durable by definition, and a silent upgrade would leave
+// the operator with a queue that differs from its configuration.
 func (c *conn) reportDurabilityUpgrade(destination string) {
 	c.mu.Lock()
 	if c.durabilityUpgrades == nil {
@@ -547,6 +615,7 @@ func (c *conn) Producer(ctx context.Context, cfg driver.ProducerConfig) (driver.
 	c.mu.Lock()
 	if c.closed || c.closing || c.amqp.IsClosed() {
 		c.mu.Unlock()
+		// The producer was never registered, so nothing else will close its channels.
 		for _, done := range producer.startChannelCloses() {
 			_ = c.awaitChannelClose(ctx, done)
 		}
@@ -637,6 +706,8 @@ func (c *conn) Ping(ctx context.Context) error {
 		c.mu.RUnlock()
 		return classify("ping", driver.KindTransient, amqp.ErrClosed)
 	}
+	// Report a block before the channel round trip below: a blocking broker has stopped reading
+	// this connection, so it would never answer channel.open.
 	if blocked := c.blocked.Load(); blocked != nil {
 		c.mu.RUnlock()
 		return classify("ping", driver.KindTransient, errors.New(blocked.message()))
@@ -652,6 +723,8 @@ func (c *conn) Ping(ctx context.Context) error {
 	return nil
 }
 
+// connectionCloseOutcome is one close attempt, shared by every caller that joins it. real is false
+// for an injected failure, which never touches the library.
 type connectionCloseOutcome struct {
 	done chan struct{}
 	err  error
@@ -659,7 +732,8 @@ type connectionCloseOutcome struct {
 }
 
 // Close releases the connection after its producers and consumers have closed.
-// Concurrent callers share one connection-owned close attempt under their own contexts.
+// Concurrent callers share one connection-owned close attempt under their own contexts. A caller
+// whose context ends leaves that attempt running, and a retry joins it.
 func (c *conn) Close(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return classify("close", driver.KindTransient, err)
@@ -668,6 +742,9 @@ func (c *conn) Close(ctx context.Context) error {
 	if attempt := c.closeAttempt; attempt != nil {
 		select {
 		case <-attempt.done:
+			// A real attempt that returned an error still closed the transport: both library close
+			// methods defer the shutdown even when the deadline interrupts close-ok. Its initiator got
+			// the error, and a retry only has to join the detached work.
 			c.closed = attempt.real
 			c.closeAttempt = nil
 		default:
@@ -683,6 +760,7 @@ func (c *conn) Close(ctx context.Context) error {
 	attempt := c.closeAttempt
 	initiating := attempt == nil
 	if attempt == nil {
+		// Checked before closing is set, so a refused Close leaves the connection usable.
 		if !c.closing && (len(c.active) != 0 || len(c.producers) != 0) {
 			c.mu.Unlock()
 			return classify("close", driver.KindFatal, driver.ErrResourcesOutstanding)
@@ -693,6 +771,7 @@ func (c *conn) Close(ctx context.Context) error {
 		c.closeAttempt = attempt
 		c.mu.Unlock()
 		if !attempt.real {
+			// Run an injected failure inline, so its caller can retry as soon as it returns.
 			c.runConnectionClose(ctx, attempt)
 		} else {
 			go c.runConnectionClose(ctx, attempt)
@@ -704,6 +783,8 @@ func (c *conn) Close(ctx context.Context) error {
 	case <-attempt.done:
 		closeErr := attempt.err
 		if attempt.real {
+			// Only the initiator reports the close-ok error. A joiner asked for the shutdown, and that
+			// has happened.
 			if !initiating {
 				closeErr = nil
 			}
@@ -732,6 +813,7 @@ func (c *conn) runConnectionClose(ctx context.Context, attempt *connectionCloseO
 	} else {
 		err = c.amqp.Close()
 	}
+	// ErrClosed means the connection was already down before this attempt, which is what Close wants.
 	if err != nil && !errors.Is(err, amqp.ErrClosed) {
 		attempt.err = classifyAMQP("close", driver.KindTransient, err)
 	}
@@ -772,6 +854,8 @@ func dial(ctx context.Context, endpoint string, amqpConfig amqp.Config, connectT
 		amqpConfig.TLSClientConfig = amqpConfig.TLSClientConfig.Clone()
 	}
 	connection, err := amqp.DialConfig(endpoint, amqpConfig)
+	// release reports false when ctx ended first. The socket is then closed or closing, so a
+	// connection that completed in the same moment is unusable and must not be returned.
 	if release() && err == nil {
 		return connection, nil
 	}
@@ -831,6 +915,8 @@ func validateSASL(settings *driver.SASLConfig) error {
 	}
 }
 
+// isLoopbackEndpoint matches the whole host, so a name such as "evil-localhost.example.com" does
+// not qualify for plaintext or insecure TLS.
 func isLoopbackEndpoint(endpoint string) bool {
 	parsed, err := url.Parse(endpoint)
 	return err == nil && util.IsLoopbackHost(parsed.Hostname())
@@ -868,7 +954,9 @@ func classifyAMQP(op string, fallback driver.Kind, err error) error {
 			err = errors.Join(driver.ErrDestinationMissing, err)
 		case 501, 502, 503, 504:
 			// Client-side 501-504 signals a lost transport (FrameError/ErrClosed) and stays transient;
-			// server-sent 501-504 reports protocol misuse and stays fatal.
+			// server-sent 501-504 reports protocol misuse and stays fatal. The caller's fallback must not
+			// decide this: the Qos, Confirm and topology calls pass fatal, so a connection lost while a
+			// consumer reopens would end the subscription.
 			if amqpErr.Server {
 				kind = driver.KindFatal
 			} else {
@@ -882,6 +970,8 @@ func classifyAMQP(op string, fallback driver.Kind, err error) error {
 // classifyPublishClose reports size refusals as KindTooLarge, missing destinations
 // as KindNotFound (joining driver.ErrDestinationMissing), permission denials as
 // KindPermission, and all other channel closes as transient so the core reconnects.
+// That includes a server-sent 501-504, which classifyAMQP calls fatal. The broker answers a message
+// whose headers exceed its frame limit that way, and only a new connection recovers from it.
 func classifyPublishClose(err error) error {
 	if _, refused := sizeRefusalLimit(err); refused {
 		return classify("publish", driver.KindTooLarge, err)
@@ -899,8 +989,15 @@ func classifyPublishClose(err error) error {
 
 const sizeLimitPrefix = "max size "
 
-// sizeRefusalLimit extracts the broker's max message size from a 406 PRECONDITION_FAILED
-// ("message size X is larger than [configured] max size N").
+// sizeRefusalLimit returns the limit the broker named when it refused a publish for its size. The
+// code cannot decide it: every failed publish precondition is a 406, a bad expiration included.
+// RabbitMQ words the refusal in two ways, and the matched phrases are what both share:
+//
+//	PRECONDITION_FAILED - message size 16777217 is larger than configured max size 16777216
+//	PRECONDITION_FAILED - message size 16777217 is larger than max size 16777216
+//
+// The limit follows the last "max size"; the number after "message size" is the refused message's.
+// Without a readable limit no message can be blamed, so that 406 counts as an ordinary close.
 func sizeRefusalLimit(err error) (int, bool) {
 	amqpErr, ok := errors.AsType[*amqp.Error](err)
 	if !ok ||

@@ -19,6 +19,8 @@ import (
 )
 
 const (
+	// These waits are on channels the wrapper closes, so a timeout means the core broke the order
+	// and not that the test was slow.
 	recordingWaitTimeout   = 10 * time.Second
 	recordingRetryInterval = time.Millisecond
 )
@@ -40,6 +42,8 @@ const (
 	eventHandlerHandled   recordingEventKind = "handler handled"
 )
 
+// recordingEvent is matched by destination and key, never by position. A driver may deliver a
+// message before its Publish returns, so an original's record can land after its copy's.
 type recordingEvent struct {
 	seq         int
 	kind        recordingEventKind
@@ -131,6 +135,8 @@ func (l *recordingLog) describe() string {
 	return b.String()
 }
 
+// publishHold sits between the driver call returning and the wrapper returning. The core still
+// counts the publish in flight, and cancelling the caller cannot turn it into a failure.
 type publishHold struct {
 	started chan struct{}
 	release chan struct{}
@@ -140,6 +146,7 @@ type publishHold struct {
 func (h *publishHold) letGo() { h.once.Do(func() { close(h.release) }) }
 func (h *publishHold) await() { close(h.started); <-h.release }
 
+// callGate is taken by the first call of its kind.
 type callGate struct {
 	mu   sync.Mutex
 	next map[recordingEventKind]*publishHold
@@ -164,6 +171,7 @@ func (g *callGate) begin(kind recordingEventKind) *publishHold {
 	return h
 }
 
+// publishGate holds a publish by its one-based call index, so no clock or arrival order matters.
 type publishGate struct {
 	mu              sync.Mutex
 	calls           int
@@ -357,6 +365,8 @@ func (c *recordingConsumer) Release(ctx context.Context) error {
 	return err
 }
 
+// recordingSettler exists because the core settles the message and not the consumer, so an ack is
+// visible only here.
 type recordingSettler struct {
 	inner       driver.Settler
 	log         *recordingLog
@@ -383,6 +393,9 @@ func (s *recordingSettler) Nack(ctx context.Context, opt driver.NackOptions) err
 	return err
 }
 
+// recordingMessages relays deliveries through one extra hop. A delivery can sit in that hop while
+// the core's drain sees an empty channel. It is then never settled and Stop refuses, so keep
+// deliveries off the consumer while the client is closing.
 func recordingMessages(inner driver.Consumer, log *recordingLog, calls *callGate) <-chan driver.InboundMessage {
 	ch := make(chan driver.InboundMessage)
 	go func() {
@@ -395,6 +408,7 @@ func recordingMessages(inner driver.Consumer, log *recordingLog, calls *callGate
 	return ch
 }
 
+// relayConsumerErrors also carries injected errors, which reach runner paths no public API exposes.
 func relayConsumerErrors(inner, injected <-chan error) <-chan error {
 	errs := make(chan error)
 	go func() {
@@ -471,6 +485,8 @@ func recordingSubscription(retry brokerkit.RetryConfig, handler brokerkit.Handle
 	}
 }
 
+// startRecordingRunner returns once the consumer is open. Topology is declared before that, so a
+// publish made after it returns cannot miss a destination.
 func startRecordingRunner(t *testing.T, f *recordingFixture, sub brokerkit.Subscription) <-chan error {
 	t.Helper()
 	runner, err := f.client.Subscribe(context.Background(), sub)
@@ -494,6 +510,8 @@ func waitForChannel(t *testing.T, log *recordingLog, signal <-chan struct{}, wha
 	}
 }
 
+// waitForChannelWithout reports a forbidden event where it happens. If both are already logged the
+// select may pick either, and the caller's later order check still fails.
 func waitForChannelWithout(t *testing.T, log *recordingLog, signal <-chan struct{}, forbidden recordingEventKind, what string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), recordingWaitTimeout)
@@ -507,6 +525,8 @@ func waitForChannelWithout(t *testing.T, log *recordingLog, signal <-chan struct
 	}
 }
 
+// requireNoEventWithin is valid only while the thing that would legitimately cause the event is
+// still held. The window bounds detection and is not synchronization.
 func requireNoEventWithin(t *testing.T, log *recordingLog, kind recordingEventKind, window time.Duration, what string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), window)
@@ -549,6 +569,7 @@ func requireEntry(t *testing.T, log *recordingLog, kind recordingEventKind, inde
 	return entries[index]
 }
 
+// requireSuccessorPublish finds a copy, which keeps the original's key and changes the destination.
 func requireSuccessorPublish(t *testing.T, log *recordingLog, delivery recordingEvent, what string) recordingEvent {
 	t.Helper()
 	var found []recordingEvent

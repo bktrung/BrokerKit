@@ -22,6 +22,16 @@ import (
 	"github.com/bktrung/brokerkit/internal/clock"
 )
 
+// The sizes below keep each test in the state it is about.
+//
+// portCorpus at portHold per delivery outlasts a join, so the holder still has records on every
+// partition when the second member arrives.
+//
+// portTurnaroundShare is also the read-ahead limit. A small one would let the queue run empty,
+// and the test would then time a fetch. portTurnaroundBound is far below the 50ms fetch wait,
+// which is what a settlement that failed to hand over the next record would cost.
+//
+// portCooperativeJitter is scheduling allowance for wall-clock measurements.
 const (
 	portPartitions        = 6
 	portDrainTimeout      = time.Second
@@ -63,6 +73,8 @@ func portKeysByPartition(t *testing.T) []string {
 	portKeyProbe.mu.Lock()
 	defer portKeyProbe.mu.Unlock()
 	if !portKeyProbe.probed {
+		// Set before the probe, because Fatalf ends the goroutine inside it. Later tests then
+		// report the failure instead of repeating a slow probe.
 		portKeyProbe.probed = true
 		portKeyProbe.keys, portKeyProbe.err = discoverPartitionKeys(t)
 	}
@@ -72,6 +84,8 @@ func portKeysByPartition(t *testing.T) []string {
 	return portKeyProbe.keys
 }
 
+// discoverPartitionKeys finds one key per partition by publishing candidates and reading where
+// they land, so the tests do not depend on how the producer hashes a key.
 func discoverPartitionKeys(t *testing.T) ([]string, error) {
 	f := newPortFixture(t, "key-probe", portPartitions, nil)
 	sub := f.subscribe(t, f.conn, f.consumerCfg(40))
@@ -184,6 +198,8 @@ func newPortFixture(t *testing.T, label string, partitions int, logger *slog.Log
 	}
 }
 
+// consumerCfg starts at the earliest record. Starting at the latest would race the group's first
+// fetch against the publish and could skip records.
 func (f *portFixture) consumerCfg(prefetch int) driver.ConsumerConfig {
 	return driver.ConsumerConfig{
 		Group: f.group, Destinations: []string{f.topic}, Prefetch: prefetch,
@@ -239,6 +255,8 @@ func portKeyedSequences(seqs, keys []string) []string {
 	return out
 }
 
+// portLedger counts deliveries and settlements separately. Delivery is at least once, so a
+// record may be delivered again, but every record must settle.
 type portLedger struct {
 	clock    clock.Clock
 	mu       sync.Mutex
@@ -423,6 +441,8 @@ func (n *portNotes) revokedPartitions() map[int32]bool {
 	given := map[int32]bool{}
 	for _, err := range n.givenUp {
 		for text := err.Error(); ; {
+			// The text reads map[topic:[0 1]]. Match ":[" so digits in the topic name are not
+			// taken for partitions.
 			idx := strings.Index(text, ":[")
 			if idx < 0 {
 				break
@@ -549,6 +569,9 @@ func (c *portLogCapture) warnings() []portLogRecord {
 	return out
 }
 
+// A second member joins in the middle of the corpus, then leaves with deliveries it never
+// settled. Every record must settle at least once, and the abandoned ones only after the leave,
+// which shows that they were delivered again.
 func TestPortAtLeastOnceAcrossJoinAndLeave(t *testing.T) {
 	f := newPortFixture(t, "at-least-once", portPartitions, nil)
 	clk, ctx, seqs, ledger := f.clock, f.ctx, portSequences(portCorpus), newPortLedger(f.clock)
@@ -646,6 +669,9 @@ func TestPortAtLeastOnceAcrossJoinAndLeave(t *testing.T) {
 	joiner.notes.assertNoFatal(t)
 }
 
+// A handler that never settles must not block a rebalance for longer than the drain bound. The
+// records it held must not be committed. The new owner gets them, and the old owner's late
+// settlements are refused.
 func TestPortHeldDeliveryDoesNotHoldRevoke(t *testing.T) {
 	f := newPortFixture(t, "held-revoke", portPartitions, nil)
 	clk, ctx, seqs, ledger := f.clock, f.ctx, portSequences(f.partitions), newPortLedger(f.clock)
@@ -709,6 +735,8 @@ func TestPortHeldDeliveryDoesNotHoldRevoke(t *testing.T) {
 }
 
 func TestPortPartitionOrderAndDueTimes(t *testing.T) {
+	// One partition is the point here. Every record has the same delay, so due times never
+	// decrease along the partition, and its head is always due first.
 	t.Run("deferred head order", func(t *testing.T) {
 		f := newPortFixture(t, "partition-order", 1, nil)
 		clk, ctx, seqs, ledger := f.clock, f.ctx, portSequences(portOrderCorpus), newPortLedger(f.clock)
@@ -726,6 +754,8 @@ func TestPortPartitionOrderAndDueTimes(t *testing.T) {
 			if msg.Ref.Partition != 0 || msg.Ref.Offset != int64(i) || msg.ReceivedAt.Before(earliest) {
 				t.Fatalf("delivery %d = p%d o%d at %s (earliest %s)", i, msg.Ref.Partition, msg.Ref.Offset, msg.ReceivedAt, earliest)
 			}
+			// A partition delivers one record at a time. A record is late only when measured
+			// from its own due time or from the settlement before it, whichever is later.
 			latest := floor.Add(portOrderLateBound)
 			if i > 0 && releasedAt.After(floor) {
 				latest = releasedAt.Add(portOrderLateBound)
@@ -740,6 +770,9 @@ func TestPortPartitionOrderAndDueTimes(t *testing.T) {
 		ledger.assertClean(t, seqs)
 		sub.notes.assertNoFatal(t)
 	})
+	// The case above bounds every record by the window of one burst. Here each record is bounded
+	// by its own publish call, which catches one that is early but still inside a burst's
+	// window.
 	t.Run("each record own due time", func(t *testing.T) {
 		f := newPortFixture(t, "own-due", 1, nil)
 		clk, ctx, seqs, ledger := f.clock, f.ctx, portSequences(portOwnDueCorpus), newPortLedger(f.clock)
@@ -768,6 +801,8 @@ func TestPortPartitionOrderAndDueTimes(t *testing.T) {
 	})
 }
 
+// Every partition has a record ready, so a share that was ignored would deliver more, and one
+// that could not be reached would deliver fewer.
 func TestPortPrefetchShareHolds(t *testing.T) {
 	f := newPortFixture(t, "prefetch-share", portPartitions, nil)
 	clk, ctx, keys := f.clock, f.ctx, portKeysByPartition(t)
@@ -818,6 +853,8 @@ func TestPortPrefetchShareHolds(t *testing.T) {
 	sub.notes.assertNoFatal(t)
 }
 
+// All records share a key and so a partition. The gap between two deliveries is then the time
+// from a settlement to the next record, not a record another partition had ready.
 func TestPortTurnaroundAfterSettle(t *testing.T) {
 	f := newPortFixture(t, "turnaround", portPartitions, nil)
 	clk, ctx, seqs, ledger := f.clock, f.ctx, portSequences(portTurnaroundCorpus), newPortLedger(f.clock)
@@ -900,6 +937,8 @@ func TestPortCooperativeKeepsRetainedPartitionsDelivering(t *testing.T) {
 		case traceCh <- struct{}{}:
 		default:
 		}
+		// Handle deliveries concurrently, as the SDK does. One at a time would space a
+		// partition's deliveries by the work of all the partitions.
 		handlers.Go(func() {
 			if pace.wait(ctx, clk) == nil {
 				ledger.acknowledge(ctx, msg)
@@ -947,6 +986,8 @@ func TestPortCooperativeKeepsRetainedPartitionsDelivering(t *testing.T) {
 	handlers.Wait()
 	ledger.assertClean(t, seqs)
 
+	// Only partitions the holder kept count. An eager rebalance would revoke all of them, so
+	// none would be left to measure and the test would fail below.
 	givenUp := holder.notes.revokedPartitions()
 	if len(givenUp) == 0 {
 		t.Fatal("holder revoked no partitions")
@@ -975,6 +1016,9 @@ func TestPortCooperativeKeepsRetainedPartitionsDelivering(t *testing.T) {
 	if kept == 0 {
 		t.Fatal("no retained partitions delivered across rebalance")
 	}
+	// A commit that arrives while the group is rebalancing waits for that round, and the next
+	// delivery waits for the commit. A cooperative join takes two rounds, so allow half of it. A
+	// member that stopped its kept partitions for the whole join would still exceed this.
 	if bound := portCooperativeWork + boundary.Sub(joiningAt)/2 + portCooperativeJitter; worst > bound {
 		t.Fatalf("kept partition gap %s > bound %s", worst, bound)
 	}
@@ -983,6 +1027,8 @@ func TestPortCooperativeKeepsRetainedPartitionsDelivering(t *testing.T) {
 }
 
 func TestPortUnderpartitionedSubscriptionWarnings(t *testing.T) {
+	// The warning describes the subscription, not one assignment. A deployment whose members
+	// come and go would otherwise log it on every rebalance.
 	t.Run("warns once across rebalance", func(t *testing.T) {
 		logs := newPortLogCapture()
 		f := newPortFixture(t, "warn-short", portWarningPartitions, slog.New(logs))
@@ -1003,6 +1049,8 @@ func TestPortUnderpartitionedSubscriptionWarnings(t *testing.T) {
 			!strings.Contains(strings.ToLower(w.message), "partition count") || !strings.Contains(strings.ToLower(w.message), "re-map") {
 			t.Fatalf("unexpected warning: %+v", w)
 		}
+		// The peer is short of partitions too, so it gets its own logger. Its warning must not
+		// be counted.
 		peer := f.subscribe(t, openPortConn(t, f.ctx, slog.New(newPortLogCapture())), f.consumerCfg(portShortBudget))
 		portWait(t, f.clock, peer.notes.assigns, portAssignmentTimeout, "peer assign")
 		if err := peer.Release(f.ctx); err != nil {

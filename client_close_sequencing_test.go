@@ -14,6 +14,9 @@ import (
 	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
+// TestClientCloseDefersConnCloseUntilProducerCloseReturns pins that Conn.Close does not run while
+// Producer.Close may still be using the connection. The first Close times out without touching the
+// connection. A retry joins the same producer close and then closes the connection once.
 func TestClientCloseDefersConnCloseUntilProducerCloseReturns(t *testing.T) {
 	fake := clock.NewFake(time.Unix(0, 0))
 	producer := &recordingProducer{closeStarted: make(chan struct{}), closeRelease: make(chan struct{})}
@@ -58,6 +61,8 @@ func (d *failingCloseDriver) Open(context.Context, driver.Config) (driver.Conn, 
 	return d.conn, nil
 }
 
+// TestClientCloseReturnsBareConnCloseErrorWhenProducerCloseSucceeds checks identity and not only
+// errors.Is, so joining the connection error with a nil producer error fails here.
 func TestClientCloseReturnsBareConnCloseErrorWhenProducerCloseSucceeds(t *testing.T) {
 	connErr := errors.New("conn close failed")
 	conn := &failingCloseConn{publishConn{producer: &recordingProducer{}, info: driver.BrokerInfo{Kind: "test", Version: "1"}}, connErr}

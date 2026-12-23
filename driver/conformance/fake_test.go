@@ -54,6 +54,8 @@ func (d fakeDriver) Open(context.Context, driver.Config) (driver.Conn, error) {
 	return newFakeConn(d.opts), nil
 }
 
+// fakeMessage is one queued message. deferred is fixed at publish, as a broker parks a
+// message at publish, and the inspector counts it as Auxiliary.
 type fakeMessage struct {
 	message  driver.OutboundMessage
 	deferred bool
@@ -355,6 +357,8 @@ func (a fakeBaseAdmin) EnsureTopology(_ context.Context, spec driver.TopologySpe
 	for _, destination := range spec.Destinations {
 		inSpec[destination.Name] = true
 		if _, exists := a.conn.queues[destination.Name]; exists {
+			// A redeclare can add a delay, so the spec follows the latest declaration
+			// while queued messages keep the state they were published with.
 			a.conn.specs[destination.Name] = destination
 			diff.ExistingDestinations = append(diff.ExistingDestinations, destination.Name)
 			continue
@@ -419,6 +423,7 @@ func (a fakeMaintenanceAdmin) Prune(ctx context.Context, names []string) ([]driv
 	results := make([]driver.PruneResult, 0, len(names))
 	for _, name := range names {
 		a.conn.adminEvents = append(a.conn.adminEvents, "prune:"+name)
+		// Models a driver that reports a deletion it did not perform.
 		if a.conn.opts.keepOnPrune != "" && strings.Contains(name, a.conn.opts.keepOnPrune) {
 			results = append(results, driver.PruneResult{Name: name, Deleted: true})
 			continue

@@ -189,6 +189,8 @@ func TestClientCapturesDeadLetterCopies(t *testing.T) {
 	require.Equal(t, brokerkit.ReasonTerminal.String(), dlq[0].Headers["brokerkitdeathreason"])
 }
 
+// TestClientOnlyReportsDeclaredDeadLetterDestinations proves that a capture is classified by
+// the kind the core declared for its destination, not by a "dlq" in the name.
 func TestClientOnlyReportsDeclaredDeadLetterDestinations(t *testing.T) {
 	handled := make(chan struct{})
 	c := newSubClient(t, testSub("orders", "orders.dlq.created", "orders.dlq.created.v1", func(context.Context, *brokerkit.Event) error {
@@ -219,6 +221,8 @@ func TestClientAdvanceFiresDriverRetry(t *testing.T) {
 	}))
 	c.Deliver(t, "orders.created.v1", map[string]string{"id": "order-3"})
 	waitFor(t, first, "first handler attempt did not run")
+	// The first attempt is held until this drain, so the retry is not published yet and
+	// waitPublished below always has a publication to wait for.
 	published := c.Published()
 	close(retryHeld)
 	waitCtx, cancelWait := context.WithTimeout(context.Background(), time.Second)
@@ -236,6 +240,8 @@ func TestClientAdvanceFiresDriverRetry(t *testing.T) {
 	require.Equal(t, 2, calls)
 }
 
+// TestPublishToAnUndeclaredTopicReturnsTheDriverError proves that the wait for a
+// destination to be declared is bounded: the driver's error comes back before ctx ends.
 func TestPublishToAnUndeclaredTopicReturnsTheDriverError(t *testing.T) {
 	c := NewClient(t, quietLogger())
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

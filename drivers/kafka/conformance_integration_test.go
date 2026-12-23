@@ -21,6 +21,9 @@ import (
 
 func TestConformance(t *testing.T) {
 	requireBroker(t)
+	// RebalanceDrainTimeout must cover a retried leave. A leave right after an assignment can
+	// cancel the session while its offset fetch is in flight. The client then closes that
+	// connection and sends the leave again after its first retry backoff, about 250ms.
 	conformance.Run(t, conformance.Suite{
 		Driver: delayRecordingDriver{},
 		Config: driver.Config{

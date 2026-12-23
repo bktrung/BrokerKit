@@ -14,21 +14,34 @@ import (
 )
 
 const (
-	closeOrderPublishTopic       = "orders.audit"
-	closeOrderRetryInterval      = time.Hour
-	closeOrderSettleWindow       = 100 * time.Millisecond
-	closeOrderMessageKey         = "close-order"
-	closeOrderApplicationKey     = "close-order-second"
+	// A topic the subscription does not consume. A delivery handed over during Close could be
+	// stranded in the wrapper's relay (see recordingMessages) and make Stop refuse.
+	closeOrderPublishTopic = "orders.audit"
+	// Keeps the retry copy from becoming due during the drain and adding a second delivery.
+	closeOrderRetryInterval = time.Hour
+	// Bounds the checks that watch for a forbidden event while its cause is still held. Reading the
+	// log after the release would race the scheduler and could miss the violation.
+	closeOrderSettleWindow   = 100 * time.Millisecond
+	closeOrderMessageKey     = "close-order"
+	closeOrderApplicationKey = "close-order-second"
+	// Short because this handler never returns: the core gives up on it after a multiple of this
+	// timeout and settles the delivery itself.
 	closeAbandonedHandlerTimeout = 30 * time.Millisecond
 	closeAbandonedKey            = "close-abandoned"
 	closeReleasedKey             = "close-released"
 )
 
+// TestCloseDrainsBeforeItClosesTheProducerAndConnection holds two publishes, each pinning one half
+// of the order. The held retry copy keeps the runner's drain open, and the held application publish
+// keeps the publish-idle wait open. A producer closed before either ends would be closed under work
+// that still needs it.
 func TestCloseDrainsBeforeItClosesTheProducerAndConnection(t *testing.T) {
 	ctx := t.Context()
 	fixture := newRecordingFixture(t, brokerkit.WithPublishTopics("orders.created", closeOrderPublishTopic))
 	successorPublish := fixture.gate.hold(2)
 	applicationPublish := fixture.gate.hold(3)
+	// A fatal assertion while a publish is held would block the fixture's own Close and turn the
+	// failure into a test timeout. letGo is idempotent.
 	t.Cleanup(func() { successorPublish.letGo(); applicationPublish.letGo() })
 	var attempts atomic.Int32
 	startRecordingRunner(t, fixture, recordingSubscription(
@@ -87,6 +100,9 @@ func TestCloseDrainsBeforeItClosesTheProducerAndConnection(t *testing.T) {
 	require.Zero(t, inFlight)
 }
 
+// TestCloseFinishesARunnerWhileItsHandlerStillRuns uses a handler that ignores its context, so the
+// core abandons the delivery and requeues it. Close must wait for that settlement, because Stop
+// refuses while a delivery is outstanding, but it must not wait for the handler.
 func TestCloseFinishesARunnerWhileItsHandlerStillRuns(t *testing.T) {
 	ctx := t.Context()
 	fixture := newRecordingFixture(t, brokerkit.WithPublishTopics("orders.created"))
@@ -142,6 +158,9 @@ func TestCloseFinishesARunnerWhileItsHandlerStillRuns(t *testing.T) {
 	require.Equal(t, int32(1), attempts.Load())
 }
 
+// TestCloseDrainsARunnerThatReleasedItsConsumer starts Close while a runner repairs itself: it has
+// released its consumer, and the open of the replacement is held here. A drain that read a released
+// consumer as nothing left to do would close the producer and the connection under that runner.
 func TestCloseDrainsARunnerThatReleasedItsConsumer(t *testing.T) {
 	ctx := t.Context()
 	fixture := newRecordingFixture(t, brokerkit.WithPublishTopics("orders.created", closeOrderPublishTopic))
@@ -157,6 +176,8 @@ func TestCloseDrainsARunnerThatReleasedItsConsumer(t *testing.T) {
 	fixture.injectError(errors.New("the consumer failed"))
 	waitForChannel(t, fixture.log, fixture.log.observed(eventConsumerReleased), "the runner never released its consumer")
 	waitForChannel(t, fixture.log, replacement.started, "the runner never opened a replacement consumer")
+	// The replacement ends with Release if the runner saw the drain before adopting it and with
+	// Stop if after. Both are correct.
 	teardown := fixture.calls.holdNext(eventConsumerReleased, eventConsumerStopped)
 	t.Cleanup(teardown.letGo)
 

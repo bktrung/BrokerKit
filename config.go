@@ -481,7 +481,10 @@ func applyEnvironment(cfg *Config) {
 }
 
 // isNameSegment reports whether name contains only [A-Za-z0-9-_] so it can
-// safely serve as one dot-separated destination segment.
+// safely serve as one dot-separated destination segment. The environment is read
+// back from the source up to its first slash, so a dot or a slash would let two
+// configurations name the same queue: "prod/us" would share the destinations of
+// "prod", and env "a" with topic "b.c" those of env "a.b" with topic "c".
 func isNameSegment(name string) bool {
 	if name == "" {
 		return false
@@ -690,10 +693,9 @@ func validateRetryConfig(path string, retry RetryConfig) error {
 const maxRetryDelay = math.MaxInt32 * time.Millisecond
 
 func validateLifecycleConfig(lifecycle LifecycleConfig) error {
-	// drainTimeout is not part of the general zero-means-unset rule: the
-	// runtime does not merge a default onto it outside the LoadConfig path,
-	// so a zero value would reach the drain deadline as unbounded shutdown
-	// rather than a default. It must be positive, not merely non-negative.
+	// normalizeConfig has already replaced a zero drainTimeout with the default.
+	// Refuse one here all the same: a zero would reach the drain deadline as an
+	// unbounded shutdown.
 	if lifecycle.DrainTimeout <= 0 {
 		return fmt.Errorf("brokerkit: lifecycle.drainTimeout must be positive")
 	}

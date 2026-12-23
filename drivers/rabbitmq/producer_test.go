@@ -54,6 +54,8 @@ func isAMQPCode(err error, code int) bool {
 	return errors.As(err, &amqpErr) && amqpErr.Code == code
 }
 
+// The cancelled message is still in flight, so the broker can yet return it. If its id were free at
+// once, a retry copy with the same id could register it and be failed by that return.
 func TestDecideHoldsACancelledCallsIDsUntilResolved(t *testing.T) {
 	inFlight := unresolved()
 	msg := segmentMessage(0, "held", "", inFlight)
@@ -103,6 +105,7 @@ func TestDecideCloseHandling(t *testing.T) {
 			t.Fatalf("decide = %+v failed=%v", out, failed)
 		}
 	})
+	// Republishing the lost message would put it behind one the call sent later.
 	t.Run("keeps order over republishing", func(t *testing.T) {
 		lost := segmentMessage(0, "lost", "", resolved(false))
 		acked := segmentMessage(1, "acked", "", resolved(true))
@@ -114,6 +117,8 @@ func TestDecideCloseHandling(t *testing.T) {
 			t.Fatalf("decide = %+v failed=%v", out, failed)
 		}
 	})
+	// The client marks a channel closed before it sends the notification. Deciding in that gap would
+	// see an open channel and fail the unwritten message instead of republishing it.
 	t.Run("waits for close after failed write", func(t *testing.T) {
 		unwritten := segmentMessage(0, "unwritten", "", nil)
 		p, ch, fx := decideFixture(t, unwritten)
@@ -216,6 +221,9 @@ func TestProducerCloseIsBoundedByItsContext(t *testing.T) {
 	}
 }
 
+// AMQP puts a one-byte length before a short string, so 255 bytes fit and 256 do not. The client
+// finds out only after the method frame is on the wire and then shuts the whole connection down, so
+// the refusal has to happen here. The error must not repeat the value.
 func TestAmqpPublishingShortStringAndHeaderKeyLimits(t *testing.T) {
 	for _, prop := range []struct {
 		name, key string
@@ -260,6 +268,7 @@ func TestAmqpPublishingShortStringAndHeaderKeyLimits(t *testing.T) {
 			}
 		}
 		failed := make(map[int]error)
+		// A refused segment must need no connection and no channel.
 		if consumed, err := (&producer{}).publishSegment(context.Background(), batch[1:2], 0, failed); err != nil || consumed != 1 {
 			t.Fatalf("publishSegment = (%d, %v)", consumed, err)
 		}
@@ -298,6 +307,8 @@ func TestPublishSegmentBatchAllocationGrowth(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			alloc := func(size int) uint64 {
+				// A closed producer refuses the reservation only after the segment is encoded, so the
+				// encoding can be measured without a channel.
 				p := &producer{conn: &conn{}, closed: true}
 				msgs := make([]driver.OutboundMessage, size)
 				if tc.unique {

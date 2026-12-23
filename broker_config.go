@@ -68,7 +68,8 @@ func brokerFields(broker *BrokerConfig) yamlFields {
 
 // validateOptionKeys rejects any driver option whose prefix does not match
 // driver or, for a built-in driver, whose key it does not recognize. A custom
-// driver checks its own key names in Open.
+// driver checks its own key names in Open. No reader would ever look at such a
+// key, so accepting it would leave the driver on a default nobody chose.
 func validateOptionKeys(options map[string]string, driver string) error {
 	for key := range options {
 		name, prefixed := strings.CutPrefix(key, driver+".")

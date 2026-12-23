@@ -395,6 +395,8 @@ func TestDiscardedProducerRetirements(t *testing.T) {
 		}
 		require.NotNil(t, loser)
 		require.NotNil(t, winner)
+		// Only the discarded producer may fail its close, so a failure below means its ownership
+		// was lost.
 		winner.firstCloseErr = nil
 		require.NoError(t, client.Close(context.Background()))
 		require.Equal(t, 2, loser.closes())
