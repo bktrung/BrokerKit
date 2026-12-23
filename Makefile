@@ -424,11 +424,14 @@ broker-reset:
 		$(CONTAINER_CLI) volume rm -f $(RABBITMQ_PROJECT)_rabbitmq_data 2>/dev/null || true; \
 	fi
 
-## broker-smoke: wait for RabbitMQ health and print its version.
+## broker-smoke: wait for RabbitMQ health and print its version. On a new volume,
+## rabbitmq-diagnostics creates the Erlang cookie as root if it runs before the
+## server does, and the server then cannot read it and exits. So wait for the
+## server's cookie first.
 broker-smoke:
 	@set -e; \
 	for attempt in $$(seq 1 60); do \
-		if $(RABBITMQ_COMPOSE) exec -T rabbitmq rabbitmq-diagnostics -q check_running >/dev/null 2>&1; then \
+		if $(RABBITMQ_COMPOSE) exec -T rabbitmq sh -c 'test -s /var/lib/rabbitmq/.erlang.cookie && rabbitmq-diagnostics -q check_running' >/dev/null 2>&1; then \
 			$(RABBITMQ_COMPOSE) exec -T rabbitmq rabbitmq-diagnostics -q status | grep 'RabbitMQ version'; \
 			exit 0; \
 		fi; \
