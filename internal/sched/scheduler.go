@@ -4,7 +4,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 // Scheduler selects queued items using smooth weighted round robin and
@@ -22,6 +22,7 @@ type Scheduler struct {
 	slots          []*slot
 	byID           map[string]*lane
 	byGroup        map[string]*slot
+	pending        int
 }
 
 type slot struct {
@@ -76,7 +77,11 @@ func (s *Scheduler) Enqueue(id string, item Item) error {
 	if item.EnqueuedAt.IsZero() {
 		item.EnqueuedAt = s.clock.Now()
 	}
-	return lane.enqueue(item)
+	if err := lane.enqueue(item); err != nil {
+		return err
+	}
+	s.pending++
+	return nil
 }
 
 // Depth returns the number of queued items in one lane.
@@ -89,16 +94,7 @@ func (s *Scheduler) Depth(id string) int {
 
 // Pending returns the total number of queued items across all lanes.
 func (s *Scheduler) Pending() int {
-	if s == nil {
-		return 0
-	}
-	total := 0
-	for _, group := range s.slots {
-		for _, lane := range group.lanes {
-			total += lane.depth()
-		}
-	}
-	return total
+	return s.pending
 }
 
 // Promotion reports a deadline promotion decision from Next. LaneID is the
@@ -114,16 +110,14 @@ type Promotion struct {
 // item was available. Promotion is zero when the pick was not a deadline
 // promotion.
 func (s *Scheduler) Next() (Item, Promotion, bool) {
-	if len(s.slots) == 0 {
+	if s.pending == 0 {
+		for _, group := range s.slots {
+			group.deficit = 0
+		}
 		return Item{}, Promotion{}, false
 	}
-	if s.promoteOverdue {
-		if promoted := s.mostOverdue(); promoted != nil {
-			depth := promoted.depth()
-			item := promoted.pop()
-			return item, Promotion{LaneID: promoted.spec.ID, Depth: depth}, true
-		}
-	}
+	s.pending--
+	overdue := s.mostOverdue()
 	var selected *slot
 	totalWeight := 0
 	for _, group := range s.slots {
@@ -134,48 +128,43 @@ func (s *Scheduler) Next() (Item, Promotion, bool) {
 			group.deficit = 0
 			continue
 		}
+		if overdue != nil {
+			continue // A promotion leaves the other groups' standing unchanged.
+		}
 		group.deficit += group.weight
 		totalWeight += group.weight
 		if selected == nil || group.deficit > selected.deficit {
 			selected = group
 		}
 	}
-	if selected == nil {
-		return Item{}, Promotion{}, false
+	if overdue != nil {
+		promotion := Promotion{LaneID: overdue.spec.ID, Depth: overdue.depth()}
+		return overdue.pop(), promotion, true
 	}
 	selected.deficit -= totalWeight
 	return selected.pop(), Promotion{}, true
 }
 
+// mostOverdue returns the lane whose head is furthest past its budget, or nil.
 func (s *Scheduler) mostOverdue() *lane {
+	if !s.promoteOverdue {
+		return nil
+	}
 	now := s.clock.Now()
-	var selected *lane
-	var selectedOverrun time.Duration
+	var overdue *lane
+	var worst time.Duration
 	for _, group := range s.slots {
-		groupEmpty := true
 		for _, lane := range group.lanes {
-			if lane.depth() == 0 {
-				continue
-			}
-			groupEmpty = false
-			if lane.spec.Budget <= 0 {
+			if lane.depth() == 0 || lane.spec.Budget <= 0 {
 				continue
 			}
 			overrun := now.Sub(lane.oldest().EnqueuedAt) - lane.spec.Budget
-			if overrun < 0 || selected != nil && overrun <= selectedOverrun {
-				continue
+			if overrun >= 0 && (overdue == nil || overrun > worst) {
+				overdue, worst = lane, overrun
 			}
-			selected = lane
-			selectedOverrun = overrun
-		}
-		if groupEmpty {
-			// An empty group forfeits its whole deficit, positive credit and negative
-			// debt alike. A bursty group that refills starts from zero rather than
-			// spending credit or repaying debt from before it drained.
-			group.deficit = 0
 		}
 	}
-	return selected
+	return overdue
 }
 
 func (s *slot) empty() bool {

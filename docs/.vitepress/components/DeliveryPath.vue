@@ -1,12 +1,12 @@
 <template>
-  <figure class="f1-delivery-path">
-    <div class="f1-delivery-path__tabs" role="group" aria-label="Delivery scenarios">
+  <figure class="brokerkit-delivery-path">
+    <div class="brokerkit-delivery-path__tabs" role="group" aria-label="Delivery scenarios">
       <button
         v-for="(scenario, index) in scenarios"
         :key="scenario.id"
         type="button"
-        class="f1-delivery-path__tab"
-        :class="{ 'f1-delivery-path__tab--active': index === scenarioIndex }"
+        class="brokerkit-delivery-path__tab"
+        :class="{ 'brokerkit-delivery-path__tab--active': index === scenarioIndex }"
         :aria-pressed="index === scenarioIndex"
         :aria-label="`Show the ${scenario.label} scenario`"
         @click="selectScenario(index)"
@@ -15,9 +15,9 @@
       </button>
     </div>
 
-    <div class="f1-delivery-path__scroll">
+    <div class="brokerkit-delivery-path__scroll">
       <svg
-        class="f1-delivery-path__stage"
+        class="brokerkit-delivery-path__stage"
         viewBox="0 0 760 250"
         preserveAspectRatio="xMidYMid meet"
         role="img"
@@ -88,25 +88,25 @@
       </svg>
     </div>
 
-    <p class="f1-delivery-path__status" aria-live="polite">
-      <span class="f1-delivery-path__counter">{{ scenarioLabel }} &middot; step {{ stepIndex + 1 }} / {{ steps.length }} &middot; {{ activeStation }}</span>
-      <span class="f1-delivery-path__caption">{{ currentStep.caption }}</span>
+    <p class="brokerkit-delivery-path__status" aria-live="polite">
+      <span class="brokerkit-delivery-path__counter">{{ scenarioLabel }} &middot; step {{ stepIndex + 1 }} / {{ steps.length }} &middot; {{ activeStation }}</span>
+      <span class="brokerkit-delivery-path__caption">{{ currentStep.caption }}</span>
     </p>
 
-    <div class="f1-delivery-path__controls">
+    <div class="brokerkit-delivery-path__controls">
       <button type="button" aria-label="Previous step" :disabled="stepIndex === 0" @click="previousStep">Back</button>
       <button type="button" aria-label="Next step" :disabled="stepIndex === steps.length - 1" @click="nextStep">Step</button>
       <button type="button" :aria-label="playLabel" @click="togglePlay">{{ playing ? 'Pause' : 'Play' }}</button>
       <button type="button" aria-label="Restart the scenario" @click="restart">Restart</button>
     </div>
 
-    <p class="f1-delivery-path__outcome"><strong>Outcome:</strong> {{ scenarioOutcome }}</p>
+    <p class="brokerkit-delivery-path__outcome"><strong>Outcome:</strong> {{ scenarioOutcome }}</p>
 
-    <ol class="f1-delivery-path__steps">
+    <ol class="brokerkit-delivery-path__steps">
       <li
         v-for="(step, index) in steps"
         :key="`${scenarioIndex}-${index}`"
-        :class="{ 'f1-delivery-path__step--active': index === stepIndex, 'f1-delivery-path__step--done': index < stepIndex }"
+        :class="{ 'brokerkit-delivery-path__step--active': index === stepIndex, 'brokerkit-delivery-path__step--done': index < stepIndex }"
         :aria-current="index === stepIndex ? 'step' : undefined"
       >
         {{ step.caption }}
@@ -129,7 +129,7 @@ const stations = [
   { id: 'intake', label: 'intake', x: 161 },
   { id: 'channel', label: 'channel', x: 270 },
   { id: 'lanes', label: 'lanes', x: 379 },
-  { id: 'pool', label: 'pool', x: 488 },
+  { id: 'worker', label: 'worker', x: 488 },
   { id: 'handler', label: 'handler', x: 597 },
   { id: 'settle', label: 'finish', x: 706 },
 ]
@@ -138,11 +138,11 @@ const boxHalf = 42
 const boxHalfHeight = 22
 
 // The arcs back to the broker, from the map: a requeue from intake, a nack
-// with requeue from the pool, and the settle arc that carries the ack, the
+// with requeue from a worker, and the settle arc that carries the ack, the
 // successor publish, or the consumer release.
 const edges: { id: 'requeue' | 'nack' | 'settle'; from: string; depth: number }[] = [
   { id: 'requeue', from: 'intake', depth: 44 },
-  { id: 'nack', from: 'pool', depth: 94 },
+  { id: 'nack', from: 'worker', depth: 94 },
   { id: 'settle', from: 'settle', depth: 144 },
 ]
 
@@ -156,12 +156,12 @@ const scenarios: { id: string; label: string; outcome: string; steps: Step[] }[]
     outcome: 'The original is acknowledged after the handler succeeds.',
     steps: [
       { station: 'broker', caption: 'The fetch side takes o-42 off the consumer.' },
-      { station: 'intake', caption: 'F1 records the delivery in flight before it goes on the channel.' },
+      { station: 'intake', caption: 'BrokerKit records the delivery in flight before it goes on the channel.' },
       { station: 'channel', caption: 'The dispatch channel holds as many messages as the subscription has workers.' },
       { station: 'lanes', caption: 'The scheduler places the delivery in a lane for its topic, priority and retry step.' },
-      { station: 'pool', caption: 'Unordered work uses a shared queue. Ordered work hashes keys to worker queues, so unequal keys can collide; a stuck handler can outlive the work its queue tracks.' },
+      { station: 'worker', caption: 'A free worker takes the delivery the scheduler picks. In ordered mode a key has one delivery at a time and later ones wait behind it; a stuck handler can outlive the delivery its worker tracks.' },
       { station: 'handler', caption: 'The handler runs on its own goroutine with a context bounded by the handler timeout.' },
-      { station: 'settle', caption: 'The handler returns nil, so F1 acks the original and the broker is told it is finished.', edge: 'ack', tone: 'ok' },
+      { station: 'settle', caption: 'The handler returns nil, so BrokerKit acks the original and the broker is told it is finished.', edge: 'ack', tone: 'ok' },
     ],
   },
   {
@@ -170,9 +170,9 @@ const scenarios: { id: string; label: string; outcome: string; steps: Step[] }[]
     outcome: 'The retry copy is confirmed before the original is acked.',
     steps: [
       { station: 'handler', caption: 'The handler returns a retryable error with attempts left.' },
-      { station: 'settle', caption: 'F1 copies the body and the key, adds one to the attempt, and publishes the copy to the retry destination for its retry step.', edge: 'publish' },
+      { station: 'settle', caption: 'BrokerKit copies the body and the key, adds one to the attempt, and publishes the copy to the retry destination for its retry step.', edge: 'publish' },
       { station: 'broker', caption: 'The broker confirms the retry copy before anything is acked.', edge: 'publish' },
-      { station: 'settle', caption: 'Only after that confirmation does F1 ack the original.', edge: 'ack', tone: 'ok' },
+      { station: 'settle', caption: 'Only after that confirmation does BrokerKit ack the original.', edge: 'ack', tone: 'ok' },
     ],
   },
   {
@@ -181,8 +181,8 @@ const scenarios: { id: string; label: string; outcome: string; steps: Step[] }[]
     outcome: 'The original stays unacked and the broker can deliver it again.',
     steps: [
       { station: 'settle', caption: 'Publishing the retry copy gets a few quick retries.', edge: 'publish' },
-      { station: 'settle', caption: 'When it still fails transiently, F1 does not ack the original.' },
-      { station: 'broker', caption: 'F1 releases the consumer and the broker redelivers the original, the same as after a crash.', edge: 'release', tone: 'back' },
+      { station: 'settle', caption: 'When it still fails transiently, BrokerKit does not ack the original.' },
+      { station: 'broker', caption: 'BrokerKit releases the consumer and the broker redelivers the original, the same as after a crash.', edge: 'release', tone: 'back' },
     ],
   },
   {
@@ -201,7 +201,7 @@ const tweenMilliseconds = 550
 const stepMilliseconds = 2200
 // Marker ids are document-global, so each instance gets its own prefix. useId
 // matches between the server render and hydration.
-const uid = `f1dp${useId().replace(/[^a-zA-Z0-9-]/g, '')}`
+const uid = `brokerkitdp${useId().replace(/[^a-zA-Z0-9-]/g, '')}`
 
 const scenarioIndex = ref(0)
 const stepIndex = ref(0)
@@ -392,9 +392,9 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.f1-delivery-path {
-  --f1-ok: #16a34a;
-  --f1-back: #d97706;
+.brokerkit-delivery-path {
+  --brokerkit-ok: #16a34a;
+  --brokerkit-back: #d97706;
   margin: 24px 0;
   padding: 16px 18px;
   border: 1px solid var(--vp-c-divider);
@@ -403,12 +403,12 @@ onBeforeUnmount(() => {
   font-size: 14px;
 }
 
-:global(.dark) .f1-delivery-path {
-  --f1-ok: #4ade80;
-  --f1-back: #fbbf24;
+:global(.dark) .brokerkit-delivery-path {
+  --brokerkit-ok: #4ade80;
+  --brokerkit-back: #fbbf24;
 }
 
-.f1-delivery-path__tabs {
+.brokerkit-delivery-path__tabs {
   display: inline-flex;
   flex-wrap: wrap;
   gap: 2px;
@@ -418,7 +418,7 @@ onBeforeUnmount(() => {
   background: var(--vp-c-bg);
 }
 
-.f1-delivery-path__tab {
+.brokerkit-delivery-path__tab {
   padding: 4px 12px;
   border-radius: 6px;
   color: var(--vp-c-text-2);
@@ -427,22 +427,22 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
-.f1-delivery-path__tab:hover {
+.brokerkit-delivery-path__tab:hover {
   color: var(--vp-c-text-1);
 }
 
-.f1-delivery-path__tab--active {
+.brokerkit-delivery-path__tab--active {
   background: var(--vp-c-brand-soft);
   color: var(--vp-c-brand-1);
   font-weight: 600;
 }
 
-.f1-delivery-path__scroll {
+.brokerkit-delivery-path__scroll {
   margin: 8px 0 4px;
   overflow-x: auto;
 }
 
-.f1-delivery-path__stage {
+.brokerkit-delivery-path__stage {
   display: block;
   width: 100%;
   min-width: 560px;
@@ -468,12 +468,12 @@ onBeforeUnmount(() => {
 }
 
 .arrowhead--ack {
-  fill: var(--f1-ok);
+  fill: var(--brokerkit-ok);
 }
 
 .arrowhead--release,
 .arrowhead--requeue {
-  fill: var(--f1-back);
+  fill: var(--brokerkit-back);
 }
 
 .edge__path {
@@ -507,14 +507,14 @@ onBeforeUnmount(() => {
   stroke-dasharray: none;
 }
 
-.edge--ack .edge__path { stroke: var(--f1-ok); }
-.edge--ack .edge__label { fill: var(--f1-ok); }
+.edge--ack .edge__path { stroke: var(--brokerkit-ok); }
+.edge--ack .edge__label { fill: var(--brokerkit-ok); }
 .edge--publish .edge__path { stroke: var(--vp-c-brand-1); }
 .edge--publish .edge__label { fill: var(--vp-c-brand-1); }
 .edge--release .edge__path,
-.edge--requeue .edge__path { stroke: var(--f1-back); }
+.edge--requeue .edge__path { stroke: var(--brokerkit-back); }
 .edge--release .edge__label,
-.edge--requeue .edge__label { fill: var(--f1-back); }
+.edge--requeue .edge__label { fill: var(--brokerkit-back); }
 
 .box,
 .box-rim {
@@ -567,14 +567,14 @@ onBeforeUnmount(() => {
   stroke-width: 2;
 }
 
-.token--ok rect { fill: var(--f1-ok); }
-.token--ok .token__stem { stroke: var(--f1-ok); }
-.token--back rect { fill: var(--f1-back); }
-.token--back .token__stem { stroke: var(--f1-back); }
+.token--ok rect { fill: var(--brokerkit-ok); }
+.token--ok .token__stem { stroke: var(--brokerkit-ok); }
+.token--back rect { fill: var(--brokerkit-back); }
+.token--back .token__stem { stroke: var(--brokerkit-back); }
 .token--ok text,
 .token--back text { fill: #111; }
 
-.f1-delivery-path__status {
+.brokerkit-delivery-path__status {
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -585,26 +585,26 @@ onBeforeUnmount(() => {
   background: var(--vp-c-bg);
 }
 
-.f1-delivery-path__counter {
+.brokerkit-delivery-path__counter {
   color: var(--vp-c-text-3);
   font-family: var(--vp-font-family-mono);
   font-size: 12px;
 }
 
-.f1-delivery-path__caption {
+.brokerkit-delivery-path__caption {
   color: var(--vp-c-text-1);
   font-size: 15px;
   line-height: 1.55;
 }
 
-.f1-delivery-path__controls {
+.brokerkit-delivery-path__controls {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   margin-top: 10px;
 }
 
-.f1-delivery-path__controls button {
+.brokerkit-delivery-path__controls button {
   padding: 4px 12px;
   border: 1px solid var(--vp-c-divider);
   border-radius: 6px;
@@ -615,22 +615,22 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
-.f1-delivery-path__controls button:hover:not(:disabled) {
+.brokerkit-delivery-path__controls button:hover:not(:disabled) {
   border-color: var(--vp-c-brand-1);
 }
 
-.f1-delivery-path__controls button:disabled {
+.brokerkit-delivery-path__controls button:disabled {
   opacity: 0.4;
   cursor: default;
 }
 
-.f1-delivery-path__outcome {
+.brokerkit-delivery-path__outcome {
   margin: 14px 0 6px;
   color: var(--vp-c-text-2);
   font-size: 14px;
 }
 
-.f1-delivery-path__steps {
+.brokerkit-delivery-path__steps {
   margin: 0;
   padding-left: 22px;
   color: var(--vp-c-text-3);
@@ -638,11 +638,11 @@ onBeforeUnmount(() => {
   line-height: 1.6;
 }
 
-.f1-delivery-path__step--done {
+.brokerkit-delivery-path__step--done {
   color: var(--vp-c-text-2);
 }
 
-.f1-delivery-path__step--active {
+.brokerkit-delivery-path__step--active {
   color: var(--vp-c-brand-1);
   font-weight: 600;
 }

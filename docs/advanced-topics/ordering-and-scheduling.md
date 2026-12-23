@@ -1,39 +1,40 @@
 # Ordering and scheduling
 
-F1 makes two separate delivery decisions: ordering controls whether equal keys overlap, while scheduling controls which ready delivery receives the next handler slot.
+BrokerKit makes two separate delivery decisions: ordering controls whether equal keys overlap, while scheduling controls which ready delivery receives the next handler slot.
 
 Do not use one setting to solve the other. `OrderedByKey` protects a per-key business rule; `FairnessConfig` shares service capacity across topics, priorities, and retry work. Both operate within [at-least-once delivery](/learn/glossary#at-least-once-delivery), so ordering does not remove the need for idempotent effects.
 
 ## Choose the ordering guarantee
 
-The default subscription mode is `f1.Unordered`. It allows configured handler concurrency to process deliveries in parallel and makes no ordering promise.
+The default subscription mode is `brokerkit.Unordered`. It allows configured handler concurrency to process deliveries in parallel and makes no ordering promise.
 
-Use `f1.OrderedByKey` when one business entity must be processed serially.
+Use `brokerkit.OrderedByKey` when one business entity must be processed serially.
 
 ```go
-runner, err := client.Subscribe(ctx, f1.Subscription{
+runner, err := client.Subscribe(ctx, brokerkit.Subscription{
 	Name:        "order-projector",
 	Topics:      []string{"orders.placed"},
-	Mode:        f1.OrderedByKey,
+	Mode:        brokerkit.OrderedByKey,
 	Concurrency: 4,
-	Handlers: map[string]f1.Handler{
-		"orders.placed.v1": f1.HandlerFunc(handleOrderPlaced),
+	Handlers: map[string]brokerkit.Handler{
+		"orders.placed.v1": brokerkit.HandlerFunc(handleOrderPlaced),
 	},
 })
 ```
 
-Equal message keys serialize in scheduler dispatch order, not arrival order.
-A newer high-priority delivery can be selected before an older low-priority
-delivery with the same key. F1 does not provide one global order across topics,
-priorities, keys, or consumer instances.
+Deliveries with the same key run one at a time, in the order they reach the
+subscription. That is not always the order they were published: each priority
+is a separate broker queue or topic, so a newer high-priority message can arrive
+before an older low-priority one with the same key. BrokerKit does not provide one
+global order across topics, priorities, keys, or consumer instances.
 
 A delayed retry can run after a later same-key message. Setting
 `RetryConfig{MaxAttempts: 1}` removes delayed retries, but does not create
-arrival ordering across lanes or prevent transport redelivery. Use
+publish ordering across priorities or prevent transport redelivery. Use
 application-owned sequence checks when the business rule requires those
 stronger guarantees.
 
-The connected driver must advertise [`ordered_by_key`](/drivers-and-capabilities#capability-report). F1 rejects an ordered subscription when the capability is unavailable. Check `client.Limits()` during startup when deployment portability matters.
+The connected driver must advertise [`ordered_by_key`](/drivers-and-capabilities#capability-report). BrokerKit rejects an ordered subscription when the capability is unavailable. Check `client.Limits()` during startup when deployment portability matters.
 
 ## Publish a stable key
 
@@ -44,24 +45,25 @@ _, err := client.Publisher().Publish(
 	ctx,
 	"orders.placed.v1",
 	OrderPlaced{OrderID: orderID},
-	f1.WithKey(orderID),
+	brokerkit.WithKey(orderID),
 )
 ```
 
-`WithKey` sets the routing key explicitly. `WithSubject` supplies a stable default when no explicit key is present. With neither option, F1 falls back to the generated event ID, which is safe but does not create a useful per-order relationship.
+`WithKey` sets the routing key explicitly. `WithSubject` supplies a stable default when no explicit key is present. With neither option, BrokerKit falls back to the generated event ID, which is safe but does not create a useful per-order relationship.
 
-## Hash collisions and abandoned handlers
+## Hot keys and abandoned handlers
 
-Ordered mode hashes each key to one worker queue. Different keys run
-concurrently only when they map to different workers; a collision makes
-unrelated entities wait behind one another. More concurrency creates more
-queues, but cannot split one hot key.
+In ordered mode each key owns one delivery at a time. Later deliveries for that
+key wait behind it in arrival order, and any free worker can take the next key,
+so different keys do not hold each other up while workers are free. More
+concurrency lets more keys run at once, but cannot split one hot key.
 
-For example, if orders A and C share a worker and order B uses another, a slow
-update for A holds up C while B keeps running. The hash gives stable affinity,
-not fairness between entities.
+For example, a slow update for order A holds up later updates for A, while
+orders B and C keep running on other workers. Waiting deliveries still count
+against the subscription's prefetch, so one hot key with a long backlog can use
+up the window other keys need.
 
-This serialization depends on handlers honoring cancellation. F1 eventually
+This serialization depends on handlers honoring cancellation. BrokerKit eventually
 stops waiting for a stuck handler and returns its delivery for redelivery, but
 Go cannot kill that handler's goroutine. Its worker can start another same-key
 delivery while the abandoned handler still runs. See
@@ -75,7 +77,7 @@ A failed delivery releases its worker after the [retry copy](/learn/glossary#suc
 ```mermaid
 sequenceDiagram
     participant B as broker
-    participant F as F1
+    participant F as BrokerKit
     participant H as handler
     B->>F: A1 (key k)
     F->>H: deliver A1
@@ -92,12 +94,12 @@ The diagram shows why `OrderedByKey` is a per-attempt execution guarantee, not a
 
 ## Configure execution capacity
 
-`Concurrency`, `Prefetch`, [lane](/learn/glossary#lane) capacity, the Kafka partition ceiling, and the handler pool form one bounded path. Raising one knob cannot exceed a lower ceiling later in the path.
+`Concurrency`, `Prefetch`, [lane](/learn/glossary#lane) capacity, the Kafka partition ceiling, and the handler workers form one bounded path. Raising one knob cannot exceed a lower ceiling later in the path.
 
 ```mermaid
 flowchart TB
     B[(broker)] --> P[Prefetch]
-    C[Concurrency] --> W[handler pool]
+    C[Concurrency] --> W[handler workers]
     P --> L[lane capacity]
     K[Kafka ceiling] --> L
     L --> W
@@ -106,7 +108,7 @@ flowchart TB
 
 `Concurrency` is the number of handler workers. `Prefetch` is the SDK-admitted unsettled limit, not a transport-buffer or broker-credit limit. Choose automatic sizing unless the application needs a smaller total backlog budget; see [prefetch resolution](/advanced-topics/configuration#prefetch-resolution) for precedence and validation.
 
-On a driver whose [parallelism is limited by partition count](/learn/glossary#partition-bound-scaling), F1 lets in one delivery per partition owned by a consumer. Its effective parallelism is the smaller of `Concurrency` and the assigned partition count. Raising `Prefetch` or priority weights above that count does not raise the ceiling. See [Kafka driver](/drivers/kafka#kafka-parallelism-and-partitions) for the warning and the `broker.kafka.maxExpectedInstances` setting.
+On a driver whose [parallelism is limited by partition count](/learn/glossary#partition-bound-scaling), BrokerKit lets in one delivery per partition owned by a consumer. Its effective parallelism is the smaller of `Concurrency` and the assigned partition count. Raising `Prefetch` or priority weights above that count does not raise the ceiling. See [Kafka driver](/drivers/kafka#kafka-parallelism-and-partitions) for the warning and the `broker.kafka.maxExpectedInstances` setting.
 The same total admission contract applies to every driver. Destination lane windows remain independent ceilings; a larger total does not let a hot lane borrow unused capacity from another lane.
 
 Use `Concurrency` that matches safe handler parallelism and downstream capacity. Set `Prefetch` high enough to keep those workers supplied, but not so high that a slow dependency creates an unnecessarily large in-flight backlog. Tune one setting at a time while watching handler latency, dependency saturation, redelivery, and drain time. [Why lane capacity stays small](/deep-dives/scheduler#why-lane-capacity-stays-small) explains what a deeper buffer costs.
@@ -114,10 +116,10 @@ Use `Concurrency` that matches safe handler parallelism and downstream capacity.
 A positive `Prefetch` may be smaller than the lane count: it limits total admitted work without shrinking lane windows. The explicit budget `32` below is an application backlog choice, not a lane-count requirement. Leave it zero or omitted to use the broker fallback or automatic sizing.
 
 ```go
-runner, err := client.Subscribe(ctx, f1.Subscription{
+runner, err := client.Subscribe(ctx, brokerkit.Subscription{
 	Name:        "order-projector",
 	Topics:      []string{"orders.placed"},
-	Priorities:  []f1.Priority{f1.PriorityHigh, f1.PriorityMedium, f1.PriorityLow},
+	Priorities:  []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityMedium, brokerkit.PriorityLow},
 	Concurrency: 4,
 	Prefetch:    32,
 	Handlers:    orderHandlers,
@@ -135,24 +137,24 @@ _, err := client.Publisher().Publish(
 	ctx,
 	"orders.placed.v1",
 	OrderPlaced{OrderID: orderID},
-	f1.WithKey(orderID),
-	f1.WithPriority(f1.PriorityHigh),
+	brokerkit.WithKey(orderID),
+	brokerkit.WithPriority(brokerkit.PriorityHigh),
 )
 ```
 
 A subscription chooses its priority lanes with `Subscription.Priorities`. `FairnessConfig` then assigns relative opportunity across topics, priorities, and retry steps. Weights prevent sustained high-priority traffic from starving lower lanes.
 
 ```go
-fairness := f1.FairnessConfig{
-	Weights: map[f1.Priority]int{
-		f1.PriorityHigh:   8,
-		f1.PriorityMedium: 4,
-		f1.PriorityLow:    1,
+fairness := brokerkit.FairnessConfig{
+	Weights: map[brokerkit.Priority]int{
+		brokerkit.PriorityHigh:   8,
+		brokerkit.PriorityMedium: 4,
+		brokerkit.PriorityLow:    1,
 	},
-	Budgets: map[f1.Priority]time.Duration{
-		f1.PriorityHigh:   5 * time.Second,
-		f1.PriorityMedium: 30 * time.Second,
-		f1.PriorityLow:    2 * time.Minute,
+	Budgets: map[brokerkit.Priority]time.Duration{
+		brokerkit.PriorityHigh:   5 * time.Second,
+		brokerkit.PriorityMedium: 30 * time.Second,
+		brokerkit.PriorityLow:    2 * time.Minute,
 	},
 	RetryWeightDivisor: 2,
 	PrefetchFactor:     2,
@@ -161,7 +163,7 @@ fairness := f1.FairnessConfig{
 
 `Weights` controls relative share. `Budgets` sets each priority's [wait limit](/learn/glossary#lane-budget): a lane whose oldest message waits longer can [jump the queue](/learn/glossary#deadline-promotion). `RetryWeightDivisor` reduces retry pressure, and `PrefetchFactor` scales bounded lane capacity. `DisableDeadlinePromotion` turns queue jumping off; its zero value leaves it on.
 
-The scheduler deep dive explains weighted selection, score traces, empty-lane reset, and how an overdue lane jumps the queue. This page keeps the application decisions and their limits; read [How F1 picks the next message](/deep-dives/scheduler) for the algorithm.
+The scheduler deep dive explains weighted selection, score traces, empty-lane reset, and how an overdue lane jumps the queue. This page keeps the application decisions and their limits; read [How BrokerKit picks the next message](/deep-dives/scheduler) for the algorithm.
 
 ## Keep retries from taking all capacity
 
@@ -170,7 +172,7 @@ Retry timing and ready-work scheduling are separate decisions:
 1. `RetryConfig` decides when a failed event becomes eligible.
 2. `FairnessConfig` decides how that ready retry competes with fresh work.
 
-F1 gives retry lanes their own scheduling groups and normally reduces their weight with `RetryWeightDivisor`. A retry storm therefore does not consume all handler capacity, while a retry lane that has waited past its wait limit can still jump the queue.
+BrokerKit gives retry lanes their own scheduling groups and normally reduces their weight with `RetryWeightDivisor`. A retry storm therefore does not consume all handler capacity, while a retry lane that has waited past its wait limit can still jump the queue.
 
 ## Tune in this order
 

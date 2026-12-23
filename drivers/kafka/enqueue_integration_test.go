@@ -10,154 +10,95 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
-
-func TestKafkaInboundLogAppendTimeReportsBrokerSource(t *testing.T) {
-	ctx, connection, admin := openKafkaAdminTest(t)
-	topic := kafkaTestTopic(t, "enqueue-log-append")
-	group := kafkaTestTopic(t, "enqueue-log-append-group")
-	cleanupKafkaTopics(t, admin, topic)
-	cleanupKafkaGroups(t, admin, group)
-	createKafkaTopicWithTimestampType(t, admin, ctx, topic, "LogAppendTime")
-
-	before := clock.NewReal().Now().Add(-time.Second)
-	record := &kgo.Record{Topic: topic, Value: []byte("log-append"), Timestamp: before.Add(-time.Hour)}
-	if err := connection.client.ProduceSync(ctx, record).FirstErr(); err != nil {
-		t.Fatalf("ProduceSync: %v", err)
-	}
-	after := clock.NewReal().Now().Add(time.Second)
-
-	consumer, err := connection.Consumer(ctx, driver.ConsumerConfig{
-		Group:        group,
-		Destinations: []string{topic},
-		Prefetch:     1,
-		StartAt:      driver.StartEarliest,
-		Effective:    connection.Capabilities(),
-	})
-	if err != nil {
-		t.Fatalf("Consumer: %v", err)
-	}
-	t.Cleanup(func() { _ = consumer.Release(context.Background()) })
-	message := receiveKafkaMessage(t, consumer)
-	if message.EnqueuedAt.Before(before) || message.EnqueuedAt.After(after) {
-		t.Fatalf("EnqueuedAt = %v, want within [%v, %v]", message.EnqueuedAt, before, after)
-	}
-	if message.EnqueuedAtSource != driver.EnqueueSourceBroker {
-		t.Fatalf("EnqueuedAtSource = %v, want broker", message.EnqueuedAtSource)
-	}
-	if err := message.Settle.Ack(ctx); err != nil {
-		t.Fatalf("Ack: %v", err)
-	}
-	if err := consumer.Stop(ctx); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-}
-
-func TestKafkaInboundLogAppendTimeRetainsTimestampOnRequeue(t *testing.T) {
-	ctx, connection, admin := openKafkaAdminTest(t)
-	topic := kafkaTestTopic(t, "enqueue-log-append-requeue")
-	group := kafkaTestTopic(t, "enqueue-log-append-requeue-group")
-	cleanupKafkaTopics(t, admin, topic)
-	cleanupKafkaGroups(t, admin, group)
-	createKafkaTopicWithTimestampType(t, admin, ctx, topic, "LogAppendTime")
-
-	record := &kgo.Record{Topic: topic, Value: []byte("log-append-requeue")}
-	if err := connection.client.ProduceSync(ctx, record).FirstErr(); err != nil {
-		t.Fatalf("ProduceSync: %v", err)
-	}
-
-	consumer, err := connection.Consumer(ctx, driver.ConsumerConfig{
-		Group:        group,
-		Destinations: []string{topic},
-		Prefetch:     1,
-		StartAt:      driver.StartEarliest,
-		Effective:    connection.Capabilities(),
-	})
-	if err != nil {
-		t.Fatalf("Consumer: %v", err)
-	}
-	t.Cleanup(func() { _ = consumer.Release(context.Background()) })
-
-	first := receiveKafkaMessage(t, consumer)
-	if first.EnqueuedAtSource != driver.EnqueueSourceBroker {
-		t.Fatalf("first EnqueuedAtSource = %v, want broker", first.EnqueuedAtSource)
-	}
-	if err := consumer.Pause(topic); err != nil {
-		t.Fatalf("Pause: %v", err)
-	}
-	if err := first.Settle.Nack(ctx, driver.NackOptions{Requeue: true}); err != nil {
-		t.Fatalf("Nack(requeue): %v", err)
-	}
-	if err := consumer.Resume(topic); err != nil {
-		t.Fatalf("Resume: %v", err)
-	}
-
-	redelivered := receiveKafkaMessage(t, consumer)
-	if redelivered.EnqueuedAtSource != driver.EnqueueSourceBroker {
-		t.Fatalf("redelivery EnqueuedAtSource = %v, want broker", redelivered.EnqueuedAtSource)
-	}
-	if !redelivered.EnqueuedAt.Equal(first.EnqueuedAt) {
-		t.Fatalf("redelivery EnqueuedAt = %v, want %v", redelivered.EnqueuedAt, first.EnqueuedAt)
-	}
-	if err := redelivered.Settle.Ack(ctx); err != nil {
-		t.Fatalf("Ack(redelivery): %v", err)
-	}
-	if err := consumer.Stop(ctx); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-}
-
-func TestKafkaInboundCreateTimeReportsProducerSource(t *testing.T) {
-	ctx, connection, admin := openKafkaAdminTest(t)
-	topic := kafkaTestTopic(t, "enqueue-create")
-	group := kafkaTestTopic(t, "enqueue-create-group")
-	cleanupKafkaTopics(t, admin, topic)
-	cleanupKafkaGroups(t, admin, group)
-	createKafkaTopicWithTimestampType(t, admin, ctx, topic, "CreateTime")
-
-	producerAt := time.Date(2026, time.January, 2, 3, 4, 5, 678000000, time.UTC)
-	record := &kgo.Record{Topic: topic, Value: []byte("create-time"), Timestamp: producerAt}
-	if err := connection.client.ProduceSync(ctx, record).FirstErr(); err != nil {
-		t.Fatalf("ProduceSync: %v", err)
-	}
-
-	consumer, err := connection.Consumer(ctx, driver.ConsumerConfig{
-		Group:        group,
-		Destinations: []string{topic},
-		Prefetch:     1,
-		StartAt:      driver.StartEarliest,
-		Effective:    connection.Capabilities(),
-	})
-	if err != nil {
-		t.Fatalf("Consumer: %v", err)
-	}
-	t.Cleanup(func() { _ = consumer.Release(context.Background()) })
-	message := receiveKafkaMessage(t, consumer)
-	if !message.EnqueuedAt.Equal(producerAt) {
-		t.Fatalf("EnqueuedAt = %v, want %v", message.EnqueuedAt, producerAt)
-	}
-	if message.EnqueuedAtSource != driver.EnqueueSourceProducer {
-		t.Fatalf("EnqueuedAtSource = %v, want producer", message.EnqueuedAtSource)
-	}
-	if err := message.Settle.Ack(ctx); err != nil {
-		t.Fatalf("Ack: %v", err)
-	}
-	if err := consumer.Stop(ctx); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-}
 
 func createKafkaTopicWithTimestampType(t *testing.T, admin *kadm.Client, ctx context.Context, name, timestampType string) {
 	t.Helper()
-	value := new(timestampType)
-	response, err := admin.CreateTopic(ctx, 1, -1, map[string]*string{"message.timestamp.type": value}, name)
+	resp, err := admin.CreateTopic(ctx, 1, -1, map[string]*string{"message.timestamp.type": new(timestampType)}, name)
 	if err != nil {
 		t.Fatalf("CreateTopic(%q): %v", name, err)
 	}
-	if response.Err != nil {
-		t.Fatalf("CreateTopic(%q) response: %v", name, response.Err)
+	if resp.Err != nil {
+		t.Fatalf("CreateTopic(%q) response: %v", name, resp.Err)
 	}
 	waitKafkaTopicVisible(t, ctx, admin, name)
+}
+
+func TestKafkaInboundTimestampSources(t *testing.T) {
+	producerAt := time.Date(2026, time.January, 2, 3, 4, 5, 678000000, time.UTC)
+	for _, tc := range []struct {
+		name          string
+		timestampType string
+		recordTime    time.Time
+		wantSource    driver.EnqueueSource
+		wantExact     bool
+		requeue       bool
+	}{
+		{name: "LogAppendTime", timestampType: "LogAppendTime", wantSource: driver.EnqueueSourceBroker},
+		{name: "LogAppendTimeRequeue", timestampType: "LogAppendTime", wantSource: driver.EnqueueSourceBroker, requeue: true},
+		{name: "CreateTime", timestampType: "CreateTime", recordTime: producerAt, wantSource: driver.EnqueueSourceProducer, wantExact: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, c, admin := openKafkaAdminTest(t)
+			topic := kafkaTestTopic(t, "enqueue-"+tc.name)
+			group := kafkaTestTopic(t, "enqueue-"+tc.name+"-grp")
+			cleanupKafkaTopics(t, admin, topic)
+			cleanupKafkaGroups(t, admin, group)
+			createKafkaTopicWithTimestampType(t, admin, ctx, topic, tc.timestampType)
+
+			before := clock.NewReal().Now().Add(-time.Second)
+			recTime := tc.recordTime
+			if !tc.wantExact {
+				recTime = before.Add(-time.Hour)
+			}
+			if err := c.client.ProduceSync(ctx, &kgo.Record{Topic: topic, Value: []byte(tc.name), Timestamp: recTime}).FirstErr(); err != nil {
+				t.Fatalf("ProduceSync: %v", err)
+			}
+			after := clock.NewReal().Now().Add(time.Second)
+
+			sub, err := c.Consumer(ctx, driver.ConsumerConfig{
+				Group: group, Destinations: []string{topic}, Prefetch: 1,
+				StartAt: driver.StartEarliest, Effective: new(c.Capabilities()),
+			})
+			if err != nil {
+				t.Fatalf("Consumer: %v", err)
+			}
+			t.Cleanup(func() { _ = sub.Release(context.Background()) })
+
+			msg := receiveKafkaMessage(t, sub)
+			if msg.EnqueuedAtSource != tc.wantSource {
+				t.Fatalf("EnqueuedAtSource = %v, want %v", msg.EnqueuedAtSource, tc.wantSource)
+			}
+			if tc.wantExact && !msg.EnqueuedAt.Equal(producerAt) {
+				t.Fatalf("EnqueuedAt = %v, want %v", msg.EnqueuedAt, producerAt)
+			}
+			if !tc.wantExact && (msg.EnqueuedAt.Before(before) || msg.EnqueuedAt.After(after)) {
+				t.Fatalf("EnqueuedAt = %v, want within [%v, %v]", msg.EnqueuedAt, before, after)
+			}
+			if tc.requeue {
+				if err := sub.(driver.Pauser).Pause(topic); err != nil {
+					t.Fatalf("Pause: %v", err)
+				}
+				if err := msg.Settle.Nack(ctx, driver.NackOptions{Requeue: true}); err != nil {
+					t.Fatalf("Nack(requeue): %v", err)
+				}
+				if err := sub.(driver.Pauser).Resume(topic); err != nil {
+					t.Fatalf("Resume: %v", err)
+				}
+				again := receiveKafkaMessage(t, sub)
+				if again.EnqueuedAtSource != tc.wantSource || !again.EnqueuedAt.Equal(msg.EnqueuedAt) {
+					t.Fatalf("redelivery = (%v, %v), want (%v, %v)", again.EnqueuedAt, again.EnqueuedAtSource, msg.EnqueuedAt, tc.wantSource)
+				}
+				msg = again
+			}
+			if err := msg.Settle.Ack(ctx); err != nil {
+				t.Fatalf("Ack: %v", err)
+			}
+			if err := sub.Stop(ctx); err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+		})
+	}
 }

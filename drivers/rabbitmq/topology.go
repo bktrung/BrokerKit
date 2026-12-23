@@ -10,7 +10,8 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/util"
 )
 
 type bindingKey struct {
@@ -18,12 +19,10 @@ type bindingKey struct {
 	destination string
 }
 
-// recordDelays records the delay each destination declares, under every
-// topology policy. The producer routes a delayed publish by it, and Purge,
-// DescribeTopology and Prune find a destination's parking queue through it.
-// Under TopologyNone the operator provisions the queues, but they are the
-// queues this spec describes, so routing must follow the spec all the same.
-// The first spec for a name wins, as it does when the queues are declared.
+// recordDelays updates delayed destination routing only after TopologyDeclare succeeds or under
+// TopologyNone; never on read-only TopologyVerify or failed declares. Under TopologyNone the
+// operator provisions the parking queues, but publishes still have to be routed to them. The first
+// spec for a name wins, as it does when the queues are declared.
 func (c *conn) recordDelays(destinations []driver.DestinationSpec) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -44,24 +43,76 @@ func (c *conn) recordDelays(destinations []driver.DestinationSpec) {
 	}
 }
 
-func (a *adminOperations) ensureTopology(ctx context.Context, spec driver.TopologySpec) (driver.TopologyDiff, error) {
-	// Refused before anything is recorded, under every policy: a delay no
-	// message expiration can carry would otherwise be released early.
+func (c *conn) applySingleActive(updates map[string]bool) {
+	if len(updates) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.singleActive == nil {
+		c.singleActive = make(map[string]struct{}, len(updates))
+	}
+	for name, active := range updates {
+		if active {
+			c.singleActive[name] = struct{}{}
+		} else {
+			delete(c.singleActive, name)
+		}
+	}
+}
+
+func (c *conn) isSingleActiveConsumer(destination string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	_, ok := c.singleActive[destination]
+	return ok
+}
+
+func hasDriftedArgument(drifted []driver.ArgumentDrift, name string) bool {
+	for _, d := range drifted {
+		if d.Argument == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *admin) ensureTopology(ctx context.Context, spec driver.TopologySpec) (driver.TopologyDiff, error) {
+	// Refuse such a delay before recording anything, under every policy. No message expiration can
+	// carry it, so the message would be released early.
 	for _, destination := range spec.Destinations {
 		if destination.Delay > 0 && !parkDelayFits(destination.Delay) {
 			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindFatal,
 				fmt.Errorf("destination %q delay %s exceeds the longest message expiration, %dms", destination.Name, destination.Delay, maxParkDelayMillis))
 		}
 	}
-	a.conn.recordDelays(spec.Destinations)
 	if spec.Policy == driver.TopologyNone {
+		a.conn.recordDelays(spec.Destinations)
+		// Never mark destinations as single-active under TopologyNone: the broker
+		// queue arguments were neither declared nor verified, so consumeExclusive
+		// must fall back to exclusive=true.
+		sac := make(map[string]bool, len(spec.Destinations))
+		for _, destination := range spec.Destinations {
+			if destination.Name != "" {
+				sac[destination.Name] = false
+			}
+		}
+		a.conn.applySingleActive(sac)
 		return driver.TopologyDiff{}, nil
 	}
-	if spec.Policy == driver.TopologyVerify {
-		return a.verifyTopology(ctx, spec)
-	}
+	return a.applyTopology(ctx, spec, spec.Policy == driver.TopologyVerify)
+}
+
+func (a *admin) verifyTopology(ctx context.Context, spec driver.TopologySpec) (driver.TopologyDiff, error) {
+	return a.applyTopology(ctx, spec, true)
+}
+
+func (a *admin) applyTopology(ctx context.Context, spec driver.TopologySpec, verifyOnly bool) (driver.TopologyDiff, error) {
 	a.conn.topologyMu.Lock()
 	defer a.conn.topologyMu.Unlock()
+
+	ch := adminChannel{admin: a}
+	defer ch.close()
 
 	var diff driver.TopologyDiff
 	seenExchanges := make(map[string]struct{}, len(spec.Exchanges))
@@ -76,21 +127,25 @@ func (a *adminOperations) ensureTopology(ctx context.Context, spec driver.Topolo
 		if err := validateExchange(exchange); err != nil {
 			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindFatal, err)
 		}
-		exists, err := a.exchangeExists(ctx, exchange)
+		exists, err := a.exchangeExistsOn(ctx, &ch, exchange)
 		if err != nil {
 			return driver.TopologyDiff{}, err
 		}
 		if exists {
 			diff.ExistingExchanges = append(diff.ExistingExchanges, exchange.Name)
-		} else {
-			if err := a.declareExchange(ctx, exchange); err != nil {
-				return driver.TopologyDiff{}, err
-			}
-			diff.CreatedExchanges = append(diff.CreatedExchanges, exchange.Name)
+			continue
 		}
+		if verifyOnly {
+			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindNotFound, fmt.Errorf("exchange %q is missing: %w", exchange.Name, driver.ErrDestinationMissing))
+		}
+		if err := a.declareExchangeOn(ctx, &ch, exchange); err != nil {
+			return driver.TopologyDiff{}, err
+		}
+		diff.CreatedExchanges = append(diff.CreatedExchanges, exchange.Name)
 	}
 
 	seenDestinations := make(map[string]struct{}, len(spec.Destinations))
+	sacUpdates := make(map[string]bool, len(spec.Destinations))
 	for _, destination := range spec.Destinations {
 		if err := ctx.Err(); err != nil {
 			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindTransient, err)
@@ -103,38 +158,36 @@ func (a *adminOperations) ensureTopology(ctx context.Context, spec driver.Topolo
 		}
 		seenDestinations[destination.Name] = struct{}{}
 		args := queueArguments(destination, a.conn.queueKind, a.conn.consumerTimeout)
-		exists, err := a.queueExists(ctx, destination.Name, destination.Durable, args)
+		created, drifted, err := a.applyQueue(ctx, &ch, &diff, "destination", destination.Name, destination.Durable, args, verifyOnly)
 		if err != nil {
 			return driver.TopologyDiff{}, err
 		}
-		if exists {
-			diff.ExistingDestinations = append(diff.ExistingDestinations, destination.Name)
-		} else {
-			if err := a.declareQueue(ctx, destination.Name, destination.Durable, args); err != nil {
-				return driver.TopologyDiff{}, err
+		switch {
+		case !destination.SingleActiveConsumer:
+			sacUpdates[destination.Name] = false
+		case created:
+			sacUpdates[destination.Name] = true
+		case verifyOnly:
+			sacUpdates[destination.Name] = !hasDriftedArgument(drifted, "x-single-active-consumer")
+		case a.conn.management != nil:
+			if queue, qErr := a.conn.management.getQueue(ctx, destination.Name); qErr == nil {
+				sacUpdates[destination.Name] = argumentValuesEqual(true, queue.Arguments["x-single-active-consumer"])
+			} else {
+				sacUpdates[destination.Name] = false
 			}
-			diff.CreatedDestinations = append(diff.CreatedDestinations, destination.Name)
+		default:
+			sacUpdates[destination.Name] = false
 		}
 		if destination.Delay > 0 {
 			parkName := parkQueueName(destination.Name)
 			parkArgs := parkArguments(destination.Name, a.conn.queueKind)
-			parkExists, err := a.queueExists(ctx, parkName, true, parkArgs)
-			if err != nil {
+			if _, _, err := a.applyQueue(ctx, &ch, &diff, "parking destination", parkName, true, parkArgs, verifyOnly); err != nil {
 				return driver.TopologyDiff{}, err
-			}
-			if parkExists {
-				diff.ExistingDestinations = append(diff.ExistingDestinations, parkName)
-			} else {
-				if err := a.declareQueue(ctx, parkName, true, parkArgs); err != nil {
-					return driver.TopologyDiff{}, err
-				}
-				diff.CreatedDestinations = append(diff.CreatedDestinations, parkName)
 			}
 		}
 	}
 
-	seenBindings := make(map[bindingKey]struct{}, len(spec.Bindings))
-	actualBindings := make(map[bindingKey]struct{})
+	var actualBindings map[bindingKey]struct{}
 	if len(spec.Bindings) > 0 {
 		var err error
 		actualBindings, err = a.currentBindings(ctx)
@@ -142,6 +195,7 @@ func (a *adminOperations) ensureTopology(ctx context.Context, spec driver.Topolo
 			return driver.TopologyDiff{}, classifyManagement("ensure_topology", err)
 		}
 	}
+	seenBindings := make(map[bindingKey]struct{}, len(spec.Bindings))
 	for _, binding := range spec.Bindings {
 		if err := ctx.Err(); err != nil {
 			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindTransient, err)
@@ -158,102 +212,51 @@ func (a *adminOperations) ensureTopology(ctx context.Context, spec driver.Topolo
 			diff.ExistingBindings = append(diff.ExistingBindings, binding)
 			continue
 		}
-		if err := a.bindQueue(ctx, binding); err != nil {
+		if verifyOnly {
+			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindNotFound, fmt.Errorf("binding %q -> %q is missing: %w", binding.Source, binding.Destination, driver.ErrDestinationMissing))
+		}
+		if err := a.bindQueueOn(ctx, &ch, binding); err != nil {
 			return driver.TopologyDiff{}, err
 		}
 		diff.CreatedBindings = append(diff.CreatedBindings, binding)
 	}
-	a.scanOrphans(ctx, spec, &diff)
+	if !verifyOnly {
+		a.conn.recordDelays(spec.Destinations)
+	}
+	a.conn.applySingleActive(sacUpdates)
+	a.scanOrphansOn(ctx, &ch, spec, &diff)
 	return diff, nil
 }
 
-func (a *adminOperations) verifyTopology(ctx context.Context, spec driver.TopologySpec) (driver.TopologyDiff, error) {
-	a.conn.topologyMu.Lock()
-	defer a.conn.topologyMu.Unlock()
-	var diff driver.TopologyDiff
-	for _, exchange := range spec.Exchanges {
-		if err := ctx.Err(); err != nil {
-			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindTransient, err)
-		}
-		if err := validateExchange(exchange); err != nil {
-			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindFatal, err)
-		}
-		exists, err := a.exchangeExists(ctx, exchange)
-		if err != nil {
-			return driver.TopologyDiff{}, err
-		}
-		if !exists {
-			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindNotFound, fmt.Errorf("exchange %q is missing: %w", exchange.Name, driver.ErrDestinationMissing))
-		}
-		diff.ExistingExchanges = append(diff.ExistingExchanges, exchange.Name)
+func (a *admin) applyQueue(ctx context.Context, ch *adminChannel, diff *driver.TopologyDiff, label, name string, durable bool, args amqp.Table, verifyOnly bool) (bool, []driver.ArgumentDrift, error) {
+	exists, err := a.queueExistsOn(ctx, ch, name, durable, args)
+	if err != nil {
+		return false, nil, err
 	}
-	for _, destination := range spec.Destinations {
-		if err := ctx.Err(); err != nil {
-			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindTransient, err)
+	if !exists {
+		if verifyOnly {
+			return false, nil, classify("ensure_topology", driver.KindNotFound, fmt.Errorf("%s %q is missing: %w", label, name, driver.ErrDestinationMissing))
 		}
-		if destination.Name == "" {
-			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindFatal, errors.New("destination name is empty"))
+		if err := a.declareQueueOn(ctx, ch, name, durable, args); err != nil {
+			return false, nil, err
 		}
-		mainArgs := queueArguments(destination, a.conn.queueKind, a.conn.consumerTimeout)
-		if exists, err := a.queueExists(ctx, destination.Name, destination.Durable, mainArgs); err != nil {
-			return driver.TopologyDiff{}, err
-		} else if !exists {
-			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindNotFound, fmt.Errorf("destination %q is missing: %w", destination.Name, driver.ErrDestinationMissing))
-		}
-		diff.ExistingDestinations = append(diff.ExistingDestinations, destination.Name)
-		drifted, err := a.argumentDrift(ctx, destination.Name, mainArgs)
-		if err != nil {
-			purpose := fmt.Sprintf("argument drift verification for destination %q", destination.Name)
-			return driver.TopologyDiff{}, classifyManagement("ensure_topology", a.managementUnavailable(purpose, err))
-		}
-		diff.Drifted = append(diff.Drifted, drifted...)
-		if destination.Delay > 0 {
-			parkName := parkQueueName(destination.Name)
-			parkArgs := parkArguments(destination.Name, a.conn.queueKind)
-			exists, err := a.queueExists(ctx, parkName, true, parkArgs)
-			if err != nil {
-				return driver.TopologyDiff{}, err
-			}
-			if !exists {
-				return driver.TopologyDiff{}, classify("ensure_topology", driver.KindNotFound, fmt.Errorf("parking destination %q is missing: %w", parkName, driver.ErrDestinationMissing))
-			}
-			diff.ExistingDestinations = append(diff.ExistingDestinations, parkName)
-			parkDrifted, err := a.argumentDrift(ctx, parkName, parkArgs)
-			if err != nil {
-				purpose := fmt.Sprintf("argument drift verification for parking destination %q", parkName)
-				return driver.TopologyDiff{}, classifyManagement("ensure_topology", a.managementUnavailable(purpose, err))
-			}
-			diff.Drifted = append(diff.Drifted, parkDrifted...)
-		}
+		diff.CreatedDestinations = append(diff.CreatedDestinations, name)
+		return true, nil, nil
 	}
-	actualBindings := make(map[bindingKey]struct{})
-	if len(spec.Bindings) > 0 {
-		var err error
-		actualBindings, err = a.currentBindings(ctx)
-		if err != nil {
-			return driver.TopologyDiff{}, classifyManagement("ensure_topology", err)
-		}
+	diff.ExistingDestinations = append(diff.ExistingDestinations, name)
+	if !verifyOnly {
+		return false, nil, nil
 	}
-	seenBindings := make(map[bindingKey]struct{}, len(spec.Bindings))
-	for _, binding := range spec.Bindings {
-		if err := validateBinding(binding); err != nil {
-			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindFatal, err)
-		}
-		key := bindingKey{source: binding.Source, destination: binding.Destination}
-		if _, seen := seenBindings[key]; seen {
-			continue
-		}
-		seenBindings[key] = struct{}{}
-		if _, exists := actualBindings[key]; !exists {
-			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindNotFound, fmt.Errorf("binding %q -> %q is missing: %w", binding.Source, binding.Destination, driver.ErrDestinationMissing))
-		}
-		diff.ExistingBindings = append(diff.ExistingBindings, binding)
+	drifted, err := a.argumentDrift(ctx, name, args)
+	if err != nil {
+		purpose := fmt.Sprintf("argument drift verification for %s %q", label, name)
+		return false, nil, classifyManagement("ensure_topology", a.managementUnavailable(purpose, err))
 	}
-	a.scanOrphans(ctx, spec, &diff)
-	return diff, nil
+	diff.Drifted = append(diff.Drifted, drifted...)
+	return false, drifted, nil
 }
 
-func (a *adminOperations) currentBindings(ctx context.Context) (map[bindingKey]struct{}, error) {
+func (a *admin) currentBindings(ctx context.Context) (map[bindingKey]struct{}, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -271,37 +274,18 @@ func (a *adminOperations) currentBindings(ctx context.Context) (map[bindingKey]s
 	return actual, nil
 }
 
-// managementUnavailable wraps a failure to reach the broker's management HTTP
-// API with the deployment action that resolves it. The subscription path
-// cannot do this inspection over AMQP: a passive declare confirms a queue's
-// name but reports none of its arguments, so bindings and argument values are
-// visible only through management, and an unreachable API fails subscription
-// topology under TopologyDeclare and TopologyVerify rather than degrading -
-// the orphan scan is the one inspection that only records the limitation.
-//
-// The message names the endpoint that was tried because it is derived rather
-// than configured - the AMQP host with the AMQP port plus 10000 - so the
-// common failure on a broker whose management plugin is disabled, firewalled,
-// or on another port is otherwise indistinguishable from a broker that is down.
-func (a *adminOperations) managementUnavailable(purpose string, err error) error {
+// managementUnavailable names the endpoint it tried, because that address is usually derived and
+// not configured. Without it, a disabled plugin, a firewall or another port looks like a broker
+// that is down.
+func (a *admin) managementUnavailable(purpose string, err error) error {
 	return fmt.Errorf("rabbitmq: %s requires the management API at %s (enable the RabbitMQ management plugin, or set rabbitmq.managementPort when management does not listen on the AMQP port plus 10000): %w", purpose, a.conn.management.baseURL, err)
 }
 
-// argumentDrift compares the arguments a destination was declared with
-// against what the broker actually holds, read through the management API
-// because AMQP's QueueDeclarePassive checks the queue's name only and
-// ignores the arguments passed to it. The comparison is one-directional:
-// only keys present in want are checked, so broker-added arguments outside
-// want never appear as drift.
-//
-// A failure reaching the management client is returned as an error rather
-// than folded into an empty result: TopologyVerify must be able to say "this
-// was not checked" instead of silently reporting a clean diff. The client
-// itself is never absent, because newConn is the only construction of a conn
-// the port hands out, it fails Open when managementClientForEndpoint cannot
-// build one, and nothing reassigns the field, so the only failure to report here is
-// reaching the broker rather than a missing client.
-func (a *adminOperations) argumentDrift(ctx context.Context, name string, want amqp.Table) ([]driver.ArgumentDrift, error) {
+// argumentDrift compares declared arguments against the management API snapshot because
+// QueueDeclarePassive ignores argument differences. Only keys present in want are checked, so
+// arguments the broker adds are not drift. A failed read is an error, never an empty result:
+// TopologyVerify must not report a clean diff for something it did not check.
+func (a *admin) argumentDrift(ctx context.Context, name string, want amqp.Table) ([]driver.ArgumentDrift, error) {
 	if len(want) == 0 {
 		return nil, nil
 	}
@@ -335,15 +319,8 @@ func (a *adminOperations) argumentDrift(ctx context.Context, name string, want a
 	return drifted, nil
 }
 
-// argumentValuesEqual compares one declared argument value against the
-// broker's reported value for the same key. The two never share a Go type
-// even when they agree: AMQP integer arguments go over the wire as int32 or
-// similar, and the management API's JSON response decodes every number to
-// float64, so a plain interface{} equality check would report every
-// integer argument as permanently drifted. Numeric types are compared by
-// value; everything else falls back to fmt.Sprint, which is enough for the
-// string arguments this driver declares (queue type, exchange and routing
-// key names).
+// argumentValuesEqual compares numeric values across Go integer types and JSON float64. A plain
+// equality check would report every integer argument as drifted.
 func argumentValuesEqual(want, got any) bool {
 	wantNumber, wantIsNumber := toFloat64(want)
 	gotNumber, gotIsNumber := toFloat64(got)
@@ -377,32 +354,36 @@ func validateBinding(binding driver.BindingSpec) error {
 	return nil
 }
 
-func (a *adminOperations) scanOrphans(ctx context.Context, spec driver.TopologySpec, diff *driver.TopologyDiff) {
+func (a *admin) scanOrphans(ctx context.Context, spec driver.TopologySpec, diff *driver.TopologyDiff) {
+	ch := adminChannel{admin: a}
+	defer ch.close()
+	a.scanOrphansOn(ctx, &ch, spec, diff)
+}
+
+func (a *admin) scanOrphansOn(ctx context.Context, ch *adminChannel, spec driver.TopologySpec, diff *driver.TopologyDiff) {
 	if len(spec.Scope) == 0 {
 		diff.OrphanScanError = "orphan scan disabled because no scope was supplied"
 		return
 	}
-	queues, err := a.freshQueueList(ctx, spec.Scope)
+	queues, err := a.freshQueueListOn(ctx, ch, spec.Scope)
 	if err != nil {
 		diff.OrphanScanError = err.Error()
 		return
 	}
 	known := make(map[string]struct{}, len(spec.Destinations))
-	byName := make(map[string]managementQueue, len(queues))
-	for _, destination := range spec.Destinations {
-		known[destination.Name] = struct{}{}
-	}
 	expectedPark := make(map[string]struct{})
 	for _, destination := range spec.Destinations {
+		known[destination.Name] = struct{}{}
 		if destination.Delay > 0 {
 			expectedPark[parkQueueName(destination.Name)] = struct{}{}
 		}
 	}
+	byName := make(map[string]managementQueue, len(queues))
 	for _, queue := range queues {
 		byName[queue.Name] = queue
 	}
 	orphans := make(map[string]int64)
-	order := make([]string, 0)
+	var order []string
 	add := func(name string, messages int64) {
 		if _, exists := orphans[name]; !exists {
 			order = append(order, name)
@@ -410,7 +391,7 @@ func (a *adminOperations) scanOrphans(ctx context.Context, spec driver.TopologyS
 		orphans[name] += messages
 	}
 	for _, queue := range queues {
-		if !matchesScope(queue.Name, spec.Scope) {
+		if !util.MatchesScope(queue.Name, spec.Scope) {
 			continue
 		}
 		if _, exists := known[queue.Name]; exists {
@@ -425,12 +406,11 @@ func (a *adminOperations) scanOrphans(ctx context.Context, spec driver.TopologyS
 			}
 			if _, parentExists := byName[parent]; parentExists {
 				if _, parentKnown := known[parent]; !parentKnown {
-					if matchesScope(parent, spec.Scope) {
+					if util.MatchesScope(parent, spec.Scope) {
 						add(parent, queue.totalMessages())
 					} else {
-						// Folding the parent in would report a name the caller
-						// excluded from the scan, so the parking queue keeps its
-						// own name and count instead.
+						// The parent is outside the caller's scope, so report the parking queue under
+						// its own name rather than name a queue the caller excluded.
 						add(queue.Name, queue.totalMessages())
 					}
 				}
@@ -444,36 +424,23 @@ func (a *adminOperations) scanOrphans(ctx context.Context, spec driver.TopologyS
 	}
 }
 
-func (a *adminOperations) freshQueueList(ctx context.Context, scopes []string) ([]managementQueue, error) {
+func (a *admin) freshQueueListOn(ctx context.Context, ch *adminChannel, scopes []string) ([]managementQueue, error) {
 	queues, err := a.conn.management.listQueues(ctx)
 	if err != nil {
 		return nil, err
 	}
 	for index := range queues {
 		queue := &queues[index]
-		if !matchesScope(queue.Name, scopes) || queue.totalMessages() > 0 {
+		if !util.MatchesScope(queue.Name, scopes) || queue.totalMessages() > 0 {
 			continue
 		}
-		ready, inspectErr := a.inspectQueue(ctx, queue.Name)
+		ready, inspectErr := a.inspectQueueOn(ctx, ch, queue.Name)
 		if inspectErr == nil && ready > 0 {
-			if int64(ready) > queue.MessagesReady {
-				queue.MessagesReady = int64(ready)
-			}
-			if int64(ready) > queue.Messages {
-				queue.Messages = int64(ready)
-			}
+			queue.MessagesReady = max(queue.MessagesReady, ready)
+			queue.Messages = max(queue.Messages, ready)
 		}
 	}
 	return queues, nil
-}
-
-func matchesScope(name string, scopes []string) bool {
-	for _, scope := range scopes {
-		if strings.HasPrefix(name, scope) {
-			return true
-		}
-	}
-	return false
 }
 
 func validateExchange(exchange driver.ExchangeSpec) error {
@@ -488,19 +455,10 @@ func validateExchange(exchange driver.ExchangeSpec) error {
 	}
 }
 
-// consumerTimeoutOption is the DriverOptions key carrying the per-queue
-// consumer timeout.
 const consumerTimeoutOption = "rabbitmq.consumerTimeout"
 
-// resolveConsumerTimeout reads the consumer timeout this driver declares as
-// x-consumer-timeout on every quorum destination queue. An absent option
-// declares nothing, leaving the broker's own timeout in force instead of
-// imposing this driver's choice on a deployment that never made one.
-//
-// A present option must be at least a millisecond. The broker reads the
-// argument as whole milliseconds, and a value that truncates to zero cancels
-// every consumer on the queue on its first delivery, so accepting it would
-// turn a typo into a subscription that never keeps a message.
+// resolveConsumerTimeout returns zero for an absent option. The driver then declares no
+// x-consumer-timeout and the broker's own timeout stays in force.
 func resolveConsumerTimeout(options map[string]string) (time.Duration, error) {
 	configured, present := options[consumerTimeoutOption]
 	if !present {
@@ -516,23 +474,14 @@ func resolveConsumerTimeout(options map[string]string) (time.Duration, error) {
 	return timeout, nil
 }
 
-// queueArguments builds the declare-time arguments for a destination queue.
-// When the queue is quorum-kind and spec carries a dead-letter route, it adds
-// x-dead-letter-strategy and x-overflow alongside the route so the broker's
-// at-least-once dead-letter delivery guarantee actually applies. RabbitMQ
-// requires all three (the DLX/DLRK pair plus both of these) together;
-// dropping any one of them downgrades dead-lettering to at-most-once with no
-// error from the broker, so a future edit that removes one of the three
-// reintroduces silent message loss and no test outside this file will fail.
-//
-// x-consumer-timeout is quorum-only. RabbitMQ 4.3 answers a classic queue
-// declared with it with a 406 PRECONDITION_FAILED - invalid arg
-// 'x-consumer-timeout' - which closes the channel, so declaring it on a
-// classic-configured connection would fail every declare rather than being
-// quietly ignored.
+// queueArguments requires x-dead-letter-strategy and x-overflow together with DLX/DLRK on
+// quorum queues for at-least-once dead-lettering; omitting either silently downgrades to
+// at-most-once. x-consumer-timeout is quorum-only (classic returns 406).
 func queueArguments(spec driver.DestinationSpec, kind queueKind, consumerTimeout time.Duration) amqp.Table {
-	args := amqp.Table{}
-	args["x-queue-type"] = string(kind)
+	args := amqp.Table{"x-queue-type": string(kind)}
+	if spec.SingleActiveConsumer {
+		args["x-single-active-consumer"] = true
+	}
 	if kind == queueKindQuorum && consumerTimeout > 0 {
 		args["x-consumer-timeout"] = consumerTimeout.Milliseconds()
 	}
@@ -553,43 +502,35 @@ func queueArguments(spec driver.DestinationSpec, kind queueKind, consumerTimeout
 	return args
 }
 
-// parkDelayFits reports whether delay can be a parked message's expiration:
-// positive, and no more than the broker's limit once rounded up to whole
-// milliseconds.
 func parkDelayFits(delay time.Duration) bool {
 	millis := parkDelayMillis(delay)
 	return millis >= 1 && millis <= maxParkDelayMillis
 }
 
-// parkDelayMillis rounds delay up to whole milliseconds, so a parked message
-// is never released before its delay.
+// parkDelayMillis rounds up to whole milliseconds and adds 1ms to absorb
+// RabbitMQ's Erlang integer-millisecond enqueue timestamp floor truncation
+// (otherwise a message published at e.g. .769ms can expire ~1ms early).
 func parkDelayMillis(delay time.Duration) int64 {
+	if delay <= 0 {
+		return 0
+	}
 	millis := int64(delay / time.Millisecond)
 	if delay%time.Millisecond != 0 {
 		millis++
 	}
-	return millis
+	return millis + 1
 }
 
-// parkQueueName names the parking queue of a delayed destination. The name
-// carries no delay: the wait is each message's own expiration, so a changed
-// delay reuses the same queue rather than declaring a new one.
 func parkQueueName(destination string) string {
 	return destination + parkingSuffix
 }
 
-// parkQueueParts returns the destination a parking queue parks for, and ok is
-// false for a name that is not a parking queue at all. The suffix is read from
-// the end, so a destination whose own name contains ".park." still resolves to
-// itself.
 func parkQueueParts(name string) (destination string, ok bool) {
 	destination, ok = strings.CutSuffix(name, parkingSuffix)
 	return destination, ok && destination != ""
 }
 
-// parkingOf names the parking queue this connection knows a destination's
-// messages may sit in, or returns false for a destination without a delay. It
-// takes the read lock itself, so a caller must not hold c.mu.
+// parkingOf takes c.mu for reading, so the caller must not hold it.
 func (c *conn) parkingOf(destination string) (string, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -599,32 +540,16 @@ func (c *conn) parkingOf(destination string) (string, bool) {
 	return parkQueueName(destination), true
 }
 
-// parkArguments builds the declare-time arguments for a destination's parking
-// queue, the holding queue a delayed message sits in until its expiration
-// passes and RabbitMQ dead-letters it onward to destination. The queue carries
-// no TTL of its own: each message carries its destination's delay as its
-// expiration, so a changed delay needs no change to the queue, which RabbitMQ
-// would refuse anyway because a queue's arguments are fixed at declare.
+// Quorum queues require x-dead-letter-strategy and x-overflow together for at-least-once
+// dead-lettering. Dropping either loses retries silently here, because dead-lettering is how a
+// parked message comes back. Classic queues do not support it, so the delay path is at-most-once
+// there. parkArguments uses per-message expiration rather than a queue TTL so delay changes reuse
+// the queue. A queue's arguments are fixed at declare, so a TTL could not follow a changed delay.
 //
-// RabbitMQ expires a message only once it reaches the head of its queue. Every
-// message on one destination normally carries the same delay, so expiry order
-// is publish order and none is held past its due time by the one ahead of it.
-// The exception is a delay change: messages published under the old delay
-// still sit ahead of the new ones, so right after a decrease, or while a rolling
-// deploy publishes both delays, a new message can wait behind an old one, for
-// at most the old delay. kind follows the connection's configured queue kind so
-// a classic-configured deployment gets classic park queues rather than a
-// hardcoded quorum type it may not support.
-//
-// On quorum, x-dead-letter-strategy and x-overflow are added alongside the
-// dead-letter exchange and routing key. All three are required together to
-// get RabbitMQ's at-least-once dead-letter delivery guarantee; the park
-// queue is the delay mechanism itself, not a failure path, so losing a
-// dead-lettered message here silently drops a retry. Removing any one of the
-// three arguments downgrades to at-most-once with no error from the broker.
-// Classic queues do not support at-least-once dead-lettering, so both are
-// omitted there and the delay path stays at-most-once on a classic
-// deployment.
+// RabbitMQ expires a message only at the head of its queue. Messages on one destination normally
+// carry the same delay, so none waits behind a message that is due later. Right after a delay is
+// lowered, or while a rolling deploy publishes both delays, a new message can wait behind an old
+// one, for at most the old delay.
 func parkArguments(destination string, kind queueKind) amqp.Table {
 	args := amqp.Table{
 		"x-queue-type":              string(kind),
@@ -638,59 +563,98 @@ func parkArguments(destination string, kind queueKind) amqp.Table {
 	return args
 }
 
-func (a *adminOperations) exchangeExists(ctx context.Context, spec driver.ExchangeSpec) (bool, error) {
-	channel, err := a.openChannel(ctx)
+// adminChannel lazily opens and reuses one AMQP channel; channel-closing errors reset it.
+type adminChannel struct {
+	admin   *admin
+	channel *amqp.Channel
+}
+
+func (c *adminChannel) get(ctx context.Context) (*amqp.Channel, error) {
+	if c.channel != nil && !c.channel.IsClosed() {
+		return c.channel, nil
+	}
+	c.reset()
+	channel, err := c.admin.openChannel(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.channel = channel
+	return channel, nil
+}
+
+func (c *adminChannel) reset() {
+	if c.channel != nil {
+		_ = c.channel.Close()
+		c.channel = nil
+	}
+}
+
+func (c *adminChannel) close() {
+	c.reset()
+}
+
+func (a *admin) exchangeExistsOn(ctx context.Context, ch *adminChannel, spec driver.ExchangeSpec) (bool, error) {
+	if a.exchangeExistsHook != nil {
+		return a.exchangeExistsHook(ctx, spec)
+	}
+	channel, err := ch.get(ctx)
 	if err != nil {
 		return false, err
 	}
-	defer channel.Close()
 	err = channel.ExchangeDeclarePassive(spec.Name, spec.Kind, spec.Durable, false, false, false, nil)
 	if err == nil {
 		return true, nil
 	}
+	ch.reset()
 	if isNotFound(err) {
 		return false, nil
 	}
 	return false, classifyAMQP("ensure_topology", driver.KindFatal, err)
 }
 
-func (a *adminOperations) declareExchange(ctx context.Context, spec driver.ExchangeSpec) error {
-	channel, err := a.openChannel(ctx)
+func (a *admin) declareExchangeOn(ctx context.Context, ch *adminChannel, spec driver.ExchangeSpec) error {
+	channel, err := ch.get(ctx)
 	if err != nil {
 		return err
 	}
-	defer channel.Close()
 	if err := channel.ExchangeDeclare(spec.Name, spec.Kind, spec.Durable, false, false, false, nil); err != nil {
+		ch.reset()
 		return classifyAMQP("ensure_topology", driver.KindFatal, err)
 	}
 	return nil
 }
 
-func (a *adminOperations) queueExists(ctx context.Context, name string, durable bool, args amqp.Table) (bool, error) {
-	channel, err := a.openChannel(ctx)
+func (a *admin) queueExistsOn(ctx context.Context, ch *adminChannel, name string, durable bool, args amqp.Table) (bool, error) {
+	if a.queueExistsHook != nil {
+		return a.queueExistsHook(ctx, name, durable, args)
+	}
+	channel, err := ch.get(ctx)
 	if err != nil {
 		return false, err
 	}
-	defer channel.Close()
 	declaredDurable, autoDelete, exclusive := queueFlags(durable, a.conn.queueKind)
 	_, err = channel.QueueDeclarePassive(name, declaredDurable, autoDelete, exclusive, false, args)
 	if err == nil {
 		return true, nil
 	}
+	ch.reset()
 	if isNotFound(err) {
 		return false, nil
 	}
 	return false, classifyAMQP("ensure_topology", driver.KindFatal, err)
 }
 
-func (a *adminOperations) declareQueue(ctx context.Context, name string, durable bool, args amqp.Table) error {
-	channel, err := a.openChannel(ctx)
+func (a *admin) declareQueueOn(ctx context.Context, ch *adminChannel, name string, durable bool, args amqp.Table) error {
+	if a.declareQueueHook != nil {
+		return a.declareQueueHook(ctx, name, durable, args)
+	}
+	channel, err := ch.get(ctx)
 	if err != nil {
 		return err
 	}
-	defer channel.Close()
 	declaredDurable, autoDelete, exclusive := queueFlags(durable, a.conn.queueKind)
 	if _, err := channel.QueueDeclare(name, declaredDurable, autoDelete, exclusive, false, args); err != nil {
+		ch.reset()
 		return classifyAMQP("ensure_topology", driver.KindFatal, err)
 	}
 	if declaredDurable != durable {
@@ -699,34 +663,32 @@ func (a *adminOperations) declareQueue(ctx context.Context, name string, durable
 	return nil
 }
 
-// queueFlags resolves the declare flags for one destination: the durability
-// the spec asked for, except that a quorum queue is durable by definition, so
-// kind upgrades a non-durable request instead of leaving the broker to refuse
-// the declare. The caller reports that upgrade rather than applying it
-// silently.
+// queueFlags returns the durable, autoDelete and exclusive declare flags. A quorum queue is always
+// durable and the broker refuses a non-durable one, so kind overrides the request; declareQueueOn
+// reports that upgrade.
 func queueFlags(durable bool, kind queueKind) (bool, bool, bool) {
-	if kind == queueKindQuorum {
-		return true, false, false
-	}
-	if durable {
+	if kind == queueKindQuorum || durable {
 		return true, false, false
 	}
 	return false, false, true
 }
 
-func (a *adminOperations) bindQueue(ctx context.Context, binding driver.BindingSpec) error {
-	channel, err := a.openChannel(ctx)
+func (a *admin) bindQueueOn(ctx context.Context, ch *adminChannel, binding driver.BindingSpec) error {
+	if a.bindQueueHook != nil {
+		return a.bindQueueHook(ctx, binding)
+	}
+	channel, err := ch.get(ctx)
 	if err != nil {
 		return err
 	}
-	defer channel.Close()
 	if err := channel.QueueBind(binding.Destination, "", binding.Source, false, nil); err != nil {
+		ch.reset()
 		return classifyAMQP("ensure_topology", driver.KindFatal, err)
 	}
 	return nil
 }
 
-func (a *adminOperations) openChannel(ctx context.Context) (*amqp.Channel, error) {
+func (a *admin) openChannel(ctx context.Context) (*amqp.Channel, error) {
 	channel, err := a.conn.openChannel(ctx)
 	if err != nil {
 		return nil, classifyAMQP("ensure_topology", driver.KindTransient, err)

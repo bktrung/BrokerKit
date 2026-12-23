@@ -1,9 +1,11 @@
-package f1
+package brokerkit
 
 import (
+	"cmp"
 	"context"
 	cryptorand "crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 // Publisher publishes encoded events through a Client's connected driver. A
@@ -123,7 +125,7 @@ func WithExpiry(expiry time.Time) PublishOption {
 func WithMaxAttempts(attempts int) PublishOption {
 	return publishOption(func(options *publishOptions) error {
 		if attempts < 1 {
-			return fmt.Errorf("f1: WithMaxAttempts requires attempts >= 1")
+			return fmt.Errorf("brokerkit: WithMaxAttempts requires attempts >= 1")
 		}
 		options.maxAttempts = attempts
 		return nil
@@ -141,17 +143,16 @@ func publishOption(apply func(*publishOptions) error) PublishOption {
 // derive instead. A trailing version segment of the form .v<N> is stripped,
 // and a value without that suffix is used as-is.
 func (p *Publisher) Publish(ctx context.Context, eventType string, payload any, opts ...PublishOption) (string, error) {
-	result, err := p.PublishBatch(ctx, []Message{{EventType: eventType, Payload: payload, Opts: opts}})
-	if err != nil {
+	var msg [1]Message
+	msg[0] = Message{EventType: eventType, Payload: payload, Opts: opts}
+	var results [1]MessageResult
+	if err := p.publishBatchInto(ctx, msg[:], results[:]); err != nil {
 		return "", err
 	}
-	if len(result.Results) == 0 || result.Results[0].Err != nil {
-		if len(result.Results) == 0 {
-			return "", errors.New("f1: publish produced no result")
-		}
-		return "", result.Results[0].Err
+	if results[0].Err != nil {
+		return "", results[0].Err
 	}
-	return result.Results[0].ID, nil
+	return results[0].ID, nil
 }
 
 // PublishBatch publishes messages synchronously without an atomicity claim.
@@ -159,197 +160,143 @@ func (p *Publisher) Publish(ctx context.Context, eventType string, payload any, 
 // in BatchResult, and returns transport-wide failures as the method error.
 func (p *Publisher) PublishBatch(ctx context.Context, messages []Message) (BatchResult, error) {
 	result := BatchResult{Results: make([]MessageResult, len(messages))}
+	err := p.publishBatchInto(ctx, messages, result.Results)
+	return result, err
+}
+
+func (p *Publisher) publishBatchInto(ctx context.Context, messages []Message, results []MessageResult) error {
 	if p == nil || p.client == nil {
-		return result, errors.New("f1: publisher is not connected")
+		return errors.New("brokerkit: publisher is not connected")
 	}
 	if len(messages) == 0 {
-		return result, nil
+		return nil
 	}
+	c := p.client
 
-	// Close is a barrier: a publish admitted here, before closing is set,
-	// is counted as in flight for Close's idle wait for the rest of this
-	// call, however long buildOutbound's caller-supplied codec work takes.
-	// A publish that reaches this check after Close has already set closing
-	// is rejected immediately; it is never given the chance to slip through
-	// a later check while Close is already tearing the connection down.
-	p.client.mu.Lock()
-	if err := p.client.admit(workPublishEntry, 0); err != nil {
-		p.client.mu.Unlock()
-		return result, err
+	// Close is a barrier: a publish admitted here is counted as in flight for
+	// Close's idle wait for the rest of this call, however long buildOutbound's
+	// caller-supplied codec work takes. The connection's incarnation is read in
+	// the same section, so the producer admission later re-checks the claim of
+	// the connection this publish was admitted on.
+	c.mu.Lock()
+	if err := c.admit(workPublishEntry, 0); err != nil {
+		c.mu.Unlock()
+		return err
 	}
-	// The connection and its incarnation are one value, read in the section
-	// that records this publish as in flight: the admission the producer build
-	// later takes belongs to the connection that was current when the publish
-	// was admitted, and the epoch travels with it as the claim the build is
-	// re-checked against. Reading the epoch anywhere else would compare a claim
-	// about one incarnation against another.
-	current := p.client.current
-	epoch := current.epoch
-	effective := p.client.effective
-	headerMaxBytes := effectiveHeaderLimit(p.client.config.Codec.MaxHeaderBytes, effective.MaxHeaderBytes)
-	options := p.client.options
-	source := p.client.source
-	producerIdentity := p.client.producer
-	maxBodyBytes := p.client.config.Codec.MaxBodyBytes
-	beginPublish(p.client)
-	p.client.mu.Unlock()
-	defer endPublish(p.client)
+	epoch, effective := c.current.epoch, c.effective
+	beginPublish(c)
+	c.mu.Unlock()
+	defer endPublish(c)
 
-	// The observer is read once after the admission section releases c.mu.
-	// recordObserverPanic takes c.mu, so the publish start must come after
-	// the Unlock above. Values only; nothing escapes on the nil path.
-	observer := p.client.observer
-	observeCtx := ctx
-	var publishGuard observerFinishGuard
-	observed := false
-	if observer != nil {
-		start := StartEvent{
-			Kind:      ObserverPublish,
-			At:        options.clock.Now(),
-			Route:     PublishRoutePrimary,
-			BatchSize: len(messages),
-		}
-		nextCtx, token := p.client.observeStart(ctx, start)
-		observeCtx = nextCtx
-		publishGuard = p.client.newObserverGuard(ObserverPublish, token)
-		observed = true
-		defer publishGuard.abandon()
+	if c.observer == nil {
+		_, err := c.publishAdmitted(ctx, ctx, epoch, effective, messages, results)
+		return err
 	}
+	// The observer runs only after c.mu is released, because recording a panic in
+	// it takes c.mu.
+	observeCtx, token := c.observeStart(ctx, StartEvent{
+		Kind:      ObserverPublish,
+		At:        c.options.clock.Now(),
+		Route:     PublishRoutePrimary,
+		BatchSize: len(messages),
+	})
+	guard := c.newObserverGuard(ObserverPublish, token)
+	defer guard.abandon()
+	fields, err := c.publishAdmitted(ctx, observeCtx, epoch, effective, messages, results)
+	finishPrimaryPublish(&guard, fields, err, results)
+	return err
+}
 
-	outbound := make([]driver.OutboundMessage, len(messages))
-	ids := make([]string, len(messages))
-	var publishFields primaryPublishFields
+// publishAdmitted builds and sends one admitted batch and fills results. The
+// returned fields are zero when a message could not be built.
+func (c *Client) publishAdmitted(ctx, observeCtx context.Context, epoch uint64, effective driver.Capabilities, messages []Message, results []MessageResult) (primaryPublishFields, error) {
+	var single [1]driver.OutboundMessage
+	outbound := single[:]
+	if len(messages) > 1 {
+		outbound = make([]driver.OutboundMessage, len(messages))
+	}
+	headerMaxBytes := effectiveHeaderLimit(c.config.Codec.MaxHeaderBytes, effective.MaxHeaderBytes)
+	maxBodyBytes := c.config.Codec.MaxBodyBytes
+	var fields primaryPublishFields
 	for i, message := range messages {
-		outboundMessage, id, err := buildOutbound(ctx, observeCtx, p.client, options, effective, headerMaxBytes, source, producerIdentity, message, &publishFields)
+		built, id, err := c.buildOutbound(ctx, observeCtx, effective, headerMaxBytes, message, &fields)
+		// This limit applies only to a publish this call originated. The SDK's
+		// retry and dead-letter republishes carry an already accepted body
+		// forward and are exempt: refusing them would lose the message.
+		if err == nil && maxBodyBytes > 0 && len(built.Body) > maxBodyBytes {
+			err = fmt.Errorf("body exceeds codec.maxBodyBytes (%d)", maxBodyBytes)
+		}
 		if err != nil {
-			methodErr := fmt.Errorf("f1: message %d: %w", i, err)
-			if observed {
-				finishPrimaryPublish(&publishGuard, FinishEvent{Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(methodErr)}, result.Results)
-			}
-			return result, methodErr
+			clear(results)
+			return primaryPublishFields{}, fmt.Errorf("brokerkit: message %d: %w", i, err)
 		}
-		// codec.maxBodyBytes is a caller-facing guardrail: it exists so an
-		// application publish with an oversized payload fails fast and
-		// visibly, the same way an oversized inbound delivery is
-		// dead-lettered. It is enforced only here, on a publish this call
-		// originated. The SDK's own retry, DLQ, and backstop republishes
-		// (worker.go) carry the already-received body forward unchanged and
-		// are deliberately exempt: applying this limit to a successor copy
-		// would turn a body that was already accepted once into a new,
-		// silent message-loss path, which is exactly the class of bug the
-		// SDK's own retry and DLQ handling exists to prevent.
-		if maxBodyBytes > 0 && len(outboundMessage.Body) > maxBodyBytes {
-			methodErr := fmt.Errorf("f1: message %d: body exceeds codec.maxBodyBytes (%d)", i, maxBodyBytes)
-			if observed {
-				finishPrimaryPublish(&publishGuard, FinishEvent{Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(methodErr)}, result.Results)
-			}
-			return result, methodErr
-		}
-		outbound[i] = outboundMessage
-		ids[i] = id
-	}
-	var publishTopic string
-	var publishPriority Priority
-	if publishFields.set && !publishFields.topicMixed {
-		publishTopic = publishFields.topic
-	}
-	priorityKnown := publishFields.set && !publishFields.priorityMixed
-	if priorityKnown {
-		publishPriority = publishFields.priority
+		outbound[i] = built
+		results[i].ID = id
 	}
 
-	// This publish was already admitted by its entry gate above and is counted
-	// in Close's idle wait, so the lifecycle may legitimately have moved to
-	// Draining by now; only a closed client, a torn-down producer, or a failed
-	// or replaced connection stop it from proceeding. The producer-teardown
-	// refusal cannot fire on this path: beginPublish above already counted this
-	// call as in flight, and producerTeardown is only set once the publish-idle
-	// wait observes zero in-flight publishes, which cannot happen while this
-	// call is one of them. Moving beginPublish to run after this check would
-	// break that.
-	built := p.client.sharedProducer(ctx, workPublish, epoch, nil)
-	if built.refused != nil {
-		if observed {
-			finishPrimaryPublish(&publishGuard, FinishEvent{Topic: publishTopic, Priority: publishPriority, PriorityKnown: priorityKnown, Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(built.refused)}, result.Results)
-		}
-		return result, built.refused
+	// The call is already counted in Close's idle wait, so the lifecycle may
+	// have moved to Draining by now; only a closed client or a failed or
+	// replaced connection stops it here. The producer teardown cannot: it is set
+	// only once no publish is in flight, and this one was counted before this
+	// check. Counting it later would lose that guarantee.
+	shared := c.sharedProducer(ctx, workPublish, epoch, nil)
+	if shared.refused != nil {
+		clear(results)
+		return fields, shared.refused
 	}
-	if built.buildErr != nil {
-		warnUnclassifiedWithContext(p.client.options.logger, observeCtx, built.buildErr)
-		requestReconnectOnTransient(ctx, p.client, built.buildErr, epoch)
-		methodErr := fmt.Errorf("f1: create publisher: %w", built.buildErr)
-		if observed {
-			finishPrimaryPublish(&publishGuard, FinishEvent{Topic: publishTopic, Priority: publishPriority, PriorityKnown: priorityKnown, Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(methodErr)}, result.Results)
-		}
-		return result, methodErr
+	if shared.buildErr != nil {
+		clear(results)
+		warnUnclassifiedWithContext(c.options.logger, observeCtx, shared.buildErr)
+		requestReconnectOnTransient(ctx, c, shared.buildErr, epoch)
+		return fields, fmt.Errorf("brokerkit: create publisher: %w", shared.buildErr)
 	}
-	publishErr := built.producer.Publish(ctx, outbound...)
-	if publishErr == nil {
-		for i, id := range ids {
-			result.Results[i].ID = id
-		}
-		if observed {
-			finishPrimaryPublish(&publishGuard, FinishEvent{Topic: publishTopic, Priority: publishPriority, PriorityKnown: priorityKnown, Outcome: ObserverOutcomeOK}, result.Results)
-		}
-		return result, nil
+	err := shared.producer.Publish(ctx, outbound...)
+	if err == nil {
+		return fields, nil
 	}
-
-	warnPublishError(p.client.options.logger, observeCtx, publishErr)
-	requestReconnectOnTransient(ctx, p.client, publishErr, epoch)
-	partial, ok := errors.AsType[*driver.PublishError](publishErr)
-	if ok && len(partial.Failed) > 0 && !failedIndexesInRange(partial.Failed, len(ids)) {
+	warnPublishError(c.options.logger, observeCtx, err)
+	requestReconnectOnTransient(ctx, c, err, epoch)
+	if partial, ok := errors.AsType[*driver.PublishError](err); ok && len(partial.Failed) > 0 {
+		if failedIndexesInRange(partial.Failed, len(results)) {
+			for index, cause := range partial.Failed {
+				if cause == nil {
+					// The driver listed the message as failed without saying
+					// why; it still failed, so it must not read as published.
+					cause = errPublishFailedWithoutCause
+				}
+				results[index] = MessageResult{Err: cause}
+			}
+			return fields, nil
+		}
 		// A failure the report cannot place on a message leaves no way to tell
 		// which messages were published, so the whole batch reads as failed.
-		publishErr = fmt.Errorf("f1: the driver reported a failed message outside the batch: %w", publishErr)
-		partial = nil
+		err = fmt.Errorf("brokerkit: the driver reported a failed message outside the batch: %w", err)
 	}
-	if partial != nil && len(partial.Failed) > 0 {
-		for i, id := range ids {
-			result.Results[i].ID = id
-		}
-		failed := make([]int, 0, len(partial.Failed))
-		for index := range partial.Failed {
-			failed = append(failed, index)
-		}
-		slices.Sort(failed)
-		for _, index := range failed {
-			cause := partial.Failed[index]
-			if cause == nil {
-				// The driver listed the message as failed without saying
-				// why; it still failed, so it must not read as published.
-				cause = errPublishFailedWithoutCause
-			}
-			result.Results[index].ID = ""
-			result.Results[index].Err = cause
-		}
-		if observed {
-			var firstErr error
-			for _, r := range result.Results {
-				if r.Err != nil {
-					firstErr = r.Err
-					break
-				}
-			}
-			finishPrimaryPublish(&publishGuard, FinishEvent{Topic: publishTopic, Priority: publishPriority, PriorityKnown: priorityKnown, Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(firstErr)}, result.Results)
-		}
-		return result, nil
+	for i := range results {
+		results[i] = MessageResult{Err: err}
 	}
-	for i := range result.Results {
-		result.Results[i].Err = publishErr
-	}
-	if observed {
-		finishPrimaryPublish(&publishGuard, FinishEvent{Topic: publishTopic, Priority: publishPriority, PriorityKnown: priorityKnown, Outcome: ObserverOutcomeError, ErrorClass: errorClassOf(publishErr)}, result.Results)
-	}
-	return result, publishErr
+	return fields, err
 }
 
 // finishPrimaryPublish keeps raw application errors outside the observer
-// boundary. Callers gate it on observation so an unobserved publish does not
-// allocate or classify an additional result slice.
-func finishPrimaryPublish(guard *observerFinishGuard, event FinishEvent, results []MessageResult) {
-	event.Results = make([]ObserverMessageResult, len(results))
+// boundary: the event carries the class of err, or of the first message that
+// failed when the call itself succeeded.
+func finishPrimaryPublish(guard *observerFinishGuard, fields primaryPublishFields, err error, results []MessageResult) {
+	event := FinishEvent{Outcome: ObserverOutcomeOK, Results: make([]ObserverMessageResult, len(results))}
 	for i, result := range results {
 		event.Results[i] = ObserverMessageResult{ID: result.ID, ErrorClass: errorClassOf(result.Err)}
+		if err == nil {
+			err = result.Err
+		}
+	}
+	if err != nil {
+		event.Outcome, event.ErrorClass = ObserverOutcomeError, errorClassOf(err)
+	}
+	if !fields.topicMixed {
+		event.Topic = fields.topic
+	}
+	if fields.set && !fields.priorityMixed {
+		event.Priority, event.PriorityKnown = fields.priority, true
 	}
 	guard.finishWith(event)
 }
@@ -365,7 +312,7 @@ func failedIndexesInRange(failed map[int]error, size int) bool {
 
 // errPublishFailedWithoutCause stands in for the nil cause of a message a
 // driver reported as failed.
-var errPublishFailedWithoutCause = errors.New("f1: the driver reported the message as not published without a cause")
+var errPublishFailedWithoutCause = errors.New("brokerkit: the driver reported the message as not published without a cause")
 
 func warnPublishError(logger *slog.Logger, ctx context.Context, err error) {
 	if logger == nil {
@@ -390,7 +337,7 @@ func warnUnclassifiedWithContext(logger *slog.Logger, ctx context.Context, err e
 		return
 	}
 	if _, classified := driver.Classify(err); !classified {
-		logger.LogAttrs(ctx, slog.LevelWarn, "f1 unclassified publish error", slog.Any("error", err))
+		logger.LogAttrs(ctx, slog.LevelWarn, "brokerkit unclassified publish error", slog.Any("error", err))
 	}
 }
 
@@ -403,9 +350,6 @@ type primaryPublishFields struct {
 }
 
 func (f *primaryPublishFields) record(topic string, priority Priority) {
-	if f == nil {
-		return
-	}
 	if !f.set {
 		f.topic = topic
 		f.priority = priority
@@ -416,20 +360,18 @@ func (f *primaryPublishFields) record(topic string, priority Priority) {
 	f.priorityMixed = f.priorityMixed || f.priority != priority
 }
 
-func buildOutbound(ctx, observeCtx context.Context, c *Client, options clientOptions, effective driver.Capabilities, headerMaxBytes int, source, producerIdentity string, message Message, fields *primaryPublishFields) (driver.OutboundMessage, string, error) {
+func (c *Client) buildOutbound(ctx, observeCtx context.Context, effective driver.Capabilities, headerMaxBytes int, message Message, fields *primaryPublishFields) (driver.OutboundMessage, string, error) {
 	if err := ctx.Err(); err != nil {
 		return driver.OutboundMessage{}, "", err
 	}
 	if message.EventType == "" {
 		return driver.OutboundMessage{}, "", errors.New("event type must not be empty")
 	}
+	publish := publishOptions{priority: PriorityMedium}
 	for _, option := range message.Opts {
 		if option.apply == nil {
 			return driver.OutboundMessage{}, "", errors.New("nil publish option")
 		}
-	}
-	publish := publishOptions{priority: PriorityMedium}
-	for _, option := range message.Opts {
 		if err := option.apply(&publish); err != nil {
 			return driver.OutboundMessage{}, "", err
 		}
@@ -437,6 +379,7 @@ func buildOutbound(ctx, observeCtx context.Context, c *Client, options clientOpt
 	if !publish.priority.Valid() {
 		return driver.OutboundMessage{}, "", ErrInvalidPriority
 	}
+	options := &c.options
 	now := options.clock.Now().UTC()
 	id, err := newEventID(now)
 	if err != nil {
@@ -446,87 +389,61 @@ func buildOutbound(ctx, observeCtx context.Context, c *Client, options clientOpt
 	if err != nil {
 		return driver.OutboundMessage{}, "", fmt.Errorf("encode payload: %w", err)
 	}
-	topicInput := message.EventType
-	if publish.topic != "" {
-		topicInput = publish.topic
-	}
+	topicInput := cmp.Or(publish.topic, message.EventType)
 	topic := topicFor(topicInput)
 	if err := validatePublishTopic(options, topic, topicInput); err != nil {
 		return driver.OutboundMessage{}, "", err
 	}
 	fields.record(topic, publish.priority)
-	partitionKey := publish.key
-	if partitionKey == "" {
-		partitionKey = publish.subject
-	}
-	if partitionKey == "" {
-		partitionKey = id
-	}
+	partitionKey := cmp.Or(publish.key, publish.subject, id)
 	envelope := Envelope{
 		SpecVersion:     "1.0",
 		ID:              id,
-		Source:          source,
+		Source:          c.source,
 		Type:            message.EventType,
 		Time:            now,
 		DataContentType: options.codec.ContentType(),
 		Subject:         publish.subject,
-		IdempotencyKey:  publish.idempotencyKey,
+		IdempotencyKey:  cmp.Or(publish.idempotencyKey, id),
 		Priority:        publish.priority,
 		Attempt:         1,
 		CorrelationID:   publish.correlationID,
-		Producer:        producerIdentity,
+		Producer:        c.producer,
 		PartitionKey:    publish.key,
 		Expiry:          publish.expiry,
 		MaxAttempts:     publish.maxAttempts,
 		Extensions:      publish.headers,
 	}
-	if envelope.IdempotencyKey == "" {
-		envelope.IdempotencyKey = id
-	}
 	if publish.causedBy != nil {
-		envelope.CausationID = eventID(publish.causedBy)
+		envelope.CausationID = publish.causedBy.ID()
 		if publish.correlationID == "" {
-			envelope.CorrelationID = publish.causedBy.envelope.CorrelationID
-			if envelope.CorrelationID == "" {
-				envelope.CorrelationID = eventID(publish.causedBy)
-			}
+			envelope.CorrelationID = cmp.Or(publish.causedBy.envelope.CorrelationID, publish.causedBy.ID())
 		}
 		envelope.TraceParent = publish.causedBy.envelope.TraceParent
 		envelope.TraceState = publish.causedBy.envelope.TraceState
 	}
-	// The message_built stage starts after the ID and the envelope identity
-	// are known and before EncodeHeaders. The observer and the injector are
-	// read once from the client; options stays the by-value snapshot the
-	// publish uses. The guard is a value, and nothing escapes when the
-	// observer is nil.
-	observer := c.observer
-	injector := c.traceInjector
+	// The message_built stage covers trace injection and header encoding.
 	var guard observerFinishGuard
-	var base FinishEvent
-	observed := false
-	entryPoint := publishEntryPoint(source, topic, publish.priority)
-	if observer != nil {
-		correlationID := envelope.CorrelationID
-		if correlationID == "" {
-			correlationID = id
-		}
-		destination := entryPoint
-		start := StartEvent{
+	var finish FinishEvent
+	entryPoint := publishEntryPoint(c.source, topic, publish.priority)
+	if c.observer != nil {
+		correlationID := cmp.Or(envelope.CorrelationID, id)
+		var token Token
+		observeCtx, token = c.observeStart(observeCtx, StartEvent{
 			Kind:          ObserverMessageBuilt,
 			At:            options.clock.Now(),
 			Topic:         topic,
-			Destination:   destination,
+			Destination:   entryPoint,
 			MessageID:     id,
 			EventType:     message.EventType,
 			Priority:      publish.priority,
 			Attempt:       1,
 			CorrelationID: correlationID,
-		}
-		nextCtx, token := c.observeStart(observeCtx, start)
-		observeCtx = nextCtx
-		base = FinishEvent{
+		})
+		finish = FinishEvent{
+			Outcome:       ObserverOutcomeOK,
 			Topic:         topic,
-			Destination:   destination,
+			Destination:   entryPoint,
 			MessageID:     id,
 			EventType:     message.EventType,
 			Priority:      publish.priority,
@@ -535,38 +452,29 @@ func buildOutbound(ctx, observeCtx context.Context, c *Client, options clientOpt
 			CorrelationID: correlationID,
 		}
 		guard = c.newObserverGuard(ObserverMessageBuilt, token)
-		observed = true
 		defer guard.abandon()
 	}
-	if injector != nil {
+	if c.traceInjector != nil {
 		traceParent, traceState := c.injectTrace(observeCtx)
 		if traceParent != "" {
 			envelope.TraceParent = traceParent
 			envelope.TraceState = traceState
 		}
 	}
-	headerMap, err := envelope.EncodeHeaders(headerMaxBytes)
+	headers, err := envelope.encode(headerMaxBytes)
 	if err != nil {
-		if observed {
-			finish := base
-			finish.Outcome = ObserverOutcomeError
-			finish.ErrorClass = errorClassOf(err)
-			guard.finishWith(finish)
-		}
-		return driver.OutboundMessage{}, "", err
+		finish.Outcome, finish.ErrorClass = ObserverOutcomeError, errorClassOf(err)
 	}
-	if observed {
-		finish := base
-		finish.Outcome = ObserverOutcomeOK
-		guard.finishWith(finish)
+	guard.finishWith(finish) // no-op without an observer
+	if err != nil {
+		return driver.OutboundMessage{}, "", err
 	}
 	return driver.OutboundMessage{
 		Destination: entryPoint,
 		EntryPoint:  isFanoutEntryPoint(effective),
 		Key:         []byte(partitionKey),
-		Headers:     headerSlice(headerMap),
+		Headers:     headers.driverHeaders(),
 		Body:        body,
-		Priority:    priorityHint(publish.priority),
 	}, id, nil
 }
 
@@ -583,7 +491,7 @@ func topicFor(eventType string) string {
 	return before
 }
 
-func validatePublishTopic(options clientOptions, topic, topicInput string) error {
+func validatePublishTopic(options *clientOptions, topic, topicInput string) error {
 	if !options.publishTopicsSet {
 		return nil
 	}
@@ -591,17 +499,6 @@ func validatePublishTopic(options clientOptions, topic, topicInput string) error
 		return nil
 	}
 	return fmt.Errorf("topic %q derived from input %q was not listed in WithPublishTopics; listed topics: %v", topic, topicInput, options.publishTopics)
-}
-
-func priorityHint(priority Priority) uint8 {
-	switch priority {
-	case PriorityHigh:
-		return 1
-	case PriorityLow:
-		return 2
-	default:
-		return 0
-	}
 }
 
 func sourceEnvironment(source string) string {
@@ -613,7 +510,7 @@ func sourceEnvironment(source string) string {
 }
 
 func publishEntryPoint(source, topic string, priority Priority) string {
-	return "f1." + sourceEnvironment(source) + "." + topic + "." + priority.String()
+	return "brokerkit." + sourceEnvironment(source) + "." + topic + "." + priority.String()
 }
 
 // isFanoutEntryPoint reports whether a publish entry point is declared as a
@@ -647,22 +544,24 @@ func publisherTopologySpec(effective driver.Capabilities, source string, topics 
 }
 
 func newEventID(now time.Time) (string, error) {
-	var bytes [16]byte
-	if _, err := cryptorand.Read(bytes[:]); err != nil {
+	var raw [16]byte
+	if _, err := cryptorand.Read(raw[:]); err != nil {
 		return "", fmt.Errorf("generate event id: %w", err)
 	}
-	millis := uint64(now.UnixNano() / int64(time.Millisecond))
 	var timestamp [8]byte
-	binary.BigEndian.PutUint64(timestamp[:], millis)
-	copy(bytes[:6], timestamp[2:])
-	bytes[6] = (bytes[6] & 0x0f) | 0x70
-	bytes[8] = (bytes[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", binary.BigEndian.Uint32(bytes[0:4]), binary.BigEndian.Uint16(bytes[4:6]), binary.BigEndian.Uint16(bytes[6:8]), binary.BigEndian.Uint16(bytes[8:10]), bytes[10:]), nil
-}
-
-func eventID(event *Event) string {
-	if event == nil {
-		return ""
-	}
-	return event.envelope.ID
+	binary.BigEndian.PutUint64(timestamp[:], uint64(now.UnixMilli()))
+	copy(raw[:6], timestamp[2:])
+	raw[6] = (raw[6] & 0x0f) | 0x70
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	var buf [36]byte
+	hex.Encode(buf[0:8], raw[0:4])
+	buf[8] = '-'
+	hex.Encode(buf[9:13], raw[4:6])
+	buf[13] = '-'
+	hex.Encode(buf[14:18], raw[6:8])
+	buf[18] = '-'
+	hex.Encode(buf[19:23], raw[8:10])
+	buf[23] = '-'
+	hex.Encode(buf[24:36], raw[10:16])
+	return string(buf[:]), nil
 }

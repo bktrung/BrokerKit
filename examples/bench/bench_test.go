@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/drivers/inmem"
-	"github.com/bktrung/edm_sdk/internal/bench"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/drivers/inmem"
+	"github.com/bktrung/brokerkit/internal/bench"
 )
 
 const (

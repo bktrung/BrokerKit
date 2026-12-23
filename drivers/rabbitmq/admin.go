@@ -4,62 +4,31 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
-type adminOperations struct {
-	conn *conn
-	// pruneBeforeDeleteHook is a test-only synchronization seam. It remains nil
-	// in production and does not change driver behavior.
-	pruneBeforeDeleteHook func(string)
+type admin struct {
+	conn                  *conn
+	pruneBeforeDeleteHook func(string) // test-only seam; nil in production
+	exchangeExistsHook    func(context.Context, driver.ExchangeSpec) (bool, error)
+	queueExistsHook       func(context.Context, string, bool, amqp.Table) (bool, error)
+	declareQueueHook      func(context.Context, string, bool, amqp.Table) error
+	bindQueueHook         func(context.Context, driver.BindingSpec) error
 }
-
-type admin struct{ operations *adminOperations }
 
 var (
 	_ driver.Admin       = (*admin)(nil)
 	_ driver.Maintenance = (*admin)(nil)
-	_ driver.Maintenance = (*adminOperations)(nil)
 )
 
-var errQueueNotPrunable = errors.New("rabbitmq: queue is no longer prunable")
-
-type queuePruneGuardError struct {
-	reason string
-}
-
-// Error returns the reason the requested queue cannot be pruned.
-func (e *queuePruneGuardError) Error() string { return e.reason }
-
-// Unwrap returns the error identifying a queue that no longer meets the prune conditions.
-func (e *queuePruneGuardError) Unwrap() error { return errQueueNotPrunable }
-
-// EnsureTopology applies the requested topology policy and returns the resulting diff.
-func (a *admin) EnsureTopology(ctx context.Context, spec driver.TopologySpec) (driver.TopologyDiff, error) {
-	return a.operations.EnsureTopology(ctx, spec)
-}
-
-// DescribeTopology returns the current topology state for the requested names.
-func (a *admin) DescribeTopology(ctx context.Context, names []string) (driver.TopologyState, error) {
-	return a.operations.DescribeTopology(ctx, names)
-}
-
-// Purge removes messages from a destination and its parking queue, and returns the number removed.
-func (a *admin) Purge(ctx context.Context, destination string) (int64, error) {
-	return a.operations.Purge(ctx, destination)
-}
-
-// Prune processes each requested name and reports whether it was deleted or why it was retained.
-func (a *admin) Prune(ctx context.Context, names []string) ([]driver.PruneResult, error) {
-	return a.operations.Prune(ctx, names)
-}
-
-// admission is the shared Admin facade gate. Channel-creating internals retain openChannel as a second boundary.
-func (a *adminOperations) admission(ctx context.Context, operation string) error {
+// admission refuses an operation on a closed connection up front, including the operations that go
+// to the management API and never open a channel.
+func (a *admin) admission(ctx context.Context, operation string) error {
 	if err := ctx.Err(); err != nil {
 		return classify(operation, driver.KindTransient, err)
 	}
@@ -73,7 +42,7 @@ func (a *adminOperations) admission(ctx context.Context, operation string) error
 }
 
 // EnsureTopology applies the requested topology policy and returns the resulting diff.
-func (a *adminOperations) EnsureTopology(ctx context.Context, spec driver.TopologySpec) (driver.TopologyDiff, error) {
+func (a *admin) EnsureTopology(ctx context.Context, spec driver.TopologySpec) (driver.TopologyDiff, error) {
 	if err := a.admission(ctx, "ensure_topology"); err != nil {
 		return driver.TopologyDiff{}, err
 	}
@@ -81,33 +50,35 @@ func (a *adminOperations) EnsureTopology(ctx context.Context, spec driver.Topolo
 }
 
 // DescribeTopology returns the current topology state for the requested names.
-func (a *adminOperations) DescribeTopology(ctx context.Context, names []string) (driver.TopologyState, error) {
+func (a *admin) DescribeTopology(ctx context.Context, names []string) (driver.TopologyState, error) {
 	if err := a.admission(ctx, "describe_topology"); err != nil {
 		return driver.TopologyState{}, err
 	}
+	ch := adminChannel{admin: a}
+	defer ch.close()
 	depth := make(map[string]int64, len(names))
 	for _, name := range names {
-		ready, err := a.inspectQueue(ctx, name)
+		ready, err := a.inspectQueueOn(ctx, &ch, name)
 		if err != nil {
 			if isNotFound(err) {
 				return driver.TopologyState{}, classify("describe_topology", driver.KindNotFound, errors.Join(driver.ErrDestinationMissing, fmt.Errorf("destination %q is missing", name)))
 			}
 			return driver.TopologyState{}, classifyAMQP("describe_topology", driver.KindTransient, err)
 		}
-		depth[name] = int64(ready)
+		depth[name] = ready
 		if parkName, isDeferred := a.conn.parkingOf(name); isDeferred {
-			parked, parkErr := a.inspectQueue(ctx, parkName)
+			parked, parkErr := a.inspectQueueOn(ctx, &ch, parkName)
 			if parkErr != nil && !isNotFound(parkErr) {
 				return driver.TopologyState{}, classifyAMQP("describe_topology", driver.KindTransient, parkErr)
 			}
-			depth[name] += int64(parked)
+			depth[name] += parked
 		}
 	}
 	return driver.TopologyState{Depth: depth}, nil
 }
 
 // Purge removes messages from a destination and its parking queue, and returns the number removed.
-func (a *adminOperations) Purge(ctx context.Context, destination string) (int64, error) {
+func (a *admin) Purge(ctx context.Context, destination string) (int64, error) {
 	if err := a.admission(ctx, "purge"); err != nil {
 		return 0, err
 	}
@@ -129,9 +100,7 @@ func (a *adminOperations) Purge(ctx context.Context, destination string) (int64,
 	}
 	purged, err := channel.QueuePurge(parkName, false)
 	if err != nil {
-		// A parking queue that is not there holds nothing: under TopologyNone
-		// the operator may not have provisioned it yet, and Purge of the
-		// destination is still the operation an application calls to empty it.
+		// Under TopologyNone the parking queue may not be provisioned yet.
 		if isNotFound(err) {
 			return int64(count), nil
 		}
@@ -141,7 +110,7 @@ func (a *adminOperations) Purge(ctx context.Context, destination string) (int64,
 }
 
 // Prune processes each requested name and reports whether it was deleted or why it was retained.
-func (a *adminOperations) Prune(ctx context.Context, names []string) ([]driver.PruneResult, error) {
+func (a *admin) Prune(ctx context.Context, names []string) ([]driver.PruneResult, error) {
 	if err := a.admission(ctx, "prune"); err != nil {
 		return nil, err
 	}
@@ -149,242 +118,115 @@ func (a *adminOperations) Prune(ctx context.Context, names []string) ([]driver.P
 	if err != nil {
 		return nil, classifyManagement("prune", err)
 	}
+	queueSet := make(map[string]struct{}, len(queues))
+	for _, queue := range queues {
+		queueSet[queue.Name] = struct{}{}
+	}
+	ch := adminChannel{admin: a}
+	defer ch.close()
+
 	results := make([]driver.PruneResult, 0, len(names))
-	exchangeListLoaded := false
 	var exchanges []managementExchange
-	bindingsLoaded := false
-	var bindings []managementBinding
-
 	for _, name := range names {
-		result := driver.PruneResult{Name: name}
-		_, exists := findQueue(queues, name)
-		if !exists {
-			if !exchangeListLoaded {
-				exchanges, err = a.conn.management.listExchanges(ctx)
-				if err != nil {
+		var reason string
+		if _, exists := queueSet[name]; exists {
+			reason, err = a.pruneQueue(ctx, &ch, queueSet, name)
+		} else {
+			if exchanges == nil {
+				if exchanges, err = a.conn.management.listExchanges(ctx); err != nil {
 					return nil, classifyManagement("prune", err)
 				}
-				exchangeListLoaded = true
 			}
-			if _, exists = findExchange(exchanges, name); !exists {
-				result.Reason = "destination does not exist"
-				results = append(results, result)
-				continue
-			}
-			if isBuiltInExchange(name) {
-				result.Reason = fmt.Sprintf("exchange %q is built-in and cannot be deleted", name)
-				results = append(results, result)
-				continue
-			}
-
-			if !bindingsLoaded {
-				bindings, err = a.conn.management.listBindings(ctx)
-				if err != nil {
-					return nil, classifyManagement("prune", err)
-				}
-				bindingsLoaded = true
-			}
-
-			for _, binding := range bindings {
-				if binding.Source != name {
-					continue
-				}
-				result.Reason = fmt.Sprintf("exchange %q has binding to destination %q", name, binding.Destination)
-				break
-			}
-			if result.Reason != "" {
-				results = append(results, result)
-				continue
-			}
-			deleted, deleteErr := a.conn.management.deleteExchange(ctx, name)
-			if deleteErr != nil {
-				return nil, classifyManagement("prune", deleteErr)
-			}
-			if !deleted {
-				result.Reason = "exchange disappeared before deletion"
-				results = append(results, result)
-				continue
-			}
-			result.Deleted = true
-			results = append(results, result)
-			continue
+			reason, err = a.pruneExchange(ctx, exchanges, name)
 		}
-
-		parking := a.existingParkQueues(queues, name)
-		if reason, guardErr := a.pruneGuard(ctx, name, parking); guardErr != nil {
-			return nil, classifyAMQP("prune", driver.KindTransient, guardErr)
-		} else if reason != "" {
-			result.Reason = reason
-			results = append(results, result)
-			continue
-		}
-		if len(parking) > 0 {
-			queues, err = a.conn.management.listQueues(ctx)
-			if err != nil {
-				return nil, classifyManagement("prune", err)
-			}
-			if _, exists = findQueue(queues, name); !exists {
-				result.Reason = "destination disappeared before deletion"
-				results = append(results, result)
-				continue
-			}
-			if reason, guardErr := a.pruneGuard(ctx, name, parking); guardErr != nil {
-				return nil, classifyAMQP("prune", driver.KindTransient, guardErr)
-			} else if reason != "" {
-				result.Reason = reason
-				results = append(results, result)
-				continue
-			}
-			deletedAll := true
-			for _, parkName := range parking {
-				if a.pruneBeforeDeleteHook != nil {
-					a.pruneBeforeDeleteHook(parkName)
-				}
-				deleted, deleteErr := a.deleteQueue(ctx, parkName, true)
-				if errors.Is(deleteErr, errQueueNotPrunable) {
-					result.Reason = pruneDeleteReason(deleteErr, "parking destination is no longer prunable")
-					deletedAll = false
-					break
-				}
-				if deleteErr != nil {
-					return nil, classifyAMQP("prune", driver.KindTransient, deleteErr)
-				}
-				if !deleted {
-					result.Reason = "parking destination disappeared before deletion"
-					deletedAll = false
-					break
-				}
-			}
-			if !deletedAll {
-				results = append(results, result)
-				continue
-			}
-		}
-		queues, err = a.conn.management.listQueues(ctx)
 		if err != nil {
-			return nil, classifyManagement("prune", err)
+			return nil, err
 		}
-		_, exists = findQueue(queues, name)
-		if !exists {
-			result.Reason = "destination disappeared before deletion"
-			results = append(results, result)
-			continue
-		}
-		if reason, guardErr := a.pruneGuard(ctx, name, nil); guardErr != nil {
-			return nil, classifyAMQP("prune", driver.KindTransient, guardErr)
-		} else if reason != "" {
-			result.Reason = reason
-			results = append(results, result)
-			continue
-		}
-		if a.pruneBeforeDeleteHook != nil {
-			a.pruneBeforeDeleteHook(name)
-		}
-		deleted, deleteErr := a.deleteQueue(ctx, name, false)
-		if errors.Is(deleteErr, errQueueNotPrunable) {
-			result.Reason = pruneDeleteReason(deleteErr, "destination is no longer prunable")
-			results = append(results, result)
-			continue
-		}
-		if deleteErr != nil {
-			return nil, classifyAMQP("prune", driver.KindTransient, deleteErr)
-		}
-		if !deleted {
-			result.Reason = "destination disappeared before deletion"
-			results = append(results, result)
-			continue
-		}
-		result.Deleted = true
-		results = append(results, result)
+		results = append(results, driver.PruneResult{Name: name, Deleted: reason == "", Reason: reason})
 	}
 	return results, nil
 }
 
-func findQueue(queues []managementQueue, name string) (managementQueue, bool) {
-	for _, queue := range queues {
-		if queue.Name == name {
-			return queue, true
+// pruneExchange returns why the exchange was kept, or "" once it is deleted.
+func (a *admin) pruneExchange(ctx context.Context, exchanges []managementExchange, name string) (string, error) {
+	if !slices.ContainsFunc(exchanges, func(exchange managementExchange) bool { return exchange.Name == name }) {
+		return "destination does not exist", nil
+	}
+	if isBuiltInExchange(name) {
+		return fmt.Sprintf("exchange %q is built-in and cannot be deleted", name), nil
+	}
+	bindings, err := a.conn.management.listBindings(ctx)
+	if err != nil {
+		return "", classifyManagement("prune", err)
+	}
+	for _, binding := range bindings {
+		if binding.Source == name {
+			return fmt.Sprintf("exchange %q has binding to destination %q", name, binding.Destination), nil
+		}
+		if binding.DestinationType == "exchange" && binding.Destination == name {
+			return fmt.Sprintf("exchange %q has incoming binding from exchange %q", name, binding.Source), nil
 		}
 	}
-	return managementQueue{}, false
+	deleted, err := a.conn.management.deleteExchange(ctx, name)
+	switch {
+	case errors.Is(err, errExchangeInUse):
+		return "exchange is in use", nil
+	case err != nil:
+		return "", classifyManagement("prune", err)
+	case !deleted:
+		return "exchange disappeared before deletion", nil
+	}
+	return "", nil
 }
 
-func findExchange(exchanges []managementExchange, name string) (managementExchange, bool) {
-	for _, exchange := range exchanges {
-		if exchange.Name == name {
-			return exchange, true
+// pruneQueue checks the destination and its parking queue before deleting either, and returns why
+// the destination was kept, or "" once both are deleted. The parking queue is looked up by name,
+// whether or not this connection declared a delay, so messages parked by an earlier declaration
+// still guard the destination.
+func (a *admin) pruneQueue(ctx context.Context, ch *adminChannel, queues map[string]struct{}, name string) (string, error) {
+	if reason, err := a.pruneGuard(ctx, ch, name, false); reason != "" || err != nil {
+		return reason, err
+	}
+	park := parkQueueName(name)
+	if _, parked := queues[park]; parked {
+		if reason, err := a.pruneGuard(ctx, ch, park, true); reason != "" || err != nil {
+			return reason, err
+		}
+		if reason, err := a.deleteQueue(ctx, ch, queues, park, true); reason != "" || err != nil {
+			return reason, err
+		}
+		// The destination may have gained work while its parking queue was deleted.
+		if reason, err := a.pruneGuard(ctx, ch, name, false); reason != "" || err != nil {
+			return reason, err
 		}
 	}
-	return managementExchange{}, false
+	return a.deleteQueue(ctx, ch, queues, name, false)
 }
 
 func isBuiltInExchange(name string) bool {
 	return name == "" || strings.HasPrefix(name, "amq.")
 }
 
-// pruneReason reports why a destination may not be deleted yet, or an empty
-// string when it may. auxiliary names the one parking queue whose ready count
-// was just read, and is empty for the check that runs after the parking queues
-// are gone.
-func (a *adminOperations) pruneReason(name string, mainConsumers, mainReady int64, auxiliary string, auxiliaryReady int64) string {
-	if mainConsumers > 0 || a.consumerCount(name) > 0 {
-		return fmt.Sprintf("destination %q has consumers attached", name)
+// pruneGuard returns why the queue cannot be deleted now, or "" when it is idle.
+func (a *admin) pruneGuard(ctx context.Context, ch *adminChannel, name string, parking bool) (string, error) {
+	ready, consumers, err := a.inspectQueueWithConsumersOn(ctx, ch, name)
+	if isNotFound(err) {
+		return pruneLabel(parking) + " disappeared before deletion", nil
 	}
-	if mainReady > 0 {
-		return fmt.Sprintf("destination %q holds %d ready message(s)", name, mainReady)
-	}
-	if auxiliary != "" && auxiliaryReady > 0 {
-		return fmt.Sprintf("auxiliary %q holds %d ready message(s)", auxiliary, auxiliaryReady)
-	}
-	return ""
-}
-
-// pruneGuard inspects a destination and the parking queues given and returns
-// the first reason the destination may not be deleted, or an error when an
-// inspection failed for a reason other than a missing queue. An auxiliary list
-// that is empty checks the destination alone, which is the check that runs once
-// the parking queues are gone, and a destination that has disappeared is
-// reported as such rather than as a queue that failed its guard.
-func (a *adminOperations) pruneGuard(ctx context.Context, destination string, auxiliary []string) (string, error) {
-	mainReady, mainConsumers, err := a.inspectQueueWithConsumers(ctx, destination)
 	if err != nil {
-		if isNotFound(err) {
-			return "destination disappeared before deletion", nil
-		}
-		return "", err
+		return "", classifyAMQP("prune", driver.KindTransient, err)
 	}
-	if reason := a.pruneReason(destination, mainConsumers, mainReady, "", 0); reason != "" {
-		return reason, nil
-	}
-	for _, parkName := range auxiliary {
-		parkReady, parkErr := a.inspectQueue(ctx, parkName)
-		if parkErr != nil {
-			if isNotFound(parkErr) {
-				return "parking destination disappeared before deletion", nil
-			}
-			return "", parkErr
-		}
-		if reason := a.pruneReason(destination, mainConsumers, mainReady, parkName, parkReady); reason != "" {
-			return reason, nil
-		}
-	}
-	return "", nil
+	return queuePruneReason(name, ready, consumers+a.consumerCount(name), parking), nil
 }
 
-// existingParkQueues lists the parking queue of a destination when the broker
-// has it right now. The name depends only on the destination, so it is checked
-// whether or not this connection declared a delay for it: a queue left by an
-// earlier declaration still guards the destination. A parking queue that is not
-// there holds nothing and needs no guard.
-func (a *adminOperations) existingParkQueues(queues []managementQueue, destination string) []string {
-	parkName := parkQueueName(destination)
-	if _, found := findQueue(queues, parkName); found {
-		return []string{parkName}
+func pruneLabel(parking bool) string {
+	if parking {
+		return "parking destination"
 	}
-	return nil
+	return "destination"
 }
 
-func (a *adminOperations) consumerCount(destination string) int64 {
+func (a *admin) consumerCount(destination string) int64 {
 	a.conn.mu.RLock()
 	defer a.conn.mu.RUnlock()
 	var count int64
@@ -396,76 +238,59 @@ func (a *adminOperations) consumerCount(destination string) int64 {
 	return count
 }
 
-func pruneDeleteReason(err error, fallback string) string {
-	if guardErr, ok := errors.AsType[*queuePruneGuardError](err); ok {
-		return guardErr.reason
-	}
-	return fallback
-}
-
 func queuePruneReason(name string, ready, consumers int64, auxiliary bool) string {
+	label := "destination"
+	if auxiliary {
+		label = "auxiliary"
+	}
 	if consumers > 0 {
-		if auxiliary {
-			return fmt.Sprintf("auxiliary %q has consumers attached", name)
-		}
-		return fmt.Sprintf("destination %q has consumers attached", name)
+		return fmt.Sprintf("%s %q has consumers attached", label, name)
 	}
 	if ready > 0 {
-		if auxiliary {
-			return fmt.Sprintf("auxiliary %q holds %d ready message(s)", name, ready)
-		}
-		return fmt.Sprintf("destination %q holds %d ready message(s)", name, ready)
+		return fmt.Sprintf("%s %q holds %d ready message(s)", label, name, ready)
 	}
 	return ""
 }
 
-// deleteQueue uses broker preconditions for classic queues. Quorum queues
-// support no conditional delete, so their final passive-declare recheck leaves
-// a window where a message published or a consumer attached on another
-// channel between the recheck and the delete is destroyed with the queue.
-// Running both on one channel orders them against each other, not against
-// other channels' traffic.
-func (a *adminOperations) deleteQueue(ctx context.Context, name string, auxiliary bool) (bool, error) {
+// deleteQueue relies on broker preconditions for classic queues. Quorum queues lack
+// conditional delete, so repeating the guard only narrows the race window: a message published or a
+// consumer attached between the guard and the delete is lost with the queue. Using one channel for
+// both does not help, because it orders nothing against other channels.
+func (a *admin) deleteQueue(ctx context.Context, ch *adminChannel, queues map[string]struct{}, name string, parking bool) (string, error) {
+	if a.pruneBeforeDeleteHook != nil {
+		a.pruneBeforeDeleteHook(name)
+	}
+	conditional := a.conn.queueKind != queueKindQuorum
+	if !conditional {
+		if reason, err := a.pruneGuard(ctx, ch, name, parking); reason != "" || err != nil {
+			return reason, err
+		}
+	}
+	// get reuses an open channel without looking at ctx, and a cancelled caller
+	// must not have a queue deleted.
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return "", classifyAMQP("prune", driver.KindTransient, err)
 	}
-	channel, err := a.openChannel(ctx)
+	channel, err := ch.get(ctx)
 	if err != nil {
-		return false, err
+		return "", classifyAMQP("prune", driver.KindTransient, err)
 	}
-	defer channel.Close()
-
-	if a.conn.queueKind == queueKindQuorum {
-		ready, consumers, err := inspectQueueOnChannel(channel, name)
-		if err != nil {
-			if isNotFound(err) {
-				return false, nil
-			}
-			return false, err
+	if _, err := channel.QueueDelete(name, conditional, conditional, false); err != nil {
+		ch.reset()
+		switch {
+		case isPreconditionFailed(err):
+			return pruneLabel(parking) + " is no longer prunable", nil
+		case isNotFound(err):
+			delete(queues, name)
+			return pruneLabel(parking) + " disappeared before deletion", nil
 		}
-		if reason := queuePruneReason(name, ready, consumers, auxiliary); reason != "" {
-			return false, &queuePruneGuardError{reason: reason}
-		}
+		return "", classifyAMQP("prune", driver.KindTransient, err)
 	}
-	if a.conn.queueKind == queueKindQuorum {
-		_, err = channel.QueueDelete(name, false, false, false)
-	} else {
-		_, err = channel.QueueDelete(name, true, true, false)
-	}
-	if err != nil {
-		if isNotFound(err) {
-			return false, nil
-		}
-		if isPreconditionFailed(err) {
-			return false, errQueueNotPrunable
-		}
-		return false, err
-	}
-
+	delete(queues, name)
 	a.conn.mu.Lock()
 	delete(a.conn.deferred, name)
 	a.conn.mu.Unlock()
-	return true, nil
+	return "", nil
 }
 
 func isPreconditionFailed(err error) bool {
@@ -473,21 +298,31 @@ func isPreconditionFailed(err error) bool {
 	return ok && amqpErr.Code == 406
 }
 
-func (a *adminOperations) inspectQueue(ctx context.Context, name string) (int64, error) {
-	ready, _, err := a.inspectQueueWithConsumers(ctx, name)
+func (a *admin) inspectQueue(ctx context.Context, name string) (int64, error) {
+	ch := adminChannel{admin: a}
+	defer ch.close()
+	return a.inspectQueueOn(ctx, &ch, name)
+}
+
+func (a *admin) inspectQueueOn(ctx context.Context, ch *adminChannel, name string) (int64, error) {
+	ready, _, err := a.inspectQueueWithConsumersOn(ctx, ch, name)
 	return ready, err
 }
 
-func (a *adminOperations) inspectQueueWithConsumers(ctx context.Context, name string) (int64, int64, error) {
+func (a *admin) inspectQueueWithConsumersOn(ctx context.Context, ch *adminChannel, name string) (int64, int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
-	channel, err := a.openChannel(ctx)
+	channel, err := ch.get(ctx)
 	if err != nil {
 		return 0, 0, err
 	}
-	defer channel.Close()
-	return inspectQueueOnChannel(channel, name)
+	ready, consumers, err := inspectQueueOnChannel(channel, name)
+	if err != nil {
+		ch.reset()
+		return 0, 0, err
+	}
+	return ready, consumers, nil
 }
 
 func inspectQueueOnChannel(channel *amqp.Channel, name string) (int64, int64, error) {

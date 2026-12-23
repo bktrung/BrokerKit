@@ -1,4 +1,4 @@
-package f1_test
+package brokerkit_test
 
 import (
 	"maps"
@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
+	"github.com/bktrung/brokerkit"
 )
 
 func FuzzDecodeHeaders(f *testing.F) {
@@ -17,7 +17,7 @@ func FuzzDecodeHeaders(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, encoded string) {
 		headers := decodeFuzzHeaders(encoded)
-		decoded, err := f1.DecodeHeaders(headers)
+		decoded, err := brokerkit.DecodeHeaders(headers)
 		if err != nil {
 			return
 		}
@@ -26,7 +26,7 @@ func FuzzDecodeHeaders(f *testing.F) {
 		if err != nil {
 			return
 		}
-		replayed, err := f1.DecodeHeaders(reencoded)
+		replayed, err := brokerkit.DecodeHeaders(reencoded)
 		if err != nil {
 			t.Fatalf("decoding re-encoded headers: %v", err)
 		}
@@ -38,7 +38,7 @@ func FuzzDecodeHeaders(f *testing.F) {
 
 func fuzzEnvelopeHeaderSeeds() []map[string]string {
 	seeds := make([]map[string]string, 0, 16)
-	addEnvelope := func(envelope f1.Envelope) {
+	addEnvelope := func(envelope brokerkit.Envelope) {
 		headers, err := envelope.EncodeHeaders(0)
 		if err == nil {
 			seeds = append(seeds, headers)
@@ -61,10 +61,10 @@ func fuzzEnvelopeHeaderSeeds() []map[string]string {
 	e.DeathDetails = map[string]string{"tenant": "acme", "step": "charge"}
 	addEnvelope(e)
 
-	e.Forwarded = map[string]string{"f1future": "future-value"}
+	e.Forwarded = map[string]string{"brokerkitfuture": "future-value"}
 	addEnvelope(e)
 
-	e.DeathReason = f1.DeathReason("a_reason_this_build_predates")
+	e.DeathReason = brokerkit.DeathReason("a_reason_this_build_predates")
 	addEnvelope(e)
 
 	e.MaxAttempts = -1
@@ -73,23 +73,23 @@ func fuzzEnvelopeHeaderSeeds() []map[string]string {
 	addEnvelope(e)
 
 	addHeaders(map[string]string{
-		"specversion":     "1.0",
-		"id":              "archived-dependency-outage",
-		"source":          "/legacy/orders",
-		"type":            "orders.created.v1",
-		"f1priority":      "medium",
-		"f1attempt":       "2",
-		"f1deathreason":   "dependency_unavailable",
-		"f1correlationid": "archived-dependency-outage",
+		"specversion":            "1.0",
+		"id":                     "archived-dependency-outage",
+		"source":                 "/legacy/orders",
+		"type":                   "orders.created.v1",
+		"brokerkitpriority":      "medium",
+		"brokerkitattempt":       "2",
+		"brokerkitdeathreason":   "dependency_unavailable",
+		"brokerkitcorrelationid": "archived-dependency-outage",
 	})
 	addHeaders(map[string]string{
-		"specversion":   "1.0",
-		"id":            "evt-1",
-		"source":        "/prod/ingest-api",
-		"type":          "com.za.order.created.v1",
-		"time":          "2026-08-05T11:00:00Z",
-		"f1priority":    "high",
-		"f1futurething": "future-value",
+		"specversion":          "1.0",
+		"id":                   "evt-1",
+		"source":               "/prod/ingest-api",
+		"type":                 "com.za.order.created.v1",
+		"time":                 "2026-08-05T11:00:00Z",
+		"brokerkitpriority":    "high",
+		"brokerkitfuturething": "future-value",
 	})
 	addHeaders(map[string]string{
 		"specversion": "1.0",
@@ -101,13 +101,13 @@ func fuzzEnvelopeHeaderSeeds() []map[string]string {
 	malformed := map[string]string{}
 	maps.Copy(malformed, seeds[1])
 	for key, value := range map[string]string{
-		"time":          "not-a-time",
-		"f1attempt":     "not-an-int",
-		"f1maxattempts": "not-an-int",
-		"f1duetime":     "not-a-time",
-		"f1expiry":      "not-a-time",
-		"f1deathtime":   "not-a-time",
-		"f1priority":    "urgent",
+		"time":                 "not-a-time",
+		"brokerkitattempt":     "not-an-int",
+		"brokerkitmaxattempts": "not-an-int",
+		"brokerkitduetime":     "not-a-time",
+		"brokerkitexpiry":      "not-a-time",
+		"brokerkitdeathtime":   "not-a-time",
+		"brokerkitpriority":    "urgent",
 	} {
 		mutated := make(map[string]string, len(malformed))
 		maps.Copy(mutated, malformed)
@@ -146,7 +146,7 @@ func decodeFuzzHeaders(encoded string) map[string]string {
 	return headers
 }
 
-func fuzzEnvelopesEqual(left, right f1.Envelope) bool {
+func fuzzEnvelopesEqual(left, right brokerkit.Envelope) bool {
 	if left.CorrelationID == "" {
 		left.CorrelationID = left.ID
 	}

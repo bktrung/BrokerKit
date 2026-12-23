@@ -1,6 +1,6 @@
 # Writing style
 
-How the F1 docs are written: which voice each section uses, the rules every
+How the BrokerKit docs are written: which voice each section uses, the rules every
 page follows, and the shape of a deep-dive page. Read it before adding or
 rewriting a page under `docs/`.
 
@@ -9,7 +9,7 @@ rewriting a page under `docs/`.
 | Section | Directories | Voice |
 | --- | --- | --- |
 | Learn | `learn/` | Second person, task first: "Create a subscription, then call `Run`." |
-| Basics | `basics/` | Neutral explanation of what F1 does and why an application cares. |
+| Basics | `basics/` | Neutral explanation of what BrokerKit does and why an application cares. |
 | Advanced | `advanced-topics/` | The same neutral voice, for decisions that need a capacity or failure plan. |
 | Drivers | `drivers/`, `drivers-and-capabilities.md` | Neutral and exact. Configuration and provider-specific behavior. |
 | Development | `development/` | Neutral and exact. Reference for maintainers and driver authors. |
@@ -31,13 +31,12 @@ gotcha.
 
 ### ASCII only
 
-The rule in `AGENTS.md` covers docs too. No em or en dash: use
-a comma, a colon, parentheses, or a new sentence. Straight quotes only. Write
+No em or en dash: use a comma, a colon, parentheses, or a new sentence. Straight quotes only. Write
 an arrow as `->`.
 
 ### Open with the subject
 
-The first sentence says something about F1, not
+The first sentence says something about BrokerKit, not
 about the page. "Publishing validates the event, builds the envelope, and waits
 for the broker to confirm it" tells the reader more than "This page is the
 maintainer trace for publishing."
@@ -53,9 +52,9 @@ A technical use stays: "the canonical topic" names a real derived value.
 ### Plain words first, link the term
 
 Outside `development/`, write the plain phrase a Go developer already knows and
-link it to the glossary the first time it appears on a page: "F1
+link it to the glossary the first time it appears on a page: "BrokerKit
 [finishes the message](/learn/glossary#settlement) only after the retry copy is
-confirmed", not "F1 settles the original after the successor handoff". The
+confirmed", not "BrokerKit settles the original after the successor handoff". The
 project's own words stay in the glossary, in code, and in config keys, so a
 reader can still match a log line or a field name to the page.
 
@@ -72,7 +71,7 @@ reader can still match a log line or a field name to the page.
 | lane budget | wait limit |
 | retry tier, retry ladder | retry step, the list of retry delays |
 | cursor (Kafka) | committed offset |
-| native, emulated | done by the broker, done by F1 |
+| native, emulated | done by the broker, done by BrokerKit |
 | partition-bound, free scaling | limited by partition count, not limited by partitions |
 | capability report | the list of features the connected broker supports |
 | abandon (a delivery) | give up on |
@@ -101,23 +100,23 @@ bullet a bold label.
 
 ### Teach the model, not the code
 
-Pages outside `development/` explain how F1 behaves and why, in words a reader
+Pages outside `development/` explain how BrokerKit behaves and why, in words a reader
 keeps after the code changes. Internal names change on every refactor; the
 mental model does not.
 
 - Do not name tests, test files, unexported functions, internal types, or
-  internal constants. Say what the code does: "F1 registers the delivery before
+  internal constants. Say what the code does: "BrokerKit registers the delivery before
   it queues it", not "`enqueueDelivery` calls `registry.Add`".
-- Name only the public API a user types: `f1.Subscribe`, `f1.Terminal`,
+- Name only the public API a user types: `brokerkit.Subscribe`, `brokerkit.Terminal`,
   `Subscription.Prefetch`, config keys, and CLI or `make` targets.
-- Do not quote internal numbers that are not configuration. "F1 retries the
+- Do not quote internal numbers that are not configuration. "BrokerKit retries the
   publish a few times over a fraction of a second" survives a tuning change;
   "3 attempts, 100 ms apart" does not. Defaults a user can set are fine.
-- Code blocks show how to use F1, never how F1 is implemented.
+- Code blocks show how to use BrokerKit, never how BrokerKit is implemented.
 - Source links are rare: at most a few per page, to a file or package, never a
   line number or a `#L` range. Use the full repository URL form with no line
   anchor:
-  `https://github.com/bktrung/edm_sdk/blob/main/<path>`.
+  `https://github.com/bktrung/brokerkit/blob/main/<path>`.
 
 `development/` pages are the exception: their job is to map the code, so they
 name functions, tests and files. They still never cite a line number.
@@ -140,7 +139,7 @@ structure. Use tables for comparisons and worked traces.
 ### Mermaid vocabulary
 
 The broker is a cylinder `B[(broker)]`; the application handler is a stadium
-`H([handler])`; an F1 step is a plain rectangle; a decision is a diamond; a
+`H([handler])`; a BrokerKit step is a plain rectangle; a decision is a diamond; a
 dashed edge means the message goes back to the broker. Node labels at most three
 words. No `classDef` colors and no `style` lines: the site theme handles light
 and dark mode.
@@ -156,6 +155,11 @@ Algorithms use a static worked trace, table or timeline, checked against the
 code. An interactive figure is allowed only when stepping adds understanding,
 and only over a trace taken from the Go code, never a second implementation in
 the docs.
+
+An animated SVG is allowed for a short order of events when moving objects show
+what a diagram cannot. It has no scripts or outside files, so GitHub shows it too.
+It stays still under `prefers-reduced-motion`, and its still state must make sense
+alone.
 
 ### Configuration examples
 
@@ -178,8 +182,8 @@ concrete examples rather than simplifying away the contract.
 
 A deep dive teaches how one mechanism works and why, like an engineering blog
 post from a team that builds a platform. The reader is an outside engineer who
-may never use F1: they know Go and roughly what a message broker does, but not
-F1 itself. The page does not replace the reference: it links to Concepts or
+may never use BrokerKit: they know Go and roughly what a message broker does, but not
+BrokerKit itself. The page does not replace the reference: it links to Concepts or
 Internals for what the feature does, and spends its length on how and why.
 
 ### Voice
@@ -192,7 +196,7 @@ Internals for what the feature does, and spends its length on how and why.
 - State uncertainty plainly: "I have not measured this under load."
 - Prefer the concrete case: real numbers, a real sequence of events. A race is
   explained by its interleaving, which goroutine is where and what the other one
-  does in between, as `AGENTS.md` asks of code comments.
+  does in between.
 - Pages explain the mechanism and the reasoning as it stands today, in present
   tense. Do not write a design-history narrative or an account of what an
   earlier version did.

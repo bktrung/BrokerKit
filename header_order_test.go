@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/wire"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/wire"
 )
 
 // TestOutboundHeadersAreSortedByKey pins that the header slice of every
@@ -26,13 +26,13 @@ func TestOutboundHeadersAreSortedByKey(t *testing.T) {
 		}
 		message := producer.lastPublished(t)
 		requireSortedHeaderKeys(t, message, []string{
+			"brokerkitattempt",
+			"brokerkitcorrelationid",
+			"brokerkitidempotencykey",
+			"brokerkitpartitionkey",
+			"brokerkitpriority",
+			"brokerkitproducer",
 			"datacontenttype",
-			"f1attempt",
-			"f1correlationid",
-			"f1idempotencykey",
-			"f1partitionkey",
-			"f1priority",
-			"f1producer",
 			"id",
 			"source",
 			"specversion",
@@ -82,16 +82,16 @@ func TestOutboundHeadersAreSortedByKey(t *testing.T) {
 			t.Fatal("dispatchMessage() did not complete retry settlement")
 		}
 		requireSortedHeaderKeys(t, producer.lastPublished(t), []string{
+			"brokerkitattempt",
+			"brokerkitcorrelationid",
+			"brokerkitduetime",
+			"brokerkitidempotencykey",
+			"brokerkitmaxattempts",
+			"brokerkitoriginaldest",
+			"brokerkitpartitionkey",
+			"brokerkitpriority",
+			"brokerkitproducer",
 			"datacontenttype",
-			"f1attempt",
-			"f1correlationid",
-			"f1duetime",
-			"f1idempotencykey",
-			"f1maxattempts",
-			"f1originaldest",
-			"f1partitionkey",
-			"f1priority",
-			"f1producer",
 			"id",
 			"source",
 			"specversion",
@@ -127,15 +127,15 @@ func TestOutboundHeadersAreSortedByKey(t *testing.T) {
 			t.Fatalf("dead-letter copies = %d, want 1", len(producer.messages))
 		}
 		requireSortedHeaderKeys(t, producer.messages[0], []string{
-			"f1attempt",
-			"f1correlationid",
-			"f1deatherror",
-			"f1deathreason",
-			"f1deathtime",
-			"f1idempotencykey",
-			"f1originaldest",
-			"f1partitionkey",
-			"f1priority",
+			"brokerkitattempt",
+			"brokerkitcorrelationid",
+			"brokerkitdeatherror",
+			"brokerkitdeathreason",
+			"brokerkitdeathtime",
+			"brokerkitidempotencykey",
+			"brokerkitoriginaldest",
+			"brokerkitpartitionkey",
+			"brokerkitpriority",
 			"id",
 			"source",
 			"specversion",

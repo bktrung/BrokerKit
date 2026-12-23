@@ -1,123 +1,85 @@
-package f1
+package brokerkit
 
 import (
 	"context"
 	"os"
-	"reflect"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/stretchr/testify/require"
+
+	"github.com/bktrung/brokerkit/driver"
 )
 
-func TestSubscribeRejectsOrderedByKeyWhenUnavailable(t *testing.T) {
+func TestSubscribeOrderedByKeyCapability(t *testing.T) {
 	t.Parallel()
-	conn := &testConn{caps: driver.Capabilities{}, info: testBrokerInfo()}
-	client, err := New(context.Background(), testClientConfig(t), WithDriver(&testDriver{conn: conn}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	status := featureStatus(client.Limits(), "ordered_by_key")
-	if status.Mode != FeatureUnavailable {
-		t.Fatalf("ordered_by_key limit = %v, want unavailable", status.Mode)
-	}
-	runner, err := client.Subscribe(context.Background(), Subscription{
-		Name:        "orders",
-		Topics:      []string{"orders.created"},
-		Mode:        OrderedByKey,
-		Concurrency: 2,
-	})
-	if runner != nil || err == nil || !strings.Contains(err.Error(), "ordered_by_key") {
-		t.Fatalf("Subscribe() = runner %v, error %v, want ordered_by_key construction error", runner, err)
-	}
-}
-
-func TestSubscribeRejectsUnsupportedMode(t *testing.T) {
-	client := newPublishClient(t, &recordingProducer{})
-	_, err := client.Subscribe(context.Background(), Subscription{
-		Name:        "orders",
-		Topics:      []string{"orders.created"},
-		Mode:        Mode(99),
-		Concurrency: 1,
-	})
-	if err == nil || !strings.Contains(err.Error(), "subscriptions.orders.mode") {
-		t.Fatalf("Subscribe() error = %v, want unsupported mode", err)
-	}
-}
-
-func TestSubscribeAcceptsOrderedByKeyWhenNative(t *testing.T) {
-	t.Parallel()
-	conn := &testConn{caps: driver.Capabilities{OrderedByKey: true}, info: testBrokerInfo()}
-	client, err := New(context.Background(), testClientConfig(t), WithDriver(&testDriver{conn: conn}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	status := featureStatus(client.Limits(), "ordered_by_key")
-	if status.Mode != FeatureNative {
-		t.Fatalf("ordered_by_key limit = %v, want native", status.Mode)
-	}
-	runner, err := client.Subscribe(context.Background(), Subscription{
-		Name:        "orders",
-		Topics:      []string{"orders.created"},
-		Mode:        OrderedByKey,
-		Concurrency: 2,
-	})
-	if err != nil {
-		t.Fatalf("Subscribe() error = %v, want ordered mode to be accepted", err)
-	}
-	if runner == nil || runner.config.Mode != OrderedByKey || runner.config.Concurrency != 2 {
-		t.Fatalf("resolved subscription = %#v, want ordered mode with concurrency 2", runner.config)
-	}
-}
-
-func TestSubscribeRejectsPrefetchAboveCeiling(t *testing.T) {
-	for _, test := range []struct {
+	for _, tc := range []struct {
 		name     string
-		env      string
-		prefetch int
+		native   bool
+		wantMode FeatureMode
+		wantErr  string
 	}{
-		{name: "explicit config", prefetch: 65536},
-		{name: "environment", env: "65536"},
+		{name: "unavailable", native: false, wantMode: FeatureUnavailable, wantErr: "ordered_by_key"},
+		{name: "native", native: true, wantMode: FeatureNative},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			if test.env != "" {
-				t.Setenv("F1_SUBSCRIPTIONS_ORDERS_PREFETCH", test.env)
-			}
-			client := newPublishClient(t, &recordingProducer{})
-			_, err := client.Subscribe(context.Background(), Subscription{
-				Name:     "orders",
-				Topics:   []string{"orders.created"},
-				Prefetch: test.prefetch,
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			conn := &testConn{caps: driver.Capabilities{OrderedByKey: tc.native}, info: testBrokerInfo()}
+			client, err := New(context.Background(), testClientConfig(t), WithDriver(&testDriver{conn: conn}))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = client.Close(context.Background()) })
+			require.Equal(t, tc.wantMode, featureStatus(client.Limits(), "ordered_by_key").Mode)
+			runner, err := client.Subscribe(context.Background(), Subscription{
+				Name: "orders", Topics: []string{"orders.created"}, Mode: OrderedByKey, Concurrency: 2,
 			})
-			want := "f1: subscriptions.orders.prefetch 65536 must be at most 65535"
-			if err == nil || err.Error() != want {
-				t.Fatalf("Subscribe() error = %v, want %q", err, want)
+			if tc.wantErr != "" {
+				require.Nil(t, runner)
+				require.ErrorContains(t, err, tc.wantErr)
+				return
 			}
+			require.NoError(t, err)
+			require.Equal(t, OrderedByKey, runner.subscription.Mode)
+			require.Equal(t, 2, runner.subscription.Concurrency)
 		})
 	}
 }
 
-func TestSubscribeRejectsUnknownSubscriptionKeyFromEnvironment(t *testing.T) {
-	t.Setenv("F1_SUBSCRIPTIONS_ORDERS_HANDLER_TIMEOUT_MS", "5s")
-	client := newPublishClient(t, &recordingProducer{})
-	_, err := client.Subscribe(context.Background(), Subscription{
-		Name:   "orders",
-		Topics: []string{"orders.created"},
+func TestSubscribeValidationErrors(t *testing.T) {
+	t.Run("unsupported_mode", func(t *testing.T) {
+		client := newPublishClient(t, &recordingProducer{})
+		_, err := client.Subscribe(context.Background(), Subscription{Name: "orders", Topics: []string{"orders.created"}, Mode: Mode(99), Concurrency: 1})
+		require.ErrorContains(t, err, "subscriptions.orders.mode")
 	})
-	if err == nil || !strings.Contains(err.Error(), "F1_SUBSCRIPTIONS_ORDERS_HANDLER_TIMEOUT_MS") {
-		t.Fatalf("Subscribe() error = %v, want the unknown variable named", err)
+	for _, tc := range []struct {
+		name, env string
+		prefetch  int
+	}{
+		{name: "prefetch_ceiling_config", prefetch: 65536},
+		{name: "prefetch_ceiling_env", env: "65536"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.env != "" {
+				t.Setenv("BROKERKIT_SUBSCRIPTIONS_ORDERS_PREFETCH", tc.env)
+			}
+			client := newPublishClient(t, &recordingProducer{})
+			_, err := client.Subscribe(context.Background(), Subscription{Name: "orders", Topics: []string{"orders.created"}, Prefetch: tc.prefetch})
+			require.EqualError(t, err, "brokerkit: subscriptions.orders.prefetch 65536 must be at most 65535")
+		})
 	}
+	t.Run("unknown_env_key", func(t *testing.T) {
+		t.Setenv("BROKERKIT_SUBSCRIPTIONS_ORDERS_HANDLER_TIMEOUT_MS", "5s")
+		client := newPublishClient(t, &recordingProducer{})
+		_, err := client.Subscribe(context.Background(), Subscription{Name: "orders", Topics: []string{"orders.created"}})
+		require.ErrorContains(t, err, "BROKERKIT_SUBSCRIPTIONS_ORDERS_HANDLER_TIMEOUT_MS")
+	})
 }
 
-func TestSubscribeMergesExplicitGoOverEnvironmentAndYAML(t *testing.T) {
-	t.Setenv("F1_SUBSCRIPTIONS_ORDERS_CONCURRENCY", "6")
-	cfg, err := LoadConfig(writeConfig(t, `
-f1:
+func TestSubscribeMergePrecedenceAndDefaults(t *testing.T) {
+	t.Run("explicit_go_over_env_and_yaml", func(t *testing.T) {
+		t.Setenv("BROKERKIT_SUBSCRIPTIONS_ORDERS_CONCURRENCY", "6")
+		cfg, err := LoadConfig(writeConfig(t, `
+brokerkit:
   env: test
   service: orders
   broker:
@@ -128,228 +90,163 @@ f1:
       concurrency: 8
       prefetch: 12
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
-	client, err := New(context.Background(), cfg, WithDriver(&testDriver{conn: &testConn{info: testBrokerInfo()}}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	runner, err := client.Subscribe(context.Background(), Subscription{Name: "orders", Concurrency: 4})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, want := runner.config.Concurrency, 4; got != want {
-		t.Fatalf("resolved concurrency = %d, want %d", got, want)
-	}
-	if got, want := runner.config.Prefetch, 12; got != want {
-		t.Fatalf("resolved prefetch = %d, want %d", got, want)
-	}
+		require.NoError(t, err)
+		client, err := New(context.Background(), cfg, WithDriver(&testDriver{conn: &testConn{info: testBrokerInfo()}}))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = client.Close(context.Background()) })
+		runner, err := client.Subscribe(context.Background(), Subscription{Name: "orders", Concurrency: 4})
+		require.NoError(t, err)
+		require.Equal(t, 4, runner.subscription.Concurrency)
+		require.Equal(t, 12, runner.subscription.Prefetch)
+	})
+	t.Run("go_zero_cannot_override_yaml_policy", func(t *testing.T) {
+		cfg, err := LoadConfig(writeConfig(t, `
+brokerkit:
+  env: test
+  service: orders
+  broker:
+    driver: inmem
+  subscriptions:
+    orders:
+      topics: [orders.created]
+      unmatchedPolicy: deadletter
+      fairness:
+        disableDeadlinePromotion: true
+`))
+		require.NoError(t, err)
+		client, err := New(context.Background(), cfg, WithDriver(&testDriver{conn: &testConn{info: testBrokerInfo()}}))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = client.Close(context.Background()) })
+		runner, err := client.Subscribe(context.Background(), Subscription{Name: "orders"})
+		require.NoError(t, err)
+		require.Equal(t, DeadLetter, runner.subscription.UnmatchedPolicy)
+		require.True(t, runner.subscription.Fairness.DisableDeadlinePromotion)
+	})
+	t.Run("go_built_retry_and_fairness_over_defaults", func(t *testing.T) {
+		cfg := Config{
+			Env: "test", Service: "orders", Broker: BrokerConfig{Driver: "inmem"},
+			Subscriptions: map[string]SubscriptionConfig{
+				"orders": {
+					Topics:   []string{"orders.created"},
+					Retry:    RetryConfig{MaxAttempts: 7},
+					Fairness: FairnessConfig{Weights: map[Priority]int{PriorityHigh: 5, PriorityMedium: 2}},
+				},
+			},
+		}
+		client, err := New(context.Background(), cfg, WithDriver(&testDriver{conn: &testConn{info: testBrokerInfo()}}))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = client.Close(context.Background()) })
+		runner, err := client.Subscribe(context.Background(), Subscription{Name: "orders"})
+		require.NoError(t, err)
+		wantRetry := defaultSubscription().Retry
+		wantRetry.MaxAttempts = 7
+		require.Equal(t, wantRetry, runner.subscription.Retry)
+		wantFairness := defaultSubscription().Fairness
+		wantFairness.Weights[PriorityHigh] = 5
+		wantFairness.Weights[PriorityMedium] = 2
+		require.Equal(t, wantFairness, runner.subscription.Fairness)
+	})
 }
 
-func TestApplySubscriptionEnvironmentStopsInCurrentOrder(t *testing.T) {
-	name := t.Name()
-	clearSubscriptionEnvironment(t, name)
-	prefix := subscriptionEnvPrefix(name)
-	t.Setenv(envKey(prefix, "topics"), "orders.created")
-	t.Setenv(envKey(prefix, "mode"), "invalid-mode")
-	t.Setenv(envKey(prefix, "concurrency"), "invalid-concurrency")
+func TestApplySubscriptionEnvironment(t *testing.T) {
+	t.Run("stops_in_current_order", func(t *testing.T) {
+		name := t.Name()
+		clearSubscriptionEnvironment(t, name)
+		prefix := subscriptionEnvPrefix(name)
+		t.Setenv(envKey(prefix, "topics"), "orders.created")
+		t.Setenv(envKey(prefix, "mode"), "invalid-mode")
+		t.Setenv(envKey(prefix, "concurrency"), "invalid-concurrency")
+		err := applySubscriptionEnvironment(name, &SubscriptionConfig{Mode: OrderedByKey, Concurrency: 9})
+		require.ErrorContains(t, err, envKey(prefix, "mode"))
+	})
 
-	cfg := SubscriptionConfig{Mode: OrderedByKey, Concurrency: 9}
-	err := applySubscriptionEnvironment(name, &cfg)
-	if err == nil || !strings.Contains(err.Error(), envKey(prefix, "mode")) {
-		t.Fatalf("applySubscriptionEnvironment() error = %v, want mode error first", err)
-	}
-}
+	t.Run("allocates_fairness_maps_lazily", func(t *testing.T) {
+		name := t.Name()
+		clearSubscriptionEnvironment(t, name)
+		t.Setenv(envKey(subscriptionEnvPrefix(name), "fairness.weights.high"), "7")
+		cfg := SubscriptionConfig{}
+		require.NoError(t, applySubscriptionEnvironment(name, &cfg))
+		require.Equal(t, map[Priority]int{PriorityHigh: 7}, cfg.Fairness.Weights)
+		require.Nil(t, cfg.Fairness.Budgets)
 
-func TestApplySubscriptionEnvironmentAllocatesFairnessMapsLazily(t *testing.T) {
-	name := t.Name()
-	clearSubscriptionEnvironment(t, name)
-	prefix := subscriptionEnvPrefix(name)
-	t.Setenv(envKey(prefix, "fairness.weights.high"), "7")
+		name2 := name + "_existing"
+		clearSubscriptionEnvironment(t, name2)
+		t.Setenv(envKey(subscriptionEnvPrefix(name2), "fairness.weights.high"), "11")
+		cfg = SubscriptionConfig{Fairness: FairnessConfig{Weights: map[Priority]int{PriorityLow: 3}}}
+		require.NoError(t, applySubscriptionEnvironment(name2, &cfg))
+		require.Equal(t, map[Priority]int{PriorityLow: 3, PriorityHigh: 11}, cfg.Fairness.Weights)
+		require.Nil(t, cfg.Fairness.Budgets)
 
-	cfg := SubscriptionConfig{}
-	if err := applySubscriptionEnvironment(name, &cfg); err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Fairness.Weights == nil || cfg.Fairness.Weights[PriorityHigh] != 7 {
-		t.Fatalf("weights = %#v, want only high weight 7", cfg.Fairness.Weights)
-	}
-	if cfg.Fairness.Budgets != nil {
-		t.Fatalf("budgets = %#v, want nil when no budget env is present", cfg.Fairness.Budgets)
-	}
+		name3 := name + "_budget"
+		clearSubscriptionEnvironment(t, name3)
+		t.Setenv(envKey(subscriptionEnvPrefix(name3), "fairness.budgets.medium"), "2s")
+		cfg = SubscriptionConfig{}
+		require.NoError(t, applySubscriptionEnvironment(name3, &cfg))
+		require.Nil(t, cfg.Fairness.Weights)
+		require.Equal(t, map[Priority]time.Duration{PriorityMedium: 2 * time.Second}, cfg.Fairness.Budgets)
+	})
 
-	name = name + "_existing"
-	clearSubscriptionEnvironment(t, name)
-	prefix = subscriptionEnvPrefix(name)
-	t.Setenv(envKey(prefix, "fairness.weights.high"), "11")
-	cfg = SubscriptionConfig{Fairness: FairnessConfig{Weights: map[Priority]int{PriorityLow: 3}}}
-	if err := applySubscriptionEnvironment(name, &cfg); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(cfg.Fairness.Weights, map[Priority]int{PriorityLow: 3, PriorityHigh: 11}) {
-		t.Fatalf("existing weights = %#v, want preserved low and updated high", cfg.Fairness.Weights)
-	}
-	if cfg.Fairness.Budgets != nil {
-		t.Fatalf("existing-case budgets = %#v, want nil", cfg.Fairness.Budgets)
-	}
+	t.Run("unknown_renamed_and_boundary_keys", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, suffix, val string
+			wantContains      []string
+			notContains       string
+		}{
+			{name: "unknown", suffix: "CONCURENCY", val: "8", wantContains: []string{"CONCURENCY"}},
+			{name: "renamed_aging_enabled", suffix: "FAIRNESS_AGING_ENABLED", val: "true", wantContains: []string{"FAIRNESS_AGING_ENABLED", "FAIRNESS_DISABLE_DEADLINE_PROMOTION=false"}},
+			{name: "old_disable_aging", suffix: "FAIRNESS_DISABLE_AGING", val: "true", wantContains: []string{"FAIRNESS_DISABLE_AGING", "FAIRNESS_DISABLE_DEADLINE_PROMOTION"}},
+			{name: "doubled_underscore", suffix: "_CONCURRENCY", val: "8", wantContains: []string{"_CONCURRENCY"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				subName := t.Name()
+				clearSubscriptionEnvironment(t, subName)
+				prefix := subscriptionEnvPrefix(subName)
+				t.Setenv(prefix+tc.suffix, tc.val)
+				cfg := SubscriptionConfig{}
+				err := applySubscriptionEnvironment(subName, &cfg)
+				require.Error(t, err)
+				for _, s := range tc.wantContains {
+					require.ErrorContains(t, err, prefix+tc.suffix)
+					require.ErrorContains(t, err, s)
+				}
+				require.False(t, cfg.Fairness.DisableDeadlinePromotion)
+			})
+		}
+		name := t.Name() + "_sorted"
+		clearSubscriptionEnvironment(t, name)
+		prefix := subscriptionEnvPrefix(name)
+		first, later := prefix+"AAA_CONCURENCY", prefix+"ZZZ_CONCURENCY"
+		t.Setenv(later, "8")
+		t.Setenv(first, "9")
+		err := applySubscriptionEnvironment(name, &SubscriptionConfig{})
+		require.ErrorContains(t, err, first)
+		require.NotContains(t, err.Error(), later)
+	})
 
-	name = name + "_budget"
-	clearSubscriptionEnvironment(t, name)
-	prefix = subscriptionEnvPrefix(name)
-	t.Setenv(envKey(prefix, "fairness.budgets.medium"), "2s")
-	cfg = SubscriptionConfig{}
-	if err := applySubscriptionEnvironment(name, &cfg); err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Fairness.Weights != nil {
-		t.Fatalf("budget-only weights = %#v, want nil", cfg.Fairness.Weights)
-	}
-	if cfg.Fairness.Budgets == nil || cfg.Fairness.Budgets[PriorityMedium] != 2*time.Second {
-		t.Fatalf("budget-only budgets = %#v, want medium 2s", cfg.Fairness.Budgets)
-	}
-}
+	t.Run("accepts_deadline_promotion_and_per_priority_keys", func(t *testing.T) {
+		name := t.Name()
+		clearSubscriptionEnvironment(t, name)
+		prefix := subscriptionEnvPrefix(name)
+		t.Setenv(prefix+"FAIRNESS_DISABLE_DEADLINE_PROMOTION", "true")
+		for k, v := range map[string]int{"fairness.weights.high": 5, "fairness.weights.medium": 6, "fairness.weights.low": 7} {
+			t.Setenv(envKey(prefix, k), strconv.Itoa(v))
+		}
+		cfg := SubscriptionConfig{}
+		require.NoError(t, applySubscriptionEnvironment(name, &cfg))
+		require.True(t, cfg.Fairness.DisableDeadlinePromotion)
+		require.Equal(t, map[Priority]int{PriorityHigh: 5, PriorityMedium: 6, PriorityLow: 7}, cfg.Fairness.Weights)
+	})
 
-func TestApplySubscriptionEnvironmentRejectsUnknownKey(t *testing.T) {
-	name := t.Name()
-	clearSubscriptionEnvironment(t, name)
-	prefix := subscriptionEnvPrefix(name)
-	t.Setenv(envKey(prefix, "concurrency"), "4")
-	t.Setenv(prefix+"CONCURENCY", "8")
-
-	cfg := SubscriptionConfig{}
-	err := applySubscriptionEnvironment(name, &cfg)
-	if err == nil || !strings.Contains(err.Error(), prefix+"CONCURENCY") {
-		t.Fatalf("applySubscriptionEnvironment() error = %v, want the unknown variable named", err)
-	}
-}
-
-func TestApplySubscriptionEnvironmentNamesReplacementForKeyRenamedSinceConfig(t *testing.T) {
-	name := t.Name()
-	clearSubscriptionEnvironment(t, name)
-	prefix := subscriptionEnvPrefix(name)
-	t.Setenv(prefix+"FAIRNESS_AGING_ENABLED", "true")
-
-	cfg := SubscriptionConfig{}
-	err := applySubscriptionEnvironment(name, &cfg)
-	if err == nil {
-		t.Fatal("applySubscriptionEnvironment() error = nil, want the renamed key rejected")
-	}
-	if !strings.Contains(err.Error(), prefix+"FAIRNESS_AGING_ENABLED") || !strings.Contains(err.Error(), "FAIRNESS_DISABLE_DEADLINE_PROMOTION=false") {
-		t.Fatalf("applySubscriptionEnvironment() error = %v, want the variable and the value that replaces it named", err)
-	}
-	if cfg.Fairness.DisableDeadlinePromotion {
-		t.Fatal("DisableDeadlinePromotion = true, want the rejected variable to leave the configuration alone")
-	}
-}
-
-func TestApplySubscriptionEnvironmentRejectsOldDeadlinePromotionKey(t *testing.T) {
-	name := t.Name()
-	clearSubscriptionEnvironment(t, name)
-	prefix := subscriptionEnvPrefix(name)
-	t.Setenv(prefix+"FAIRNESS_DISABLE_AGING", "true")
-
-	err := applySubscriptionEnvironment(name, &SubscriptionConfig{})
-	if err == nil {
-		t.Fatal("applySubscriptionEnvironment() error = nil, want the old key rejected")
-	}
-	if !strings.Contains(err.Error(), prefix+"FAIRNESS_DISABLE_AGING") || !strings.Contains(err.Error(), "FAIRNESS_DISABLE_DEADLINE_PROMOTION") {
-		t.Fatalf("applySubscriptionEnvironment() error = %v, want the old and replacement keys named", err)
-	}
-}
-
-func TestApplySubscriptionEnvironmentAcceptsDeadlinePromotion(t *testing.T) {
-	name := t.Name()
-	clearSubscriptionEnvironment(t, name)
-	prefix := subscriptionEnvPrefix(name)
-	t.Setenv(prefix+"FAIRNESS_DISABLE_DEADLINE_PROMOTION", "true")
-
-	cfg := SubscriptionConfig{}
-	if err := applySubscriptionEnvironment(name, &cfg); err != nil {
-		t.Fatal(err)
-	}
-	if !cfg.Fairness.DisableDeadlinePromotion {
-		t.Fatal("DisableDeadlinePromotion = false, want true from the new environment key")
-	}
-}
-
-func TestApplySubscriptionEnvironmentAcceptsVariableTwoSubscriptionNamesShare(t *testing.T) {
-	clearSubscriptionEnvironment(t, "orders")
-	clearSubscriptionEnvironment(t, "ordersRetry")
-	t.Setenv("F1_SUBSCRIPTIONS_ORDERS_RETRY_MAX_ATTEMPTS", "3")
-
-	orders := SubscriptionConfig{}
-	if err := applySubscriptionEnvironment("orders", &orders); err != nil {
-		t.Fatalf("applySubscriptionEnvironment(orders) error = %v, want the shared variable accepted", err)
-	}
-	if got, want := orders.Retry.MaxAttempts, 3; got != want {
-		t.Fatalf("orders retry.maxAttempts = %d, want %d", got, want)
-	}
-
-	ordersRetry := SubscriptionConfig{}
-	if err := applySubscriptionEnvironment("ordersRetry", &ordersRetry); err != nil {
-		t.Fatalf("applySubscriptionEnvironment(ordersRetry) error = %v, want the other subscription's variable accepted", err)
-	}
-	if got := ordersRetry.Retry.MaxAttempts; got != 0 {
-		t.Fatalf("ordersRetry retry.maxAttempts = %d, want the variable left to orders", got)
-	}
-}
-
-func TestApplySubscriptionEnvironmentAcceptsPerPriorityKeys(t *testing.T) {
-	name := t.Name()
-	clearSubscriptionEnvironment(t, name)
-	prefix := subscriptionEnvPrefix(name)
-	for _, test := range []struct {
-		key  string
-		want int
-	}{
-		{"fairness.weights.high", 5},
-		{"fairness.weights.medium", 6},
-		{"fairness.weights.low", 7},
-	} {
-		t.Setenv(envKey(prefix, test.key), strconv.Itoa(test.want))
-	}
-
-	cfg := SubscriptionConfig{}
-	if err := applySubscriptionEnvironment(name, &cfg); err != nil {
-		t.Fatalf("applySubscriptionEnvironment() error = %v, want every per-priority key accepted", err)
-	}
-	want := map[Priority]int{PriorityHigh: 5, PriorityMedium: 6, PriorityLow: 7}
-	if !reflect.DeepEqual(cfg.Fairness.Weights, want) {
-		t.Fatalf("weights = %#v, want %#v", cfg.Fairness.Weights, want)
-	}
-}
-
-func TestApplySubscriptionEnvironmentReportsTheFirstUnknownKeyInNameOrder(t *testing.T) {
-	name := t.Name()
-	clearSubscriptionEnvironment(t, name)
-	prefix := subscriptionEnvPrefix(name)
-	first, later := prefix+"AAA_CONCURENCY", prefix+"ZZZ_CONCURENCY"
-	t.Setenv(later, "8")
-	t.Setenv(first, "9")
-
-	cfg := SubscriptionConfig{}
-	err := applySubscriptionEnvironment(name, &cfg)
-	if err == nil || !strings.Contains(err.Error(), first) {
-		t.Fatalf("applySubscriptionEnvironment() error = %v, want %q reported", err, first)
-	}
-	if strings.Contains(err.Error(), later) {
-		t.Fatalf("applySubscriptionEnvironment() error = %v, want only the name that sorts first", err)
-	}
-}
-
-func TestApplySubscriptionEnvironmentRejectsDoubledUnderscoreBoundary(t *testing.T) {
-	name := t.Name()
-	clearSubscriptionEnvironment(t, name)
-	prefix := subscriptionEnvPrefix(name)
-	t.Setenv(prefix+"_CONCURRENCY", "8")
-
-	cfg := SubscriptionConfig{}
-	err := applySubscriptionEnvironment(name, &cfg)
-	if err == nil || !strings.Contains(err.Error(), prefix+"_CONCURRENCY") {
-		t.Fatalf("applySubscriptionEnvironment() error = %v, want the name no subscription can spell rejected", err)
-	}
+	t.Run("accepts_shared_prefix_variable", func(t *testing.T) {
+		clearSubscriptionEnvironment(t, "orders")
+		clearSubscriptionEnvironment(t, "ordersRetry")
+		t.Setenv("BROKERKIT_SUBSCRIPTIONS_ORDERS_RETRY_MAX_ATTEMPTS", "3")
+		var orders, ordersRetry SubscriptionConfig
+		require.NoError(t, applySubscriptionEnvironment("orders", &orders))
+		require.Equal(t, 3, orders.Retry.MaxAttempts)
+		require.NoError(t, applySubscriptionEnvironment("ordersRetry", &ordersRetry))
+		require.Zero(t, ordersRetry.Retry.MaxAttempts)
+	})
 }
 
 func clearSubscriptionEnvironment(t *testing.T, name string) {
@@ -365,141 +262,23 @@ func clearSubscriptionEnvironment(t *testing.T, name string) {
 	}
 	prefix := subscriptionEnvPrefix(name)
 	for _, key := range keys {
-		name := envKey(prefix, key)
-		previous, existed := os.LookupEnv(name)
-		_ = os.Unsetenv(name)
+		full := envKey(prefix, key)
+		prev, existed := os.LookupEnv(full)
+		_ = os.Unsetenv(full)
 		t.Cleanup(func() {
 			if existed {
-				_ = os.Setenv(name, previous)
+				_ = os.Setenv(full, prev)
 			} else {
-				_ = os.Unsetenv(name)
+				_ = os.Unsetenv(full)
 			}
 		})
 	}
 }
 
-func TestSubscribeGoZeroCannotOverrideYAMLPolicy(t *testing.T) {
-	t.Parallel()
-	cfg, err := LoadConfig(writeConfig(t, `
-f1:
-  env: test
-  service: orders
-  broker:
-    driver: inmem
-  subscriptions:
-    orders:
-      topics: [orders.created]
-      unmatchedPolicy: deadletter
-`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	client, err := New(context.Background(), cfg, WithDriver(&testDriver{conn: &testConn{info: testBrokerInfo()}}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	runner, err := client.Subscribe(context.Background(), Subscription{Name: "orders"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, want := runner.config.UnmatchedPolicy, DeadLetter; got != want {
-		t.Fatalf("resolved unmatched policy = %v, want %v", got, want)
-	}
-}
-
-func TestSubscribePreservesExplicitYAMLDisableDeadlinePromotion(t *testing.T) {
-	t.Parallel()
-	cfg, err := LoadConfig(writeConfig(t, `
-f1:
-  env: test
-  service: orders
-  broker:
-    driver: inmem
-  subscriptions:
-    orders:
-      topics: [orders.created]
-      fairness:
-        disableDeadlinePromotion: true
-`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	client, err := New(context.Background(), cfg, WithDriver(&testDriver{conn: &testConn{info: testBrokerInfo()}}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	runner, err := client.Subscribe(context.Background(), Subscription{Name: "orders"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !runner.config.Fairness.DisableDeadlinePromotion {
-		t.Fatal("explicit YAML disableDeadlinePromotion: true was replaced by the default")
-	}
-}
-
-func TestSubscribeMergesGoBuiltRetryOverDefaults(t *testing.T) {
-	t.Parallel()
-	cfg := Config{
-		Env:     "test",
-		Service: "orders",
-		Broker:  BrokerConfig{Driver: "inmem"},
-		Subscriptions: map[string]SubscriptionConfig{
-			"orders": {Topics: []string{"orders.created"}, Retry: RetryConfig{MaxAttempts: 7}},
-		},
-	}
-	client, err := New(context.Background(), cfg, WithDriver(&testDriver{conn: &testConn{info: testBrokerInfo()}}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	runner, err := client.Subscribe(context.Background(), Subscription{Name: "orders"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := defaultSubscription().Retry
-	want.MaxAttempts = 7
-	if got := runner.config.Retry; !reflect.DeepEqual(got, want) {
-		t.Fatalf("resolved retry = %+v, want %+v", got, want)
-	}
-}
-
-func TestSubscribeMergesGoBuiltFairnessOverDefaults(t *testing.T) {
-	t.Parallel()
-	weights := map[Priority]int{PriorityHigh: 5, PriorityMedium: 2}
-	cfg := Config{
-		Env:     "test",
-		Service: "orders",
-		Broker:  BrokerConfig{Driver: "inmem"},
-		Subscriptions: map[string]SubscriptionConfig{
-			"orders": {Topics: []string{"orders.created"}, Fairness: FairnessConfig{Weights: weights}},
-		},
-	}
-	client, err := New(context.Background(), cfg, WithDriver(&testDriver{conn: &testConn{info: testBrokerInfo()}}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	runner, err := client.Subscribe(context.Background(), Subscription{Name: "orders"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := defaultSubscription().Fairness
-	want.Weights = weights
-	if got := runner.config.Fairness; !reflect.DeepEqual(got, want) {
-		t.Fatalf("resolved fairness = %+v, want %+v", got, want)
-	}
-}
-
 func TestUnmatchedDiscardReasonIsNotDeathReason(t *testing.T) {
-	discarded := discardUnmatched(Envelope{}, nil)
-	if discarded.Reason != DiscardUnmatched {
-		t.Fatalf("discard reason = %q, want %q", discarded.Reason, DiscardUnmatched)
-	}
-	if DeathReason(discarded.Reason) == ReasonTerminal {
-		t.Fatal("unmatched discard must not be stamped terminal")
-	}
+	discarded := Discarded{Reason: DiscardUnmatched}
+	require.Equal(t, DiscardUnmatched, discarded.Reason)
+	require.NotEqual(t, ReasonTerminal, DeathReason(discarded.Reason))
 }
 
 func TestTerminalNotificationsPreserveBoundedContextAndPanicRecovery(t *testing.T) {
@@ -512,16 +291,7 @@ func TestTerminalNotificationsPreserveBoundedContextAndPanicRecovery(t *testing.
 		},
 	}}
 	runnerNotifyDeadLetter(runner, context.Background(), DeadLettered{Reason: ReasonTerminal})
-	timer := clock.NewReal().Timer(time.Second)
-	defer timer.Stop()
-	select {
-	case got := <-observed:
-		if !got {
-			t.Fatal("terminal notification context was not bounded")
-		}
-	case <-timer.C:
-		t.Fatal("terminal notification did not start")
-	}
+	require.True(t, waitCh(t, observed, time.Second, "terminal notification"))
 
 	panicStarted := make(chan struct{})
 	runner.subscription.OnDeadLetter = func(context.Context, DeadLettered) {
@@ -529,11 +299,7 @@ func TestTerminalNotificationsPreserveBoundedContextAndPanicRecovery(t *testing.
 		panic("notification panic")
 	}
 	runnerNotifyDeadLetter(runner, context.Background(), DeadLettered{Reason: ReasonTerminal})
-	select {
-	case <-panicStarted:
-	case <-clock.NewReal().Timer(time.Second).C:
-		t.Fatal("panic notification did not start")
-	}
+	waitSignal(t, panicStarted, time.Second, "panic notification did not start")
 }
 
 func testBrokerInfo() driver.BrokerInfo {

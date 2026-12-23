@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/driver/conformance"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/driver/conformance"
 )
 
 func kafkaFaultInjector(raw driver.Conn) (conformance.FaultInjector, error) {
@@ -53,7 +53,7 @@ func kafkaRequeueActive(ctx context.Context, conn *conn, kind conformance.FaultK
 			continue
 		}
 		settlers := make([]*settler, 0, len(item.settlers))
-		for settler := range item.settlers {
+		for _, settler := range item.settlers {
 			settlers = append(settlers, settler)
 		}
 		item.mu.Unlock()
@@ -81,7 +81,7 @@ func kafkaCloseLane(ctx context.Context, conn *conn) error {
 	candidates := make([]*consumer, 0, len(consumers))
 	for _, item := range consumers {
 		item.mu.Lock()
-		if !item.stopped && !item.draining && len(item.destinations) >= 2 && item.laneFaultDestination == "" {
+		if !item.stopped && !item.draining && len(item.destinations) >= 2 {
 			candidates = append(candidates, item)
 		}
 		item.mu.Unlock()
@@ -92,14 +92,15 @@ func kafkaCloseLane(ctx context.Context, conn *conn) error {
 
 	consumer := candidates[0]
 	consumer.mu.Lock()
-	if consumer.stopped || consumer.draining || len(consumer.destinations) < 2 || consumer.laneFaultDestination != "" {
+	if consumer.stopped || consumer.draining || len(consumer.destinations) < 2 {
 		consumer.mu.Unlock()
 		return errors.New("lane channel close has no live consumer lane")
 	}
 	destination := consumer.destinations[0]
-	consumer.laneFaultDestination = destination
-	consumer.client.PauseFetchTopics(destination)
 	consumer.mu.Unlock()
+	if err := consumer.Pause(destination); err != nil {
+		return err
+	}
 	consumer.errorsMu.Lock()
 	for {
 		if consumer.errorsClosed {

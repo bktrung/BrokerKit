@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/drivers/kafka"
-	"github.com/bktrung/edm_sdk/drivers/rabbitmq"
-	"github.com/bktrung/edm_sdk/internal/bench"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/drivers/kafka"
+	"github.com/bktrung/brokerkit/drivers/rabbitmq"
+	"github.com/bktrung/brokerkit/internal/bench"
 )
 
 const (
@@ -30,7 +30,7 @@ const (
 	kafkaDriverName = "kafka"
 
 	// kafkaFixturePartitions is the partition count a Kafka run asks for when
-	// F1_KAFKA_PARTITIONS names none, which is the count this repository's
+	// BROKERKIT_KAFKA_PARTITIONS names none, which is the count this repository's
 	// fixture creates when nothing asks for one: docker/docker-compose.yml sets
 	// KAFKA_NUM_PARTITIONS to 3. A run states its own count in that variable,
 	// and the count travels to the broker as the driver option a deployment
@@ -364,11 +364,11 @@ func reportPartitions(b *testing.B, drv driver.Driver) {
 }
 
 // kafkaPartitions is the partition count a Kafka run creates its destinations
-// with, read once from F1_KAFKA_PARTITIONS. A value that is missing or unusable
+// with, read once from BROKERKIT_KAFKA_PARTITIONS. A value that is missing or unusable
 // keeps the fixture's count, so a run that states nothing measures the shape
 // the recorded baseline was taken at.
 func kafkaPartitions() int {
-	value, err := strconv.Atoi(os.Getenv("F1_KAFKA_PARTITIONS"))
+	value, err := strconv.Atoi(os.Getenv("BROKERKIT_KAFKA_PARTITIONS"))
 	if err != nil || value < 1 {
 		return kafkaFixturePartitions
 	}
@@ -399,9 +399,9 @@ func requireBenchBroker(b *testing.B, drv driver.Driver, endpoint string) {
 }
 
 func benchBrokerFailure(drv driver.Driver, endpoint string) string {
-	brokerName, envName, address := "Kafka", "F1_KAFKA_ENDPOINT", endpoint
+	brokerName, envName, address := "Kafka", "BROKERKIT_KAFKA_ENDPOINT", endpoint
 	if drv.Name() == "rabbitmq" {
-		brokerName, envName, address = "RabbitMQ", "F1_RABBITMQ_ENDPOINT", benchRabbitMQAddress(endpoint)
+		brokerName, envName, address = "RabbitMQ", "BROKERKIT_RABBITMQ_ENDPOINT", benchRabbitMQAddress(endpoint)
 	}
 	if address == "" {
 		return fmt.Sprintf("%s broker is unavailable; set %s to a reachable broker", brokerName, envName)
@@ -430,11 +430,11 @@ func benchRabbitMQAddress(endpoint string) string {
 }
 
 func kafkaEndpoint() string {
-	return benchEnv("F1_KAFKA_ENDPOINT", defaultKafkaEndpoint)
+	return benchEnv("BROKERKIT_KAFKA_ENDPOINT", defaultKafkaEndpoint)
 }
 
 func rabbitMQEndpoint() string {
-	return benchEnv("F1_RABBITMQ_ENDPOINT", defaultRabbitMQEndpoint)
+	return benchEnv("BROKERKIT_RABBITMQ_ENDPOINT", defaultRabbitMQEndpoint)
 }
 
 func benchEnv(key, fallback string) string {

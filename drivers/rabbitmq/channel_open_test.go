@@ -13,54 +13,49 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 const channelOpenTestLimit = 100 * time.Millisecond
 
-type channelOpenFrame struct {
-	channel uint16
-	class   uint16
-	method  uint16
-}
-
-// channelOpenPeer completes the real client's handshake but answers channel.open
-// only when the test releases it. Channel closes are answered and recorded, so a
-// late open must visibly release its broker channel, not just abandon a pointer.
+// channelOpenPeer completes the client's handshake but answers channel.open only when a test does
+// so. It answers and records channel closes, so a test can see that a late channel was really
+// closed.
 type channelOpenPeer struct {
 	socket      net.Conn
 	writeMu     sync.Mutex
-	frames      chan channelOpenFrame
+	frames      chan amqpFrame
 	done        chan struct{}
 	ignoreClose atomic.Bool
 }
 
 func newChannelOpenPeer(t *testing.T, wrap ...func(net.Conn) net.Conn) (*conn, *channelOpenPeer) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	peer := &channelOpenPeer{frames: make(chan channelOpenFrame, 32), done: make(chan struct{})}
+	t.Cleanup(func() { _ = ln.Close() })
+	peer := &channelOpenPeer{frames: make(chan amqpFrame, 32), done: make(chan struct{})}
 	accepted := make(chan error, 1)
 	go func() {
-		socket, acceptErr := listener.Accept()
+		sock, acceptErr := ln.Accept()
 		if acceptErr != nil {
 			accepted <- acceptErr
 			close(peer.done)
 			return
 		}
-		peer.socket = socket
+		peer.socket = sock
 		accepted <- nil
 		defer close(peer.done)
 		if peer.handshake() != nil {
-			_ = socket.Close()
+			_ = sock.Close()
 			return
 		}
 		for {
-			frame, readErr := readChannelOpenFrame(socket)
-			if readErr != nil {
+			frame, err := readAMQPFrame(sock)
+			if err != nil {
 				return
 			}
 			peer.frames <- frame
@@ -82,29 +77,30 @@ func newChannelOpenPeer(t *testing.T, wrap ...func(net.Conn) net.Conn) (*conn, *
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), channelOpenTestLimit)
 	defer cancel()
-	config := amqp.Config{Dial: func(network, address string) (net.Conn, error) {
-		socket, dialErr := (&net.Dialer{}).DialContext(ctx, network, address)
-		if dialErr != nil {
-			return nil, dialErr
-		}
-		deadline, _ := ctx.Deadline()
-		if err := socket.SetDeadline(deadline); err != nil {
-			_ = socket.Close()
-			return nil, err
-		}
-		if len(wrap) != 0 {
-			return wrap[0](socket), nil
-		}
-		return socket, nil
-	}}
-	// A final handshake frame can enqueue a heartbeat deadline reset. If
-	// CloseDeadline sets its bound before the heartbeater applies that reset,
-	// the longer read deadline overwrites the close bound. URI zero is explicit;
-	// Config's zero alone enables the client's default heartbeat negotiation.
-	raw, dialErr := amqp.DialConfig("amqp://guest:guest@"+listener.Addr().String()+"/?heartbeat=0", config)
+	// heartbeat=0 must be in the URI: a zero in Config selects the client's default. With heartbeats
+	// on, the last handshake frame can queue a read-deadline reset that lands after CloseDeadline has
+	// set its own bound and replaces it with a longer one.
+	raw, dialErr := amqp.DialConfig("amqp://guest:guest@"+ln.Addr().String()+"/?heartbeat=0", amqp.Config{
+		Dial: func(network, address string) (net.Conn, error) {
+			sock, err := (&net.Dialer{}).DialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			if dl, ok := ctx.Deadline(); ok {
+				if err := sock.SetDeadline(dl); err != nil {
+					_ = sock.Close()
+					return nil, err
+				}
+			}
+			if len(wrap) != 0 {
+				return wrap[0](sock), nil
+			}
+			return sock, nil
+		},
+	})
+	_ = ln.Close()
 	acceptErr := <-accepted
 	t.Cleanup(func() {
-		_ = listener.Close()
 		if acceptErr == nil {
 			_ = peer.socket.Close()
 		}
@@ -125,83 +121,43 @@ func newChannelOpenPeer(t *testing.T, wrap ...func(net.Conn) net.Conn) (*conn, *
 	if acceptErr != nil {
 		t.Fatal(acceptErr)
 	}
-	c := &conn{
-		amqp:      raw,
-		queueKind: queueKindQuorum,
-		active:    make(map[*consumer]struct{}),
-		producers: make(map[*producer]struct{}),
-		deferred:  make(map[string]time.Duration),
-	}
-	return c, peer
+	return &conn{
+		amqp: raw, queueKind: queueKindQuorum,
+		active: make(map[*consumer]struct{}), producers: make(map[*producer]struct{}),
+		deferred: make(map[string]time.Duration),
+	}, peer
 }
 
 func (p *channelOpenPeer) handshake() error {
-	header := make([]byte, 8)
-	if _, err := io.ReadFull(p.socket, header); err != nil {
+	if _, err := io.ReadFull(p.socket, make([]byte, 8)); err != nil {
 		return err
 	}
 	if _, err := p.socket.Write(connectionStartFrame()); err != nil {
 		return err
 	}
-	if _, err := readChannelOpenFrame(p.socket); err != nil {
+	if _, err := readAMQPFrame(p.socket); err != nil {
 		return err
 	}
 	tune := binary.BigEndian.AppendUint16(nil, 64)
 	tune = binary.BigEndian.AppendUint32(tune, 131072)
-	tune = binary.BigEndian.AppendUint16(tune, 0)
-	if err := p.reply(0, 10, 30, tune); err != nil {
+	if err := p.reply(0, 10, 30, binary.BigEndian.AppendUint16(tune, 0)); err != nil {
 		return err
 	}
 	for range 2 {
-		if _, err := readChannelOpenFrame(p.socket); err != nil {
+		if _, err := readAMQPFrame(p.socket); err != nil {
 			return err
 		}
 	}
 	return p.reply(0, 10, 41, []byte{0})
 }
 
-func readChannelOpenFrame(socket net.Conn) (channelOpenFrame, error) {
-	var header [7]byte
-	if _, err := io.ReadFull(socket, header[:]); err != nil {
-		return channelOpenFrame{}, err
-	}
-	length := binary.BigEndian.Uint32(header[3:])
-	if header[0] != 1 || length < 4 || length > 131072 {
-		return channelOpenFrame{}, errors.New("unexpected AMQP method frame")
-	}
-	payload := make([]byte, int(length)+1)
-	if _, err := io.ReadFull(socket, payload); err != nil {
-		return channelOpenFrame{}, err
-	}
-	if payload[len(payload)-1] != 0xce {
-		return channelOpenFrame{}, errors.New("invalid AMQP frame terminator")
-	}
-	return channelOpenFrame{
-		channel: binary.BigEndian.Uint16(header[1:3]),
-		class:   binary.BigEndian.Uint16(payload[:2]),
-		method:  binary.BigEndian.Uint16(payload[2:4]),
-	}, nil
-}
-
 func (p *channelOpenPeer) reply(channel, class, method uint16, body []byte) error {
-	payload := binary.BigEndian.AppendUint16(nil, class)
-	payload = binary.BigEndian.AppendUint16(payload, method)
-	payload = append(payload, body...)
-	length := len(payload)
-	if length > 131072 {
-		return errors.New("AMQP reply exceeds negotiated frame size")
-	}
-	frame := binary.BigEndian.AppendUint16([]byte{1}, channel)
-	frame = binary.BigEndian.AppendUint32(frame, uint32(length))
-	frame = append(frame, payload...)
-	frame = append(frame, 0xce)
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
-	_, err := p.socket.Write(frame)
-	return err
+	return writeAMQPMethod(p.socket, channel, class, method, body)
 }
 
-func (p *channelOpenPeer) next(t *testing.T, class, method uint16) channelOpenFrame {
+func (p *channelOpenPeer) next(t *testing.T, class, method uint16) amqpFrame {
 	t.Helper()
 	wait := clock.NewReal().Timer(channelOpenTestLimit)
 	defer wait.Stop()
@@ -213,7 +169,7 @@ func (p *channelOpenPeer) next(t *testing.T, class, method uint16) channelOpenFr
 		return frame
 	case <-wait.C:
 		t.Fatalf("peer never received AMQP method %d,%d", class, method)
-		return channelOpenFrame{}
+		return amqpFrame{}
 	}
 }
 
@@ -232,57 +188,50 @@ func channelOpenOutcome(t *testing.T, result <-chan error) error {
 
 func assertChannelOpenTransient(t *testing.T, err, cause error) {
 	t.Helper()
-	kind, classified := driver.Classify(err)
-	if !classified || kind != driver.KindTransient || !errors.Is(err, cause) {
-		t.Fatalf("error = %v (kind %v, classified %t), want transient %v", err, kind, classified, cause)
+	kind, ok := driver.Classify(err)
+	if !ok || kind != driver.KindTransient || !errors.Is(err, cause) {
+		t.Fatalf("error = %v (kind %v, ok %t), want transient %v", err, kind, ok, cause)
 	}
 }
 
-func TestPingDeadlineBoundsChannelOpen(t *testing.T) {
-	c, peer := newChannelOpenPeer(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-	defer cancel()
-	result := make(chan error, 1)
-	go func() { result <- c.Ping(ctx) }()
-	peer.next(t, 20, 10)
-	assertChannelOpenTransient(t, channelOpenOutcome(t, result), context.DeadlineExceeded)
-}
-
-func TestEnsureTopologyDeadlineBoundsChannelOpen(t *testing.T) {
-	c, peer := newChannelOpenPeer(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-	defer cancel()
-	result := make(chan error, 1)
-	go func() {
-		_, err := c.Admin().EnsureTopology(ctx, driver.TopologySpec{
-			Policy:    driver.TopologyDeclare,
-			Exchanges: []driver.ExchangeSpec{{Name: "channel-open-test", Kind: "fanout", Durable: true}},
-		})
-		result <- err
-	}()
-	peer.next(t, 20, 10)
-	assertChannelOpenTransient(t, channelOpenOutcome(t, result), context.DeadlineExceeded)
-}
-
-func TestProducerDeadlineBoundsChannelOpen(t *testing.T) {
-	t.Run("construction", func(t *testing.T) {
-		c, peer := newChannelOpenPeer(t)
-		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-		defer cancel()
-		result := make(chan error, 1)
-		go func() {
+func TestChannelOpenDeadlineBoundsOperations(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(context.Context, *conn) error
+	}{
+		{"ping", func(ctx context.Context, c *conn) error { return c.Ping(ctx) }},
+		{"ensure_topology", func(ctx context.Context, c *conn) error {
+			_, err := c.Admin().EnsureTopology(ctx, driver.TopologySpec{
+				Policy:    driver.TopologyDeclare,
+				Exchanges: []driver.ExchangeSpec{{Name: "channel-open-test", Kind: "fanout", Durable: true}},
+			})
+			return err
+		}},
+		{"producer_construction", func(ctx context.Context, c *conn) error {
 			_, err := c.Producer(ctx, driver.ProducerConfig{})
-			result <- err
-		}()
-		peer.next(t, 20, 10)
-		assertChannelOpenTransient(t, channelOpenOutcome(t, result), context.DeadlineExceeded)
-		c.mu.RLock()
-		defer c.mu.RUnlock()
-		if len(c.producers) != 0 {
-			t.Fatal("cancelled construction installed a producer")
-		}
-	})
-	t.Run("lazy_slot", func(t *testing.T) {
+			return err
+		}},
+		{"consumer_construction", func(ctx context.Context, c *conn) error {
+			_, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{"channel-open-test"}})
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, peer := newChannelOpenPeer(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+			defer cancel()
+			result := make(chan error, 1)
+			go func() { result <- tc.run(ctx, c) }()
+			peer.next(t, 20, 10)
+			assertChannelOpenTransient(t, channelOpenOutcome(t, result), context.DeadlineExceeded)
+			c.mu.RLock()
+			defer c.mu.RUnlock()
+			if len(c.producers) != 0 || len(c.active) != 0 {
+				t.Fatal("cancelled construction installed a resource")
+			}
+		})
+	}
+	t.Run("producer_lazy_slot", func(t *testing.T) {
 		c, peer := newChannelOpenPeer(t)
 		p := &producer{conn: c}
 		for slot := range p.opening {
@@ -295,9 +244,8 @@ func TestProducerDeadlineBoundsChannelOpen(t *testing.T) {
 			result <- p.Publish(ctx, driver.OutboundMessage{Destination: "channel-open-test", Body: []byte("body")})
 		}()
 		peer.next(t, 20, 10)
-		err := channelOpenOutcome(t, result)
 		var publishErr *driver.PublishError
-		if !errors.As(err, &publishErr) {
+		if err := channelOpenOutcome(t, result); !errors.As(err, &publishErr) {
 			t.Fatalf("Publish error = %v, want PublishError", err)
 		}
 		assertChannelOpenTransient(t, publishErr.Failed[0], context.DeadlineExceeded)
@@ -317,26 +265,20 @@ func TestCloseDeadlineBoundsStalledChannelOpen(t *testing.T) {
 	result := make(chan error, 1)
 	go func() { result <- c.Close(ctx) }()
 	err := channelOpenOutcome(t, result)
-	kind, classified := driver.Classify(err)
 	var timeout net.Error
 	var amqpErr *amqp.Error
-	isTimeout := errors.Is(err, context.DeadlineExceeded) ||
-		(errors.As(err, &timeout) && timeout.Timeout()) ||
-		(errors.As(err, &amqpErr) && amqpErr.Code == amqp.FrameError)
-	if !classified || kind != driver.KindTransient || !isTimeout {
+	isTimeout := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()) || (errors.As(err, &amqpErr) && amqpErr.Code == amqp.FrameError)
+	if kind, ok := driver.Classify(err); !ok || kind != driver.KindTransient || !isTimeout {
 		t.Fatalf("Close = %v, want classified transient timeout", err)
 	}
 	peer.next(t, 10, 50)
 	retryCtx, cancelRetry := context.WithTimeout(context.Background(), channelOpenTestLimit)
 	defer cancelRetry()
 	if err := c.Close(retryCtx); err != nil {
-		t.Fatalf("Close did not join the released open worker: %v", err)
+		t.Fatalf("Close retry: %v", err)
 	}
-	if !c.amqp.IsClosed() {
-		t.Fatal("Close deadline did not shut down transport")
-	}
-	if channelOpenOutcome(t, ping) == nil {
-		t.Fatal("stalled Ping succeeded after shutdown")
+	if !c.amqp.IsClosed() || channelOpenOutcome(t, ping) == nil {
+		t.Fatal("Close deadline did not shut down transport and fail stalled Ping")
 	}
 }
 
@@ -352,8 +294,7 @@ func TestChannelOpenedAfterCancellationIsClosed(t *testing.T) {
 	if err := peer.reply(opened.channel, 20, 11, []byte{0, 0, 0, 0}); err != nil {
 		t.Fatal(err)
 	}
-	closed := peer.next(t, 20, 40)
-	if closed.channel != opened.channel {
+	if closed := peer.next(t, 20, 40); closed.channel != opened.channel {
 		t.Fatalf("closed channel %d, want late channel %d", closed.channel, opened.channel)
 	}
 	probeCtx, cancelProbe := context.WithTimeout(context.Background(), channelOpenTestLimit)
@@ -373,14 +314,10 @@ func TestCloseBoundsDetachedChannelJoin(t *testing.T) {
 	for _, name := range []string{"deadline", "successful_join"} {
 		t.Run(name, func(t *testing.T) {
 			c, peer := newChannelOpenPeer(t)
-			release := make(chan struct{})
+			release, finished := make(chan struct{}), make(chan struct{})
 			var once sync.Once
 			t.Cleanup(func() { once.Do(func() { close(release) }) })
-			finished := make(chan struct{})
-			c.startChannelCloseWithFinish(func() error {
-				<-release
-				return nil
-			}, func(error) { close(finished) })
+			c.startChannelCloseWithFinish(func() error { <-release; return nil }, func(error) { close(finished) })
 			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 			defer cancel()
 			result := make(chan error, 1)
@@ -392,7 +329,7 @@ func TestCloseBoundsDetachedChannelJoin(t *testing.T) {
 				retryCtx, cancelRetry := context.WithTimeout(context.Background(), channelOpenTestLimit)
 				defer cancelRetry()
 				if err := c.Close(retryCtx); err != nil {
-					t.Fatalf("Close retry after detached completion: %v", err)
+					t.Fatalf("Close retry: %v", err)
 				}
 			} else {
 				select {
@@ -402,13 +339,13 @@ func TestCloseBoundsDetachedChannelJoin(t *testing.T) {
 				}
 				once.Do(func() { close(release) })
 				if err := channelOpenOutcome(t, result); err != nil {
-					t.Fatalf("successful Close: %v", err)
+					t.Fatalf("Close: %v", err)
 				}
 			}
 			select {
 			case <-finished:
 			default:
-				t.Fatal("successful Close did not join detached cleanup")
+				t.Fatal("Close did not join detached cleanup")
 			}
 		})
 	}
@@ -422,16 +359,9 @@ func TestChannelOpenRejectsClosingAdmission(t *testing.T) {
 		result := make(chan error, 1)
 		go func() { result <- c.Ping(ctx) }()
 		opened := peer.next(t, 20, 10)
-		marked := make(chan error, 1)
-		go func() {
-			c.mu.Lock()
-			c.closing = true
-			c.mu.Unlock()
-			marked <- nil
-		}()
-		if err := channelOpenOutcome(t, marked); err != nil {
-			t.Fatal(err)
-		}
+		c.mu.Lock()
+		c.closing = true
+		c.mu.Unlock()
 		if err := peer.reply(opened.channel, 20, 11, []byte{0, 0, 0, 0}); err != nil {
 			t.Fatal(err)
 		}
@@ -445,10 +375,7 @@ func TestChannelOpenRejectsClosingAdmission(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 		defer cancel()
 		result := make(chan error, 1)
-		go func() {
-			_, err := p.openChannel(ctx)
-			result <- err
-		}()
+		go func() { _, err := p.openChannel(ctx); result <- err }()
 		assertChannelOpenTransient(t, channelOpenOutcome(t, result), amqp.ErrClosed)
 		select {
 		case frame := <-peer.frames:

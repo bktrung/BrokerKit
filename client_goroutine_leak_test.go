@@ -1,23 +1,22 @@
-package f1_test
+package brokerkit_test
 
 import (
 	"context"
 	"io"
 	"log/slog"
-	"runtime"
+	"strings"
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/f1otel"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/otelkit"
 
 	//nolint:depguard // the lifecycle test exercises the public client through the in-memory driver.
-	"github.com/bktrung/edm_sdk/drivers/inmem"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/drivers/inmem"
 
-	//nolint:depguard // provider construction is part of the f1otel lifecycle check.
+	//nolint:depguard // provider construction is part of the otelkit lifecycle check.
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	//nolint:depguard // provider construction is part of the f1otel lifecycle check.
+	//nolint:depguard // provider construction is part of the otelkit lifecycle check.
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
@@ -83,13 +82,13 @@ func TestClientGoroutineLeak(t *testing.T) {
 			waitGoroutineLeakRun(t, runDone)
 		})
 	})
-	t.Run("subscribe run drain close with f1otel", func(t *testing.T) {
+	t.Run("subscribe run drain close with otelkit", func(t *testing.T) {
 		assertNoClientGoroutineLeak(t, func(t *testing.T) {
 			meterProvider := sdkmetric.NewMeterProvider()
 			tracerProvider := sdktrace.NewTracerProvider()
-			observer, err := f1otel.New(
-				f1otel.WithMeterProvider(meterProvider),
-				f1otel.WithTracerProvider(tracerProvider),
+			observer, err := otelkit.New(
+				otelkit.WithMeterProvider(meterProvider),
+				otelkit.WithTracerProvider(tracerProvider),
 			)
 			if err != nil {
 				t.Fatal(err)
@@ -101,42 +100,65 @@ func TestClientGoroutineLeak(t *testing.T) {
 				if err := tracerProvider.Shutdown(context.Background()); err != nil {
 					t.Fatal(err)
 				}
-			}, f1.WithObserver(observer))
+			}, brokerkit.WithObserver(observer))
 		})
 	})
 }
 
 func assertNoClientGoroutineLeak(t *testing.T, run func(*testing.T)) {
 	t.Helper()
-	baseline := runtime.NumGoroutine()
+	before := map[string]struct{}{}
+	if stacks := brokerkit.ModuleGoroutineStacks(); stacks != "<none>" {
+		for block := range strings.SplitSeq(stacks, "\n\n") {
+			if header, _, ok := strings.Cut(block, "\n"); ok {
+				if rest, ok := strings.CutPrefix(header, "goroutine "); ok {
+					if id, _, ok := strings.Cut(rest, " "); ok {
+						before[id] = struct{}{}
+					}
+				}
+			}
+		}
+	}
 	run(t)
-
-	deadline := clock.NewReal().Timer(2 * time.Second)
+	deadline := time.NewTimer(2 * time.Second)
 	defer deadline.Stop()
-	poll := clock.NewReal().Ticker(5 * time.Millisecond)
+	poll := time.NewTicker(5 * time.Millisecond)
 	defer poll.Stop()
 	for {
-		current := runtime.NumGoroutine()
-		if current <= baseline {
+		var leaked []string
+		if stacks := brokerkit.ModuleGoroutineStacks(); stacks != "<none>" {
+			for block := range strings.SplitSeq(stacks, "\n\n") {
+				if header, _, ok := strings.Cut(block, "\n"); ok {
+					if rest, ok := strings.CutPrefix(header, "goroutine "); ok {
+						if id, _, ok := strings.Cut(rest, " "); ok {
+							if _, existed := before[id]; !existed {
+								leaked = append(leaked, block)
+							}
+						}
+					}
+				}
+			}
+		}
+		if len(leaked) == 0 {
 			return
 		}
 		select {
 		case <-deadline.C:
-			t.Fatalf("goroutines after close = %d, baseline = %d\nmodule-owned goroutine stacks:\n%s", current, baseline, f1.ModuleGoroutineStacks())
+			t.Fatalf("module-owned goroutines outlived close:\n%s", strings.Join(leaked, "\n\n"))
 		case <-poll.C:
 		}
 	}
 }
 
-func newGoroutineLeakClient(t *testing.T, opts ...f1.Option) *f1.Client {
+func newGoroutineLeakClient(t *testing.T, opts ...brokerkit.Option) *brokerkit.Client {
 	t.Helper()
-	baseOpts := []f1.Option{
-		f1.WithDriver(inmem.New()),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-		f1.WithPublishTopics("orders.created"),
+	baseOpts := []brokerkit.Option{
+		brokerkit.WithDriver(inmem.New()),
+		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+		brokerkit.WithPublishTopics("orders.created"),
 	}
 	baseOpts = append(baseOpts, opts...)
-	client, err := f1.New(context.Background(), goroutineLeakConfig(), baseOpts...)
+	client, err := brokerkit.New(context.Background(), goroutineLeakConfig(), baseOpts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,24 +166,24 @@ func newGoroutineLeakClient(t *testing.T, opts ...f1.Option) *f1.Client {
 	return client
 }
 
-func goroutineLeakConfig() f1.Config {
-	return f1.Config{
+func goroutineLeakConfig() brokerkit.Config {
+	return brokerkit.Config{
 		Env:     "test",
 		Service: "orders",
-		Broker:  f1.BrokerConfig{Driver: "inmem"},
-		Topology: f1.TopologyConfig{
-			AutoCreate: true,
+		Broker:  brokerkit.BrokerConfig{Driver: "inmem"},
+		Topology: brokerkit.TopologyConfig{
+			Policy: brokerkit.TopologyDeclare,
 		},
 	}
 }
 
-func closeGoroutineLeakClient(client *f1.Client) error {
+func closeGoroutineLeakClient(client *brokerkit.Client) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	return client.Close(ctx)
 }
 
-func runGoroutineLeakSubscribeDrainClose(t *testing.T, afterClose func(*testing.T), opts ...f1.Option) {
+func runGoroutineLeakSubscribeDrainClose(t *testing.T, afterClose func(*testing.T), opts ...brokerkit.Option) {
 	t.Helper()
 	client := newGoroutineLeakClient(t, opts...)
 	runCtx, cancel := context.WithCancel(context.Background())
@@ -189,17 +211,17 @@ func runGoroutineLeakSubscribeDrainClose(t *testing.T, afterClose func(*testing.
 	}
 }
 
-func goroutineLeakSubscription(handled chan<- struct{}) f1.Subscription {
-	return f1.Subscription{
+func goroutineLeakSubscription(handled chan<- struct{}) brokerkit.Subscription {
+	return brokerkit.Subscription{
 		Name:           "orders",
 		Topics:         []string{"orders.created"},
 		Concurrency:    1,
 		Prefetch:       1,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: time.Second,
-		Handlers: map[string]f1.Handler{
-			"orders.created": f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			"orders.created": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				if handled != nil {
 					close(handled)
 				}
@@ -209,7 +231,7 @@ func goroutineLeakSubscription(handled chan<- struct{}) f1.Subscription {
 	}
 }
 
-func drainGoroutineLeakRunner(runner *f1.Runner) error {
+func drainGoroutineLeakRunner(runner *brokerkit.Runner) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	return runner.Drain(ctx)
@@ -217,7 +239,7 @@ func drainGoroutineLeakRunner(runner *f1.Runner) error {
 
 func waitGoroutineLeakSignal(t *testing.T, signal <-chan struct{}, message string) {
 	t.Helper()
-	timer := clock.NewReal().Timer(2 * time.Second)
+	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
 	select {
 	case <-signal:
@@ -228,7 +250,7 @@ func waitGoroutineLeakSignal(t *testing.T, signal <-chan struct{}, message strin
 
 func waitGoroutineLeakRun(t *testing.T, runDone <-chan error) {
 	t.Helper()
-	timer := clock.NewReal().Timer(2 * time.Second)
+	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
 	select {
 	case <-runDone:

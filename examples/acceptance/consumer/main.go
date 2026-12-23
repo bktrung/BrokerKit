@@ -13,10 +13,10 @@ import (
 	"syscall"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/codec"
-	"github.com/bktrung/edm_sdk/drivers/kafka"
-	"github.com/bktrung/edm_sdk/drivers/rabbitmq"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/codec"
+	"github.com/bktrung/brokerkit/drivers/kafka"
+	"github.com/bktrung/brokerkit/drivers/rabbitmq"
 )
 
 const eventType = "acceptance.message.v1"
@@ -31,9 +31,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	service := envString("F1_ACCEPTANCE_CONSUMER_SERVICE", "acceptance-consumer")
-	topic := envString("F1_ACCEPTANCE_TOPIC", "acceptance.message")
-	subscription := envString("F1_ACCEPTANCE_SUBSCRIPTION", "acceptance-consumer")
+	service := envString("BROKERKIT_ACCEPTANCE_CONSUMER_SERVICE", "acceptance-consumer")
+	topic := envString("BROKERKIT_ACCEPTANCE_TOPIC", "acceptance.message")
+	subscription := envString("BROKERKIT_ACCEPTANCE_SUBSCRIPTION", "acceptance-consumer")
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	var handled atomic.Int64
 	var retried atomic.Int64
@@ -45,11 +45,11 @@ func main() {
 		fmt.Printf("CONSUMER_START_ERROR error=%v\n", err)
 		return
 	}
-	client, err := f1.New(ctx, cfg,
+	client, err := brokerkit.New(ctx, cfg,
 		driverOption,
-		f1.WithCodec(codec.JSON{}),
-		f1.WithTopology(f1.TopologyDeclare),
-		f1.WithLogger(logger),
+		brokerkit.WithCodec(codec.JSON{}),
+		brokerkit.WithTopology(brokerkit.TopologyDeclare),
+		brokerkit.WithLogger(logger),
 	)
 	if err != nil {
 		fmt.Printf("CONSUMER_START_ERROR error=%v\n", err)
@@ -66,27 +66,27 @@ func main() {
 		fmt.Printf("LIMITS %s\n", encodedLimits)
 	}
 
-	runner, err := client.Subscribe(ctx, f1.Subscription{
+	runner, err := client.Subscribe(ctx, brokerkit.Subscription{
 		Name:            subscription,
 		Topics:          []string{topic},
 		Concurrency:     1,
 		Prefetch:        16,
-		Priorities:      []f1.Priority{f1.PriorityHigh, f1.PriorityMedium, f1.PriorityLow},
-		Retry:           f1.RetryConfig{MaxAttempts: 2, Tiers: []time.Duration{500 * time.Millisecond}},
+		Priorities:      []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityMedium, brokerkit.PriorityLow},
+		Retry:           brokerkit.RetryConfig{MaxAttempts: 2, Tiers: []time.Duration{500 * time.Millisecond}},
 		HandlerTimeout:  2 * time.Second,
-		UnmatchedPolicy: f1.DeadLetter,
-		OnDeadLetter: func(_ context.Context, dead f1.DeadLettered) {
+		UnmatchedPolicy: brokerkit.DeadLetter,
+		OnDeadLetter: func(_ context.Context, dead brokerkit.DeadLettered) {
 			deadLettered.Add(1)
 			var deadBody message
 			_ = json.Unmarshal(dead.Body, &deadBody)
 			fmt.Printf("DEAD_LETTER id=%s key=%s sequence=%d reason=%s attempt=%d destination=%s error=%v\n",
 				dead.Envelope.ID, dead.Envelope.IdempotencyKey, deadBody.Sequence, dead.Reason, dead.Attempt, dead.Destination, dead.LastErr)
 		},
-		Handlers: map[string]f1.Handler{
-			eventType: f1.HandlerFunc(func(_ context.Context, event *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			eventType: brokerkit.HandlerFunc(func(_ context.Context, event *brokerkit.Event) error {
 				var payload message
 				if decodeErr := event.Decode(&payload); decodeErr != nil {
-					return f1.Terminal(decodeErr)
+					return brokerkit.Terminal(decodeErr)
 				}
 				switch payload.Outcome {
 				case "retry":
@@ -96,7 +96,7 @@ func main() {
 					}
 					retried.Add(1)
 				case "dead":
-					return f1.Terminal(errors.New("planned permanent failure"))
+					return brokerkit.Terminal(errors.New("planned permanent failure"))
 				}
 				handled.Add(1)
 				fmt.Printf("HANDLED id=%s key=%s sequence=%d attempt=%d destination=%s\n",
@@ -132,27 +132,27 @@ func main() {
 	fmt.Printf("CONSUMER_CLOSE error=%v\n", closeErr)
 }
 
-func serviceConfig(service string) f1.Config {
-	driverName := envString("F1_ACCEPTANCE_DRIVER", "rabbitmq")
-	return f1.Config{
-		Env:     envString("F1_ACCEPTANCE_ENV", "acceptance"),
+func serviceConfig(service string) brokerkit.Config {
+	driverName := envString("BROKERKIT_ACCEPTANCE_DRIVER", "rabbitmq")
+	return brokerkit.Config{
+		Env:     envString("BROKERKIT_ACCEPTANCE_ENV", "acceptance"),
 		Service: service,
-		Broker: f1.BrokerConfig{
+		Broker: brokerkit.BrokerConfig{
 			Driver:          driverName,
-			Endpoints:       []string{envString("F1_ACCEPTANCE_ENDPOINT", defaultEndpoint(driverName))},
+			Endpoints:       []string{envString("BROKERKIT_ACCEPTANCE_ENDPOINT", defaultEndpoint(driverName))},
 			ConnectTimeout:  5 * time.Second,
 			DefaultPrefetch: 16,
 		},
-		Topology: f1.TopologyConfig{
-			AutoCreate: true,
-			Priorities: []f1.Priority{f1.PriorityHigh, f1.PriorityMedium, f1.PriorityLow},
+		Topology: brokerkit.TopologyConfig{
+			Policy:     brokerkit.TopologyDeclare,
+			Priorities: []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityMedium, brokerkit.PriorityLow},
 		},
-		Codec: f1.CodecConfig{
+		Codec: brokerkit.CodecConfig{
 			Default:        "json",
 			MaxHeaderBytes: 8192,
 			MaxBodyBytes:   1 << 20,
 		},
-		Lifecycle: f1.LifecycleConfig{
+		Lifecycle: brokerkit.LifecycleConfig{
 			DrainTimeout: 10 * time.Second,
 			HandlerGrace: 1 * time.Second,
 			CloseTimeout: 5 * time.Second,
@@ -160,12 +160,12 @@ func serviceConfig(service string) f1.Config {
 	}
 }
 
-func configuredDriverOption(cfg f1.Config) (f1.Option, error) {
+func configuredDriverOption(cfg brokerkit.Config) (brokerkit.Option, error) {
 	switch cfg.Broker.Driver {
 	case "kafka":
-		return f1.WithDriver(kafka.Driver{}), nil
+		return brokerkit.WithDriver(kafka.Driver{}), nil
 	case "rabbitmq":
-		return f1.WithDriver(rabbitmq.Driver{}), nil
+		return brokerkit.WithDriver(rabbitmq.Driver{}), nil
 	default:
 		return nil, fmt.Errorf("unsupported acceptance driver %q", cfg.Broker.Driver)
 	}
@@ -200,7 +200,7 @@ type featureReport struct {
 	Detail  string `json:"detail,omitempty"`
 }
 
-func limitsReportOf(limits f1.Limits) limitsReport {
+func limitsReportOf(limits brokerkit.Limits) limitsReport {
 	report := limitsReport{Driver: limits.Driver, Broker: limits.Broker}
 	for _, status := range limits.Features {
 		report.Features = append(report.Features, featureReport{
@@ -214,11 +214,11 @@ func limitsReportOf(limits f1.Limits) limitsReport {
 
 // featureModeName names a FeatureMode for the machine-readable report. It is
 // local because the core's equivalent is unexported.
-func featureModeName(mode f1.FeatureMode) string {
+func featureModeName(mode brokerkit.FeatureMode) string {
 	switch mode {
-	case f1.FeatureNative:
+	case brokerkit.FeatureNative:
 		return "native"
-	case f1.FeatureEmulated:
+	case brokerkit.FeatureEmulated:
 		return "emulated"
 	default:
 		return "unavailable"

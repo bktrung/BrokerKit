@@ -1,11 +1,125 @@
 # Changelog
 
-F1's notable changes are recorded here.
+BrokerKit's notable changes are recorded here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [0.4.0] - 2026-12-23
+
+### Changed
+
+- **Breaking:** `brokerkit.New` refuses `WithTopology(TopologyDeclare)` when `Env` is `prod`, as it
+  already refused `topology.policy: declare`. A production service that uses the option fails at
+  startup; create the topology beforehand and use `TopologyVerify` or `TopologyNone`. A `Config`
+  whose own policy is `declare` is now accepted in `prod` when `WithTopology` selects another policy.
+- The project is renamed from F1 to BrokerKit. The module path is now
+  `github.com/bktrung/brokerkit`, replacing `github.com/bktrung/edm_sdk`, and the root package is
+  `brokerkit`, so imports no longer need an alias. The `f1otel` and `f1test` subpackages are now
+  `otelkit` and `testkit`.
+- Message headers use the `brokerkit` prefix instead of `f1`: `f1attempt` is now
+  `brokerkitattempt`, `f1deathreason` is now `brokerkitdeathreason`, and so on for every header,
+  including the `f1detail<key>` detail headers.
+- The configuration file's root key is `brokerkit` instead of `f1`, and environment overrides use
+  the `BROKERKIT_` prefix instead of `F1_` (for example `BROKERKIT_ENV`, `BROKERKIT_SERVICE` and
+  `BROKERKIT_SUBSCRIPTIONS_<NAME>_CONCURRENCY`).
+- OpenTelemetry metric, span and attribute names use the `brokerkit.` prefix instead of `f1.`, for
+  example `brokerkit.messaging.dead_letters` and `brokerkit.attempt`. Error and log messages begin
+  with `brokerkit` instead of `f1`.
+- RabbitMQ queues declared for `OrderedByKey` subscriptions now set
+  `x-single-active-consumer: true` and consume with `exclusive=false` to support zero-downtime
+  rolling deploys.
+- `driver.ConsumerConfig.Effective` and `driver.ProducerConfig.Effective` are now
+  `*driver.Capabilities` so a `nil` pointer (unset) is distinct from a non-nil pointer to an
+  all-zero `driver.Capabilities{}` strict-portability profile.
+- `brokerkit.TopologyConfig` replaces the dual booleans `AutoCreate` and `VerifyOnStart` with a
+  single `Policy TopologyPolicy` field (`topology.policy: declare | verify | none` in YAML;
+  `declare` is refused in `prod`, default is `verify`).
+- `driver.Consumer` no longer requires `Pause` and `Resume`; those methods moved to the optional
+  `driver.Pauser` interface (implemented by `kafka`, `rabbitmq`, and `inmem`).
+- `brokerkit.New` now accepts custom `Broker.Driver` names when matched by `WithDriver`. The core
+  checks that each `DriverOptions` key starts with the driver's name, and the driver validates the
+  rest in `Open`.
+- Removed driver-port items that no built-in driver used: `driver.NackOptions.CountAsFailure`,
+  `driver.OutboundMessage.Priority`, `driver.PriorityMode` with its constants,
+  `driver.Capabilities.NativePriority` and `NativePriorityLevels`, and the `Retryable` methods on
+  `driver.Error` and `driver.PublishError`. Compare `Kind()` with `driver.KindTransient` instead of
+  calling `Retryable`.
+- A consumer error that the driver did not classify is now repaired like a transient one: the
+  subscription reopens its consumer on the same connection up to two times before the client
+  replaces the connection. It used to replace the connection at once, which interrupted every
+  other subscription. The built-in drivers classify their errors, so this affects custom drivers.
+- The core no longer asks drivers to scan for orphaned destinations when it opens a consumer or
+  replays topology, because it never used the result. `driver.TopologySpec.Scope` is empty in those
+  calls; drivers still scan when a caller sets it.
+- RabbitMQ consumer errors arrive in the order they happened instead of most serious first.
+- Removed `conformance.Report.Pending`, which was always empty, and the "Pending groups" section of
+  the Markdown report.
+- The conformance capability group runs 13 checks instead of 23. One check covers what ten separate
+  declaration checks did, and the two checks of the suite's own report are gone, along with their
+  `Report/completeness` and `Report/vector` rows.
+- `conformance.Suite.StabilityWindow` sets how long a check watches for something that must not
+  happen. The default stays 250 ms.
+- Removed the `make check-api-surface` targets. `make check-api-diff` covers the same packages, and
+  `make record-api-diff-baseline` now prints the changes it records.
+- `make check-api-diff` and `make record-api-diff-baseline` now cover `testkit` via
+  `testdata/api-diff/testkit.export`.
+
+### Fixed
+
+- Mainly for code that calls the RabbitMQ driver directly: a consumer `Stop` that overlaps a failing
+  `Release` waits for the consumer's readers and keeps to its deadline. It could close the message
+  channel while a reader was still running, or wait on a stuck channel close with no limit. The SDK
+  calls `Release` only after `Stop` fails or times out, so it is very unlikely to hit this.
+- `LoadConfig` rejects unknown keys under `broker.tls` and `broker.sasl`. A misspelled key such as
+  `tls.enable` was ignored, which left TLS off without an error.
+- A subscription that is draining no longer makes the client replace its connection when releasing
+  the consumer fails, so other subscriptions keep running.
+- The Kafka consumer no longer pauses a topic when its prefetch budget is full. The pause made the
+  client discard buffered records and fetch them again, 24 to 30 times over in a test with eight
+  partitions and a budget of eight. A partition can now buffer up to `max(budget, 100)` records or
+  4 MiB, whichever comes first, plus one fetch while its handlers are busy.
+- A RabbitMQ publish returns at its deadline when the broker stops reading the connection, for
+  example under a memory alarm. It used to block until the broker recovered. The message being
+  written at that moment can still arrive later, so its outcome is unknown, like any publish that
+  ends before its confirm.
+- A RabbitMQ `Ack` or `Nack` also returns at its deadline when the broker stops reading the
+  connection, with a transient error. The write continues: repeating the same call returns its
+  result, and a different one returns `driver.ErrAlreadySettled` until the write fails.
+- The RabbitMQ driver validates `rabbitmq.consumerTimeout` and `rabbitmq.managementPort` before it
+  dials, so a bad value is a fatal error even while the broker is unreachable.
+- The RabbitMQ consumer's `Lag` and `Backlog` use the connection's capabilities when
+  `driver.ConsumerConfig.Effective` is nil, instead of returning `driver.ErrUnsupported`.
+- `Drain` and `Close` no longer sometimes return "runner cannot drain from lifecycle state starting"
+  when the connection is lost while a subscription opens its first consumer.
+- `LoadConfig` rejects a list or mapping inside `priorities`. It was silently read as `medium`.
+- Observer events and `otelkit` report the host of an endpoint without a scheme more accurately: a
+  user name in it is no longer part of `server.address`, and a path or query no longer hides it.
+- The in-memory driver replays retained messages to a late `StartEarliest` group in publish order.
+  Messages another group still had queued used to come first.
+- A RabbitMQ connection attempt that times out during the handshake is always a transient error. It
+  was sometimes reported as wrong credentials.
+- The Kafka consumer reports a failed group leave on `Errors` before it closes that channel.
+- The driver conformance suite runs its pause and resume checks again. They were skipped for every
+  driver after `Pause` and `Resume` moved to `driver.Pauser`.
+
+### Upgrade notes
+
+- Replace every import of `github.com/bktrung/edm_sdk` with `github.com/bktrung/brokerkit`, rename
+  the `f1`, `f1otel` and `f1test` identifiers to `brokerkit`, `otelkit` and `testkit`,
+  then run `go get github.com/bktrung/brokerkit@latest` and `go mod tidy`.
+- Rename the `f1:` root key in configuration files to `brokerkit:`, and every `F1_` environment
+  variable to `BROKERKIT_`.
+- Drain every queue and topic before upgrading. A message written by 0.3.0 carries `f1` headers,
+  which this version does not read, so its attempt count, retry state and identity are lost.
+- Update dashboards and alerts that query `f1.messaging.*` metrics, or `f1_messaging_*` in
+  Prometheus, to the `brokerkit` names.
+- RabbitMQ `OrderedByKey` queue migration: existing queues created without
+  `x-single-active-consumer` cannot be updated in place (`406 PRECONDITION_FAILED`). Delete and
+  recreate them to enable `x-single-active-consumer` rolling deploys; until then, `TopologyVerify`
+  reports argument drift and the driver falls back to `exclusive=true` consumers to preserve ordering.
 
 ## [0.3.0] - 2026-11-03
 
@@ -382,6 +496,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A dead-letter or discarded callback that ignores its context keeps its goroutine and the event until it returns; the number of such goroutines is not capped.
 - RabbitMQ `Purge` and `DescribeTopology` cover only the current parking queues; copies parked under an earlier retry step or delay shape return to the destination when their delay ends.
 
-[Unreleased]: https://github.com/bktrung/edm_sdk/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/bktrung/brokerkit/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/bktrung/brokerkit/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/bktrung/edm_sdk/compare/v0.1.0...v0.3.0
 [0.1.0]: https://github.com/bktrung/edm_sdk/tree/v0.1.0

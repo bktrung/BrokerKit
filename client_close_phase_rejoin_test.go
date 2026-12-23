@@ -1,117 +1,76 @@
-package f1
+package brokerkit
 
 import (
 	"context"
-	"errors"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/lifecycle"
+	"github.com/stretchr/testify/require"
+
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
 func TestClientCloseRejoinsTimedOutProducerClose(t *testing.T) {
 	fake := clock.NewFake(time.Unix(0, 0))
-	producer := &recordingProducer{
-		closeStarted: make(chan struct{}),
-		closeRelease: make(chan struct{}),
-	}
+	producer := &recordingProducer{closeStarted: make(chan struct{}), closeRelease: make(chan struct{})}
 	client := newPublishClient(t, producer, withClock(fake))
 	client.config.Lifecycle.CloseTimeout = 5 * time.Second
-	if _, err := client.Publisher().Publish(context.Background(), "orders.created", "payload"); err != nil {
-		t.Fatal(err)
-	}
-
+	_, err := client.Publisher().Publish(context.Background(), "orders.created", "payload")
+	require.NoError(t, err)
 	var release sync.Once
 	releaseClose := func() { release.Do(func() { close(producer.closeRelease) }) }
 	t.Cleanup(releaseClose)
 
 	firstDone := make(chan error, 1)
 	go func() { firstDone <- client.Close(context.Background()) }()
-	<-producer.closeStarted
+	waitSignal(t, producer.closeStarted, time.Second, "producer close start")
 	waitForFakeTimer(t, fake)
 	fake.Advance(5 * time.Second)
 	firstErr := <-firstDone
-	if !errors.Is(firstErr, context.DeadlineExceeded) || !strings.Contains(firstErr.Error(), "close phase") {
-		t.Fatalf("first Close() error = %v, want close phase deadline", firstErr)
-	}
+	require.ErrorIs(t, firstErr, context.DeadlineExceeded)
+	require.ErrorContains(t, firstErr, "close phase")
 
 	secondDone := make(chan error, 1)
 	go func() { secondDone <- client.Close(context.Background()) }()
-	if waitForClosePhaseCalls(func() int {
+	require.False(t, waitForClosePhaseCalls(func() int {
 		producer.mu.Lock()
 		defer producer.mu.Unlock()
 		return producer.closeCalls
-	}, 2) {
-		releaseClose()
-		<-secondDone
-		t.Fatalf("producer Close call count = 2, want the retry to rejoin the first call")
-	}
+	}, 2), "retry started a second producer Close")
 	releaseClose()
-	if err := <-secondDone; err != nil {
-		t.Fatalf("retried Close() error = %v", err)
-	}
+	require.NoError(t, <-secondDone)
 	producer.mu.Lock()
-	closeCalls := producer.closeCalls
+	require.Equal(t, 1, producer.closeCalls)
 	producer.mu.Unlock()
-	if closeCalls != 1 {
-		t.Fatalf("producer Close call count = %d, want 1", closeCalls)
-	}
 }
 
 func TestConcurrentCloseReportsInProgress(t *testing.T) {
-	producer := &recordingProducer{
-		closeStarted: make(chan struct{}),
-		closeRelease: make(chan struct{}),
-	}
-	conn := &publishConn{producer: producer, info: driver.BrokerInfo{Kind: "test", Version: "1"}}
-	client, err := New(context.Background(), testClientConfig(t), WithDriver(&publishDriver{conn: conn}))
-	if err != nil {
-		t.Fatal(err)
-	}
+	producer := &recordingProducer{closeStarted: make(chan struct{}), closeRelease: make(chan struct{})}
+	client := newPublishClientWithConn(t, &publishConn{producer: producer, info: driver.BrokerInfo{Kind: "test", Version: "1"}})
 	var release sync.Once
 	releaseProducer := func() { release.Do(func() { close(producer.closeRelease) }) }
-	defer func() {
-		releaseProducer()
-		_ = client.Close(context.Background())
-	}()
+	t.Cleanup(releaseProducer)
 	client.producerHandle = producer
 
 	firstDone := make(chan error, 1)
 	go func() { firstDone <- client.Close(context.Background()) }()
-	<-producer.closeStarted
-
-	secondErr := client.Close(context.Background())
-	if secondErr == nil {
-		t.Fatal("concurrent Close returned nil while the first Close was still running")
-	}
+	waitSignal(t, producer.closeStarted, time.Second, "producer close start")
+	require.Error(t, client.Close(context.Background()))
 	client.mu.Lock()
-	closed := client.lifecycleLocked() == lifecycle.Closed
+	require.NotEqual(t, lifecycle.Closed, client.lifecycleLocked())
 	client.mu.Unlock()
-	if closed {
-		t.Fatal("concurrent Close observed a closed client while the first Close was still running")
-	}
-
 	releaseProducer()
-	if err := <-firstDone; err != nil {
-		t.Fatalf("first Close() = %v", err)
-	}
+	require.NoError(t, <-firstDone)
 }
 
 func TestClientCloseRejoinsTimedOutConnectionClose(t *testing.T) {
 	fake := clock.NewFake(time.Unix(0, 0))
-	conn := &firstCloseBlockingConn{
-		Conn:    &publishConn{info: driver.BrokerInfo{Kind: "test", Version: "1"}},
-		started: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	client, err := New(context.Background(), testClientConfig(t), WithDriver(&phaseTestDriver{conn: conn}), withClock(fake))
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn := &firstCloseBlockingConn{Conn: &publishConn{info: driver.BrokerInfo{Kind: "test", Version: "1"}}, started: make(chan struct{}), release: make(chan struct{})}
+	client, err := New(context.Background(), testClientConfig(t), WithDriver(&stubDriver{conn: nil, onOpen: func(context.Context, driver.Config) (driver.Conn, error) { return conn, nil }}), withClock(fake))
+	require.NoError(t, err)
 	client.config.Lifecycle.CloseTimeout = 5 * time.Second
 	var release sync.Once
 	releaseConn := func() { release.Do(func() { close(conn.release) }) }
@@ -119,105 +78,53 @@ func TestClientCloseRejoinsTimedOutConnectionClose(t *testing.T) {
 
 	firstDone := make(chan error, 1)
 	go func() { firstDone <- client.Close(context.Background()) }()
-	<-conn.started
+	waitSignal(t, conn.started, time.Second, "conn close start")
 	waitForFakeTimer(t, fake)
 	fake.Advance(5 * time.Second)
 	firstErr := <-firstDone
-	if !errors.Is(firstErr, context.DeadlineExceeded) || !strings.Contains(firstErr.Error(), "close phase") {
-		t.Fatalf("first Close() error = %v, want close phase deadline", firstErr)
-	}
+	require.ErrorIs(t, firstErr, context.DeadlineExceeded)
+	require.ErrorContains(t, firstErr, "close phase")
 
 	secondDone := make(chan error, 1)
 	go func() { secondDone <- client.Close(context.Background()) }()
-	waitTimer := clock.NewReal().Timer(100 * time.Millisecond)
-	defer waitTimer.Stop()
-	select {
-	case secondErr := <-secondDone:
-		t.Errorf("second Close() returned %v while the first Conn.Close was still running", secondErr)
-	case <-waitTimer.C:
-	}
+	assertNotDone(t, secondDone, "second Close while first Conn.Close runs")
 	releaseConn()
-	retryTimer := clock.NewReal().Timer(time.Second)
-	defer retryTimer.Stop()
-	select {
-	case secondErr := <-secondDone:
-		if secondErr != nil {
-			t.Fatalf("retried Close() error = %v", secondErr)
-		}
-	case <-retryTimer.C:
-		t.Fatal("retried Close() did not rejoin the completed Conn.Close")
-	}
+	require.NoError(t, waitCh(t, secondDone, time.Second, "retried Close"))
 	conn.mu.Lock()
-	closeCalls := conn.closeCalls
+	require.Equal(t, 1, conn.closeCalls)
 	conn.mu.Unlock()
-	if closeCalls != 1 {
-		t.Fatalf("Conn.Close call count = %d, want 1", closeCalls)
-	}
 }
 
 func TestHealthReturnsPromptlyWhileCloseClosesTheProducer(t *testing.T) {
-	fake := clock.NewFake(time.Unix(0, 0))
-	producer := &recordingProducer{
-		closeStarted: make(chan struct{}),
-		closeRelease: make(chan struct{}),
-	}
-	client := newPublishClient(t, producer, withClock(fake))
-	if _, err := client.Publisher().Publish(context.Background(), "orders.created", "payload"); err != nil {
-		t.Fatal(err)
-	}
+	producer := &recordingProducer{closeStarted: make(chan struct{}), closeRelease: make(chan struct{})}
+	client := newPublishClient(t, producer, withClock(clock.NewFake(time.Unix(0, 0))))
+	_, err := client.Publisher().Publish(context.Background(), "orders.created", "payload")
+	require.NoError(t, err)
 	var release sync.Once
 	releaseClose := func() { release.Do(func() { close(producer.closeRelease) }) }
 	t.Cleanup(releaseClose)
 
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- client.Close(context.Background()) }()
-	<-producer.closeStarted
+	waitSignal(t, producer.closeStarted, time.Second, "producer close start")
 	healthDone := make(chan error, 1)
 	go func() { healthDone <- client.Health(context.Background()) }()
-	healthTimer := clock.NewReal().Timer(100 * time.Millisecond)
-	defer healthTimer.Stop()
-	select {
-	case healthErr := <-healthDone:
-		if healthErr == nil || !strings.Contains(healthErr.Error(), "client is closing") {
-			t.Fatalf("Health() error = %v, want client-closing error", healthErr)
-		}
-	case <-healthTimer.C:
-		releaseClose()
-		<-closeDone
-		t.Fatal("Health() blocked while Close was closing the producer")
-	}
+	require.ErrorContains(t, waitCh(t, healthDone, 100*time.Millisecond, "Health during close"), "client is closing")
 	releaseClose()
-	if err := <-closeDone; err != nil {
-		t.Fatalf("Close() error = %v", err)
-	}
+	require.NoError(t, <-closeDone)
 }
 
 func waitForClosePhaseCalls(read func() int, want int) bool {
-	realClock := clock.NewReal()
-	deadline := realClock.Timer(100 * time.Millisecond)
-	defer deadline.Stop()
+	deadline := time.Now().Add(100 * time.Millisecond)
 	for {
 		if read() >= want {
 			return true
 		}
-		tick := realClock.Timer(time.Millisecond)
-		select {
-		case <-deadline.C:
-			tick.Stop()
+		if time.Now().After(deadline) {
 			return false
-		case <-tick.C:
 		}
+		time.Sleep(time.Millisecond)
 	}
-}
-
-type phaseTestDriver struct {
-	conn driver.Conn
-}
-
-func (*phaseTestDriver) Name() string                      { return "test" }
-func (*phaseTestDriver) Capabilities() driver.Capabilities { return driver.Capabilities{} }
-func (d *phaseTestDriver) Open(context.Context, driver.Config) (driver.Conn, error) {
-	return d.conn, nil
 }
 
 type firstCloseBlockingConn struct {

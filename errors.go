@@ -1,11 +1,10 @@
-package f1
+package brokerkit
 
 import (
 	"errors"
-	"maps"
 	"slices"
 
-	"github.com/bktrung/edm_sdk/internal/wire"
+	"github.com/bktrung/brokerkit/internal/wire"
 )
 
 // classifiedError carries one handler outcome through wrapped error chains.
@@ -25,14 +24,6 @@ type detailsError struct {
 	details   map[string]string
 	discarded []string
 }
-type detailsErrorCarrier interface {
-	DeathDetails() map[string]string
-	discardedDetails() []string
-}
-
-func (e *detailsError) discardedDetails() []string {
-	return e.discarded
-}
 
 func (e *detailsError) Error() string {
 	return e.err.Error()
@@ -48,13 +39,13 @@ func (e *detailsError) DeathDetails() map[string]string {
 
 // WithDetails attaches diagnostic key/value pairs to err. When the message
 // dies with reason terminal or max_attempts, the core writes each pair to the
-// dead-letter copy as the header f1detail<key>. Details never affect routing,
+// dead-letter copy as the header brokerkitdetail<key>. Details never affect routing,
 // retry, settlement or ordering.
 //
 // Keys must be lowercase alphanumeric. An invalid key, or a set exceeding 16
 // keys or 1 KiB encoded, is discarded and reported when the message is
 // dead-lettered rather than failing the message. Returns nil for a nil err, so
-// "return f1.WithDetails(doWork(), d)" is safe on the success path. Composes
+// "return brokerkit.WithDetails(doWork(), d)" is safe on the success path. Composes
 // in either direction with Terminal and Drop.
 func WithDetails(err error, details map[string]string) error {
 	if err == nil {
@@ -102,15 +93,8 @@ func collectDeathDetails(err error) (map[string]string, []string) {
 		} else if wrapped, ok := current.(interface{ Unwrap() error }); ok {
 			visit(wrapped.Unwrap())
 		}
-		if carrier, ok := current.(detailsErrorCarrier); ok {
-			if len(carrier.DeathDetails()) > 0 {
-				if details == nil {
-					details = make(map[string]string)
-				}
-				maps.Copy(details, carrier.DeathDetails())
-			}
-			discarded = append(discarded, carrier.discardedDetails()...)
-			return
+		if own, ok := current.(*detailsError); ok { //nolint:errorlint // this node only
+			discarded = append(discarded, own.discarded...)
 		}
 		if carrier, ok := current.(interface {
 			DeathDetails() map[string]string
@@ -128,6 +112,21 @@ func collectDeathDetails(err error) (map[string]string, []string) {
 		}
 	}
 	visit(err)
+	if len(details) > 0 {
+		encodedBytes := 0
+		for key, value := range details {
+			encodedBytes += len(wire.DetailPrefix) + len(key) + len(value)
+		}
+		if len(details) > maxDeathDetailKeys || encodedBytes > maxDeathDetailBytes {
+			keys := make([]string, 0, len(details))
+			for key := range details {
+				keys = append(keys, key)
+			}
+			slices.Sort(keys)
+			discarded = append(discarded, keys...)
+			return nil, discarded
+		}
+	}
 	return details, discarded
 }
 
@@ -171,7 +170,7 @@ func IsTerminal(err error) bool {
 	}
 	if asser, ok := err.(interface{ As(any) bool }); ok {
 		var classified *classifiedError
-		if asser.As(&classified) && classified.terminal {
+		if asser.As(&classified) && classified != nil && classified.terminal {
 			return true
 		}
 	}

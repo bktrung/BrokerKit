@@ -26,9 +26,10 @@ linters:
     - errorlint
     # Context propagation.
     - contextcheck
-    # Database resource handling.
-    - sqlclosecheck
-    - rowserrcheck
+    # HTTP response and error hygiene.
+    - bodyclose
+    - nilerr
+    - durationcheck
     # Require a specific linter and an explanation for every suppression.
     - nolintlint
     # Standard-library constants and adjacent hygiene.
@@ -59,19 +60,19 @@ linters:
             - "**/*.go"
             - "!**/driver/**"
             - "!**/drivers/**"
-            - "!**/f1test/**"
+            - "!**/testkit/**"
             - "!**/cmd/**"
             - "!**/examples/**"
-            - "!**/f1otel/**"
+            - "!**/otelkit/**"
           deny:
-            - pkg: github.com/bktrung/edm_sdk/drivers
+            - pkg: github.com/bktrung/brokerkit/drivers
               desc: "core must not import drivers"
             - pkg: github.com/twmb/franz-go
               desc: "core must not import a broker client directly"
             - pkg: github.com/rabbitmq/amqp091-go
               desc: "core must not import a broker client directly"
             - pkg: go.opentelemetry.io/
-              desc: "OpenTelemetry imports belong in f1otel"
+              desc: "OpenTelemetry imports belong in otelkit"
 
         driver-port:
           files:
@@ -89,10 +90,10 @@ linters:
             - "**/driver/conformance/**"
           allow:
             - $gostd
-            - github.com/bktrung/edm_sdk/driver
+            - github.com/bktrung/brokerkit/driver
             - github.com/stretchr/testify
           deny:
-            - pkg: github.com/bktrung/edm_sdk/drivers
+            - pkg: github.com/bktrung/brokerkit/drivers
               desc: "the conformance suite must not import a driver"
             - pkg: $all
               desc: "the conformance suite may import only the port and testify"
@@ -108,7 +109,7 @@ linters:
             - pkg: github.com/rabbitmq/amqp091-go
               desc: "cmd registers drivers and must not import broker clients directly"
             - pkg: go.opentelemetry.io/
-              desc: "OpenTelemetry imports belong in f1otel"
+              desc: "OpenTelemetry imports belong in otelkit"
 
         # An example service is a composition root, like cmd/: it is the layer that
         # chooses a driver, so it may import one. It must still reach the broker only
@@ -123,22 +124,22 @@ linters:
             - pkg: github.com/rabbitmq/amqp091-go
               desc: "an example selects a driver and must not import a broker client directly"
             - pkg: go.opentelemetry.io/
-              desc: "OpenTelemetry imports belong in f1otel"
+              desc: "OpenTelemetry imports belong in otelkit"
 
-        f1test:
+        testkit:
           files:
-            - "**/f1test/**"
+            - "**/testkit/**"
           allow:
             - $gostd
             - github.com/stretchr/testify
-            - github.com/bktrung/edm_sdk
-            - github.com/bktrung/edm_sdk/driver
-            - github.com/bktrung/edm_sdk/drivers/inmem
-            - github.com/bktrung/edm_sdk/internal/clock
-            - github.com/bktrung/edm_sdk/internal/testhook
+            - github.com/bktrung/brokerkit
+            - github.com/bktrung/brokerkit/driver
+            - github.com/bktrung/brokerkit/drivers/inmem
+            - github.com/bktrung/brokerkit/internal/clock
+            - github.com/bktrung/brokerkit/internal/testhook
           deny:
             - pkg: $all
-              desc: "f1test may import only the SDK, in-memory driver, clock, test hook, test assertions, and metric reader"
+              desc: "testkit may import only the SDK, in-memory driver, clock, test hook, test assertions, and metric reader"
 
         # Driver production files use strict allowlists. Test files are a separate
         # lax rule: tests may import the SDK and their own driver, but the broad
@@ -150,12 +151,13 @@ linters:
           allow:
             - $gostd
             - github.com/twmb/franz-go
-            - github.com/bktrung/edm_sdk/driver
-            - github.com/bktrung/edm_sdk/internal/clock
-            - github.com/bktrung/edm_sdk/internal/kafka
-            - github.com/bktrung/edm_sdk/internal/version
+            - github.com/bktrung/brokerkit/driver
+            - github.com/bktrung/brokerkit/internal/clock
+            - github.com/bktrung/brokerkit/internal/util
+            - github.com/bktrung/brokerkit/internal/kafka
+            - github.com/bktrung/brokerkit/internal/version
           deny:
-            - pkg: github.com/bktrung/edm_sdk/drivers
+            - pkg: github.com/bktrung/brokerkit/drivers
               desc: "a driver must not import another driver"
             - pkg: $all
               desc: "a driver may import the standard library, its own broker client, and shared SDK support packages"
@@ -165,9 +167,9 @@ linters:
           files:
             - "**/drivers/kafka/*_test.go"
           allow:
-            - github.com/bktrung/edm_sdk/drivers/kafka
+            - github.com/bktrung/brokerkit/drivers/kafka
           deny:
-            - pkg: github.com/bktrung/edm_sdk/drivers
+            - pkg: github.com/bktrung/brokerkit/drivers
               desc: "a Kafka test must not import another driver"
 
         drivers-rabbitmq:
@@ -177,11 +179,12 @@ linters:
           allow:
             - $gostd
             - github.com/rabbitmq/amqp091-go
-            - github.com/bktrung/edm_sdk/driver
-            - github.com/bktrung/edm_sdk/internal/clock
-            - github.com/bktrung/edm_sdk/internal/wire
+            - github.com/bktrung/brokerkit/driver
+            - github.com/bktrung/brokerkit/internal/clock
+            - github.com/bktrung/brokerkit/internal/util
+            - github.com/bktrung/brokerkit/internal/wire
           deny:
-            - pkg: github.com/bktrung/edm_sdk/drivers
+            - pkg: github.com/bktrung/brokerkit/drivers
               desc: "a driver must not import another driver"
             - pkg: $all
               desc: "a driver may import the standard library, its own broker client, the shared clock, and the wire header names"
@@ -191,9 +194,9 @@ linters:
           files:
             - "**/drivers/rabbitmq/*_test.go"
           allow:
-            - github.com/bktrung/edm_sdk/drivers/rabbitmq
+            - github.com/bktrung/brokerkit/drivers/rabbitmq
           deny:
-            - pkg: github.com/bktrung/edm_sdk/drivers
+            - pkg: github.com/bktrung/brokerkit/drivers
               desc: "a RabbitMQ test must not import another driver"
 
         drivers-inmem:
@@ -202,24 +205,24 @@ linters:
             - "!$test"
           allow:
             - $gostd
-            - github.com/bktrung/edm_sdk/driver
-            - github.com/bktrung/edm_sdk/internal/clock
-            - github.com/bktrung/edm_sdk/internal/testhook
-            - github.com/stretchr/testify
+            - github.com/bktrung/brokerkit/driver
+            - github.com/bktrung/brokerkit/internal/clock
+            - github.com/bktrung/brokerkit/internal/util
+            - github.com/bktrung/brokerkit/internal/testhook
           deny:
-            - pkg: github.com/bktrung/edm_sdk/drivers
+            - pkg: github.com/bktrung/brokerkit/drivers
               desc: "a driver must not import another driver"
             - pkg: $all
-              desc: "the in-memory driver may import only the standard library, port, clock, test hook, and test assertions"
+              desc: "the in-memory driver may import only the standard library, port, clock, internal/util, and test hook"
 
         drivers-inmem-tests:
           list-mode: lax
           files:
             - "**/drivers/inmem/*_test.go"
           allow:
-            - github.com/bktrung/edm_sdk/drivers/inmem
+            - github.com/bktrung/brokerkit/drivers/inmem
           deny:
-            - pkg: github.com/bktrung/edm_sdk/drivers
+            - pkg: github.com/bktrung/brokerkit/drivers
               desc: "an in-memory test must not import another driver"
 
     # The forbidden list replaces the defaults, so list every blocked API.
@@ -228,7 +231,7 @@ linters:
         - pattern: '^(fmt\.Print(|f|ln)|print|println)$'
           msg: "use structured logging, not a print function"
         - pattern: '^log\.(Print|Printf|Println|Fatal|Fatalf|Fatalln|Panic|Panicf|Panicln)$'
-          msg: "use structured logging through f1.WithLogger, not the standard library global logger"
+          msg: "use structured logging through brokerkit.WithLogger, not the standard library global logger"
         - pattern: '^time\.Now(\(\))?$'
           msg: "use a clock.Clock's Now, not time.Now directly"
         - pattern: '^time\.Since(\(\))?$'
@@ -255,6 +258,15 @@ linters:
         linters:
           - forbidigo
         text: "use a clock.Clock's"
+      # Tests and the stdlib-only conformance suite may use wall-clock time APIs.
+      - path: _test\.go$
+        linters:
+          - forbidigo
+        text: "use a clock.Clock's"
+      - path: driver/conformance/
+        linters:
+          - forbidigo
+        text: "use a clock.Clock's"
       # Example stdout is the interface shown in the quickstart.
       - path: examples/
         linters:
@@ -274,4 +286,4 @@ formatters:
   settings:
     goimports:
       local-prefixes:
-        - github.com/bktrung/edm_sdk
+        - github.com/bktrung/brokerkit

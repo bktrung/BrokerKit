@@ -1,21 +1,21 @@
 # Slide: [`slide/presentation.html`](slide/presentation.html) - project presentation deck.
 
-# F1 - Event-Driven Messaging SDK
+# BrokerKit - Event-Driven Messaging SDK
 
-F1 is a Go SDK for publishing and consuming events without writing broker code.
+BrokerKit is a Go SDK for publishing and consuming events without writing broker code.
 
-An HTTP handler never reads a request off a socket; `net/http` does that for it. F1 does the same job
+An HTTP handler never reads a request off a socket; `net/http` does that for it. BrokerKit does the same job
 for message brokers. The RabbitMQ and Kafka client libraries hand you raw deliveries and leave the
 hard parts to you: when to ack, how to retry after a delay, where a message that keeps failing goes,
-and how to shut down without dropping what is in flight. F1 solves those once, the same way on every
+and how to shut down without dropping what is in flight. BrokerKit solves those once, the same way on every
 supported broker.
 
-A service author writes handlers and event structs. F1 handles envelope construction, delivery
+A service author writes handlers and event structs. BrokerKit handles envelope construction, delivery
 guarantees, acknowledgement, retry delays, dead-letter routing, poison-message, priorities,
 zero-loss shutdown, and observability. The message broker is a pluggable
 driver, swapped by configuration.
 
-This file states what must be true of F1: the guarantees it owes a service author, and the things it
+This file states what must be true of BrokerKit: the guarantees it owes a service author, and the things it
 deliberately does not do. For the code tour, start with [`docs/`](docs/index.md).
 
 ## Guarantees
@@ -26,43 +26,44 @@ each push to `main` and each pull request, through the same [Makefile](Makefile)
 
 <!-- #region guarantees -->
 - **At-least-once delivery, with a stable message identity.** Transport redelivers during failures
-  and rolling restarts - that is the guarantee, not a bug. F1 generates an event id, uses it as the
+  and rolling restarts - that is the guarantee, not a bug. BrokerKit generates an event id, uses it as the
   idempotency key by default, and preserves that key across every retry, dead-letter and
-  redelivery copy of the same message. F1 does not deduplicate handler effects and keeps no store of
+  redelivery copy of the same message. BrokerKit does not deduplicate handler effects and keeps no store of
   seen keys: a service reads `Event.IdempotencyKey()` and makes its own effect safe to apply twice.
 - **Zero-loss graceful shutdown.** On a rolling restart or `SIGTERM`, a drain finishes the messages
   already accepted within the configured time limits. A message that cannot finish in time is not
   dropped; the broker delivers it again, and `Drain` returns an error.
 - **Automatic retry to a dead-letter queue.** Retryable failures move through retry steps with
   growing delays; exhausted or terminal failures dead-letter with a recorded death reason and error. That
-  holds for every entry F1 itself writes. The broker's own dead-letter queue is a separate destination,
-  reached only when the broker's own delivery limit kills a message F1 never routed, and its entries
-  carry no F1 death reason by construction - a non-zero depth there is the alert, not the norm.
+  holds for every entry BrokerKit itself writes. The broker's own dead-letter queue is a separate destination,
+  reached only when the broker's own delivery limit kills a message BrokerKit never routed, and its entries
+  carry no BrokerKit death reason by construction - a non-zero depth there is the alert, not the norm.
 - **Starvation-free priority handling.** Every priority keeps a weighted share of the workers, and
-  an overdue low-priority lane can jump the queue under sustained high-priority load. F1 does not
+  an overdue low-priority lane can jump the queue under sustained high-priority load. BrokerKit does not
   promise a maximum wait.
-- **Poison-message safety, with explicit loss exceptions.** Decode failures and handler panics go through dead-letter containment rather than retrying forever or taking down the process. F1 acknowledges without retaining a copy when a poison message has no dead-letter route, the broker refuses the dead-letter copy as too large, or its headers cannot be encoded.
+- **Poison-message safety, with explicit loss exceptions.** Decode failures and handler panics go through dead-letter containment rather than retrying forever or taking down the process. BrokerKit acknowledges without retaining a copy when a poison message has no dead-letter route, the broker refuses the dead-letter copy as too large, or its headers cannot be encoded.
 - **Ordered execution, where declared.** A subscription requesting per-key ordering serializes
-  equal-key handlers in scheduler dispatch order. Later messages can run before a delayed retry;
-  F1 does not promise arrival order across priority lanes or global ordering across partitions or queues.
+  equal-key handlers in the order their messages arrive. Later messages can run before a delayed
+  retry; BrokerKit does not promise publish order across priorities or global ordering across
+  partitions or queues.
 - **Non-leaking abstraction.** No broker-specific concept is visible in the handler-facing API.
   Broker differences may appear in configuration; they never appear in business code.
-- **Capability declaration, no silent degradation.** F1 declares its limits under the connected
+- **Capability declaration, no silent degradation.** BrokerKit declares its limits under the connected
   driver at runtime (`Client.Limits()`) and fails or degrades explicitly and observably when a
   requested feature is unavailable under that driver.
 - **Broker agnostic.** The core depends on the `driver` port, not a broker client. Concrete drivers
   are selected by the application and import-boundary linting is enforced by `make verify-agnostic`.
 <!-- #endregion guarantees -->
 
-For poison-message loss, see [exceptions and prevention](docs/advanced-topics/failure-handling.md#follow-a-failed-delivery), the `f1otel` [`f1.messaging.poison_dropped` counter](docs/advanced-topics/observability.md#opentelemetry-metrics), and its [drop alert](docs/advanced-topics/alerts.md#poison-messages-dropped-without-a-retained-copy).
+For poison-message loss, see [exceptions and prevention](docs/advanced-topics/failure-handling.md#follow-a-failed-delivery), the `otelkit` [`brokerkit.messaging.poison_dropped` counter](docs/advanced-topics/observability.md#opentelemetry-metrics), and its [drop alert](docs/advanced-topics/alerts.md#poison-messages-dropped-without-a-retained-copy).
 
 ## Observability
 
-Attach `f1otel` with one `f1.WithObserver` option for standard OpenTelemetry
+Attach `otelkit` with one `brokerkit.WithObserver` option for standard OpenTelemetry
 metrics without adding instrumentation to handlers. The adapter uses an
 application-owned `MeterProvider` and records publish, receive, process,
 ack, retry, dead-letter, backlog, and scheduler metrics. It is safe for
-concurrent calls and uses F1 event timestamps. See the [observability
+concurrent calls and uses BrokerKit event timestamps. See the [observability
 guide](docs/advanced-topics/observability.md) for the adapter contract, metric
 attributes, enqueue-time sources, and broker settings.
 
@@ -72,9 +73,9 @@ attributes, enqueue-time sources, and broker settings.
 <!-- #region non-goals -->
 - Exactly-once *transport* (Kafka transactions), and exactly-once *effects*. At-least-once delivery
   is the guarantee.
-- SDK-owned deduplication. F1 supplies a stable idempotency key; the application owns effect
+- SDK-owned deduplication. BrokerKit supplies a stable idempotency key; the application owns effect
   deduplication and the store that would have to remember a key.
-- Transactional publish bound to a database transaction, and an outbox to carry it. F1 opens no
+- Transactional publish bound to a database transaction, and an outbox to carry it. BrokerKit opens no
   database, so the window between a local commit and a publish is named rather than closed, and it
   is the application's to close.
 - Global ordering across partitions/queues. Per-key ordering only.
@@ -84,7 +85,7 @@ attributes, enqueue-time sources, and broker settings.
   Avro/Protobuf, but no registry client ships in v0.1.
 - NATS JetStream / Pulsar drivers. The port is designed to accommodate them; neither is present.
 - Per-message acknowledgement and delivery counts done by Kafka itself, and scaling independent of the
-  partition count. The adapter consumes with consumer groups, commits offsets, and uses F1's own
+  partition count. The adapter consumes with consumer groups, commits offsets, and uses BrokerKit's own
   implementation of delay, delivery count, and dead-letter behavior.
 - Multiple broker versions per broker. The RabbitMQ adapter targets one stable broker family.
 <!-- #endregion non-goals -->
@@ -92,11 +93,11 @@ attributes, enqueue-time sources, and broker settings.
 ## Install
 
 ```
-go get github.com/bktrung/edm_sdk
+go get github.com/bktrung/brokerkit
 ```
 
 ```go
-import f1 "github.com/bktrung/edm_sdk"
+import brokerkit "github.com/bktrung/brokerkit"
 ```
 
 This module requires Go 1.27 or newer. The drivers are tested against RabbitMQ 4.3.4 and Kafka 4.2.1.
@@ -119,7 +120,7 @@ This repository includes two separate services that use the public SDK API again
 RabbitMQ fixture. The [compose fixture](docker/docker-compose.yml) also defines Kafka for driver
 tests and acceptance runs. The services share `examples/config.yaml`;
 change the broker endpoint there when using a real broker. The development config sets
-`topology.autoCreate: true` so the publisher can declare its entry point. Production should
+`topology.policy: declare` so the publisher can declare its entry point. Production should
 provision topology separately and leave auto-creation disabled.
 
 The fixture's RabbitMQ image includes the management plugin. The consumer's subscription path
@@ -135,20 +136,20 @@ From a clean checkout:
 ```sh
 make broker-up
 make broker-smoke
-go build -o /tmp/f1-quickstart-publisher ./examples/publisher
-go build -o /tmp/f1-quickstart-consumer ./examples/consumer
+go build -o /tmp/brokerkit-quickstart-publisher ./examples/publisher
+go build -o /tmp/brokerkit-quickstart-consumer ./examples/consumer
 ```
 
 In terminal 1, start the publisher. It declares its publish entry point and waits for the consumer:
 
 ```sh
-/tmp/f1-quickstart-publisher --config examples/config.yaml --wait
+/tmp/brokerkit-quickstart-publisher --config examples/config.yaml --wait
 ```
 
 In terminal 2, start the consumer:
 
 ```sh
-/tmp/f1-quickstart-consumer --config examples/config.yaml
+/tmp/brokerkit-quickstart-consumer --config examples/config.yaml
 ```
 
 When the consumer prints `consumer starting; press Ctrl+C to stop`, it is live but has not

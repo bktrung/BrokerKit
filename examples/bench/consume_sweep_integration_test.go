@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/drivers/rabbitmq"
-	"github.com/bktrung/edm_sdk/internal/bench"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/drivers/rabbitmq"
+	"github.com/bktrung/brokerkit/internal/bench"
 )
 
 // sweepConcurrencies are the handler concurrencies a sweep measures. The set is
@@ -122,7 +122,7 @@ var (
 // opens one AMQP channel per destination, which is what makes this shape read a
 // second channel's intake at the same handler concurrency as the one-destination
 // cell beside it.
-var intakeSplitPriorities = []f1.Priority{f1.PriorityHigh, f1.PriorityMedium}
+var intakeSplitPriorities = []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityMedium}
 
 // BenchmarkRabbitMQConsumeSweep measures RabbitMQ consume-and-settle throughput
 // over handler concurrency and queue kind, with the shape benchmarkConsume uses:
@@ -185,7 +185,7 @@ func BenchmarkRabbitMQBrokerPrefetchSweep(b *testing.B) {
 	var shapes []sweepCell
 	for _, concurrency := range []int{4, 16} {
 		for _, brokerPrefetch := range []int{0, 16, 32, 64, 128} {
-			fairness := f1.FairnessConfig{}
+			fairness := brokerkit.FairnessConfig{}
 			if brokerPrefetch > 0 {
 				fairness.PrefetchFactor = 1
 			}
@@ -204,7 +204,7 @@ func BenchmarkRabbitMQBrokerPrefetchSweep(b *testing.B) {
 		brokerPrefetch:      128,
 		brokerPrefetchSweep: true,
 		handlerWork:         5 * time.Millisecond,
-		fairness:            f1.FairnessConfig{PrefetchFactor: 1},
+		fairness:            brokerkit.FairnessConfig{PrefetchFactor: 1},
 	})
 	runSweep(b, rabbitmq.Driver{}, rabbitMQEndpoint(), benchNamespace(b), shapes)
 }
@@ -232,7 +232,7 @@ func BenchmarkRabbitMQIntakeSplit(b *testing.B) {
 	var shapes []sweepCell
 	for _, concurrency := range intakeSplitConcurrencies {
 		for _, queueType := range intakeSplitQueueTypes {
-			for _, priorities := range [][]f1.Priority{nil, intakeSplitPriorities} {
+			for _, priorities := range [][]brokerkit.Priority{nil, intakeSplitPriorities} {
 				shapes = append(shapes, sweepCell{concurrency: concurrency, queueType: queueType, priorities: priorities})
 			}
 		}
@@ -291,11 +291,11 @@ var sweepPublisherCounts = []int{16, 32, 64}
 type sweepCell struct {
 	concurrency         int
 	queueType           string
-	priorities          []f1.Priority
+	priorities          []brokerkit.Priority
 	brokerPrefetch      int
 	brokerPrefetchSweep bool
 	handlerWork         time.Duration
-	fairness            f1.FairnessConfig
+	fairness            brokerkit.FairnessConfig
 	corpus              int
 }
 

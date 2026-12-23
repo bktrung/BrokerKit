@@ -10,7 +10,7 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 func TestRabbitMQSettlementRequeueIncrementsDeliveryCount(t *testing.T) {
@@ -26,7 +26,7 @@ func TestRabbitMQSettlementRequeueIncrementsDeliveryCount(t *testing.T) {
 	if first.DeliveryCount != 0 {
 		t.Fatalf("first DeliveryCount = %d, want 0", first.DeliveryCount)
 	}
-	if err := first.Settle.Nack(ctx, driver.NackOptions{Requeue: true, CountAsFailure: true}); err != nil {
+	if err := first.Settle.Nack(ctx, driver.NackOptions{Requeue: true}); err != nil {
 		t.Fatalf("Nack(requeue): %v", err)
 	}
 	// Exact values, not "greater than": a driver that cannot read the broker's
@@ -36,7 +36,7 @@ func TestRabbitMQSettlementRequeueIncrementsDeliveryCount(t *testing.T) {
 	if second.DeliveryCount != 1 {
 		t.Fatalf("first redelivery DeliveryCount = %d, want 1", second.DeliveryCount)
 	}
-	if err := second.Settle.Nack(ctx, driver.NackOptions{Requeue: true, CountAsFailure: true}); err != nil {
+	if err := second.Settle.Nack(ctx, driver.NackOptions{Requeue: true}); err != nil {
 		t.Fatalf("Nack(requeue) second: %v", err)
 	}
 	third := receiveSettlement(t, ctx, consumer)

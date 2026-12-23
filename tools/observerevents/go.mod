@@ -1,3 +1,5 @@
 module observerevents
 
-go 1.23
+go 1.27.0
+
+toolchain go1.27.5

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 // Profile identifies one capability policy used by the suite.
@@ -96,6 +96,10 @@ type Suite struct {
 	NewFaultInjector func(driver.Conn) (FaultInjector, error)
 	// NewDeadlineFixture optionally creates the deadline fixture used by Run.
 	NewDeadlineFixture DeadlineFixtureFactory
+	// StabilityWindow is how long a check watches for something that must not
+	// happen, such as a redelivery. It must outlast the driver's next dispatch.
+	// Zero means 250 ms, which suits a networked broker.
+	StabilityWindow time.Duration
 }
 
 // BehaviorEvent is one observable event in a behavior vector.
@@ -112,11 +116,6 @@ type BehaviorEvent struct {
 
 // BehaviorVector is an ordered, diffable record of observable behavior.
 type BehaviorVector []BehaviorEvent
-
-// add appends one event to the vector in observation order.
-func (v *BehaviorVector) add(event BehaviorEvent) {
-	*v = append(*v, event)
-}
 
 // ProfileReport contains one profile's vectors and group results.
 type ProfileReport struct {
@@ -174,8 +173,6 @@ type Report struct {
 	Profiles []ProfileReport
 	// Capabilities contains the capability checks recorded during the run.
 	Capabilities []CapabilityResult
-	// Pending lists conformance groups declared but not registered by this package.
-	Pending []string
 }
 
 // Diff returns a human-readable vector difference, or an empty string.

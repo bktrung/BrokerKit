@@ -13,8 +13,9 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/util"
 )
 
 type kafkaTopicSpec struct {
@@ -87,10 +88,11 @@ func resolveMaxExpectedInstances(options map[string]string) (int32, error) {
 }
 
 func (a *admin) maxExpectedInstances() (int32, error) {
-	if a.conn == nil {
-		return 0, nil
+	opts, err := a.conn.effectiveOptions()
+	if err != nil {
+		return 0, err
 	}
-	return resolveMaxExpectedInstances(a.conn.driverOptions)
+	return opts.maxExpectedInstances, nil
 }
 
 func partitionFloorError(destination string, partitions int, floor int32) error {
@@ -102,23 +104,28 @@ func partitionFloorError(destination string, partitions int, floor int32) error 
 	))
 }
 
-func (a *admin) checkTopicPartitionFloor(ctx context.Context, destination string, floor int32) error {
-	if err := a.waitForTopicState(ctx, "ensure_topology", []string{destination}, topicMustExist); err != nil {
+func (a *admin) checkTopicsPartitionFloor(ctx context.Context, destinations []string, floor int32) error {
+	if len(destinations) == 0 {
+		return nil
+	}
+	if err := a.waitForTopicState(ctx, "ensure_topology", destinations, topicMustExist); err != nil {
 		return err
 	}
-	topics, err := a.listTopics(ctx, "ensure_topology", destination)
+	topics, err := a.listTopics(ctx, "ensure_topology", destinations...)
 	if err != nil {
 		return err
 	}
-	detail, ok := topics[destination]
-	if !ok {
-		return classify("ensure_topology", driver.KindFatal, fmt.Errorf("destination %q was not returned while checking partition floor", destination))
-	}
-	if detail.Err != nil {
-		return classifyAdminError("ensure_topology", detail.Err)
-	}
-	if got := len(detail.Partitions); got < int(floor) {
-		return partitionFloorError(destination, got, floor)
+	for _, destination := range destinations {
+		detail, ok := topics[destination]
+		if !ok {
+			return classify("ensure_topology", driver.KindFatal, fmt.Errorf("destination %q was not returned while checking partition floor", destination))
+		}
+		if detail.Err != nil {
+			return classifyAdminError("ensure_topology", detail.Err)
+		}
+		if got := len(detail.Partitions); got < int(floor) {
+			return partitionFloorError(destination, got, floor)
+		}
 	}
 	return nil
 }
@@ -139,7 +146,7 @@ func (a *admin) ensureTopology(ctx context.Context, spec driver.TopologySpec) (d
 	created := make([]string, 0, len(spec.Destinations))
 	plan := translateTopology(spec)
 	for i := range plan.destinations {
-		destination := plan.destinations[i]
+		destination := &plan.destinations[i]
 		if destination.err != nil {
 			return driver.TopologyDiff{}, destination.err
 		}
@@ -153,26 +160,42 @@ func (a *admin) ensureTopology(ctx context.Context, spec driver.TopologySpec) (d
 				maxExpectedInstances,
 			)
 		}
-		if err := ctx.Err(); err != nil {
-			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindTransient, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return driver.TopologyDiff{}, classify("ensure_topology", driver.KindTransient, err)
+	}
+	responses, err := a.createTopics(ctx, plan.destinations)
+	if err != nil {
+		return driver.TopologyDiff{}, err
+	}
+	seen := make(map[string]struct{}, len(plan.destinations))
+	floorCheck := make([]string, 0, len(plan.destinations))
+	for _, destination := range plan.destinations {
+		if _, dup := seen[destination.name]; dup {
+			if maxExpectedInstances > 0 && !slices.Contains(floorCheck, destination.name) {
+				floorCheck = append(floorCheck, destination.name)
+			}
+			diff.ExistingDestinations = append(diff.ExistingDestinations, destination.name)
+			continue
 		}
-		response, err := a.createTopic(ctx, destination)
-		if err != nil {
-			return driver.TopologyDiff{}, err
-		}
+		seen[destination.name] = struct{}{}
+		response := responses[destination.name]
 		switch {
 		case response.Err == nil:
 			diff.CreatedDestinations = append(diff.CreatedDestinations, destination.name)
 			created = append(created, destination.name)
 		case errors.Is(response.Err, kerr.TopicAlreadyExists):
 			if maxExpectedInstances > 0 {
-				if err := a.checkTopicPartitionFloor(ctx, destination.name, maxExpectedInstances); err != nil {
-					return driver.TopologyDiff{}, err
-				}
+				floorCheck = append(floorCheck, destination.name)
 			}
 			diff.ExistingDestinations = append(diff.ExistingDestinations, destination.name)
 		default:
 			return driver.TopologyDiff{}, classifyAdminError("ensure_topology", response.Err)
+		}
+	}
+	if maxExpectedInstances > 0 && len(floorCheck) > 0 {
+		if err := a.checkTopicsPartitionFloor(ctx, floorCheck, maxExpectedInstances); err != nil {
+			return driver.TopologyDiff{}, err
 		}
 	}
 	if err := a.waitForTopicState(ctx, "ensure_topology", created, topicMustExist); err != nil {
@@ -182,10 +205,8 @@ func (a *admin) ensureTopology(ctx context.Context, spec driver.TopologySpec) (d
 		return driver.TopologyDiff{}, err
 	}
 
-	// Kafka is FanoutAtConsume: exchanges and bindings are routing concepts
-	// from brokers that copy messages at publish time, so these fields are
-	// intentionally accepted and ignored here. Native dead lettering and
-	// delivery limits are likewise handled by the core retry ladder.
+	// Kafka uses FanoutAtConsume; exchanges, bindings, native DLQs, and
+	// delivery limits are handled outside the broker.
 	a.scanOrphans(ctx, spec, &diff)
 	return diff, nil
 }
@@ -288,7 +309,7 @@ func (a *admin) verifyTopology(ctx context.Context, spec driver.TopologySpec) (d
 			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindFatal, errors.New("destination name is empty"))
 		}
 		detail, ok := topics[destination.Name]
-		if !ok || errors.Is(detail.Err, kerr.UnknownTopicOrPartition) {
+		if !ok || errors.Is(detail.Err, kerr.UnknownTopicOrPartition) || errors.Is(detail.Err, kerr.UnknownTopicID) {
 			return driver.TopologyDiff{}, missingDestinationError("ensure_topology", destination.Name)
 		}
 		if detail.Err != nil {
@@ -315,11 +336,7 @@ func (a *admin) verifyTopology(ctx context.Context, spec driver.TopologySpec) (d
 		if destination.DeadLetter != nil {
 			return driver.TopologyDiff{}, classify("ensure_topology", driver.KindFatal, fmt.Errorf("destination %q dead letter verification unsupported: %w", destination.Name, driver.ErrUnsupported))
 		}
-		// Delay is deliberately not refused here. It is a port-level marker,
-		// not a broker-side argument, so Kafka holds no value to compare and
-		// the existence, partition floor and partition count checks above
-		// already verify every fact the broker has about a deferred lane.
-		// Refusing the destination fails a lane the consume path honours.
+		// Delay is a port-level marker rather than a broker-side setting.
 	}
 	if err := a.checkDestinationCleanupPolicies(ctx, spec.Destinations); err != nil {
 		return driver.TopologyDiff{}, err
@@ -342,10 +359,8 @@ func (a *admin) checkDestinationCleanupPolicies(ctx context.Context, destination
 	if len(names) == 0 {
 		return nil
 	}
-	// Another runner can create a shared DLQ before this runner's CreateTopics
-	// returns TopicAlreadyExists, while broker metadata still cannot describe
-	// that topic. Wait for every guarded destination, not only our creations,
-	// before reading the policy that admits either runner's consumer.
+	// Wait for every guarded destination, not only newly created ones, in case
+	// a peer created it before TopicAlreadyExists arrived.
 	if err := a.waitForTopicState(ctx, "ensure_topology", names, topicMustExist); err != nil {
 		return err
 	}
@@ -387,18 +402,28 @@ func evaluateCleanupPolicies(names []string, configs kadm.ResourceConfigs) error
 	return nil
 }
 
-// describeTopology reports retained records, not unconsumed backlog. It has no
-// consumer group input, so the phase that introduces consumer groups must decide
-// whether this port should expose consumer lag instead.
+// errOffsetSnapshotMismatch reports that a topic's partition set changed
+// between start and end offset snapshots.
+var errOffsetSnapshotMismatch = errors.New("kafka: topic partition set changed between offset snapshots")
+
+// describeTopology reports retained records (end - start) per topic. That is not consumer lag:
+// it has no consumer group to measure against.
 func (a *admin) describeTopology(ctx context.Context, names []string) (driver.TopologyState, error) {
 	if len(names) == 0 {
 		return driver.TopologyState{Depth: make(map[string]int64)}, nil
 	}
-	starts, ends, err := a.listTopicOffsets(ctx, "describe_topology", names...)
-	if err != nil {
-		return driver.TopologyState{}, err
+	for attempt := range 2 {
+		starts, ends, err := a.listTopicOffsets(ctx, "describe_topology", names...)
+		if err != nil {
+			return driver.TopologyState{}, err
+		}
+		state, err := evaluateTopicDepths(names, starts, ends)
+		if attempt == 0 && errors.Is(err, errOffsetSnapshotMismatch) {
+			continue
+		}
+		return state, err
 	}
-	return evaluateTopicDepths(names, starts, ends)
+	return driver.TopologyState{}, nil
 }
 
 func evaluateTopicDepths(names []string, starts, ends kadm.ListedOffsets) (driver.TopologyState, error) {
@@ -440,25 +465,40 @@ func topicDepth(name string, starts, ends kadm.ListedOffsets) (int64, bool, erro
 	if !ok || len(startPartitions) == 0 {
 		return 0, false, nil
 	}
-	var depth int64
+	var (
+		depth           int64
+		sawUnknown      bool
+		sawValid        bool
+		sawMissingStart bool
+	)
 	for partition, end := range endPartitions {
 		if end.Err != nil {
 			if errors.Is(end.Err, kerr.UnknownTopicOrPartition) || errors.Is(end.Err, kerr.UnknownTopicID) {
-				return 0, false, nil
+				sawUnknown = true
+				continue
 			}
 			return 0, false, end.Err
 		}
 		start, ok := startPartitions[partition]
 		if !ok {
-			return 0, false, nil
+			sawMissingStart = true
+			continue
 		}
 		if start.Err != nil {
 			if errors.Is(start.Err, kerr.UnknownTopicOrPartition) || errors.Is(start.Err, kerr.UnknownTopicID) {
-				return 0, false, nil
+				sawUnknown = true
+				continue
 			}
 			return 0, false, start.Err
 		}
+		sawValid = true
 		depth += end.Offset - start.Offset
+	}
+	if sawMissingStart || (sawUnknown && sawValid) {
+		return 0, false, fmt.Errorf("destination %q: %w", name, errOffsetSnapshotMismatch)
+	}
+	if sawUnknown {
+		return 0, false, nil
 	}
 	return depth, true, nil
 }
@@ -479,7 +519,7 @@ func (a *admin) scanOrphans(ctx context.Context, spec driver.TopologySpec, diff 
 	}
 	orphanNames := make([]string, 0)
 	for name := range topics {
-		if _, wanted := known[name]; wanted || !matchesScope(name, spec.Scope) {
+		if _, wanted := known[name]; wanted || !util.MatchesScope(name, spec.Scope) {
 			continue
 		}
 		if detail := topics[name]; detail.Err != nil {
@@ -492,28 +532,38 @@ func (a *admin) scanOrphans(ctx context.Context, spec driver.TopologySpec, diff 
 	if len(orphanNames) == 0 {
 		return
 	}
-	starts, ends, err := a.listTopicOffsets(ctx, "ensure_topology", orphanNames...)
-	if err != nil {
-		diff.OrphanScanError = err.Error()
-		return
-	}
-	for _, name := range orphanNames {
-		depth, present, depthErr := topicDepth(name, starts, ends)
-		if depthErr != nil {
-			diff.OrphanScanError = depthErr.Error()
+	for attempt := range 2 {
+		starts, ends, err := a.listTopicOffsets(ctx, "ensure_topology", orphanNames...)
+		if err != nil {
+			diff.OrphanScanError = err.Error()
 			return
 		}
-		if present {
-			diff.Orphaned = append(diff.Orphaned, driver.OrphanedDestination{Name: name, Messages: depth})
+		var (
+			orphaned    []driver.OrphanedDestination
+			mismatchErr error
+		)
+		for _, name := range orphanNames {
+			depth, present, depthErr := topicDepth(name, starts, ends)
+			if depthErr != nil {
+				if errors.Is(depthErr, errOffsetSnapshotMismatch) {
+					mismatchErr = depthErr
+					break
+				}
+				diff.OrphanScanError = depthErr.Error()
+				return
+			}
+			if present {
+				orphaned = append(orphaned, driver.OrphanedDestination{Name: name, Messages: depth})
+			}
 		}
-	}
-}
-
-func matchesScope(name string, scopes []string) bool {
-	for _, scope := range scopes {
-		if strings.HasPrefix(name, scope) {
-			return true
+		if mismatchErr != nil {
+			if attempt == 0 {
+				continue
+			}
+			diff.OrphanScanError = mismatchErr.Error()
+			return
 		}
+		diff.Orphaned = append(diff.Orphaned, orphaned...)
+		return
 	}
-	return false
 }

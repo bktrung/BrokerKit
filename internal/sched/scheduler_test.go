@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 func TestSchedulerShareMatchesWeights(t *testing.T) {
@@ -364,10 +364,6 @@ func TestSlotHelpersHandleEmptyAndSparseGroups(t *testing.T) {
 	group := slot{lanes: []*lane{first, second}}
 	if group.empty() || group.pop().Value != "second" {
 		t.Fatal("sparse slot helpers selected the wrong item")
-	}
-	var scheduler *Scheduler
-	if scheduler.Pending() != 0 {
-		t.Fatal("nil scheduler pending count must be zero")
 	}
 }
 

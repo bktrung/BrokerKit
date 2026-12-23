@@ -1,4 +1,4 @@
-package f1_test
+package brokerkit_test
 
 import (
 	"bytes"
@@ -10,17 +10,17 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	f1 "github.com/bktrung/edm_sdk"
+	"github.com/bktrung/brokerkit"
 )
 
 func TestTerminal_SurvivesWrapping(t *testing.T) {
 	t.Parallel()
 
 	base := errors.New("bad payload")
-	err := fmt.Errorf("handler: %w", f1.Terminal(base))
+	err := fmt.Errorf("handler: %w", brokerkit.Terminal(base))
 
-	require.True(t, f1.IsTerminal(err))
-	require.False(t, f1.IsDropped(err))
+	require.True(t, brokerkit.IsTerminal(err))
+	require.False(t, brokerkit.IsDropped(err))
 	require.ErrorIs(t, err, base)
 }
 
@@ -35,15 +35,15 @@ func TestClassify_TableDriven(t *testing.T) {
 	}{
 		"nil":              {},
 		"plain retry":      {err: base},
-		"terminal":         {err: f1.Terminal(base), terminal: true},
-		"drop":             {err: f1.Drop(base), dropped: true},
-		"wrapped terminal": {err: fmt.Errorf("outer: %w", f1.Terminal(base)), terminal: true},
+		"terminal":         {err: brokerkit.Terminal(base), terminal: true},
+		"drop":             {err: brokerkit.Drop(base), dropped: true},
+		"wrapped terminal": {err: fmt.Errorf("outer: %w", brokerkit.Terminal(base)), terminal: true},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			require.Equal(t, tt.terminal, f1.IsTerminal(tt.err))
-			require.Equal(t, tt.dropped, f1.IsDropped(tt.err))
+			require.Equal(t, tt.terminal, brokerkit.IsTerminal(tt.err))
+			require.Equal(t, tt.dropped, brokerkit.IsDropped(tt.err))
 		})
 	}
 }
@@ -51,8 +51,8 @@ func TestClassify_TableDriven(t *testing.T) {
 func TestClassify_NilErrorStaysNil(t *testing.T) {
 	t.Parallel()
 
-	require.Nil(t, f1.Terminal(nil))
-	require.Nil(t, f1.Drop(nil))
+	require.Nil(t, brokerkit.Terminal(nil))
+	require.Nil(t, brokerkit.Drop(nil))
 }
 
 func TestWithDetails_PreservesErrorBehaviorAndBounds(t *testing.T) {
@@ -66,7 +66,7 @@ func TestWithDetails_PreservesErrorBehaviorAndBounds(t *testing.T) {
 	for i := range 17 {
 		tooMany[fmt.Sprintf("key%d", i)] = "value"
 	}
-	got := f1.WithDetails(base, tooMany)
+	got := brokerkit.WithDetails(base, tooMany)
 	require.ErrorIs(t, got, base)
 	var detailer interface {
 		DeathDetails() map[string]string
@@ -78,15 +78,15 @@ func TestWithDetails_PreservesErrorBehaviorAndBounds(t *testing.T) {
 	for i := range 16 {
 		withinCount[fmt.Sprintf("key%d", i)] = "value"
 	}
-	got = f1.WithDetails(base, withinCount)
+	got = brokerkit.WithDetails(base, withinCount)
 	require.True(t, errors.As(got, &detailer))
 	require.Len(t, detailer.DeathDetails(), 16)
 
-	got = f1.WithDetails(base, map[string]string{"tenant": strings.Repeat("x", 1024)})
+	got = brokerkit.WithDetails(base, map[string]string{"tenant": strings.Repeat("x", 1024)})
 	require.True(t, errors.As(got, &detailer))
 	require.Nil(t, detailer.DeathDetails())
 
-	got = f1.WithDetails(base, map[string]string{"tenant": "acme", "BAD_KEY": "discard"})
+	got = brokerkit.WithDetails(base, map[string]string{"tenant": "acme", "BAD_KEY": "discard"})
 	require.True(t, errors.As(got, &detailer))
 	require.Equal(t, map[string]string{"tenant": "acme"}, detailer.DeathDetails())
 	require.Empty(t, logs.String(), "WithDetails must defer discard reporting to deadLetter")
@@ -97,10 +97,10 @@ func TestWithDetails_ComposesWithClassification(t *testing.T) {
 
 	base := errors.New("failure")
 	for _, err := range []error{
-		f1.Terminal(f1.WithDetails(base, map[string]string{"tenant": "acme"})),
-		f1.WithDetails(f1.Terminal(base), map[string]string{"tenant": "acme"}),
+		brokerkit.Terminal(brokerkit.WithDetails(base, map[string]string{"tenant": "acme"})),
+		brokerkit.WithDetails(brokerkit.Terminal(base), map[string]string{"tenant": "acme"}),
 	} {
-		require.True(t, f1.IsTerminal(err))
+		require.True(t, brokerkit.IsTerminal(err))
 		require.ErrorIs(t, err, base)
 	}
 }
@@ -108,7 +108,7 @@ func TestWithDetails_ComposesWithClassification(t *testing.T) {
 func TestWithDetails_NilErrorStaysNil(t *testing.T) {
 	t.Parallel()
 
-	require.Nil(t, f1.WithDetails(nil, map[string]string{"tenant": "acme"}))
+	require.Nil(t, brokerkit.WithDetails(nil, map[string]string{"tenant": "acme"}))
 }
 
 type withDetailsTypedError struct{}
@@ -119,7 +119,7 @@ func TestWithDetails_PreservesErrorsAs(t *testing.T) {
 	t.Parallel()
 
 	base := &withDetailsTypedError{}
-	wrapped := f1.WithDetails(base, map[string]string{"tenant": "acme"})
+	wrapped := brokerkit.WithDetails(base, map[string]string{"tenant": "acme"})
 	var got *withDetailsTypedError
 	require.ErrorAs(t, wrapped, &got)
 }
@@ -133,28 +133,28 @@ func TestClassify_ErrorTrees(t *testing.T) {
 		terminal bool
 		dropped  bool
 	}{
-		{name: "drop around terminal", err: f1.Drop(f1.Terminal(base)), terminal: true, dropped: true},
-		{name: "terminal around drop", err: f1.Terminal(f1.Drop(base)), terminal: true},
-		{name: "join drop and terminal", err: errors.Join(f1.Drop(base), f1.Terminal(base)), terminal: true, dropped: true},
-		{name: "join terminal and drop", err: errors.Join(f1.Terminal(base), f1.Drop(base)), terminal: true},
-		{name: "join plain and terminal", err: errors.Join(errors.New("plain"), f1.Terminal(base)), terminal: true},
-		{name: "join plain and drop", err: errors.Join(errors.New("plain"), f1.Drop(base)), dropped: true},
+		{name: "drop around terminal", err: brokerkit.Drop(brokerkit.Terminal(base)), terminal: true, dropped: true},
+		{name: "terminal around drop", err: brokerkit.Terminal(brokerkit.Drop(base)), terminal: true},
+		{name: "join drop and terminal", err: errors.Join(brokerkit.Drop(base), brokerkit.Terminal(base)), terminal: true, dropped: true},
+		{name: "join terminal and drop", err: errors.Join(brokerkit.Terminal(base), brokerkit.Drop(base)), terminal: true},
+		{name: "join plain and terminal", err: errors.Join(errors.New("plain"), brokerkit.Terminal(base)), terminal: true},
+		{name: "join plain and drop", err: errors.Join(errors.New("plain"), brokerkit.Drop(base)), dropped: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			require.Equal(t, test.terminal, f1.IsTerminal(test.err))
-			require.Equal(t, test.dropped, f1.IsDropped(test.err))
+			require.Equal(t, test.terminal, brokerkit.IsTerminal(test.err))
+			require.Equal(t, test.dropped, brokerkit.IsDropped(test.err))
 		})
 	}
 
 	threeDeep := errors.Join(
 		errors.New("outer"),
 		errors.Join(
-			f1.Drop(base),
-			errors.Join(errors.New("inner"), f1.Terminal(base)),
+			brokerkit.Drop(base),
+			errors.Join(errors.New("inner"), brokerkit.Terminal(base)),
 		),
 	)
-	require.True(t, f1.IsTerminal(threeDeep))
+	require.True(t, brokerkit.IsTerminal(threeDeep))
 }
 
 // asTerminalError is classified only through its As method; it has no
@@ -164,15 +164,15 @@ type asTerminalError struct{}
 func (asTerminalError) Error() string { return "as terminal" }
 
 func (asTerminalError) As(target any) bool {
-	return errors.As(f1.Terminal(errors.New("classified")), target)
+	return errors.As(brokerkit.Terminal(errors.New("classified")), target)
 }
 
 func TestClassify_TerminalFromAsMethod(t *testing.T) {
 	t.Parallel()
 
 	err := fmt.Errorf("outer: %w", asTerminalError{})
-	require.True(t, f1.IsTerminal(err))
-	require.False(t, f1.IsDropped(err))
+	require.True(t, brokerkit.IsTerminal(err))
+	require.False(t, brokerkit.IsDropped(err))
 }
 
 // countingUnwrapError counts its Unwrap calls so a test can bound how many
@@ -199,6 +199,6 @@ func TestIsTerminal_WalksChainOnce(t *testing.T) {
 	for range depth {
 		err = &countingUnwrapError{next: err, calls: &unwraps}
 	}
-	require.False(t, f1.IsTerminal(err))
+	require.False(t, brokerkit.IsTerminal(err))
 	require.LessOrEqual(t, unwraps, 2*depth)
 }

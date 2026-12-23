@@ -3,155 +3,132 @@ package kafka
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 )
 
-// errCommitRoundAbandoned is the result a commit round gives the partitions its
-// sender could not finish because the sender's own context ended. The caller
-// that joined the round is still waiting under a live context, so it joins the
-// next round instead of reporting a cancellation that was not its own.
-var errCommitRoundAbandoned = errors.New("kafka: offset commit round abandoned by its sender")
+// errCommitAbandoned marks waiters whose sender's context ended mid-request;
+// each retries under its own context.
+var errCommitAbandoned = errors.New("kafka: offset commit abandoned by its sender")
 
-// commitSender sends one offset commit request carrying every point of a round
-// and returns each partition's own result. A partition missing from the result
-// map committed.
+// commitSender sends one batched offset commit request and returns per-partition errors. A
+// partition missing from the result committed.
 type commitSender func(ctx context.Context, points map[partitionKey]int64) map[partitionKey]error
 
-// offsetCommitter batches the offset commits of one consumer. franz-go runs
-// one commit at a time, so a commit per settlement puts every settlement of the
-// consumer in one queue behind a broker round trip each. The committer instead
-// collects the commit points that arrive while a request is in flight into the
-// next round, and sends the whole round as one request when the flight ends.
+// offsetCommitter coalesces concurrent offset commits into one in-flight request without a
+// background goroutine: whichever caller takes the turn sends everything queued. franz-go runs
+// one CommitOffsetsSync at a time, so one request per settlement would put all of a consumer's
+// settlements in a line, each behind a broker round trip. Batching needs no timer or size limit:
+// a batch is what arrived during one round trip, so it is one point at low load and grows with
+// load.
 //
-// The batching needs no timer and no size: a round holds what arrived during
-// one round trip, so it is one point at low load and grows with the load. A
-// commit still returns only after the request carrying its point finished, so
-// a settlement that returned nil is committed, as it was with one request per
-// settlement.
+// A Kafka commit is cumulative, so a batch carries only the highest point per partition. Every
+// point is a record its caller already handled, so sending one whose caller stopped waiting is
+// safe. A lower point that lands after a higher one only causes redelivery.
 //
-// A Kafka commit point is cumulative, so a round keeps one point per partition,
-// the highest. Every point is a settlement the caller already made, so sending
-// a point whose caller stopped waiting commits a record that was handled, and a
-// lower point sent after a higher one only moves the committed offset back to a
-// record that is delivered again, which is the at-least-once side.
-//
-// There is no committer goroutine. The caller that finds no request in flight
-// sends the round it joined, and a sender that finishes hands the next round to
-// that round's own callers, so the committer has no lifetime of its own to end
-// with the consumer's.
-//
-// The zero value is ready to use and is safe for concurrent use.
+// The zero value is ready for concurrent use.
 type offsetCommitter struct {
-	mu      sync.Mutex
-	sending bool
-	// round collects the points of the next request. It is nil when no caller
-	// is waiting for a request that has not started.
-	round *commitRound
+	mu    sync.Mutex
+	queue []*commitWaiter
+	turn  chan struct{} // holds one token while a request is in flight
 }
 
-type commitRound struct {
-	points map[partitionKey]int64
-	// errs is written by the round's sender before done is closed and only
-	// read after it.
-	errs map[partitionKey]error
-	// done is closed when the request carrying the round has finished.
-	done chan struct{}
-	// lead is closed when the request before this round has finished and one
-	// of the round's callers may send it. A round created while nothing was in
-	// flight is sent by the caller that created it, and never needs it closed.
-	lead chan struct{}
+type commitWaiter struct {
+	key     partitionKey
+	point   int64
+	tracker *ackTracker
+	done    chan error
 }
 
-// commit commits point, the offset after the last settled record, for key's
-// partition. It returns when the request carrying the point finished, with the
-// partition's own result, or when ctx ends first.
-func (o *offsetCommitter) commit(ctx context.Context, key partitionKey, point int64, send commitSender) error {
+func (o *offsetCommitter) turnChan() chan struct{} {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.turn == nil {
+		o.turn = make(chan struct{}, 1)
+	}
+	return o.turn
+}
+
+// commit commits point (offset+1) for key's partition and waits for the result.
+func (o *offsetCommitter) commit(ctx context.Context, key partitionKey, tracker *ackTracker, point int64, send commitSender) error {
+	turn := o.turnChan()
+	w := &commitWaiter{key: key, point: point, tracker: tracker, done: make(chan error, 1)}
 	for {
-		round := o.join(key, point)
-		err := o.await(ctx, round, key, send)
-		if !errors.Is(err, errCommitRoundAbandoned) {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-	}
-}
-
-func (o *offsetCommitter) join(key partitionKey, point int64) *commitRound {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.round == nil {
-		o.round = &commitRound{
-			points: make(map[partitionKey]int64, 1),
-			done:   make(chan struct{}),
-			lead:   make(chan struct{}),
-		}
-	}
-	if current, queued := o.round.points[key]; !queued || point > current {
-		o.round.points[key] = point
-	}
-	return o.round
-}
-
-// await waits for round's request, sending it itself when the committer is
-// free. A caller whose lead signal fires and loses the claim to another caller
-// of the same round stops watching the signal: the winner sends the round, so
-// done is the only thing left to wait for.
-func (o *offsetCommitter) await(ctx context.Context, round *commitRound, key partitionKey, send commitSender) error {
-	lead := round.lead
-	for {
-		if o.claim(round) {
-			o.send(ctx, round, send)
-		}
+		o.mu.Lock()
+		o.queue = append(o.queue, w)
+		o.mu.Unlock()
+		var err error
 		select {
-		case <-round.done:
-			return round.errs[key]
-		case <-lead:
-			lead = nil
+		case err = <-w.done:
+		case turn <- struct{}{}:
+			if len(w.done) == 0 {
+				o.sendQueued(ctx, send)
+			}
+			<-turn
+			err = <-w.done
 		case <-ctx.Done():
+			o.mu.Lock()
+			o.queue = slices.DeleteFunc(o.queue, func(q *commitWaiter) bool { return q == w })
+			o.mu.Unlock()
 			return ctx.Err()
 		}
-	}
-}
-
-// claim reports whether the caller may send round now: nothing is in flight and
-// round is still the one collecting points. A claimed round stops collecting,
-// so a point that arrives after the claim goes to the next round.
-func (o *offsetCommitter) claim(round *commitRound) bool {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.sending || o.round != round {
-		return false
-	}
-	o.sending = true
-	o.round = nil
-	return true
-}
-
-// send sends round under the sender's context, publishes each partition's
-// result, and hands the round collected meanwhile to its callers.
-//
-// A request the sender's own context ended did not fail for the other callers
-// of the round, so their partitions read errCommitRoundAbandoned and join the
-// next round. The next round's lead is closed after the sending flag clears,
-// which is the order a woken caller's claim needs to find the committer free.
-func (o *offsetCommitter) send(ctx context.Context, round *commitRound, send commitSender) {
-	errs := send(ctx, round.points)
-	if ctx.Err() != nil {
-		for key, err := range errs {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				errs[key] = errCommitRoundAbandoned
-			}
+		if !errors.Is(err, errCommitAbandoned) {
+			return err
 		}
 	}
-	round.errs = errs
-	close(round.done)
-	o.mu.Lock()
-	o.sending = false
-	next := o.round
-	o.mu.Unlock()
-	if next != nil {
-		close(next.lead)
+}
+
+// sendDirect sends points in turn, bypassing the queue and its revocation check. The revoke path
+// needs this because it commits what a tracker settled after dropping that tracker.
+func (o *offsetCommitter) sendDirect(ctx context.Context, points map[partitionKey]int64, send commitSender) map[partitionKey]error {
+	turn := o.turnChan()
+	select {
+	case turn <- struct{}{}:
+	case <-ctx.Done():
+		return failAll(points, ctx.Err())
 	}
+	defer func() { <-turn }()
+	return send(ctx, points)
+}
+
+// sendQueued sends the highest live point per partition. Waiters whose tracker
+// was dropped fail here, immediately before the request, so a revoked delivery
+// cannot commit under a later assignment. The caller holds the turn.
+func (o *offsetCommitter) sendQueued(ctx context.Context, send commitSender) {
+	o.mu.Lock()
+	queue := o.queue
+	o.queue = nil
+	o.mu.Unlock()
+	points := make(map[partitionKey]int64, len(queue))
+	live := queue[:0]
+	for _, w := range queue {
+		if w.tracker != nil && w.tracker.IsRevoked() {
+			w.done <- ErrRevoked
+			continue
+		}
+		points[w.key] = max(points[w.key], w.point)
+		live = append(live, w)
+	}
+	if len(live) == 0 {
+		return
+	}
+	errs := send(ctx, points)
+	for _, w := range live {
+		err := errs[w.key]
+		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			err = errCommitAbandoned
+		}
+		w.done <- err
+	}
+}
+
+func failAll(points map[partitionKey]int64, err error) map[partitionKey]error {
+	results := make(map[partitionKey]error, len(points))
+	for key := range points {
+		results[key] = err
+	}
+	return results
 }

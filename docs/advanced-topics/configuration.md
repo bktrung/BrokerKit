@@ -1,23 +1,28 @@
 # Configuration reference
 
-Every setting F1 reads, in one place: the YAML key, its default, the values it
+Every setting BrokerKit reads, in one place: the YAML key, its default, the values it
 accepts, and the page that explains it. Settings that live only in Go (handlers,
 callbacks, client options) are listed at the end.
 
 ## Where a value comes from
 
-`f1.LoadConfig(path)` builds a `Config` in this order, and a later step wins:
+`brokerkit.LoadConfig(path)` builds a `Config` in this order, and a later step wins:
 
 ```mermaid
 flowchart LR
     D[package defaults] --> Y[YAML file]
-    Y --> E[F1_* environment variables]
+    Y --> E[BROKERKIT_* environment variables]
     E --> S[non-zero fields on the<br/>Subscription passed to Subscribe]
 ```
 
 - An empty `path` skips the file and uses defaults and environment variables.
-- Unknown keys are refused, so a typo fails at startup instead of being ignored.
-- A `Config` built in Go gets the same defaults and checks when `f1.New` runs.
+- Unknown keys are refused at every level, including under `broker.tls` and
+  `broker.sasl`, so a typo fails at startup instead of being ignored. A key set
+  twice is refused too.
+- A `Config` built in Go gets the same checks when `brokerkit.New` runs, and the
+  same defaults except two. A zero `Topology.Policy` means `TopologyDeclare`, which
+  is refused in `prod`, and a zero `Broker.ConnectTimeout` sets no limit, so only
+  the context passed to `New` bounds the first connection. Set both yourself.
 - A subscription in the file is matched to `Client.Subscribe` by name. Non-zero
   fields on the Go `Subscription` override the file.
 
@@ -26,13 +31,13 @@ Durations use Go syntax: `500ms`, `30s`, `2m`, `1h`.
 ## Full example
 
 Every key below is shown with its default, except where a comment says
-otherwise. All keys sit under the root `f1:` key.
+otherwise. All keys sit under the root `brokerkit:` key.
 
 ```yaml
-f1:
+brokerkit:
   env: dev                      # required
   service: orders               # required
-  instanceId: orders-7f9c       # optional; used for the f1producer header and Kafka static membership
+  instanceId: orders-7f9c       # optional; used for the brokerkitproducer header and Kafka static membership
 
   broker:
     driver: rabbitmq            # required: kafka, rabbitmq, or inmem
@@ -59,8 +64,7 @@ f1:
     #   balancer: cooperative-sticky
 
   topology:
-    autoCreate: false
-    verifyOnStart: true
+    policy: verify
     priorities: [high, medium, low]
 
   codec:
@@ -103,14 +107,14 @@ f1:
 | Key | Default | Accepts | Notes |
 | --- | --- | --- | --- |
 | `env` | none, required | Letters, digits, `-`, `_` | `prod` turns on the [production checks](/advanced-topics/running-in-production#set-production-configuration). `production`, `prd` and `PROD` are refused. |
-| `service` | none, required | Any non-empty string | Part of the `f1producer` header. |
-| `instanceId` | empty | Any string | Part of the `f1producer` header. Kafka uses it for static membership. |
+| `service` | none, required | Any non-empty string | Part of the `brokerkitproducer` header. |
+| `instanceId` | empty | Any string | Part of the `brokerkitproducer` header. Kafka uses it for static membership. |
 
 ## Broker
 
 | Key | Default | Accepts | Notes |
 | --- | --- | --- | --- |
-| `broker.driver` | none, required | `kafka`, `rabbitmq`, `inmem` | `inmem` is refused in `prod`. |
+| `broker.driver` | none, required | `kafka`, `rabbitmq`, `inmem` | `inmem` is refused in `prod`. A `Config` built in Go may also name a [custom driver](/drivers-and-capabilities#driver-configuration). |
 | `broker.endpoints` | none | List of endpoints | Required for `kafka` (`host:port`) and `rabbitmq` (`amqp://` or `amqps://`). |
 | `broker.connectTimeout` | `30s` | Duration | Bounds each `Open`, including reconnects. |
 | `broker.maxReconnectAttempts` | `0` | Integer, 0 or more | `0` means no limit. See [reconnects](/deep-dives/reconnect-and-generations). |
@@ -146,12 +150,10 @@ refused. The driver pages hold the full rules.
 
 | Key | Default | Accepts | Notes |
 | --- | --- | --- | --- |
-| `topology.autoCreate` | `false` | Boolean | Creates missing destinations. Refused in `prod`. |
-| `topology.verifyOnStart` | `true` | Boolean | Checks destinations at startup without creating them. |
-| `topology.priorities` | `[high, medium, low]` | `high`, `medium`, `low`, no duplicates | The priorities publisher entry points are declared for. |
+| `topology.policy` | `verify` | `declare`, `verify`, `none` | Selects creation, verification, or no startup topology check. `declare` is refused in `prod`. |
+| `topology.priorities` | `[high, medium, low]` | `high`, `medium`, `low`, no duplicates | The priorities publisher entry points are declared for. A flat list of names; a list or mapping inside it is refused. |
 
-`autoCreate` wins when both are true, and neither means no topology work. The
-`WithTopology` option overrides both. See [Topology and
+The `WithTopology` option overrides `topology.policy`, and the `prod` check applies to the result. See [Topology and
 capabilities](/advanced-topics/topology-and-capabilities).
 
 ## Codec
@@ -160,7 +162,7 @@ capabilities](/advanced-topics/topology-and-capabilities).
 | --- | --- | --- | --- |
 | `codec.default` | `json` | A registered codec name | Reads a message that carries no content type. Publishing uses the first `WithCodec` codec, or JSON. |
 | `codec.maxHeaderBytes` | `8192` | Positive integer | Capped at 8192 and at the driver's own limit. |
-| `codec.maxBodyBytes` | `1048576` (1 MiB) | Positive integer | |
+| `codec.maxBodyBytes` | `1048576` (1 MiB) | Positive integer | A larger publish fails. A larger delivery is dead-lettered with reason `decode`. |
 
 ## Lifecycle
 
@@ -186,7 +188,7 @@ use only letters, digits, `-` and `_`.
 | `mode` | `unordered` | `unordered`, `orderedByKey` | [Ordering guarantee](/advanced-topics/ordering-and-scheduling#choose-the-ordering-guarantee). In ordered mode, `concurrency` x `prefetch` is at most 2,097,152. |
 | `concurrency` | `16` | 1 to 1024 | Handlers running at once. On Kafka, also capped by the partitions the member holds. |
 | `prefetch` | `0` | Integer, 0 to 65535 | `0` or omission uses a positive broker fallback, otherwise automatic sizing. See [prefetch resolution](#prefetch-resolution). |
-| `priorities` | `[high, medium, low]` | `high`, `medium`, `low`, no duplicates | The priority lanes this subscription reads. |
+| `priorities` | `[high, medium, low]` | `high`, `medium`, `low`, no duplicates | The priority lanes this subscription reads. A flat list of names, as above. |
 | `handlerTimeout` | `30s` | Positive duration | Shorter than `lifecycle.drainTimeout`. |
 | `unmatchedPolicy` | `ignore` | `ignore`, `deadletter` | What happens to an event no handler matches. |
 
@@ -208,12 +210,12 @@ its full lane window, but every adapter must enforce both that window and the
 total. A positive total above the lane-capacity sum is effectively lower; it
 does not enlarge lanes or let a hot lane borrow another lane's capacity.
 
-The executable owners are `resolvePrefetch` and subscription validation in
-[`config.go`](https://github.com/bktrung/edm_sdk/blob/main/config.go),
+The executable owners are `normalizeConfig` and subscription validation in
+[`config.go`](https://github.com/bktrung/brokerkit/blob/main/config.go),
 `resolveSubscription` in
-[`subscription.go`](https://github.com/bktrung/edm_sdk/blob/main/subscription.go),
-and `runnerLanePlan` / `runnerConsumerPrefetch` in
-[`worker.go`](https://github.com/bktrung/edm_sdk/blob/main/worker.go).
+[`subscription.go`](https://github.com/bktrung/brokerkit/blob/main/subscription.go),
+and `newConsumePlan` / `runnerConsumerPrefetch` in
+[`dispatch.go`](https://github.com/bktrung/brokerkit/blob/main/dispatch.go).
 Resolved automatic sizing remains subject to prefetch and ordered-buffer
 validation. This admission contract does not change acknowledgement timing or
 ordered-key behavior.
@@ -242,7 +244,7 @@ handling](/advanced-topics/failure-handling#configure-the-retry-delays).
 | `fairness.disableDeadlinePromotion` | `false` | Boolean | Turns queue jumping off. |
 
 See [Ordering and scheduling](/advanced-topics/ordering-and-scheduling) and
-[how F1 picks the next message](/deep-dives/scheduler).
+[how BrokerKit picks the next message](/deep-dives/scheduler).
 
 ## Environment variables
 
@@ -251,17 +253,17 @@ overrides](/drivers-and-capabilities#environment-overrides).
 
 | Variable | Overrides |
 | --- | --- |
-| `F1_ENV` | `env` |
-| `F1_SERVICE` | `service` |
-| `F1_INSTANCE_ID` | `instanceId` |
-| `F1_BROKER_DRIVER` | `broker.driver` |
-| `F1_BROKER_ENDPOINTS` | `broker.endpoints`, comma-separated |
+| `BROKERKIT_ENV` | `env` |
+| `BROKERKIT_SERVICE` | `service` |
+| `BROKERKIT_INSTANCE_ID` | `instanceId` |
+| `BROKERKIT_BROKER_DRIVER` | `broker.driver` |
+| `BROKERKIT_BROKER_ENDPOINTS` | `broker.endpoints`, comma-separated |
 
 ## Go-only settings
 
 Some settings have no YAML key.
 
-**Client options** are passed to `f1.New`:
+**Client options** are passed to `brokerkit.New`:
 
 | Option | What it sets |
 | --- | --- |
@@ -269,7 +271,7 @@ Some settings have no YAML key.
 | `WithCodec` | Extra codecs. The first one is used to publish. |
 | `WithLogger` | The `slog` logger. |
 | `WithPublishTopics` | Topics this client may publish. They are also set up at startup. |
-| `WithTopology` | Topology policy, overriding `topology.autoCreate` and `topology.verifyOnStart`. |
+| `WithTopology` | Topology policy, overriding `topology.policy`. |
 | `WithStrictPortability` | Use only behavior every driver supports. |
 | `WithMiddleware` | Handler middleware, outermost first. |
 | `WithErrorHandler` | Callback for driver errors and failed retry or dead-letter publishes. |
@@ -277,7 +279,7 @@ Some settings have no YAML key.
 | `WithBacklogPollInterval` | Backlog sampling interval. Default `15s`, negative turns it off, values under `1s` are refused. |
 
 **Subscription fields** `Handlers`, `OnDeadLetter` and `OnDiscarded` are set
-on the `f1.Subscription` passed to `Client.Subscribe`. See
+on the `brokerkit.Subscription` passed to `Client.Subscribe`. See
 [Publisher and subscriber](/basics/pubsub).
 
 **Publish options** such as `WithKey`, `WithPriority` and `WithMaxAttempts`

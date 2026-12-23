@@ -1,11 +1,11 @@
-package f1
+package brokerkit
 
 import (
 	"runtime"
 	"strings"
 )
 
-const modulePath = "github.com/bktrung/edm_sdk"
+const modulePath = "github.com/bktrung/brokerkit"
 
 // ModuleGoroutineStacks returns the stacks of live goroutines running this
 // module's non-test code, or "<none>". The goroutine leak checks in both test

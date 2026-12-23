@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/codec"
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/drivers/kafka"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/codec"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/drivers/kafka"
 )
 
 func TestAcceptanceAgainstKafka(t *testing.T) {
@@ -31,13 +31,13 @@ func TestAcceptanceAgainstKafka(t *testing.T) {
 	publisherConfig := kafkaAcceptanceConfig(endpoint, "acceptance-kafka-publisher")
 	consumerConfig := kafkaAcceptanceConfig(endpoint, "acceptance-kafka-consumer")
 	destinations := []string{
-		fmt.Sprintf("f1.%s.%s.medium", publisherConfig.Env, topic),
-		fmt.Sprintf("f1.%s.%s.dlq.%s", consumerConfig.Env, topic, subscription),
-		fmt.Sprintf("f1.%s.unknown.dlq.%s", consumerConfig.Env, subscription),
+		fmt.Sprintf("brokerkit.%s.%s.medium", publisherConfig.Env, topic),
+		fmt.Sprintf("brokerkit.%s.%s.dlq.%s", consumerConfig.Env, topic, subscription),
+		fmt.Sprintf("brokerkit.%s.unknown.dlq.%s", consumerConfig.Env, subscription),
 	}
 	cleanupConn, err := (kafka.Driver{}).Open(ctx, driver.Config{
 		Endpoints:      []string{endpoint},
-		ClientID:       "f1-acceptance-kafka-cleanup",
+		ClientID:       "brokerkit-acceptance-kafka-cleanup",
 		ConnectTimeout: 10 * time.Second,
 	})
 	if err != nil {
@@ -45,12 +45,12 @@ func TestAcceptanceAgainstKafka(t *testing.T) {
 	}
 	cleanupKafkaAcceptance(t, cleanupConn, destinations)
 
-	publisher, err := f1.New(ctx, publisherConfig,
-		f1.WithDriver(kafka.Driver{}),
-		f1.WithCodec(codec.JSON{}),
-		f1.WithTopology(f1.TopologyDeclare),
-		f1.WithPublishTopics(topic),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+	publisher, err := brokerkit.New(ctx, publisherConfig,
+		brokerkit.WithDriver(kafka.Driver{}),
+		brokerkit.WithCodec(codec.JSON{}),
+		brokerkit.WithTopology(brokerkit.TopologyDeclare),
+		brokerkit.WithPublishTopics(topic),
+		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 	)
 	if err != nil {
 		t.Fatalf("Kafka publisher New() error: %v", err)
@@ -64,11 +64,11 @@ func TestAcceptanceAgainstKafka(t *testing.T) {
 		}
 	})
 
-	consumer, err := f1.New(ctx, consumerConfig,
-		f1.WithDriver(kafka.Driver{}),
-		f1.WithCodec(codec.JSON{}),
-		f1.WithTopology(f1.TopologyDeclare),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+	consumer, err := brokerkit.New(ctx, consumerConfig,
+		brokerkit.WithDriver(kafka.Driver{}),
+		brokerkit.WithCodec(codec.JSON{}),
+		brokerkit.WithTopology(brokerkit.TopologyDeclare),
+		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 	)
 	if err != nil {
 		t.Fatalf("Kafka consumer New() error: %v", err)
@@ -83,20 +83,20 @@ func TestAcceptanceAgainstKafka(t *testing.T) {
 	})
 
 	received := make(chan int, published)
-	runner, err := consumer.Subscribe(ctx, f1.Subscription{
+	runner, err := consumer.Subscribe(ctx, brokerkit.Subscription{
 		Name:            subscription,
 		Topics:          []string{topic},
 		Concurrency:     1,
 		Prefetch:        2,
-		Priorities:      []f1.Priority{f1.PriorityMedium},
-		Retry:           f1.RetryConfig{MaxAttempts: 1},
+		Priorities:      []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:           brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout:  time.Second,
-		UnmatchedPolicy: f1.Ignore,
-		Handlers: map[string]f1.Handler{
-			"acceptance.message.v1": f1.HandlerFunc(func(handlerCtx context.Context, event *f1.Event) error {
+		UnmatchedPolicy: brokerkit.Ignore,
+		Handlers: map[string]brokerkit.Handler{
+			"acceptance.message.v1": brokerkit.HandlerFunc(func(handlerCtx context.Context, event *brokerkit.Event) error {
 				var payload acceptanceMessage
 				if err := event.Decode(&payload); err != nil {
-					return f1.Terminal(err)
+					return brokerkit.Terminal(err)
 				}
 				select {
 				case received <- payload.Sequence:
@@ -118,7 +118,7 @@ func TestAcceptanceAgainstKafka(t *testing.T) {
 			Sequence: sequence,
 			Outcome:  "handled",
 			Text:     fmt.Sprintf("acceptance-%03d", sequence),
-		}, f1.WithTopic(topic)); err != nil {
+		}, brokerkit.WithTopic(topic)); err != nil {
 			t.Fatalf("Kafka Publish(sequence=%d) error: %v", sequence, err)
 		}
 	}
@@ -169,7 +169,7 @@ func TestAcceptanceAgainstKafka(t *testing.T) {
 	publisherClosed = true
 }
 
-func kafkaAcceptanceConfig(endpoint, service string) f1.Config {
+func kafkaAcceptanceConfig(endpoint, service string) brokerkit.Config {
 	cfg := acceptanceFlowConfig()
 	cfg.Env = "acceptance"
 	cfg.Service = service
@@ -182,7 +182,7 @@ func kafkaAcceptanceConfig(endpoint, service string) f1.Config {
 }
 
 func kafkaAcceptanceEndpoint() string {
-	if endpoint := os.Getenv("F1_ACCEPTANCE_ENDPOINT"); endpoint != "" {
+	if endpoint := os.Getenv("BROKERKIT_ACCEPTANCE_ENDPOINT"); endpoint != "" {
 		return endpoint
 	}
 	return "localhost:19092"

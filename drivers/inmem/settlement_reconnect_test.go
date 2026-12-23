@@ -2,17 +2,14 @@ package inmem
 
 import (
 	"context"
-	"io"
-	"log/slog"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 type reconnectDriver struct {
@@ -21,17 +18,11 @@ type reconnectDriver struct {
 	opens  int
 }
 
-type reconnectConn struct {
-	driver.Conn
-}
+type reconnectConn struct{ driver.Conn }
 
-var _ driver.Driver = (*reconnectDriver)(nil)
-
-func (*reconnectDriver) Name() string { return "inmem" }
-
-func (*reconnectDriver) Capabilities() driver.Capabilities {
-	return (Driver{}).Capabilities()
-}
+func (*reconnectDriver) Name() string                      { return "inmem" }
+func (*reconnectDriver) Capabilities() driver.Capabilities { return testCaps() }
+func (*reconnectConn) Close(context.Context) error         { return nil }
 
 func (d *reconnectDriver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) {
 	d.opens++
@@ -47,101 +38,55 @@ func (d *reconnectDriver) Open(ctx context.Context, cfg driver.Config) (driver.C
 	return d.shared, nil
 }
 
-func (c *reconnectConn) Close(context.Context) error { return nil }
-
-func (d *reconnectDriver) settlementConn() *conn { return d.conn }
-
-// TestRunnerRedeliversAbandonedMessageAfterReconnect verifies a released delivery arrives at a new client.
 func TestRunnerRedeliversAbandonedMessageAfterReconnect(t *testing.T) {
-	started := make(chan struct{})
-	release := make(chan struct{})
+	started, release := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
-	driver := &reconnectDriver{}
-	client, first, conn := newReconnectSettlementRunner(t, driver, func(context.Context, *f1.Event) error {
+	d := &reconnectDriver{}
+	newRunner := func(h func(context.Context, *brokerkit.Event) error) (*brokerkit.Client, *brokerkit.Runner, *conn) {
+		client := newSettlementClient(t, d, 500*time.Millisecond, 499*time.Millisecond)
+		runner, err := client.Subscribe(context.Background(), settlementSubscription(h))
+		require.NoError(t, err)
+		return client, runner, d.conn
+	}
+
+	client, first, c := newRunner(func(context.Context, *brokerkit.Event) error {
 		if calls.Add(1) == 1 {
 			close(started)
 			<-release
 		}
 		return nil
 	})
-
 	firstDone := runSettlementRunner(first)
 	publishSettlementEvent(t, client, "reconnect")
 	waitSettlementSignal(t, started, "first handler did not start")
 	require.NoError(t, first.Drain(context.Background()))
 	require.NoError(t, <-firstDone)
 	close(release)
-	require.Zero(t, conn.stopOutstandingFailuresForTest())
 	require.NoError(t, client.Close(context.Background()))
 
-	secondClient, second, secondConn := newReconnectSettlementRunner(t, driver, func(context.Context, *f1.Event) error {
+	secondClient, second, secondConn := newRunner(func(context.Context, *brokerkit.Event) error {
 		calls.Add(1)
 		return nil
 	})
-	require.Same(t, conn, secondConn)
-	require.Equal(t, 2, driver.opens)
+	require.Same(t, c, secondConn)
+	require.Equal(t, 2, d.opens)
 	runSettlementRunner(second)
 	waitSettlementCount(t, &calls, 2, "message was not redelivered after reconnect")
 	waitInmemOutstandingZero(t, secondConn)
-	require.Zero(t, conn.stopOutstandingFailuresForTest())
 	require.NoError(t, secondClient.Close(context.Background()))
-	require.NoError(t, conn.Close(context.Background()))
-}
-
-func newReconnectSettlementRunner(t *testing.T, d *reconnectDriver, handler func(context.Context, *f1.Event) error) (*f1.Client, *f1.Runner, *conn) {
-	t.Helper()
-	t.Setenv("F1_ENV", "test")
-	t.Setenv("F1_SERVICE", "settlement")
-	t.Setenv("F1_INSTANCE_ID", "settlement-test")
-	t.Setenv("F1_BROKER_DRIVER", "inmem")
-	cfg, err := f1.LoadConfig("")
-	require.NoError(t, err)
-	cfg.Topology.AutoCreate = true
-	cfg.Broker.DefaultPrefetch = 1
-	cfg.Lifecycle.DrainTimeout = 500 * time.Millisecond
-	cfg.Lifecycle.HandlerGrace = 499 * time.Millisecond
-	cfg.Lifecycle.CloseTimeout = time.Second
-	client, err := f1.New(context.Background(), cfg,
-		f1.WithDriver(d),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	runner, err := client.Subscribe(context.Background(), settlementSubscription(handler))
-	require.NoError(t, err)
-	return client, runner, d.settlementConn()
+	require.NoError(t, c.Close(context.Background()))
 }
 
 func waitInmemOutstandingZero(t *testing.T, c *conn) {
 	t.Helper()
-	deadline := clock.NewReal().Timer(time.Second)
-	defer deadline.Stop()
-	ticker := clock.NewReal().Ticker(time.Millisecond)
-	defer ticker.Stop()
-	for {
+	waitUntil(t, time.Second, func() bool {
 		c.mu.Lock()
-		var outstanding int
-		for consumer := range c.consumers {
-			outstanding += consumer.outstanding
+		defer c.mu.Unlock()
+		for cs := range c.consumers {
+			if cs.outstanding > 0 {
+				return false
+			}
 		}
-		c.mu.Unlock()
-		if outstanding == 0 {
-			return
-		}
-		select {
-		case <-ticker.C:
-		case <-deadline.C:
-			t.Fatalf("in-memory outstanding messages = %d", outstanding)
-		}
-	}
-}
-
-func (c *conn) stopOutstandingFailuresForTest() uint64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var total uint64
-	for consumer := range c.consumers {
-		total += consumer.stopOutstandingFailures
-	}
-	return total
+		return true
+	}, "in-memory outstanding messages did not reach zero")
 }

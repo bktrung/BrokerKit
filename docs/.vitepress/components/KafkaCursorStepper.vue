@@ -1,18 +1,18 @@
 <template>
   <figure
-    class="f1-cursor"
+    class="brokerkit-cursor"
     tabindex="0"
     aria-label="Kafka committed offset stepper"
     @keydown.left.prevent="previousStep"
     @keydown.right.prevent="nextStep"
   >
-    <div class="f1-cursor__header">
+    <div class="brokerkit-cursor__header">
       <strong>One partition, acks out of order</strong>
-      <span class="f1-cursor__meta">step {{ stepIndex }} / {{ steps.length - 1 }} &middot; committed position {{ current.cursor }}</span>
+      <span class="brokerkit-cursor__meta">step {{ stepIndex }} / {{ steps.length - 1 }} &middot; committed position {{ current.cursor }}</span>
     </div>
 
-    <div class="f1-cursor__scroll">
-      <svg class="f1-cursor__stage" :viewBox="`0 0 ${width} 150`" role="img" :aria-label="stageLabel">
+    <div class="brokerkit-cursor__scroll">
+      <svg class="brokerkit-cursor__stage" :viewBox="`0 0 ${width} 150`" role="img" :aria-label="stageLabel">
         <!-- The cursor pointer above the current offset. -->
         <g class="pointer" :transform="`translate(${cellX(current.cursor) + cellWidth / 2}, 0)`">
           <rect x="-34" y="4" width="68" height="22" rx="11" />
@@ -35,19 +35,19 @@
       </svg>
     </div>
 
-    <div class="f1-cursor__legend" aria-hidden="true">
+    <div class="brokerkit-cursor__legend" aria-hidden="true">
       <span><i class="swatch swatch--committed" />done, below the committed offset</span>
       <span><i class="swatch swatch--current" />current, the next offset to ack</span>
       <span><i class="swatch swatch--waiting" />not yet acked</span>
     </div>
 
-    <p class="f1-cursor__caption" aria-live="polite">{{ current.caption }}</p>
+    <p class="brokerkit-cursor__caption" aria-live="polite">{{ current.caption }}</p>
 
-    <div class="f1-cursor__controls">
+    <div class="brokerkit-cursor__controls">
       <button type="button" :disabled="stepIndex === 0" @click="previousStep">Prev</button>
       <button type="button" :disabled="stepIndex === steps.length - 1" @click="nextStep">Next</button>
       <button type="button" @click="reset">Reset</button>
-      <span class="f1-cursor__hint">or focus the figure and use the arrow keys</span>
+      <span class="brokerkit-cursor__hint">or focus the figure and use the arrow keys</span>
     </div>
   </figure>
 </template>
@@ -108,9 +108,9 @@ function reset() {
 </script>
 
 <style scoped>
-.f1-cursor {
-  --f1-ok: #16a34a;
-  --f1-back: #d97706;
+.brokerkit-cursor {
+  --brokerkit-ok: #16a34a;
+  --brokerkit-back: #d97706;
   margin: 24px 0;
   padding: 16px 18px;
   border: 1px solid var(--vp-c-divider);
@@ -120,17 +120,17 @@ function reset() {
   font-size: 14px;
 }
 
-:global(.dark) .f1-cursor {
-  --f1-ok: #4ade80;
-  --f1-back: #fbbf24;
+:global(.dark) .brokerkit-cursor {
+  --brokerkit-ok: #4ade80;
+  --brokerkit-back: #fbbf24;
 }
 
-.f1-cursor:focus-visible {
+.brokerkit-cursor:focus-visible {
   outline: 2px solid var(--vp-c-brand-1);
   outline-offset: 2px;
 }
 
-.f1-cursor__header {
+.brokerkit-cursor__header {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
@@ -138,18 +138,18 @@ function reset() {
   gap: 8px;
 }
 
-.f1-cursor__meta {
+.brokerkit-cursor__meta {
   color: var(--vp-c-text-2);
   font-family: var(--vp-font-family-mono);
   font-size: 12px;
 }
 
-.f1-cursor__scroll {
+.brokerkit-cursor__scroll {
   margin: 8px 0 0;
   overflow-x: auto;
 }
 
-.f1-cursor__stage {
+.brokerkit-cursor__stage {
   display: block;
   width: 100%;
   min-width: 480px;
@@ -168,8 +168,8 @@ function reset() {
 }
 
 .state--committed .cell {
-  fill: color-mix(in srgb, var(--f1-ok) 22%, transparent);
-  stroke: var(--f1-ok);
+  fill: color-mix(in srgb, var(--brokerkit-ok) 22%, transparent);
+  stroke: var(--brokerkit-ok);
 }
 
 .state--committed .cell__label {
@@ -216,14 +216,14 @@ function reset() {
 }
 
 .attempt {
-  --tone: var(--f1-ok);
+  --tone: var(--brokerkit-ok);
 }
 
 /* Refused is drawn in the text colour, not red, so it never reads as the
    brand-coloured current offset. */
 .attempt--refused { --tone: var(--vp-c-text-1); }
 .attempt.attempt--refused text { fill: var(--vp-c-bg); }
-.attempt--requeue { --tone: var(--f1-back); }
+.attempt--requeue { --tone: var(--brokerkit-back); }
 
 .attempt line {
   stroke: var(--tone);
@@ -242,7 +242,7 @@ function reset() {
   font-family: var(--vp-font-family-base);
 }
 
-.f1-cursor__legend {
+.brokerkit-cursor__legend {
   display: flex;
   flex-wrap: wrap;
   gap: 14px;
@@ -250,7 +250,7 @@ function reset() {
   font-size: 12px;
 }
 
-.f1-cursor__legend span {
+.brokerkit-cursor__legend span {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -265,8 +265,8 @@ function reset() {
 }
 
 .swatch--committed {
-  border-color: var(--f1-ok);
-  background: color-mix(in srgb, var(--f1-ok) 22%, transparent);
+  border-color: var(--brokerkit-ok);
+  background: color-mix(in srgb, var(--brokerkit-ok) 22%, transparent);
 }
 
 .swatch--current {
@@ -279,7 +279,7 @@ function reset() {
   background: var(--vp-c-bg);
 }
 
-.f1-cursor__caption {
+.brokerkit-cursor__caption {
   margin: 12px 0 0;
   padding: 10px 12px;
   border-left: 3px solid var(--vp-c-brand-1);
@@ -288,7 +288,7 @@ function reset() {
   line-height: 1.55;
 }
 
-.f1-cursor__controls {
+.brokerkit-cursor__controls {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -296,7 +296,7 @@ function reset() {
   margin-top: 12px;
 }
 
-.f1-cursor__controls button {
+.brokerkit-cursor__controls button {
   padding: 4px 12px;
   border: 1px solid var(--vp-c-divider);
   border-radius: 6px;
@@ -307,23 +307,23 @@ function reset() {
   cursor: pointer;
 }
 
-.f1-cursor__controls button:hover:not(:disabled) {
+.brokerkit-cursor__controls button:hover:not(:disabled) {
   border-color: var(--vp-c-brand-1);
 }
 
-.f1-cursor__controls button:disabled {
+.brokerkit-cursor__controls button:disabled {
   opacity: 0.4;
   cursor: default;
 }
 
-.f1-cursor__hint {
+.brokerkit-cursor__hint {
   margin-left: auto;
   color: var(--vp-c-text-3);
   font-size: 12px;
 }
 
 @media (max-width: 560px) {
-  .f1-cursor__hint {
+  .brokerkit-cursor__hint {
     display: none;
   }
 }

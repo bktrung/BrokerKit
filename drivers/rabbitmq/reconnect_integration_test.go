@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -20,9 +19,9 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/driver/conformance"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/driver/conformance"
 )
 
 var rabbitReconnectSequence atomic.Uint64
@@ -35,37 +34,30 @@ type captureRabbitDriver struct {
 	failOpens atomic.Int64
 }
 
-func (d *captureRabbitDriver) Name() string { return d.base.Name() }
-
+func (d *captureRabbitDriver) Name() string                      { return d.base.Name() }
 func (d *captureRabbitDriver) Capabilities() driver.Capabilities { return d.base.Capabilities() }
+func (d *captureRabbitDriver) failNextOpens(count int)           { d.failOpens.Store(int64(count)) }
+func (d *captureRabbitDriver) openAttempts() int                 { return int(d.attempts.Load()) }
 
 func (d *captureRabbitDriver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) {
 	d.attempts.Add(1)
 	for {
-		remaining := d.failOpens.Load()
-		if remaining <= 0 {
+		rem := d.failOpens.Load()
+		if rem <= 0 {
 			break
 		}
-		if d.failOpens.CompareAndSwap(remaining, remaining-1) {
+		if d.failOpens.CompareAndSwap(rem, rem-1) {
 			return nil, classify("open", driver.KindTransient, errors.New("test injected open failure"))
 		}
 	}
-	connection, err := d.base.Open(ctx, cfg)
+	c, err := d.base.Open(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
 	d.mu.Lock()
-	d.opened = append(d.opened, connection)
+	d.opened = append(d.opened, c)
 	d.mu.Unlock()
-	return connection, nil
-}
-
-func (d *captureRabbitDriver) failNextOpens(count int) {
-	d.failOpens.Store(int64(count))
-}
-
-func (d *captureRabbitDriver) openAttempts() int {
-	return int(d.attempts.Load())
+	return c, nil
 }
 
 func (d *captureRabbitDriver) connections() []driver.Conn {
@@ -74,16 +66,13 @@ func (d *captureRabbitDriver) connections() []driver.Conn {
 	return append([]driver.Conn(nil), d.opened...)
 }
 
-func waitRabbit(t *testing.T, condition func() bool) {
+func waitRabbit(t *testing.T, cond func() bool) {
 	t.Helper()
-	deadline := time.NewTimer(15 * time.Second) //nolint:forbidigo // live broker wait is intentionally wall-clock based
+	deadline := time.NewTimer(15 * time.Second)
 	defer deadline.Stop()
-	ticker := time.NewTicker(10 * time.Millisecond) //nolint:forbidigo // live broker wait is intentionally wall-clock based
+	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
-	for {
-		if condition() {
-			return
-		}
+	for !cond() {
 		select {
 		case <-deadline.C:
 			t.Fatal("RabbitMQ reconnect condition timed out")
@@ -92,10 +81,10 @@ func waitRabbit(t *testing.T, condition func() bool) {
 	}
 }
 
-func activeRabbitConsumer(connection *conn) *consumer {
-	connection.mu.RLock()
-	defer connection.mu.RUnlock()
-	for item := range connection.active {
+func activeRabbitConsumer(c *conn) *consumer {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for item := range c.active {
 		return item
 	}
 	return nil
@@ -105,78 +94,88 @@ func waitRabbitConsumerReplacement(t *testing.T, capture *captureRabbitDriver, b
 	t.Helper()
 	waitRabbit(t, func() bool {
 		for _, opened := range capture.connections() {
-			connection, ok := opened.(*conn)
-			if !ok {
-				continue
-			}
-			connection.mu.RLock()
-			for item := range connection.active {
-				if item != before {
-					connection.mu.RUnlock()
-					return true
+			if c, ok := opened.(*conn); ok {
+				c.mu.RLock()
+				for item := range c.active {
+					if item != before {
+						c.mu.RUnlock()
+						return true
+					}
 				}
+				c.mu.RUnlock()
 			}
-			connection.mu.RUnlock()
 		}
 		return false
 	})
 }
 
-func closeRabbitConnection(ctx context.Context, connection *conn, clientID string) error {
+func waitRabbitConnConsumer(t *testing.T, capture *captureRabbitDriver, index int) *conn {
+	t.Helper()
+	waitRabbit(t, func() bool {
+		conns := capture.connections()
+		if len(conns) != index+1 {
+			return false
+		}
+		c, ok := conns[index].(*conn)
+		return ok && activeRabbitConsumer(c) != nil
+	})
+	return capture.connections()[index].(*conn)
+}
+
+func closeRabbitConnection(ctx context.Context, c *conn, clientID string) error {
 	localPort := -1
-	if local := connection.amqp.LocalAddr(); local != nil {
-		_, port, splitErr := net.SplitHostPort(local.String())
-		if splitErr == nil {
+	if local := c.amqp.LocalAddr(); local != nil {
+		if _, port, err := net.SplitHostPort(local.String()); err == nil {
 			localPort, _ = strconv.Atoi(port)
 		}
 	}
-	deadline := time.NewTimer(5 * time.Second) //nolint:forbidigo // broker metadata may lag the live AMQP socket
+	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
-	ticker := time.NewTicker(50 * time.Millisecond) //nolint:forbidigo // broker metadata may lag the live AMQP socket
+	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, connection.management.baseURL+"/api/connections", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.management.baseURL+"/api/connections", nil)
 		if err != nil {
 			return err
 		}
-		request.SetBasicAuth(connection.management.username, connection.management.password)
-		response, err := connection.management.client.Do(request)
+		req.SetBasicAuth(c.management.username, c.management.password)
+		resp, err := c.management.client.Do(req)
 		if err != nil {
 			return err
 		}
-		var connections []map[string]any
-		decodeErr := json.NewDecoder(response.Body).Decode(&connections)
-		_ = response.Body.Close()
+		var conns []map[string]any
+		decodeErr := json.NewDecoder(resp.Body).Decode(&conns)
+		_ = resp.Body.Close()
 		if decodeErr != nil {
 			return decodeErr
 		}
-		if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-			return fmt.Errorf("management API GET connections: %s", response.Status)
+		if resp.StatusCode >= 300 {
+			return fmt.Errorf("management API GET connections: %s", resp.Status)
 		}
-		for _, item := range connections {
+		for _, item := range conns {
 			name, _ := item["name"].(string)
 			provided, _ := item["user_provided_name"].(string)
 			if provided == "" {
-				if properties, ok := item["client_properties"].(map[string]any); ok {
-					provided, _ = properties["connection_name"].(string)
+				if props, ok := item["client_properties"].(map[string]any); ok {
+					provided, _ = props["connection_name"].(string)
 				}
 			}
 			peerPort, _ := item["peer_port"].(float64)
 			if provided != clientID && int(peerPort) != localPort {
 				continue
 			}
-			request, err := http.NewRequestWithContext(ctx, http.MethodDelete, connection.management.baseURL+"/api/connections/"+url.PathEscape(name), nil)
+			del, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.management.baseURL+"/api/connections/"+url.PathEscape(name), nil)
 			if err != nil {
 				return err
 			}
-			request.SetBasicAuth(connection.management.username, connection.management.password)
-			response, err := connection.management.client.Do(request)
+			del.SetBasicAuth(c.management.username, c.management.password)
+			resp, err := c.management.client.Do(del)
 			if err != nil {
 				return err
 			}
-			_ = response.Body.Close()
-			if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-				return fmt.Errorf("management API DELETE connection %q: %s", name, response.Status)
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 300 {
+				return fmt.Errorf("management API DELETE connection %q: %s", name, resp.Status)
 			}
 			return nil
 		}
@@ -184,7 +183,7 @@ func closeRabbitConnection(ctx context.Context, connection *conn, clientID strin
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-deadline.C:
-			return fmt.Errorf("RabbitMQ connection %q did not appear in management API", clientID)
+			return fmt.Errorf("RabbitMQ connection %q did not appear", clientID)
 		case <-ticker.C:
 		}
 	}
@@ -194,239 +193,165 @@ func cleanupRabbitTestQueues(t *testing.T, capture *captureRabbitDriver, prefixe
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
 	seen := make(map[string]struct{})
 	for _, opened := range capture.connections() {
-		connection, ok := opened.(*conn)
-		if !ok || connection.management == nil {
+		c, ok := opened.(*conn)
+		if !ok || c.management == nil {
 			continue
 		}
-		queues, err := connection.management.listQueues(ctx)
+		queues, err := c.management.listQueues(ctx)
 		if err != nil {
 			t.Errorf("list live-test queues: %v", err)
 			continue
 		}
-		for _, queue := range queues {
-			matchesPrefix := false
+		for _, q := range queues {
+			if _, dup := seen[q.Name]; dup {
+				continue
+			}
 			for _, prefix := range prefixes {
-				if strings.HasPrefix(queue.Name, prefix) {
-					matchesPrefix = true
+				if strings.HasPrefix(q.Name, prefix) {
+					seen[q.Name] = struct{}{}
+					if _, err := c.management.deleteQueue(ctx, q.Name); err != nil {
+						t.Errorf("delete live-test queue %q: %v", q.Name, err)
+					}
 					break
 				}
-			}
-			if !matchesPrefix {
-				continue
-			}
-			if _, alreadySeen := seen[queue.Name]; alreadySeen {
-				continue
-			}
-			seen[queue.Name] = struct{}{}
-			if _, err := connection.management.deleteQueue(ctx, queue.Name); err != nil {
-				t.Errorf("delete live-test queue %q: %v", queue.Name, err)
 			}
 		}
 	}
 }
 
-// rabbitManagementPort derives the fixture's management port from the AMQP
-// endpoint the suite is pointed at, the way the driver does when no
-// rabbitmq.managementPort option is set. A test that hides the AMQP port
-// behind a proxy has to pass this value back to the driver.
+// rabbitManagementPort derives the port as the driver does. A test that puts the AMQP port behind a
+// proxy must pass it to the driver.
 func rabbitManagementPort(t *testing.T) int {
 	t.Helper()
 	parsed, err := url.Parse(defaultEndpoint)
 	if err != nil {
-		t.Fatalf("parse %s: %v", rabbitMQEndpointEnv, err)
+		t.Fatal(err)
 	}
 	port, err := strconv.Atoi(parsed.Port())
 	if err != nil {
-		t.Fatalf("%s must carry an explicit port, got %q", rabbitMQEndpointEnv, parsed.Port())
+		t.Fatalf("%s must carry explicit port, got %q", rabbitMQEndpointEnv, parsed.Port())
 	}
 	return port + 10000
 }
 
-// rabbitResetProxy forwards AMQP connections to the fixture and keeps every
-// socket pair it opens, so a test can break the transport under the driver
-// without asking the broker to close anything.
 type rabbitResetProxy struct {
 	listener net.Listener
 	target   string
 	mu       sync.Mutex
-	pairs    []*rabbitResetPair
-}
-
-type rabbitResetPair struct {
-	client   net.Conn
-	upstream net.Conn
+	pairs    [][2]net.Conn
 }
 
 func newRabbitResetProxy(t *testing.T, target string) *rabbitResetProxy {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen for the AMQP proxy: %v", err)
+		t.Fatal(err)
 	}
-	proxy := &rabbitResetProxy{listener: listener, target: target}
-	t.Cleanup(proxy.stop)
-	go proxy.serve()
-	return proxy
+	p := &rabbitResetProxy{listener: ln, target: target}
+	t.Cleanup(p.stop)
+	go func() {
+		for {
+			cli, err := p.listener.Accept()
+			if err != nil {
+				return
+			}
+			up, err := net.Dial("tcp", p.target)
+			if err != nil {
+				_ = cli.Close()
+				continue
+			}
+			p.mu.Lock()
+			p.pairs = append(p.pairs, [2]net.Conn{cli, up})
+			p.mu.Unlock()
+			go func() { _, _ = io.Copy(up, cli) }()
+			go func() { _, _ = io.Copy(cli, up) }()
+		}
+	}()
+	return p
 }
 
-// endpoint rewrites the fixture endpoint onto the proxy and keeps its
-// credentials, so the driver still reads a loopback plaintext endpoint.
 func (p *rabbitResetProxy) endpoint(t *testing.T) string {
 	t.Helper()
 	parsed, err := url.Parse(defaultEndpoint)
 	if err != nil {
-		t.Fatalf("parse %s: %v", rabbitMQEndpointEnv, err)
+		t.Fatal(err)
 	}
 	parsed.Host = p.listener.Addr().String()
 	return parsed.String()
 }
 
-func (p *rabbitResetProxy) serve() {
-	for {
-		client, err := p.listener.Accept()
-		if err != nil {
-			return
-		}
-		upstream, err := net.Dial("tcp", p.target)
-		if err != nil {
-			_ = client.Close()
-			continue
-		}
-		p.mu.Lock()
-		p.pairs = append(p.pairs, &rabbitResetPair{client: client, upstream: upstream})
-		p.mu.Unlock()
-		go func() { _, _ = io.Copy(upstream, client) }()
-		go func() { _, _ = io.Copy(client, upstream) }()
-	}
-}
-
-// reset drops every socket pair opened so far with an RST instead of a FIN, so
-// the driver reads a failed socket rather than the broker's close frame. The
-// listener stays open, which is what lets the driver reconnect through it.
+// reset drops every connection with an RST, because SO_LINGER is zero. A plain Close would send a
+// FIN, which reads as a clean shutdown. The listener stays open so the driver can reconnect.
 func (p *rabbitResetProxy) reset() {
 	p.mu.Lock()
-	pairs := append([]*rabbitResetPair(nil), p.pairs...)
+	pairs := append([][2]net.Conn(nil), p.pairs...)
 	p.mu.Unlock()
 	for _, pair := range pairs {
-		resetRabbitSocket(pair.client)
-		resetRabbitSocket(pair.upstream)
+		for _, s := range pair {
+			if tcp, ok := s.(*net.TCPConn); ok {
+				_ = tcp.SetLinger(0)
+			}
+			_ = s.Close()
+		}
 	}
-}
-
-// resetRabbitSocket sets SO_LINGER to zero before closing, which makes the
-// kernel send an RST and discard whatever was buffered. A plain Close would
-// send a FIN, which the driver reads as a clean shutdown and the broker as a
-// client disconnect.
-func resetRabbitSocket(socket net.Conn) {
-	if tcp, ok := socket.(*net.TCPConn); ok {
-		_ = tcp.SetLinger(0)
-	}
-	_ = socket.Close()
 }
 
 func (p *rabbitResetProxy) stop() {
 	_ = p.listener.Close()
 	p.mu.Lock()
-	pairs := append([]*rabbitResetPair(nil), p.pairs...)
+	pairs := append([][2]net.Conn(nil), p.pairs...)
 	p.mu.Unlock()
 	for _, pair := range pairs {
-		_ = pair.client.Close()
-		_ = pair.upstream.Close()
+		_ = pair[0].Close()
+		_ = pair[1].Close()
 	}
+}
+
+func subscribeSimple(t *testing.T, client *brokerkit.Client, name string, topics []string, prefetch int, handled *atomic.Int32, handleTopic string) <-chan error {
+	t.Helper()
+	handlers := make(map[string]brokerkit.Handler, len(topics))
+	for _, topic := range topics {
+		if topic == handleTopic {
+			handlers[topic] = brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error { handled.Add(1); return nil })
+		} else {
+			handlers[topic] = brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error { return nil })
+		}
+	}
+	runner, err := client.Subscribe(context.Background(), brokerkit.Subscription{
+		Name: name, Topics: topics, Prefetch: prefetch, HandlerTimeout: 2 * time.Second, Handlers: handlers,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- runner.Run(context.Background()) }()
+	return done
 }
 
 func TestRabbitMQCoreRepairsAfterSyntheticTransientFault(t *testing.T) {
 	requireBroker(t)
-	sequence := rabbitReconnectSequence.Add(1)
-	topic := fmt.Sprintf("reconnect.live.%d.%d", os.Getpid(), sequence)
-	cfg := f1.Config{
-		Env:        "test",
-		Service:    "reconnect",
-		InstanceID: fmt.Sprintf("%d", sequence),
-		Broker: f1.BrokerConfig{
-			Driver:               "rabbitmq",
-			Endpoints:            []string{defaultEndpoint},
-			ConnectTimeout:       5 * time.Second,
-			MaxReconnectAttempts: 3,
-			DefaultPrefetch:      1,
-		},
-		Topology: f1.TopologyConfig{AutoCreate: true},
-		Lifecycle: f1.LifecycleConfig{
-			DrainTimeout: 5 * time.Second,
-			HandlerGrace: 500 * time.Millisecond,
-			CloseTimeout: 5 * time.Second,
-		},
-	}
-	driverCapture := &captureRabbitDriver{base: Driver{}}
-	client, err := f1.New(context.Background(), cfg,
-		f1.WithDriver(driverCapture),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = client.Close(context.Background())
-		cleanupRabbitTestQueues(t, driverCapture, "f1.test."+topic, "f1.test.unknown.dlq.reconnect-live")
-	})
-
+	seq := rabbitReconnectSequence.Add(1)
+	topic := fmt.Sprintf("reconnect.live.%d.%d", os.Getpid(), seq)
+	cfg := newRabbitBrokerConfig("reconnect", fmt.Sprint(seq), defaultEndpoint, 3, 1, nil)
+	capture := &captureRabbitDriver{base: Driver{}}
+	client := newRabbitClient(t, cfg, capture, []string{"brokerkit.test." + topic, "brokerkit.test.unknown.dlq.reconnect-live"})
 	var handled atomic.Int32
-	runner, err := client.Subscribe(context.Background(), f1.Subscription{
-		Name:           "reconnect-live",
-		Topics:         []string{topic},
-		Prefetch:       12,
-		HandlerTimeout: 2 * time.Second,
-		Handlers: map[string]f1.Handler{
-			topic: f1.HandlerFunc(func(context.Context, *f1.Event) error {
-				handled.Add(1)
-				return nil
-			}),
-		},
-	})
+	runDone := subscribeSimple(t, client, "reconnect-live", []string{topic}, 12, &handled, topic)
+	c := waitRabbitConnConsumer(t, capture, 0)
+	before := activeRabbitConsumer(c)
+	inj, err := rabbitFaultInjector(c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	runDone := make(chan error, 1)
-	go func() { runDone <- runner.Run(context.Background()) }()
-	waitRabbit(t, func() bool {
-		connections := driverCapture.connections()
-		if len(connections) != 1 {
-			return false
-		}
-		connection, ok := connections[0].(*conn)
-		if !ok {
-			return false
-		}
-		connection.mu.RLock()
-		active := len(connection.active)
-		connection.mu.RUnlock()
-		return active == 1
-	})
-
-	connections := driverCapture.connections()
-	connection, ok := connections[0].(*conn)
-	if !ok {
-		t.Fatal("captured connection has unexpected type")
-	}
-	before := activeRabbitConsumer(connection)
-	if before == nil {
-		t.Fatal("no active consumer before synthetic fault")
-	}
-	injector, err := rabbitFaultInjector(connection)
-	if err != nil {
+	if err := inj(context.Background(), conformance.FaultConnectionDrop); err != nil {
 		t.Fatal(err)
 	}
-	if err := injector(context.Background(), conformance.FaultConnectionDrop); err != nil {
-		t.Fatal(err)
+	waitRabbitConsumerReplacement(t, capture, before)
+	if len(capture.connections()) != 1 {
+		t.Fatalf("Open count = %d, want 1", len(capture.connections()))
 	}
-	waitRabbitConsumerReplacement(t, driverCapture, before)
-	if got := len(driverCapture.connections()); got != 1 {
-		t.Fatalf("driver Open count = %d, want 1 during lane repair", got)
-	}
-
 	if _, err := client.Publisher().Publish(context.Background(), topic, map[string]string{"source": "reconnect"}); err != nil {
 		t.Fatal(err)
 	}
@@ -435,91 +360,28 @@ func TestRabbitMQCoreRepairsAfterSyntheticTransientFault(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := <-runDone; err != nil {
-		t.Fatalf("runner Run() = %v", err)
+		t.Fatalf("Run() = %v", err)
 	}
 }
 
 func TestRabbitMQCoreReconnectsAfterRealConnectionDeath(t *testing.T) {
 	requireBroker(t)
-	sequence := rabbitReconnectSequence.Add(1)
-	topic := fmt.Sprintf("connection-death.live.%d.%d", os.Getpid(), sequence)
-	cfg := f1.Config{
-		Env:        "test",
-		Service:    "connection-death",
-		InstanceID: fmt.Sprintf("%d", sequence),
-		Broker: f1.BrokerConfig{
-			Driver:               "rabbitmq",
-			Endpoints:            []string{defaultEndpoint},
-			ConnectTimeout:       5 * time.Second,
-			MaxReconnectAttempts: 3,
-			DefaultPrefetch:      1,
-		},
-		Topology: f1.TopologyConfig{AutoCreate: true},
-		Lifecycle: f1.LifecycleConfig{
-			DrainTimeout: 5 * time.Second,
-			HandlerGrace: 500 * time.Millisecond,
-			CloseTimeout: 5 * time.Second,
-		},
-	}
-	driverCapture := &captureRabbitDriver{base: Driver{}}
-	client, err := f1.New(context.Background(), cfg,
-		f1.WithDriver(driverCapture),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cleanupPrefix := fmt.Sprintf("f1.test.%s", topic)
-	t.Cleanup(func() {
-		_ = client.Close(context.Background())
-		cleanupRabbitTestQueues(t, driverCapture, cleanupPrefix, "f1.test.unknown.dlq.connection-death")
-	})
-
+	seq := rabbitReconnectSequence.Add(1)
+	topic := fmt.Sprintf("connection-death.live.%d.%d", os.Getpid(), seq)
+	cfg := newRabbitBrokerConfig("connection-death", fmt.Sprint(seq), defaultEndpoint, 3, 1, nil)
+	capture := &captureRabbitDriver{base: Driver{}}
+	client := newRabbitClient(t, cfg, capture, []string{"brokerkit.test." + topic, "brokerkit.test.unknown.dlq.connection-death"})
 	var handled atomic.Int32
-	runner, err := client.Subscribe(context.Background(), f1.Subscription{
-		Name:           "connection-death-live",
-		Topics:         []string{topic},
-		Prefetch:       12,
-		HandlerTimeout: 2 * time.Second,
-		Handlers: map[string]f1.Handler{
-			topic: f1.HandlerFunc(func(context.Context, *f1.Event) error {
-				handled.Add(1)
-				return nil
-			}),
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	runDone := make(chan error, 1)
-	go func() { runDone <- runner.Run(context.Background()) }()
-	waitRabbit(t, func() bool {
-		connections := driverCapture.connections()
-		if len(connections) != 1 {
-			return false
-		}
-		connection, ok := connections[0].(*conn)
-		return ok && activeRabbitConsumer(connection) != nil
-	})
-	connection, ok := driverCapture.connections()[0].(*conn)
-	if !ok {
-		t.Fatal("captured connection has unexpected type")
-	}
+	runDone := subscribeSimple(t, client, "connection-death-live", []string{topic}, 12, &handled, topic)
+	c := waitRabbitConnConsumer(t, capture, 0)
 	if _, err := client.Publisher().Publish(context.Background(), topic, map[string]string{"phase": "before"}); err != nil {
 		t.Fatal(err)
 	}
 	waitRabbit(t, func() bool { return handled.Load() == 1 })
-	if err := closeRabbitConnection(context.Background(), connection, cfg.InstanceID); err != nil {
+	if err := closeRabbitConnection(context.Background(), c, cfg.InstanceID); err != nil {
 		t.Fatal(err)
 	}
-	waitRabbit(t, func() bool {
-		connections := driverCapture.connections()
-		if len(connections) != 2 {
-			return false
-		}
-		replacement, ok := connections[1].(*conn)
-		return ok && activeRabbitConsumer(replacement) != nil
-	})
+	_ = waitRabbitConnConsumer(t, capture, 1)
 	if _, err := client.Publisher().Publish(context.Background(), topic, map[string]string{"phase": "after"}); err != nil {
 		t.Fatal(err)
 	}
@@ -528,299 +390,114 @@ func TestRabbitMQCoreReconnectsAfterRealConnectionDeath(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := <-runDone; err != nil {
-		t.Fatalf("runner Run() = %v", err)
+		t.Fatalf("Run() = %v", err)
 	}
 }
 
-// TestRabbitMQCoreReconnectsAfterSocketReset resets the TCP socket under a live
-// subscription, which is how a consumer meets a lost transport: the driver
-// fails to read and reports a client-side close, and the core has to reconnect.
-// The tests above close the connection through the broker's management API,
-// which arrives as a server-sent frame and takes the other path.
+// A reset socket reaches the driver as a client-side close. The management API closes in the tests
+// above arrive as a server frame and take the other path.
 func TestRabbitMQCoreReconnectsAfterSocketReset(t *testing.T) {
 	requireBroker(t)
-	sequence := rabbitReconnectSequence.Add(1)
-	topic := fmt.Sprintf("socket-reset.live.%d.%d", os.Getpid(), sequence)
+	seq := rabbitReconnectSequence.Add(1)
+	topic := fmt.Sprintf("socket-reset.live.%d.%d", os.Getpid(), seq)
 	proxy := newRabbitResetProxy(t, brokerAddress(defaultEndpoint))
-	cfg := f1.Config{
-		Env:        "test",
-		Service:    "socket-reset",
-		InstanceID: fmt.Sprintf("%d", sequence),
-		Broker: f1.BrokerConfig{
-			Driver:               "rabbitmq",
-			Endpoints:            []string{proxy.endpoint(t)},
-			ConnectTimeout:       5 * time.Second,
-			MaxReconnectAttempts: 3,
-			DefaultPrefetch:      1,
-			// The proxy port hides the fixture's AMQP port, and the driver
-			// derives the management port from the endpoint it was handed.
-			DriverOptions: map[string]string{
-				"rabbitmq.managementPort": strconv.Itoa(rabbitManagementPort(t)),
-			},
-		},
-		Topology: f1.TopologyConfig{AutoCreate: true},
-		Lifecycle: f1.LifecycleConfig{
-			DrainTimeout: 5 * time.Second,
-			HandlerGrace: 500 * time.Millisecond,
-			CloseTimeout: 5 * time.Second,
-		},
-	}
-	driverCapture := &captureRabbitDriver{base: Driver{}}
-	consumerErrors := make(chan error, 8)
-	client, err := f1.New(context.Background(), cfg,
-		f1.WithDriver(driverCapture),
-		f1.WithErrorHandler(func(_ context.Context, _ *f1.Event, err error) {
+	cfg := newRabbitBrokerConfig("socket-reset", fmt.Sprint(seq), proxy.endpoint(t), 3, 1, map[string]string{
+		"rabbitmq.managementPort": strconv.Itoa(rabbitManagementPort(t)),
+	})
+	capture := &captureRabbitDriver{base: Driver{}}
+	errs := make(chan error, 8)
+	client := newRabbitClient(t, cfg, capture, []string{"brokerkit.test." + topic, "brokerkit.test.unknown.dlq.socket-reset-live"},
+		brokerkit.WithErrorHandler(func(_ context.Context, _ *brokerkit.Event, err error) {
 			select {
-			case consumerErrors <- err:
+			case errs <- err:
 			default:
 			}
-		}),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cleanupPrefix := fmt.Sprintf("f1.test.%s", topic)
-	t.Cleanup(func() {
-		_ = client.Close(context.Background())
-		cleanupRabbitTestQueues(t, driverCapture, cleanupPrefix, "f1.test.unknown.dlq.socket-reset-live")
-	})
-
+		}))
 	var handled atomic.Int32
-	runner, err := client.Subscribe(context.Background(), f1.Subscription{
-		Name:           "socket-reset-live",
-		Topics:         []string{topic},
-		Prefetch:       12,
-		HandlerTimeout: 2 * time.Second,
-		Handlers: map[string]f1.Handler{
-			topic: f1.HandlerFunc(func(context.Context, *f1.Event) error {
-				handled.Add(1)
-				return nil
-			}),
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	runDone := make(chan error, 1)
-	go func() { runDone <- runner.Run(context.Background()) }()
-	waitRabbit(t, func() bool {
-		connections := driverCapture.connections()
-		if len(connections) != 1 {
-			return false
-		}
-		connection, ok := connections[0].(*conn)
-		return ok && activeRabbitConsumer(connection) != nil
-	})
+	runDone := subscribeSimple(t, client, "socket-reset-live", []string{topic}, 12, &handled, topic)
+	_ = waitRabbitConnConsumer(t, capture, 0)
 	if _, err := client.Publisher().Publish(context.Background(), topic, map[string]string{"phase": "before"}); err != nil {
 		t.Fatal(err)
 	}
 	waitRabbit(t, func() bool { return handled.Load() == 1 })
-
 	proxy.reset()
-
-	// The reset must reach the core as a transient consumer error. A fatal one
-	// cancels the runner, so the replacement wait below would fail as an
-	// unattributed timeout; this names the cause instead.
-	var resetErr error
-	timer := time.NewTimer(15 * time.Second) //nolint:forbidigo // live broker reconnect wait is intentionally wall-clock based
-	defer timer.Stop()
 	select {
-	case resetErr = <-consumerErrors:
-	case <-timer.C:
-		t.Fatal("the core reported no consumer error after the socket reset")
-	}
-	if kind, classified := driver.Classify(resetErr); !classified || kind != driver.KindTransient {
-		t.Fatalf("consumer error after the socket reset = %v, kind %v, classified %t; want a classified transient error", resetErr, kind, classified)
-	}
-
-	waitRabbit(t, func() bool {
-		connections := driverCapture.connections()
-		if len(connections) != 2 {
-			return false
+	// A fatal error would end the runner, and the wait below would then only report a timeout.
+	case resetErr := <-errs:
+		if kind, ok := driver.Classify(resetErr); !ok || kind != driver.KindTransient {
+			t.Fatalf("reset error = %v (kind=%v, ok=%t), want transient", resetErr, kind, ok)
 		}
-		replacement, ok := connections[1].(*conn)
-		return ok && activeRabbitConsumer(replacement) != nil
-	})
+	case <-time.After(15 * time.Second):
+		t.Fatal("no consumer error after socket reset")
+	}
+	_ = waitRabbitConnConsumer(t, capture, 1)
 	if _, err := client.Publisher().Publish(context.Background(), topic, map[string]string{"phase": "after"}); err != nil {
 		t.Fatal(err)
 	}
 	waitRabbit(t, func() bool { return handled.Load() == 2 })
-
 	if err := client.Close(context.Background()); err != nil {
-		t.Fatalf("client.Close() = %v, want nil", err)
+		t.Fatal(err)
 	}
-	runTimer := time.NewTimer(15 * time.Second) //nolint:forbidigo // live broker shutdown is intentionally wall-clock based
-	defer runTimer.Stop()
 	select {
-	case runErr := <-runDone:
-		if runErr != nil {
-			t.Fatalf("runner Run() = %v, want nil", runErr)
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Run() = %v", err)
 		}
-	case <-runTimer.C:
-		t.Fatal("runner Run() did not return after Close")
+	case <-time.After(15 * time.Second):
+		t.Fatal("Run() did not return after Close")
 	}
-	if got := len(driverCapture.connections()); got != 2 {
-		t.Fatalf("driver connections after Close = %d, want 2: a reconnect must not start once Close begins", got)
-	}
-	// A reconnect the shutdown cancelled before its dial finished raises the
-	// attempt count without ever appending to the connection list, so the
-	// count is what catches one the list cannot show.
-	if got := driverCapture.openAttempts(); got != 2 {
-		t.Fatalf("driver Open attempts after Close = %d, want 2: a reconnect must not start once Close begins", got)
+	// The attempt count also catches a reconnect that shutdown cancelled before its dial finished.
+	if len(capture.connections()) != 2 || capture.openAttempts() != 2 {
+		t.Fatalf("connections=%d attempts=%d, want 2, 2", len(capture.connections()), capture.openAttempts())
 	}
 }
 
 func TestRabbitMQCoreReconnectBudgetAfterRealConnectionDeath(t *testing.T) {
 	requireBroker(t)
-	sequence := rabbitReconnectSequence.Add(1)
-	topic := fmt.Sprintf("connection-budget.live.%d.%d", os.Getpid(), sequence)
-	cfg := f1.Config{
-		Env:        "test",
-		Service:    "connection-budget",
-		InstanceID: fmt.Sprintf("%d", sequence),
-		Broker: f1.BrokerConfig{
-			Driver:               "rabbitmq",
-			Endpoints:            []string{defaultEndpoint},
-			ConnectTimeout:       5 * time.Second,
-			MaxReconnectAttempts: 2,
-			DefaultPrefetch:      1,
-		},
-		Topology: f1.TopologyConfig{AutoCreate: true},
-		Lifecycle: f1.LifecycleConfig{
-			DrainTimeout: 5 * time.Second,
-			HandlerGrace: 500 * time.Millisecond,
-			CloseTimeout: 5 * time.Second,
-		},
-	}
-	driverCapture := &captureRabbitDriver{base: Driver{}}
-	client, err := f1.New(context.Background(), cfg,
-		f1.WithDriver(driverCapture),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cleanupPrefix := fmt.Sprintf("f1.test.%s", topic)
-	t.Cleanup(func() {
-		_ = client.Close(context.Background())
-		cleanupRabbitTestQueues(t, driverCapture, cleanupPrefix, "f1.test.unknown.dlq.connection-budget")
-	})
-
+	seq := rabbitReconnectSequence.Add(1)
+	topic := fmt.Sprintf("connection-budget.live.%d.%d", os.Getpid(), seq)
+	cfg := newRabbitBrokerConfig("connection-budget", fmt.Sprint(seq), defaultEndpoint, 2, 1, nil)
+	capture := &captureRabbitDriver{base: Driver{}}
+	client := newRabbitClient(t, cfg, capture, []string{"brokerkit.test." + topic, "brokerkit.test.unknown.dlq.connection-budget"})
 	var handled atomic.Int32
-	runner, err := client.Subscribe(context.Background(), f1.Subscription{
-		Name:           "connection-budget-live",
-		Topics:         []string{topic},
-		Prefetch:       12,
-		HandlerTimeout: 2 * time.Second,
-		Handlers: map[string]f1.Handler{
-			topic: f1.HandlerFunc(func(context.Context, *f1.Event) error {
-				handled.Add(1)
-				return nil
-			}),
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	runDone := make(chan error, 1)
-	go func() { runDone <- runner.Run(context.Background()) }()
-	waitRabbit(t, func() bool {
-		connections := driverCapture.connections()
-		if len(connections) != 1 {
-			return false
-		}
-		connection, ok := connections[0].(*conn)
-		return ok && activeRabbitConsumer(connection) != nil
-	})
-	connection, ok := driverCapture.connections()[0].(*conn)
-	if !ok {
-		t.Fatal("captured connection has unexpected type")
-	}
+	runDone := subscribeSimple(t, client, "connection-budget-live", []string{topic}, 12, &handled, topic)
+	c := waitRabbitConnConsumer(t, capture, 0)
 	if _, err := client.Publisher().Publish(context.Background(), topic, map[string]string{"phase": "before"}); err != nil {
 		t.Fatal(err)
 	}
 	waitRabbit(t, func() bool { return handled.Load() == 1 })
-	driverCapture.failNextOpens(cfg.Broker.MaxReconnectAttempts)
-	if err := closeRabbitConnection(context.Background(), connection, cfg.InstanceID); err != nil {
+	capture.failNextOpens(cfg.Broker.MaxReconnectAttempts)
+	if err := closeRabbitConnection(context.Background(), c, cfg.InstanceID); err != nil {
 		t.Fatal(err)
 	}
-	timer := time.NewTimer(15 * time.Second) //nolint:forbidigo // live broker reconnect budget is intentionally wall-clock based
-	defer timer.Stop()
 	var runErr error
 	select {
 	case runErr = <-runDone:
-	case <-timer.C:
+	case <-time.After(15 * time.Second):
 		t.Fatal("runner did not exit after reconnect budget exhaustion")
 	}
-	if runErr == nil {
-		t.Fatal("runner Run() = nil after reconnect budget exhaustion")
-	}
-	if kind, classified := driver.Classify(runErr); !classified || kind != driver.KindFatal {
-		t.Fatalf("runner Run() = %v, want classified fatal", runErr)
-	}
-	if got := driverCapture.openAttempts(); got != 3 {
-		t.Fatalf("driver Open attempts = %d, want initial open plus two reconnect attempts", got)
-	}
-	if got := len(driverCapture.connections()); got != 1 {
-		t.Fatalf("successful driver connections = %d, want 1 after exhausted reconnects", got)
+	if kind, ok := driver.Classify(runErr); runErr == nil || !ok || kind != driver.KindFatal || capture.openAttempts() != 3 || len(capture.connections()) != 1 {
+		t.Fatalf("Run()=%v attempts=%d conns=%d", runErr, capture.openAttempts(), len(capture.connections()))
 	}
 }
 
 func TestRabbitMQCoreRebuildsAfterLaneChannelClosure(t *testing.T) {
 	requireBroker(t)
-	sequence := rabbitReconnectSequence.Add(1)
-	topicA := fmt.Sprintf("lane-close.live.%d.%d.a", os.Getpid(), sequence)
-	topicB := fmt.Sprintf("lane-close.live.%d.%d.b", os.Getpid(), sequence)
-	cfg := f1.Config{
-		Env:        "test",
-		Service:    "lane-close",
-		InstanceID: fmt.Sprintf("%d", sequence),
-		Broker: f1.BrokerConfig{
-			Driver:               "rabbitmq",
-			Endpoints:            []string{defaultEndpoint},
-			ConnectTimeout:       5 * time.Second,
-			MaxReconnectAttempts: 3,
-			DefaultPrefetch:      4,
-		},
-		Topology: f1.TopologyConfig{
-			AutoCreate: true,
-			Priorities: []f1.Priority{f1.PriorityMedium},
-		},
-		Lifecycle: f1.LifecycleConfig{
-			DrainTimeout: 5 * time.Second,
-			HandlerGrace: 500 * time.Millisecond,
-			CloseTimeout: 5 * time.Second,
-		},
-	}
-	driverCapture := &captureRabbitDriver{base: Driver{}}
-	client, err := f1.New(context.Background(), cfg,
-		f1.WithDriver(driverCapture),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cleanupPrefix := fmt.Sprintf("f1.test.lane-close.live.%d.%d.", os.Getpid(), sequence)
-	t.Cleanup(func() {
-		_ = client.Close(context.Background())
-		cleanupRabbitTestQueues(t, driverCapture, cleanupPrefix, "f1.test.unknown.dlq.lane-close-live")
-	})
-
+	seq := rabbitReconnectSequence.Add(1)
+	topicA := fmt.Sprintf("lane-close.live.%d.%d.a", os.Getpid(), seq)
+	topicB := fmt.Sprintf("lane-close.live.%d.%d.b", os.Getpid(), seq)
+	cfg := newRabbitBrokerConfig("lane-close", fmt.Sprint(seq), defaultEndpoint, 3, 4, nil)
+	cfg.Topology.Priorities = []brokerkit.Priority{brokerkit.PriorityMedium}
+	capture := &captureRabbitDriver{base: Driver{}}
+	client := newRabbitClient(t, cfg, capture, []string{fmt.Sprintf("brokerkit.test.lane-close.live.%d.%d.", os.Getpid(), seq), "brokerkit.test.unknown.dlq.lane-close-live"})
 	var handledB atomic.Int32
-	runner, err := client.Subscribe(context.Background(), f1.Subscription{
-		Name:           "lane-close-live",
-		Topics:         []string{topicA, topicB},
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
-		Prefetch:       2,
-		HandlerTimeout: 2 * time.Second,
-		Handlers: map[string]f1.Handler{
-			topicA: f1.HandlerFunc(func(context.Context, *f1.Event) error { return nil }),
-			topicB: f1.HandlerFunc(func(context.Context, *f1.Event) error {
-				handledB.Add(1)
-				return nil
-			}),
+	runner, err := client.Subscribe(context.Background(), brokerkit.Subscription{
+		Name: "lane-close-live", Topics: []string{topicA, topicB},
+		Priorities: []brokerkit.Priority{brokerkit.PriorityMedium}, Retry: brokerkit.RetryConfig{MaxAttempts: 1},
+		Prefetch: 2, HandlerTimeout: 2 * time.Second,
+		Handlers: map[string]brokerkit.Handler{
+			topicA: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error { return nil }),
+			topicB: brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error { handledB.Add(1); return nil }),
 		},
 	})
 	if err != nil {
@@ -829,47 +506,39 @@ func TestRabbitMQCoreRebuildsAfterLaneChannelClosure(t *testing.T) {
 	runDone := make(chan error, 1)
 	go func() { runDone <- runner.Run(context.Background()) }()
 	waitRabbit(t, func() bool {
-		connections := driverCapture.connections()
-		if len(connections) != 1 {
+		conns := capture.connections()
+		if len(conns) != 1 {
 			return false
 		}
-		connection, ok := connections[0].(*conn)
+		c, ok := conns[0].(*conn)
 		if !ok {
 			return false
 		}
-		connection.mu.RLock()
-		defer connection.mu.RUnlock()
-		for item := range connection.active {
+		c.mu.RLock()
+		defer c.mu.RUnlock()
+		for item := range c.active {
 			if len(item.lanes) >= 2 {
 				return true
 			}
 		}
 		return false
 	})
-
-	connections := driverCapture.connections()
-	connection, ok := connections[0].(*conn)
-	if !ok {
-		t.Fatal("captured connection has unexpected type")
-	}
-	before := activeRabbitConsumer(connection)
-	if before == nil {
-		t.Fatal("no active consumer before lane closure")
-	}
+	c := capture.connections()[0].(*conn)
+	before := activeRabbitConsumer(c)
 	if _, err := client.Publisher().Publish(context.Background(), topicB, map[string]string{"phase": "before"}); err != nil {
 		t.Fatal(err)
 	}
 	waitRabbit(t, func() bool { return handledB.Load() == 1 })
-	injector, err := rabbitFaultInjector(connection)
+	inj, err := rabbitFaultInjector(c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := injector(context.Background(), conformance.FaultLaneChannelClose); err != nil {
+	if err := inj(context.Background(), conformance.FaultLaneChannelClose); err != nil {
 		t.Fatal(err)
 	}
-	waitRabbitConsumerReplacement(t, driverCapture, before)
-	if got := len(driverCapture.connections()); got != 1 {
-		t.Fatalf("driver Open count = %d, want 1 during lane repair", got)
+	waitRabbitConsumerReplacement(t, capture, before)
+	if len(capture.connections()) != 1 {
+		t.Fatalf("Open count = %d, want 1", len(capture.connections()))
 	}
 	if _, err := client.Publisher().Publish(context.Background(), topicB, map[string]string{"phase": "after"}); err != nil {
 		t.Fatal(err)
@@ -879,6 +548,80 @@ func TestRabbitMQCoreRebuildsAfterLaneChannelClosure(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := <-runDone; err != nil {
-		t.Fatalf("runner Run() = %v", err)
+		t.Fatalf("Run() = %v", err)
+	}
+}
+
+// TestRabbitMQPostRealDropSettlementIsTransient documents the real AMQP
+// post-connection-drop settlement contract: unlike the
+// synthetic FaultConnectionDrop injector (which triggers ErrAlreadySettled /
+// KindFatal), calling Ack or Nack on a delivery after the underlying TCP socket
+// drops returns a classified KindTransient error.
+func TestRabbitMQPostRealDropSettlementIsTransient(t *testing.T) {
+	requireBroker(t)
+	for _, settle := range []struct {
+		name string
+		call func(context.Context, driver.Settler) error
+	}{
+		{name: "ack", call: func(ctx context.Context, s driver.Settler) error { return s.Ack(ctx) }},
+		{name: "nack", call: func(ctx context.Context, s driver.Settler) error {
+			return s.Nack(ctx, driver.NackOptions{Requeue: true})
+		}},
+	} {
+		t.Run(settle.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			seq := rabbitReconnectSequence.Add(1)
+			queue := fmt.Sprintf("rabbitmq-post-drop-settle-%s-%d-%d", settle.name, os.Getpid(), seq)
+			proxy := newRabbitResetProxy(t, brokerAddress(defaultEndpoint))
+			raw, err := (Driver{}).Open(ctx, driver.Config{
+				Endpoints:     []string{proxy.endpoint(t)},
+				ClientID:      queue,
+				DriverOptions: map[string]string{managementPortOption: strconv.Itoa(rabbitManagementPort(t))},
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			c := raw.(*conn)
+			_ = openRawChannelWithCleanup(t, []string{queue})
+			if _, err := c.Admin().EnsureTopology(ctx, driver.TopologySpec{
+				Destinations: []driver.DestinationSpec{{Name: queue, Durable: true}},
+			}); err != nil {
+				_ = c.Close(context.Background())
+				t.Fatalf("EnsureTopology: %v", err)
+			}
+			p, err := c.Producer(ctx, driver.ProducerConfig{})
+			if err != nil {
+				_ = c.Close(context.Background())
+				t.Fatalf("Producer: %v", err)
+			}
+			if err := p.Publish(ctx, driver.OutboundMessage{Destination: queue, Body: []byte("drop-me")}); err != nil {
+				_ = p.Close(context.Background())
+				_ = c.Close(context.Background())
+				t.Fatalf("Publish: %v", err)
+			}
+			cs, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{queue}, Prefetch: 1})
+			if err != nil {
+				_ = p.Close(context.Background())
+				_ = c.Close(context.Background())
+				t.Fatalf("Consumer: %v", err)
+			}
+			msg := mustReceiveMsg(t, ctx, cs)
+			proxy.reset()
+			waitRabbit(t, func() bool { return c.amqp.IsClosed() })
+			settleErr := settle.call(ctx, msg.Settle)
+			if settleErr == nil {
+				t.Fatalf("%s after real TCP reset returned nil, want KindTransient", settle.name)
+			}
+			if kind, ok := driver.Classify(settleErr); !ok || kind != driver.KindTransient {
+				t.Fatalf("%s error = %v (kind=%v, ok=%t), want (KindTransient, true)", settle.name, settleErr, kind, ok)
+			}
+			if errors.Is(settleErr, driver.ErrAlreadySettled) {
+				t.Fatalf("%s error = %v, must not masquerade as ErrAlreadySettled after real drop", settle.name, settleErr)
+			}
+			_ = cs.Release(context.Background())
+			_ = p.Close(context.Background())
+			_ = c.Close(context.Background())
+		})
 	}
 }

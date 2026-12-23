@@ -2,305 +2,351 @@ package inmem
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
-// receiveNow takes one delivery without waiting. An immediate message is
-// dispatched by the call that makes it eligible - the publish, the attach, the
-// settlement or the release - so a delivery is either already buffered or was
-// never made, and the assertions below stay about counts rather than timing.
-func receiveNow(t *testing.T, conn *conn, consumer driver.Consumer) driver.InboundMessage {
-	t.Helper()
-	conn.ReleaseDue()
-	select {
-	case message, ok := <-consumer.Messages():
-		require.True(t, ok, "Messages must stay open while the consumer is live")
-		return message
-	default:
-		t.Fatal("no delivery was made")
-		return driver.InboundMessage{}
-	}
-}
-
-// requireNoDelivery fails when another dispatch pass makes a delivery. It is
-// the exact-count half of the tests below: one delivery per group means the
-// channel is empty afterwards.
-func requireNoDelivery(t *testing.T, conn *conn, consumer driver.Consumer) {
-	t.Helper()
-	conn.ReleaseDue()
-	select {
-	case message, ok := <-consumer.Messages():
-		if !ok {
-			return
-		}
-		t.Fatalf("unexpected extra delivery of %q", message.Body)
-	default:
-	}
-}
-
-// TestReleaseAfterLaterAckRedeliversEarlierDelivery proves a group's position
-// is a creation floor that settlement never moves. A consumer holding two
-// messages acknowledges the later one and releases; the earlier, unsettled one
-// must come back to the group on rejoin, the acknowledged one must not, and the
-// group's lag must return to zero.
+// TestReleaseAfterLaterAckRedeliversEarlierDelivery proves that settlement never moves a
+// group's position: acking the later of two messages must not lose the earlier one.
 func TestReleaseAfterLaterAckRedeliversEarlierDelivery(t *testing.T) {
-	ctx, opened, producer := openTest(t, nil, driver.DestinationSpec{Name: "orders"})
-	impl := opened.(*conn)
-	config := driver.ConsumerConfig{
+	ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
+	cfg := driver.ConsumerConfig{
 		Group: "orders.reader", Destinations: []string{"orders"}, Prefetch: 2,
-		StartAt: driver.StartEarliest, Effective: driver.Capabilities{LagQueryable: true},
+		StartAt: driver.StartEarliest, Effective: &driver.Capabilities{LagQueryable: true},
 	}
-	require.NoError(t, producer.Publish(ctx,
+	mustPublish(t, ctx, p,
 		driver.OutboundMessage{Destination: "orders", Body: []byte("first")},
 		driver.OutboundMessage{Destination: "orders", Body: []byte("second")},
-	))
-	holder, err := impl.Consumer(ctx, config)
-	require.NoError(t, err)
-	first := receiveNow(t, impl, holder)
-	second := receiveNow(t, impl, holder)
+	)
+	holder := mustConsumer(t, ctx, impl, cfg)
+	first, second := receiveNow(t, impl, holder), receiveNow(t, impl, holder)
 	require.Equal(t, "first", string(first.Body))
 	require.Equal(t, "second", string(second.Body))
 	require.NoError(t, second.Settle.Ack(ctx))
 	require.NoError(t, holder.Release(ctx))
 
-	rejoined, err := impl.Consumer(ctx, config)
-	require.NoError(t, err)
+	rejoined := mustConsumer(t, ctx, impl, cfg)
 	redelivered := receiveNow(t, impl, rejoined)
-	require.Equal(t, "first", string(redelivered.Body), "the unsettled message must return to the group")
+	require.Equal(t, "first", string(redelivered.Body))
 	requireNoDelivery(t, impl, rejoined)
 	require.NoError(t, redelivered.Settle.Ack(ctx))
 	lag, err := rejoined.Lag(ctx)
 	require.NoError(t, err)
-	require.Equal(t, int64(0), lag["orders"], "the released message must not be stranded in the queue")
-	closeTest(t, ctx, impl, producer, rejoined)
+	require.Equal(t, int64(0), lag["orders"])
+	closeTest(t, ctx, impl, p, rejoined)
 }
 
-// TestTwoGroupsEachReceiveKeyedMessageOnce proves key affinity is per group: a
-// keyed message reaches every group on the destination exactly once, with the
-// first group's affinity consumer unable to take a second copy and unable to
-// withhold the message from the second group.
+// TestTwoGroupsEachReceiveKeyedMessageOnce proves that key affinity is per group: the
+// first group's holder can neither take a second copy nor withhold the message from the
+// second group.
 func TestTwoGroupsEachReceiveKeyedMessageOnce(t *testing.T) {
-	ctx, opened, producer := openTest(t, nil, driver.DestinationSpec{Name: "orders"})
-	impl := opened.(*conn)
-	consumer := func(group string) driver.Consumer {
-		cs, err := impl.Consumer(ctx, driver.ConsumerConfig{
-			Group: group, Destinations: []string{"orders"}, Prefetch: 2, StartAt: driver.StartEarliest,
-		})
-		require.NoError(t, err)
-		return cs
-	}
-	first := consumer("orders.first")
-	second := consumer("orders.second")
-	require.NoError(t, producer.Publish(ctx, driver.OutboundMessage{
-		Destination: "orders", Key: []byte("order-1"), Body: []byte("keyed"),
-	}))
+	ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
+	g1 := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "orders.first", Destinations: []string{"orders"}, Prefetch: 2, StartAt: driver.StartEarliest})
+	g2 := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "orders.second", Destinations: []string{"orders"}, Prefetch: 2, StartAt: driver.StartEarliest})
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Key: []byte("order-1"), Body: []byte("keyed")})
 
-	delivered := receiveNow(t, impl, first)
-	require.Equal(t, "keyed", string(delivered.Body))
-	requireNoDelivery(t, impl, first)
-	other := receiveNow(t, impl, second)
-	require.Equal(t, "keyed", string(other.Body), "the second group must receive the keyed message")
-	requireNoDelivery(t, impl, second)
-	require.NoError(t, delivered.Settle.Ack(ctx))
-	require.NoError(t, other.Settle.Ack(ctx))
-	requireNoDelivery(t, impl, first)
-	requireNoDelivery(t, impl, second)
-	closeTest(t, ctx, impl, producer, first, second)
+	m1 := receiveNow(t, impl, g1)
+	require.Equal(t, "keyed", string(m1.Body))
+	requireNoDelivery(t, impl, g1)
+	m2 := receiveNow(t, impl, g2)
+	require.Equal(t, "keyed", string(m2.Body))
+	requireNoDelivery(t, impl, g2)
+	require.NoError(t, m1.Settle.Ack(ctx))
+	require.NoError(t, m2.Settle.Ack(ctx))
+	requireNoDelivery(t, impl, g1)
+	requireNoDelivery(t, impl, g2)
+	closeTest(t, ctx, impl, p, g1, g2)
 }
 
-// TestDetachedGroupReceivesMessageAckedWhileAway proves a named group stays a
-// member of its destination after it detaches: a message the away group never
-// received is not retired by the group that is still attached, and the rejoin
-// receives it exactly once.
+// TestDetachedGroupReceivesMessageAckedWhileAway proves that a named group stays a member
+// after it detaches, so the attached group's ack does not retire a message it is owed.
 func TestDetachedGroupReceivesMessageAckedWhileAway(t *testing.T) {
-	ctx, opened, producer := openTest(t, nil, driver.DestinationSpec{Name: "orders"})
-	impl := opened.(*conn)
-	config := driver.ConsumerConfig{
-		Group: "orders.reporter", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartEarliest,
-	}
-	reader, err := impl.Consumer(ctx, driver.ConsumerConfig{
-		Group: "orders.reader", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartEarliest,
-	})
-	require.NoError(t, err)
-	reporter, err := impl.Consumer(ctx, config)
-	require.NoError(t, err)
+	ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
+	cfg := driver.ConsumerConfig{Group: "orders.reporter", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartEarliest}
+	reader := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "orders.reader", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartEarliest})
+	reporter := mustConsumer(t, ctx, impl, cfg)
 	require.NoError(t, reporter.Release(ctx))
 
-	require.NoError(t, producer.Publish(ctx, driver.OutboundMessage{Destination: "orders", Body: []byte("while-away")}))
-	delivered := receiveNow(t, impl, reader)
-	require.Equal(t, "while-away", string(delivered.Body))
-	require.NoError(t, delivered.Settle.Ack(ctx))
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("while-away")})
+	m := receiveNow(t, impl, reader)
+	require.Equal(t, "while-away", string(m.Body))
+	require.NoError(t, m.Settle.Ack(ctx))
 	requireNoDelivery(t, impl, reader)
 
-	rejoined, err := impl.Consumer(ctx, config)
-	require.NoError(t, err)
+	rejoined := mustConsumer(t, ctx, impl, cfg)
 	back := receiveNow(t, impl, rejoined)
-	require.Equal(t, "while-away", string(back.Body), "the message must wait for the group that was away")
+	require.Equal(t, "while-away", string(back.Body))
 	requireNoDelivery(t, impl, rejoined)
 	require.NoError(t, back.Settle.Ack(ctx))
-	closeTest(t, ctx, impl, producer, reader, rejoined)
+	closeTest(t, ctx, impl, p, reader, rejoined)
 }
 
-// TestLatestGroupDoesNotHoldBackEarlierMessage proves retirement ignores a group
-// whose floor is above the message: a group created with StartLatest after the
-// message was published can never be given it, so the message retires once every
-// group that can take it has, and the destination's depth returns to zero
-// instead of holding the message for the life of the connection.
+// TestLatestGroupDoesNotHoldBackEarlierMessage proves that retirement ignores a group
+// whose floor is above the message. That group can never be given the message, so waiting
+// for it would keep the message queued for the life of the connection.
 func TestLatestGroupDoesNotHoldBackEarlierMessage(t *testing.T) {
-	ctx, opened, producer := openTest(t, nil, driver.DestinationSpec{Name: "orders"})
-	impl := opened.(*conn)
+	ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
+	earlier := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "orders.earlier", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartEarliest})
+	require.NoError(t, earlier.(driver.Pauser).Pause("orders"))
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("earlier")})
+	later := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "orders.later", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartLatest})
 
-	earlier, err := impl.Consumer(ctx, driver.ConsumerConfig{
-		Group: "orders.earlier", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartEarliest,
-	})
-	require.NoError(t, err)
-	require.NoError(t, earlier.Pause("orders"))
-	require.NoError(t, producer.Publish(ctx, driver.OutboundMessage{Destination: "orders", Body: []byte("earlier")}))
-
-	later, err := impl.Consumer(ctx, driver.ConsumerConfig{
-		Group: "orders.later", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartLatest,
-	})
-	require.NoError(t, err)
-
-	require.NoError(t, earlier.Resume("orders"))
-	message := receiveNow(t, impl, earlier)
-	require.Equal(t, "earlier", string(message.Body))
-	require.NoError(t, message.Settle.Ack(ctx))
+	require.NoError(t, earlier.(driver.Pauser).Resume("orders"))
+	m := receiveNow(t, impl, earlier)
+	require.Equal(t, "earlier", string(m.Body))
+	require.NoError(t, m.Settle.Ack(ctx))
 	requireNoDelivery(t, impl, later)
-
 	depth, err := impl.Admin().DescribeTopology(ctx, []string{"orders"})
 	require.NoError(t, err)
-	require.Equal(t, int64(0), depth.Depth["orders"], "a group created after the message was published must not keep it queued")
-	closeTest(t, ctx, impl, producer, earlier, later)
+	require.Equal(t, int64(0), depth.Depth["orders"])
+	closeTest(t, ctx, impl, p, earlier, later)
 }
 
-// TestPurgeDropsReplayHistory proves Purge empties the destination's replay
-// history as well as its queue: a group attaching from earliest afterwards must
-// receive nothing, because the purged body is retained nowhere the driver can
-// replay it from.
 func TestPurgeDropsReplayHistory(t *testing.T) {
-	ctx, opened, producer := openTest(t, nil, driver.DestinationSpec{Name: "orders"})
-	impl := opened.(*conn)
-	maintenance, ok := impl.Admin().(driver.Maintenance)
-	require.True(t, ok)
-
-	require.NoError(t, producer.Publish(ctx, driver.OutboundMessage{Destination: "orders", Body: []byte("purged")}))
-	purged, err := maintenance.Purge(ctx, "orders")
+	ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("purged")})
+	purged, err := impl.Admin().(driver.Maintenance).Purge(ctx, "orders")
 	require.NoError(t, err)
-	require.Equal(t, int64(1), purged, "Purge must report the queued messages it removed")
-	late, err := impl.Consumer(ctx, driver.ConsumerConfig{
-		Group: "orders.late", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartEarliest,
-	})
-	require.NoError(t, err)
+	require.Equal(t, int64(1), purged)
+	late := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "orders.late", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartEarliest})
 	requireNoDelivery(t, impl, late)
-	closeTest(t, ctx, impl, producer, late)
+	closeTest(t, ctx, impl, p, late)
 }
 
-// TestPruneDropsReplayHistoryAndMembership proves Prune deletes a destination's
-// replay history and its place in every group's membership: a recreated
-// destination serves a new group nothing, and the group that was attached
-// before the delete does not keep the recreated destination's first message
-// queued.
-//
-// It reaches Prune the one way a destination can hold replay history with an
-// empty queue and no consumer attached: a body is published after the last
-// consumer detached and then purged, which at this driver's base leaves the
-// history behind. That is what makes the test red before the fix.
 func TestPruneDropsReplayHistoryAndMembership(t *testing.T) {
-	ctx, opened, producer := openTest(t, nil, driver.DestinationSpec{Name: "orders"})
-	impl := opened.(*conn)
-	maintenance, ok := impl.Admin().(driver.Maintenance)
-	require.True(t, ok)
+	ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
+	maint := impl.Admin().(driver.Maintenance)
 
-	// The reader settles one body and detaches.
-	require.NoError(t, producer.Publish(ctx, driver.OutboundMessage{Destination: "orders", Body: []byte("settled")}))
-	reader, err := impl.Consumer(ctx, driver.ConsumerConfig{
-		Group: "orders.reader", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartEarliest,
-	})
-	require.NoError(t, err)
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("settled")})
+	reader := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "orders.reader", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartEarliest})
 	require.NoError(t, receiveNow(t, impl, reader).Settle.Ack(ctx))
 	require.NoError(t, reader.Stop(ctx))
 
-	// Published with nothing attached, then purged: empty queue, history left
-	// behind, which is the state Prune has to clean up.
-	require.NoError(t, producer.Publish(ctx, driver.OutboundMessage{Destination: "orders", Body: []byte("pruned")}))
-	_, err = maintenance.Purge(ctx, "orders")
+	// Published with nothing attached, then purged: the queue is empty, which is what Prune requires,
+	// and orders.reader is still a member.
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("pruned")})
+	_, err := maint.Purge(ctx, "orders")
 	require.NoError(t, err)
-
-	results, err := maintenance.Prune(ctx, []string{"orders"})
+	res, err := maint.Prune(ctx, []string{"orders"})
 	require.NoError(t, err)
-	require.Len(t, results, 1)
-	require.True(t, results[0].Deleted, "Prune must delete an empty destination with no consumer attached: %s", results[0].Reason)
+	require.Len(t, res, 1)
+	require.True(t, res[0].Deleted, "Prune must delete an empty destination with no consumer attached: %s", res[0].Reason)
 
 	_, err = impl.Admin().EnsureTopology(ctx, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: "orders"}}})
 	require.NoError(t, err)
-	recreated, err := impl.Consumer(ctx, driver.ConsumerConfig{
+	recreated := mustConsumer(t, ctx, impl, driver.ConsumerConfig{
 		Group: "orders.recreated", Destinations: []string{"orders"}, Prefetch: 1,
-		StartAt: driver.StartEarliest, Effective: driver.Capabilities{LagQueryable: true},
+		StartAt: driver.StartEarliest, Effective: &driver.Capabilities{LagQueryable: true},
 	})
-	require.NoError(t, err)
 	requireNoDelivery(t, impl, recreated)
 
-	require.NoError(t, producer.Publish(ctx, driver.OutboundMessage{Destination: "orders", Body: []byte("after-prune")}))
-	message := receiveNow(t, impl, recreated)
-	require.Equal(t, "after-prune", string(message.Body))
-	require.NoError(t, message.Settle.Ack(ctx))
+	// A membership that survived Prune would make orders.reader a group this message
+	// waits for, and the depth below would stay at one.
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("after-prune")})
+	msg := receiveNow(t, impl, recreated)
+	require.Equal(t, "after-prune", string(msg.Body))
+	require.NoError(t, msg.Settle.Ack(ctx))
 	requireNoDelivery(t, impl, recreated)
 	depth, err := impl.Admin().DescribeTopology(ctx, []string{"orders"})
 	require.NoError(t, err)
-	require.Equal(t, int64(0), depth.Depth["orders"], "a group from before the delete must not keep a message queued")
+	require.Equal(t, int64(0), depth.Depth["orders"])
 	lag, err := recreated.Lag(ctx)
 	require.NoError(t, err)
 	require.Equal(t, int64(0), lag["orders"])
-	closeTest(t, ctx, impl, producer, recreated)
+	closeTest(t, ctx, impl, p, recreated)
 }
 
-// TestRequeueBeforeAnotherGroupReceivesKeepsOneQueuedCopy proves a requeue
-// returns a message to the queue only when it is not already there. The first
-// group holds the message and requeues it while the second group has not
-// received it, so the message is both still queued and being handed back: the
-// second group must receive it once, the first group must receive it twice, and
-// the destination must end empty.
+// TestRequeueBeforeAnotherGroupReceivesKeepsOneQueuedCopy requeues a message that is still
+// queued for another group. A second entry would never be retired, so the destination must
+// end empty.
 func TestRequeueBeforeAnotherGroupReceivesKeepsOneQueuedCopy(t *testing.T) {
-	ctx, opened, producer := openTest(t, nil, driver.DestinationSpec{Name: "orders"})
-	impl := opened.(*conn)
-	holder, err := impl.Consumer(ctx, driver.ConsumerConfig{
+	ctx, impl, p := openConn(t, nil, driver.DestinationSpec{Name: "orders"})
+	holder := mustConsumer(t, ctx, impl, driver.ConsumerConfig{
 		Group: "orders.holder", Destinations: []string{"orders"}, Prefetch: 2,
-		StartAt: driver.StartEarliest, Effective: driver.Capabilities{LagQueryable: true},
+		StartAt: driver.StartEarliest, Effective: &driver.Capabilities{LagQueryable: true},
 	})
-	require.NoError(t, err)
-	other, err := impl.Consumer(ctx, driver.ConsumerConfig{
-		Group: "orders.other", Destinations: []string{"orders"}, Prefetch: 2, StartAt: driver.StartEarliest,
-	})
-	require.NoError(t, err)
-	// Pausing the second group is what puts the first group in front of it:
-	// the message is only dispatched once, to the group that is attached and
-	// not paused, and the second group is still a member that has not seen it.
-	require.NoError(t, other.Pause("orders"))
-	require.NoError(t, producer.Publish(ctx, driver.OutboundMessage{Destination: "orders", Body: []byte("contended")}))
+	other := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "orders.other", Destinations: []string{"orders"}, Prefetch: 2, StartAt: driver.StartEarliest})
+	// The paused group is still a member that lacks the message, so the message stays
+	// queued while the holder has it.
+	require.NoError(t, other.(driver.Pauser).Pause("orders"))
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("contended")})
 
 	first := receiveNow(t, impl, holder)
 	require.Equal(t, "contended", string(first.Body))
 	require.NoError(t, first.Settle.Nack(ctx, driver.NackOptions{Requeue: true}))
 
-	require.NoError(t, other.Resume("orders"))
+	require.NoError(t, other.(driver.Pauser).Resume("orders"))
 	redelivered := receiveNow(t, impl, holder)
-	require.Equal(t, "contended", string(redelivered.Body), "a requeue must return the message to its group")
+	require.Equal(t, "contended", string(redelivered.Body))
 	require.NoError(t, redelivered.Settle.Ack(ctx))
 	received := receiveNow(t, impl, other)
-	require.Equal(t, "contended", string(received.Body), "the other group must receive the requeued message")
+	require.Equal(t, "contended", string(received.Body))
 	require.NoError(t, received.Settle.Ack(ctx))
 
 	lag, err := holder.Lag(ctx)
 	require.NoError(t, err)
-	require.Equal(t, int64(0), lag["orders"], "the requeue must not leave a duplicate queued")
+	require.Equal(t, int64(0), lag["orders"])
 	depth, err := impl.Admin().DescribeTopology(ctx, []string{"orders"})
 	require.NoError(t, err)
 	require.Equal(t, int64(0), depth.Depth["orders"])
 	requireNoDelivery(t, impl, holder)
 	requireNoDelivery(t, impl, other)
-	closeTest(t, ctx, impl, producer, holder, other)
+	closeTest(t, ctx, impl, p, holder, other)
+}
+
+func TestReplay_NewGroupDoesNotRedeliverToAnonymousConsumer(t *testing.T) {
+	ctx, impl, p := openConn(t, clock.NewFake(time.Unix(0, 0)), driver.DestinationSpec{Name: "orders"})
+	anonymous := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartEarliest})
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("m1")})
+	first := receiveNow(t, impl, anonymous)
+	require.Equal(t, "m1", string(first.Body))
+	require.NoError(t, first.Settle.Ack(ctx))
+
+	named := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "g", Destinations: []string{"orders"}, Prefetch: 1, StartAt: driver.StartEarliest})
+	requireNoDelivery(t, impl, anonymous)
+	replayed := receiveNow(t, impl, named)
+	require.Equal(t, "m1", string(replayed.Body))
+	require.NoError(t, replayed.Settle.Ack(ctx))
+	impl.mu.Lock()
+	queued := len(impl.destinations["orders"].messages)
+	impl.mu.Unlock()
+	require.Zero(t, queued)
+	closeTest(t, ctx, impl, p, anonymous, named)
+}
+
+func TestExistingGroupJoiningSecondDestination(t *testing.T) {
+	t.Run("start-earliest-replays-history", func(t *testing.T) {
+		ctx, impl, p := openConn(t, clock.NewFake(time.Unix(0, 0)),
+			driver.DestinationSpec{Name: "first"}, driver.DestinationSpec{Name: "second"})
+		first := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "g1", Destinations: []string{"first"}, Prefetch: 2, StartAt: driver.StartEarliest})
+		mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "first", Body: []byte("f1")})
+		require.NoError(t, receiveNow(t, impl, first).Settle.Ack(ctx))
+
+		// Populate and consume "second" via another group so "second" only has history.
+		other := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "other", Destinations: []string{"second"}, Prefetch: 2, StartAt: driver.StartEarliest})
+		mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "second", Body: []byte("s1")})
+		require.NoError(t, receiveNow(t, impl, other).Settle.Ack(ctx))
+		require.NoError(t, other.Stop(ctx))
+
+		// Existing group g1 joins "second" with StartEarliest: must replay s1.
+		joined := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "g1", Destinations: []string{"second"}, Prefetch: 2, StartAt: driver.StartEarliest})
+		msg := receiveNow(t, impl, joined)
+		require.Equal(t, "s1", string(msg.Body))
+		require.NoError(t, msg.Settle.Ack(ctx))
+		requireNoDelivery(t, impl, joined)
+		requireNoDelivery(t, impl, first)
+		closeTest(t, ctx, impl, p, first, joined)
+	})
+
+	t.Run("start-latest-skips-queued-messages", func(t *testing.T) {
+		ctx, impl, p := openConn(t, clock.NewFake(time.Unix(0, 0)),
+			driver.DestinationSpec{Name: "first"}, driver.DestinationSpec{Name: "second"})
+		first := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "g1", Destinations: []string{"first"}, Prefetch: 2, StartAt: driver.StartEarliest})
+		mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "second", Body: []byte("old")})
+
+		// Existing group g1 joins "second" with StartLatest: must skip "old".
+		joined := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "g1", Destinations: []string{"second"}, Prefetch: 2, StartAt: driver.StartLatest})
+		requireNoDelivery(t, impl, joined)
+
+		mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "second", Body: []byte("new")})
+		msg := receiveNow(t, impl, joined)
+		require.Equal(t, "new", string(msg.Body))
+		require.NoError(t, msg.Settle.Ack(ctx))
+		requireNoDelivery(t, impl, joined)
+		closeTest(t, ctx, impl, p, first, joined)
+	})
+
+	t.Run("prune-clears-group-positions", func(t *testing.T) {
+		ctx, impl, p := openConn(t, clock.NewFake(time.Unix(0, 0)), driver.DestinationSpec{Name: "ephemeral"})
+		mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "ephemeral", Body: []byte("before")})
+		cs := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "g1", Destinations: []string{"ephemeral"}, Prefetch: 1, StartAt: driver.StartLatest})
+		requireNoDelivery(t, impl, cs)
+		require.NoError(t, cs.Stop(ctx))
+
+		maint := impl.Admin().(driver.Maintenance)
+		_, err := maint.Purge(ctx, "ephemeral")
+		require.NoError(t, err)
+		res, err := maint.Prune(ctx, []string{"ephemeral"})
+		require.NoError(t, err)
+		require.Len(t, res, 1)
+		require.True(t, res[0].Deleted)
+
+		impl.mu.Lock()
+		_, hasMember := impl.groups["g1"].members["ephemeral"]
+		_, hasPos := impl.groups["g1"].positions["ephemeral"]
+		impl.mu.Unlock()
+		require.False(t, hasMember)
+		require.False(t, hasPos)
+		closeTest(t, ctx, impl, p)
+	})
+}
+
+func TestReleasePreservesSequenceOrder(t *testing.T) {
+	want := []string{"1", "2", "3", "4"}
+	for iter := range 20 {
+		ctx, impl, p := openConn(t, clock.NewFake(time.Unix(0, 0)), driver.DestinationSpec{Name: "orders"})
+		cfg := driver.ConsumerConfig{Group: "g1", Destinations: []string{"orders"}, Prefetch: 4, StartAt: driver.StartEarliest, Effective: testCapsPtr()}
+		for _, body := range want {
+			mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Key: []byte("same-key"), Body: []byte(body)})
+		}
+		first := mustConsumer(t, ctx, impl, cfg)
+		for _, body := range want {
+			msg := receiveNow(t, impl, first)
+			require.Equal(t, body, string(msg.Body), "iter %d initial delivery out of order", iter)
+		}
+		require.NoError(t, first.Release(ctx))
+
+		second := mustConsumer(t, ctx, impl, cfg)
+		var got []string
+		for range want {
+			msg := receiveNow(t, impl, second)
+			got = append(got, string(msg.Body))
+			require.NoError(t, msg.Settle.Ack(ctx))
+		}
+		require.Equal(t, want, got, "iter %d redelivery after Release scrambled sequence order", iter)
+		closeTest(t, ctx, impl, p, second)
+	}
+
+	t.Run("expiry-and-drop-preserve-sequence-order", func(t *testing.T) {
+		fake := clock.NewFake(time.Unix(0, 0))
+		ctx, impl, p := openConn(t, fake, driver.DestinationSpec{Name: "orders"})
+		cfg := driver.ConsumerConfig{Group: "g1", Destinations: []string{"orders"}, Prefetch: 4, StartAt: driver.StartEarliest, Effective: testCapsPtr()}
+		cs, err := impl.newConsumer(ctx, cfg, time.Second)
+		require.NoError(t, err)
+		for _, body := range want {
+			mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Key: []byte("same-key"), Body: []byte(body)})
+		}
+		for range want {
+			receiveNow(t, impl, cs)
+		}
+		// Trigger deadline expiry on all 4 in-flight deliveries.
+		fake.Advance(time.Second)
+		impl.mu.Lock()
+		impl.expireDeadlinesLocked()
+		impl.dispatchLocked()
+		impl.mu.Unlock()
+		var afterExpiry []string
+		for range want {
+			msg := receiveNow(t, impl, cs)
+			afterExpiry = append(afterExpiry, string(msg.Body))
+		}
+		require.Equal(t, want, afterExpiry)
+
+		// Trigger fault drop on all 4 in-flight deliveries.
+		impl.mu.Lock()
+		impl.dropInFlightLocked("connection")
+		impl.mu.Unlock()
+		var afterDrop []string
+		for range want {
+			msg := receiveNow(t, impl, cs)
+			afterDrop = append(afterDrop, string(msg.Body))
+			require.NoError(t, msg.Settle.Ack(ctx))
+		}
+		require.Equal(t, want, afterDrop)
+		closeTest(t, ctx, impl, p, cs)
+	})
 }

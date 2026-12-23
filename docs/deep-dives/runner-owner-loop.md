@@ -2,11 +2,11 @@
 
 *By trungbk.*
 
-`Close`, a reconnect, and the end of `Run` can all ask a runner to stop at the same moment, while pool workers are still acking messages. Which request starts the [drain](/learn/glossary#drain), and which deadline do those acks run on? I answer with Go's own rule, "Do not communicate by sharing memory; instead, share memory by communicating" ([Effective Go](https://go.dev/doc/effective_go#sharing)): the goroutine that called `Run` makes every decision about the runner, and every other goroutine reports to it with an event.
+`Close`, a reconnect, and the end of `Run` can all ask a runner to stop at the same moment, while workers are still acking messages. Which request starts the [drain](/learn/glossary#drain), and which deadline do those acks run on? I answer with Go's own rule, "Do not communicate by sharing memory; instead, share memory by communicating" ([Effective Go](https://go.dev/doc/effective_go#sharing)): the goroutine that called `Run` makes every decision about the runner, and every other goroutine reports to it with an event.
 
 ## Background: why a lock is not enough
 
-A runner has fetch and dispatch goroutines, a consumer error reader, pool workers,
+A runner has fetch and dispatch goroutines, a consumer error reader, workers,
 and callers such as `Drain` and the reconnect supervisor. They can discover a
 failure or request a stop independently, but the deadline for finishing messages
 must be one decision.
@@ -42,32 +42,35 @@ when to replace a consumer or start the drain.
 flowchart LR
     F[fetch and pipeline] --> E[(event channel)]
     R[error reader] --> E
-    W[pool workers] --> E
-    H[helper goroutines] --> E
+    W[workers] --> E
     D[Drain caller] --> E
     S[reconnect supervisor] --> E
     E --> O[owner: Run]
+    H[helper goroutine] -->|step done| O
     O --> T[runner decisions]
 ```
 
 An ended goroutine and a reported consumer error are different facts. A fetch or
 pipeline failure does not by itself request connection recovery. On the
-consumer error stream, a fatal error ends the runner; not-found, too-large, and
-permission errors are reported without stopping the consumer. The error reader
+consumer error stream, a fatal, not-found, or permission error ends the runner; a
+too-large error is reported without stopping the consumer. The error reader
 keeps watching, so a later fatal error is not missed. Routine notifications do
 not trigger recovery either.
 
-A transient consumer error asks for repair on the same connection. An
-unclassified error asks for connection replacement instead: there is no
-classification supporting the smaller repair. Repeated replacement consumers
+When a consumer ends, the owner also reads the errors still waiting on its error
+stream. A fatal error queued behind a transient one then ends the runner instead
+of being lost in a repair.
+
+A transient or unclassified consumer error asks for repair on the same
+connection, which leaves other subscriptions running. Repeated replacement consumers
 that fail before finishing a message also escalate to connection replacement.
 The distinction is about the failed transport, not the handler's retry policy.
 
 The executable decisions are in
-[`worker.go`](https://github.com/bktrung/edm_sdk/blob/main/worker.go);
+[`runner.go`](https://github.com/bktrung/brokerkit/blob/main/runner.go);
 [Consume flow](/development/consume-flow) maps the error reader and owner loop.
 
-Handling an event records a fact and, at most, starts work: canceling the context the runner's goroutines run on, or a helper goroutine that reports back with another event. The owner never waits inside an event.
+Handling an event records a fact and, at most, starts the drain, which cancels the context the runner's goroutines run on. The owner never waits inside an event.
 
 Because one goroutine reads the channel, events are handled one after another. The race above cannot happen: whichever stop request the owner reads first starts the drain, and the second one finds it already started.
 
@@ -75,9 +78,9 @@ One small piece of state stays outside the owner on purpose. A `Drain` caller mo
 
 ## Three rules that keep it safe
 
-**Report from a `defer`.** A goroutine sends its "finished" event from a deferred function and turns a panic into the event's error. The owner counts the goroutines still running, so one that died without reporting would leave it waiting forever; the `defer` makes that impossible.
+**Report from a `defer`.** The fetch, dispatch, and error-reading goroutines each record their result from a deferred function, which also turns a panic into an error. The owner waits for all three to end before it opens another consumer. One that died without reporting would leave it waiting forever; the `defer` makes that impossible.
 
-**The owner never waits on the broker.** The only place it blocks is reading the event channel. Opening a consumer, waiting for a new connection, and releasing a consumer each run on a helper goroutine. This is not only about speed: the supervisor releases the runner's consumer before it replaces the connection, and an owner stuck inside a consumer open could never hear the event that ends that open.
+**The owner never waits on the broker.** Opening a consumer, waiting for a new connection, and releasing a consumer each run on a helper goroutine, one at a time. While a step runs, the owner waits for either the next event or the end of that step. This is not only about speed: the supervisor releases the runner's consumer before it replaces the connection, and an owner stuck inside a consumer open could never hear the event that ends that open.
 
 **A sender never waits on a finished runner.** `Drain` and the supervisor send with a `select` on the runner's done channel, so a runner that has already ended lets them go instead of leaving them blocked.
 
@@ -105,8 +108,8 @@ Go does not prefer one tool everywhere. The Go wiki's [mutex or channel](https:/
 ## Limits and trade-offs
 
 - Events are handled one at a time. Slow broker work belongs in helpers because doing it inside an event would delay every other decision.
-- The channel is unbuffered, so a sender waits until the owner reads. Each handled ack reports through it; that is a serialization cost, not evidence of throughput. Measurements belong in [Benchmarks](/development/benchmarks).
-- Messages themselves do not pass through the owner. They flow from the fetch goroutine through the [lanes](/learn/glossary#lane), F1's per-priority queues, to the pool directly; only facts about the runner's life go through the loop.
+- The channel is unbuffered, so a sender waits until the owner reads. A successful ack sends no event, so ordinary traffic does not pay that cost.
+- Messages themselves do not pass through the owner. They flow from the fetch goroutine through the [lanes](/learn/glossary#lane), BrokerKit's per-priority queues, to the workers directly; only facts about the runner's life go through the loop.
 - Finishing a message normally uses its live caller context unless a runner window is active. `Lifecycle.DrainTimeout` bounds the drain or a rescue window when the caller's context has already ended; it is not a fresh timeout for every healthy ack.
 - The owner removes races on the runner's own decisions, not on the broker's. Whether a message was acked is still decided by the broker call and its result.
 

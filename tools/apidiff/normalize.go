@@ -112,7 +112,7 @@ func canonicalFileName(name, goroot string) string {
 	}
 	parts := strings.Split(name, "/")
 	for i, part := range parts {
-		if part == "internal" || part == "driver" || part == "codec" {
+		if part == "internal" || part == "driver" || part == "codec" || part == "otelkit" {
 			return "$MODULE/" + strings.Join(parts[i:], "/")
 		}
 	}

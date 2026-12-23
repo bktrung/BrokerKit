@@ -1,4 +1,4 @@
-package f1_test
+package brokerkit_test
 
 import (
 	"context"
@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/drivers/inmem" //nolint:depguard // benchmark measures the in-memory driver through the public client.
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/drivers/inmem" //nolint:depguard // benchmark measures the in-memory driver through the public client.
 )
 
 func BenchmarkObserverConsume(b *testing.B) {
@@ -28,13 +28,13 @@ func BenchmarkObserverConsume(b *testing.B) {
 // done. Value receivers keep the per-call cost at the call site checks.
 type noopObserver struct{}
 
-func (noopObserver) Start(ctx context.Context, _ f1.StartEvent) (context.Context, f1.Token) {
-	return ctx, f1.Token{}
+func (noopObserver) Start(ctx context.Context, _ brokerkit.StartEvent) (context.Context, brokerkit.Token) {
+	return ctx, brokerkit.Token{}
 }
 
-func (noopObserver) Finish(f1.Token, f1.FinishEvent) {}
+func (noopObserver) Finish(brokerkit.Token, brokerkit.FinishEvent) {}
 
-func (noopObserver) Record(f1.PointEvent) {}
+func (noopObserver) Record(brokerkit.PointEvent) {}
 
 // recordingObserver counts calls per method behind a mutex so concurrent
 // consume and publish paths stay safe.
@@ -45,59 +45,59 @@ type recordingObserver struct {
 	records  int
 }
 
-func (o *recordingObserver) Start(ctx context.Context, _ f1.StartEvent) (context.Context, f1.Token) {
+func (o *recordingObserver) Start(ctx context.Context, _ brokerkit.StartEvent) (context.Context, brokerkit.Token) {
 	o.mu.Lock()
 	o.starts++
 	o.mu.Unlock()
-	return ctx, f1.Token{}
+	return ctx, brokerkit.Token{}
 }
 
-func (o *recordingObserver) Finish(f1.Token, f1.FinishEvent) {
+func (o *recordingObserver) Finish(brokerkit.Token, brokerkit.FinishEvent) {
 	o.mu.Lock()
 	o.finishes++
 	o.mu.Unlock()
 }
 
-func (o *recordingObserver) Record(f1.PointEvent) {
+func (o *recordingObserver) Record(brokerkit.PointEvent) {
 	o.mu.Lock()
 	o.records++
 	o.mu.Unlock()
 }
 
-func observerBenchmarkOpts(variant string) []f1.Option {
+func observerBenchmarkOpts(variant string) []brokerkit.Option {
 	switch variant {
 	case "NoOp":
-		return []f1.Option{f1.WithObserver(noopObserver{}), f1.WithBacklogPollInterval(-1)}
+		return []brokerkit.Option{brokerkit.WithObserver(noopObserver{}), brokerkit.WithBacklogPollInterval(-1)}
 	case "Recording":
-		return []f1.Option{f1.WithObserver(&recordingObserver{}), f1.WithBacklogPollInterval(-1)}
+		return []brokerkit.Option{brokerkit.WithObserver(&recordingObserver{}), brokerkit.WithBacklogPollInterval(-1)}
 	default:
 		return nil
 	}
 }
 
-func benchmarkObserverConsume(b *testing.B, concurrency int, opts []f1.Option) {
+func benchmarkObserverConsume(b *testing.B, concurrency int, opts []brokerkit.Option) {
 	ctx, cancel := context.WithCancel(context.Background())
 	settled := make(chan struct{}, concurrency)
-	clientOpts := []f1.Option{
-		f1.WithDriver(observerBenchmarkDriver{inner: inmem.New(), settled: settled}),
-		f1.WithPublishTopics("orders.created"),
+	clientOpts := []brokerkit.Option{
+		brokerkit.WithDriver(observerBenchmarkDriver{inner: inmem.New(), settled: settled}),
+		brokerkit.WithPublishTopics("orders.created"),
 	}
 	clientOpts = append(clientOpts, opts...)
-	client, err := f1.New(ctx, observerBenchmarkConfig(), clientOpts...)
+	client, err := brokerkit.New(ctx, observerBenchmarkConfig(), clientOpts...)
 	if err != nil {
 		b.Fatal(err)
 	}
-	runner, err := client.Subscribe(ctx, f1.Subscription{
+	runner, err := client.Subscribe(ctx, brokerkit.Subscription{
 		Name:           "observer-benchmark",
 		Topics:         []string{"orders.created"},
-		Mode:           f1.Unordered,
+		Mode:           brokerkit.Unordered,
 		Concurrency:    concurrency,
 		Prefetch:       concurrency,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: time.Second,
-		Handlers: map[string]f1.Handler{
-			"orders.created": f1.HandlerFunc(func(context.Context, *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			"orders.created": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
 				return nil
 			}),
 		},
@@ -139,7 +139,7 @@ func benchmarkObserverConsume(b *testing.B, concurrency int, opts []f1.Option) {
 	}
 }
 
-func waitObserverBenchmarkAck(ctx context.Context, publisher *f1.Publisher, settled <-chan struct{}) error {
+func waitObserverBenchmarkAck(ctx context.Context, publisher *brokerkit.Publisher, settled <-chan struct{}) error {
 	if _, err := publisher.Publish(ctx, "orders.created", observerBenchmarkPayload{Value: 0}); err != nil {
 		return err
 	}
@@ -168,7 +168,7 @@ func BenchmarkObserverPublish(b *testing.B) {
 	})
 }
 
-func benchmarkObserverPublishSingle(b *testing.B, opts []f1.Option) {
+func benchmarkObserverPublishSingle(b *testing.B, opts []brokerkit.Option) {
 	client := newObserverBenchmarkClient(b, opts)
 	publisher := client.Publisher()
 	ctx := context.Background()
@@ -182,13 +182,13 @@ func benchmarkObserverPublishSingle(b *testing.B, opts []f1.Option) {
 	}
 }
 
-func benchmarkObserverPublishBatch(b *testing.B, size int, opts []f1.Option) {
+func benchmarkObserverPublishBatch(b *testing.B, size int, opts []brokerkit.Option) {
 	client := newObserverBenchmarkClient(b, opts)
 	publisher := client.Publisher()
 	ctx := context.Background()
-	messages := make([]f1.Message, size)
+	messages := make([]brokerkit.Message, size)
 	for i := range messages {
-		messages[i] = f1.Message{EventType: "orders.created", Payload: observerBenchmarkPayload{Value: i}}
+		messages[i] = brokerkit.Message{EventType: "orders.created", Payload: observerBenchmarkPayload{Value: i}}
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -199,14 +199,14 @@ func benchmarkObserverPublishBatch(b *testing.B, size int, opts []f1.Option) {
 	}
 }
 
-func newObserverBenchmarkClient(b *testing.B, opts []f1.Option) *f1.Client {
+func newObserverBenchmarkClient(b *testing.B, opts []brokerkit.Option) *brokerkit.Client {
 	b.Helper()
-	clientOpts := []f1.Option{
-		f1.WithDriver(inmem.New()),
-		f1.WithPublishTopics("orders.created"),
+	clientOpts := []brokerkit.Option{
+		brokerkit.WithDriver(inmem.New()),
+		brokerkit.WithPublishTopics("orders.created"),
 	}
 	clientOpts = append(clientOpts, opts...)
-	client, err := f1.New(context.Background(), observerBenchmarkConfig(), clientOpts...)
+	client, err := brokerkit.New(context.Background(), observerBenchmarkConfig(), clientOpts...)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -218,33 +218,32 @@ func newObserverBenchmarkClient(b *testing.B, opts []f1.Option) *f1.Client {
 	return client
 }
 
-func observerBenchmarkConfig() f1.Config {
-	return f1.Config{
+func observerBenchmarkConfig() brokerkit.Config {
+	return brokerkit.Config{
 		Env:        "test",
 		Service:    "observer-benchmark",
 		InstanceID: "observer-benchmark",
-		Broker: f1.BrokerConfig{
+		Broker: brokerkit.BrokerConfig{
 			Driver:          "inmem",
 			ConnectTimeout:  time.Second,
 			DefaultPrefetch: 64,
 		},
-		Topology: f1.TopologyConfig{
-			AutoCreate:    true,
-			VerifyOnStart: true,
-			Priorities:    []f1.Priority{f1.PriorityHigh, f1.PriorityMedium, f1.PriorityLow},
+		Topology: brokerkit.TopologyConfig{
+			Policy:     brokerkit.TopologyDeclare,
+			Priorities: []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityMedium, brokerkit.PriorityLow},
 		},
-		Codec: f1.CodecConfig{
+		Codec: brokerkit.CodecConfig{
 			Default:        "json",
-			MaxHeaderBytes: f1.CoreMaxHeaderBytes,
+			MaxHeaderBytes: brokerkit.CoreMaxHeaderBytes,
 			MaxBodyBytes:   1 << 20,
 		},
-		Lifecycle: f1.LifecycleConfig{
+		Lifecycle: brokerkit.LifecycleConfig{
 			DrainTimeout:          2 * time.Second,
 			HandlerGrace:          time.Second,
 			CloseTimeout:          time.Second,
 			RebalanceDrainTimeout: time.Second,
 		},
-		Subscriptions: map[string]f1.SubscriptionConfig{},
+		Subscriptions: map[string]brokerkit.SubscriptionConfig{},
 	}
 }
 

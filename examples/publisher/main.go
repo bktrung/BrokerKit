@@ -13,8 +13,8 @@ import (
 	"syscall"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/drivers/rabbitmq"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/drivers/rabbitmq"
 )
 
 const publisherTopic = "quickstart.message"
@@ -31,20 +31,20 @@ func main() {
 }
 
 func run() (runErr error) {
-	configPath := flag.String("config", "examples/config.yaml", "path to the F1 YAML configuration")
+	configPath := flag.String("config", "examples/config.yaml", "path to the BrokerKit YAML configuration")
 	waitForConsumer := flag.Bool("wait", false, "wait for Enter before publishing")
 	flag.Parse()
 
 	ctx, stop := signalContext()
 	defer stop()
-	cfg, err := f1.LoadConfig(*configPath)
+	cfg, err := brokerkit.LoadConfig(*configPath)
 	if err != nil {
 		return err
 	}
-	client, err := f1.New(ctx, cfg,
+	client, err := brokerkit.New(ctx, cfg,
 		// The driver is selected in main so the service code only uses the SDK API.
-		f1.WithDriver(rabbitmq.Driver{}),
-		f1.WithPublishTopics(publisherTopic),
+		brokerkit.WithDriver(rabbitmq.Driver{}),
+		brokerkit.WithPublishTopics(publisherTopic),
 	)
 	if err != nil {
 		return err

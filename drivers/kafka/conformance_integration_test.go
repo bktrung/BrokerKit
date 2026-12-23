@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,49 +14,161 @@ import (
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/driver/conformance"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/driver/conformance"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 func TestConformance(t *testing.T) {
 	requireBroker(t)
+	// RebalanceDrainTimeout must cover a retried leave. A leave right after an assignment can
+	// cancel the session while its offset fetch is in flight. The client then closes that
+	// connection and sends the leave again after its first retry backoff, about 250ms.
 	conformance.Run(t, conformance.Suite{
-		Driver: Driver{},
+		Driver: delayRecordingDriver{},
 		Config: driver.Config{
-			Endpoints: []string{kafkaEndpoint},
-			ClientID:  "f1-kafka-conformance",
-			// A leave requested just after an assignment can cancel the group
-			// session while the session's own offset fetch is in flight. The
-			// client then closes that broker connection and retries the leave on
-			// a new one after its first retry backoff, measured at 207ms to
-			// 302ms. The budget has to clear that floor, with room for a second
-			// retry.
+			Endpoints:             []string{kafkaEndpoint},
+			ClientID:              "brokerkit-kafka-conformance",
 			RebalanceDrainTimeout: time.Second,
 		},
-		NewInspector:       kafkaInspector,
-		NewFaultInjector:   kafkaFaultInjector,
-		NewDeadlineFixture: newDeadlineFixture,
+		NewInspector: kafkaInspector,
+		NewFaultInjector: func(raw driver.Conn) (conformance.FaultInjector, error) {
+			if wrapped, ok := raw.(*delayRecordingConn); ok {
+				raw = wrapped.conn
+			}
+			return kafkaFaultInjector(raw)
+		},
+		NewDeadlineFixture: func(raw driver.Conn) (conformance.DeadlineFixture, error) {
+			if wrapped, ok := raw.(*delayRecordingConn); ok {
+				raw = wrapped.conn
+			}
+			return newDeadlineFixture(raw)
+		},
 	})
 }
 
-func kafkaInspector(raw driver.Conn) (conformance.Inspect, error) {
-	connection, ok := raw.(*conn)
+type delayDeclaration struct {
+	at    time.Time
+	delay time.Duration
+}
+
+type delayRecordingDriver struct {
+	Driver
+}
+
+func (d delayRecordingDriver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) {
+	opened, err := d.Driver.Open(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	base, ok := opened.(*conn)
 	if !ok {
+		return opened, nil
+	}
+	return &delayRecordingConn{
+		conn:   base,
+		delays: make(map[string][]delayDeclaration),
+	}, nil
+}
+
+type delayRecordingConn struct {
+	*conn
+	mu     sync.RWMutex
+	delays map[string][]delayDeclaration
+}
+
+func (c *delayRecordingConn) Admin() driver.Admin {
+	return &delayRecordingAdmin{
+		inner: c.conn.Admin().(*admin),
+		owner: c,
+	}
+}
+
+func (c *delayRecordingConn) recordDestinationDelays(destinations []driver.DestinationSpec) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := clock.NewReal().Now()
+	for _, destination := range destinations {
+		history := c.delays[destination.Name]
+		if len(history) > 0 && history[len(history)-1].delay == destination.Delay {
+			continue
+		}
+		c.delays[destination.Name] = append(history, delayDeclaration{at: now, delay: destination.Delay})
+	}
+}
+
+func (c *delayRecordingConn) clearDestinationDelay(destination string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.delays, destination)
+}
+
+type delayRecordingAdmin struct {
+	inner *admin
+	owner *delayRecordingConn
+}
+
+var (
+	_ driver.Admin       = (*delayRecordingAdmin)(nil)
+	_ driver.Maintenance = (*delayRecordingAdmin)(nil)
+)
+
+func (a *delayRecordingAdmin) EnsureTopology(ctx context.Context, spec driver.TopologySpec) (driver.TopologyDiff, error) {
+	diff, err := a.inner.EnsureTopology(ctx, spec)
+	if err != nil {
+		return diff, err
+	}
+	a.owner.recordDestinationDelays(spec.Destinations)
+	return diff, nil
+}
+
+func (a *delayRecordingAdmin) DescribeTopology(ctx context.Context, names []string) (driver.TopologyState, error) {
+	return a.inner.DescribeTopology(ctx, names)
+}
+
+func (a *delayRecordingAdmin) Purge(ctx context.Context, destination string) (int64, error) {
+	return a.inner.Purge(ctx, destination)
+}
+
+func (a *delayRecordingAdmin) Prune(ctx context.Context, names []string) ([]driver.PruneResult, error) {
+	results, err := a.inner.Prune(ctx, names)
+	if err != nil {
+		return results, err
+	}
+	for _, result := range results {
+		if result.Deleted || result.Reason == "destination does not exist" {
+			a.owner.clearDestinationDelay(result.Name)
+		}
+	}
+	return results, nil
+}
+
+func kafkaInspector(raw driver.Conn) (conformance.Inspect, error) {
+	var (
+		base     *conn
+		recorder *delayRecordingConn
+	)
+	switch typed := raw.(type) {
+	case *delayRecordingConn:
+		recorder = typed
+		base = typed.conn
+	case *conn:
+		base = typed
+	default:
 		return nil, errors.New("Kafka inspector received a different connection")
 	}
-	admin := kadm.NewClient(connection.client)
+	admin := kadm.NewClient(base.client)
 	return func(ctx context.Context, destination string) (conformance.BrokerView, error) {
 		if err := ctx.Err(); err != nil {
 			return conformance.BrokerView{}, err
 		}
 
 		var active []*consumer
-		connection.mu.RLock()
-		for consumer := range connection.consumers {
+		base.mu.RLock()
+		for consumer := range base.consumers {
 			active = append(active, consumer)
 		}
-		connection.mu.RUnlock()
+		base.mu.RUnlock()
 
 		var (
 			sharedGroup string
@@ -125,7 +238,7 @@ func kafkaInspector(raw driver.Conn) (conformance.Inspect, error) {
 				committedOffsets[partition] = committedOffset
 			}
 		}
-		auxiliary, err := countDeferredRecords(ctx, connection, destination, committedOffsets)
+		auxiliary, err := countDeferredRecords(ctx, base, recorder, destination, committedOffsets)
 		if err != nil {
 			return conformance.BrokerView{}, err
 		}
@@ -168,17 +281,17 @@ func inspectorConsumerDelay(connection *conn, destination string) (time.Duration
 	return 0, false
 }
 
-func countDeferredRecords(ctx context.Context, connection *conn, destination string, offsets map[int32]int64) (int64, error) {
+func countDeferredRecords(ctx context.Context, base *conn, recorder *delayRecordingConn, destination string, offsets map[int32]int64) (int64, error) {
 	if len(offsets) == 0 {
 		return 0, nil
 	}
-	fallback, hasFallback := inspectorConsumerDelay(connection, destination)
+	fallback, hasFallback := inspectorConsumerDelay(base, destination)
 	partitions := map[string]map[int32]kgo.Offset{destination: {}}
 	var expected int64
 	for partition, offset := range offsets {
 		partitions[destination][partition] = kgo.NewOffset().At(offset)
 	}
-	ends, err := kadm.NewClient(connection.client).ListEndOffsets(ctx, destination)
+	ends, err := kadm.NewClient(base.client).ListEndOffsets(ctx, destination)
 	if err != nil {
 		return 0, classifyKafkaOffsetError("inspect", err)
 	}
@@ -191,7 +304,7 @@ func countDeferredRecords(ctx context.Context, connection *conn, destination str
 		return 0, nil
 	}
 
-	opts := append([]kgo.Opt(nil), connection.clientOpts...)
+	opts := append([]kgo.Opt(nil), base.clientOpts...)
 	opts = append(opts,
 		kgo.ConsumePartitions(partitions),
 		kgo.FetchMaxWait(50*time.Millisecond),
@@ -231,7 +344,13 @@ func countDeferredRecords(ctx context.Context, connection *conn, destination str
 			// published did not defer it. A record the connection has no
 			// declaration for falls back to a live consumer's config, and one
 			// with neither is ready as it stands.
-			delay, known := connection.destinationDelayAt(destination, record.Timestamp)
+			var (
+				delay time.Duration
+				known bool
+			)
+			if recorder != nil {
+				delay, known = recorder.destinationDelayAt(destination, record.Timestamp)
+			}
 			if !known {
 				delay, known = fallback, hasFallback
 			}
@@ -258,10 +377,9 @@ func countDeferredRecords(ctx context.Context, connection *conn, destination str
 //
 // A record's timestamp is the publish instant rounded down to the millisecond
 // the broker stores, so a declaration anywhere inside that millisecond is in
-// force for the record. The delay history is otherwise read by no production
-// path, and this method exists for the tests that check a record's due time
-// against what EnsureTopology recorded.
-func (c *conn) destinationDelayAt(destination string, at time.Time) (time.Duration, bool) {
+// force for the record. This history lives strictly in the integration test
+// wrapper so production connections never retain unbounded destination state.
+func (c *delayRecordingConn) destinationDelayAt(destination string, at time.Time) (time.Duration, bool) {
 	latest := at.Truncate(kafkaTimestampPrecision).Add(kafkaTimestampPrecision)
 	c.mu.RLock()
 	defer c.mu.RUnlock()

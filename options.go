@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -8,10 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bktrung/edm_sdk/codec"
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/testhook"
+	"github.com/bktrung/brokerkit/codec"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/testhook"
 )
 
 // Option configures a Client during New. A nil Option is rejected by New.
@@ -23,8 +23,7 @@ type TopologyPolicy = driver.TopologyPolicy
 
 const (
 	// TopologyDeclare creates missing topology. Effective policy selection gives
-	// an explicit WithTopology override priority, then uses topology.autoCreate;
-	// topology.verifyOnStart selects verification, otherwise TopologyNone applies.
+	// an explicit WithTopology override priority, otherwise uses topology.policy.
 	TopologyDeclare = driver.TopologyDeclare
 	// TopologyVerify checks that topology exists and creates nothing.
 	TopologyVerify = driver.TopologyVerify
@@ -55,7 +54,7 @@ type clientOptions struct {
 func WithDriver(d driver.Driver) Option {
 	return func(options *clientOptions) error {
 		if isNil(d) {
-			return fmt.Errorf("f1: WithDriver requires a non-nil driver")
+			return fmt.Errorf("brokerkit: WithDriver requires a non-nil driver")
 		}
 		options.driver = d
 		return nil
@@ -70,19 +69,19 @@ func WithDriver(d driver.Driver) Option {
 func WithCodec(codecs ...codec.Codec) Option {
 	return func(options *clientOptions) error {
 		if len(codecs) == 0 {
-			return fmt.Errorf("f1: WithCodec requires at least one codec")
+			return fmt.Errorf("brokerkit: WithCodec requires at least one codec")
 		}
 		contentTypes := make(map[string]struct{}, len(codecs))
 		names := make(map[string]struct{}, len(codecs))
 		for _, c := range codecs {
 			if isNil(c) {
-				return fmt.Errorf("f1: WithCodec requires a non-nil codec")
+				return fmt.Errorf("brokerkit: WithCodec requires a non-nil codec")
 			}
 			if _, dup := contentTypes[c.ContentType()]; dup {
-				return fmt.Errorf("f1: WithCodec lists two codecs for content type %q", c.ContentType())
+				return fmt.Errorf("brokerkit: WithCodec lists two codecs for content type %q", c.ContentType())
 			}
 			if _, dup := names[c.Name()]; dup {
-				return fmt.Errorf("f1: WithCodec lists two codecs named %q", c.Name())
+				return fmt.Errorf("brokerkit: WithCodec lists two codecs named %q", c.Name())
 			}
 			contentTypes[c.ContentType()] = struct{}{}
 			names[c.Name()] = struct{}{}
@@ -106,7 +105,7 @@ func WithCodec(codecs ...codec.Codec) Option {
 func WithLogger(logger *slog.Logger) Option {
 	return func(options *clientOptions) error {
 		if logger == nil {
-			return fmt.Errorf("f1: WithLogger requires a non-nil logger")
+			return fmt.Errorf("brokerkit: WithLogger requires a non-nil logger")
 		}
 		options.logger = logger
 		return nil
@@ -116,15 +115,15 @@ func WithLogger(logger *slog.Logger) Option {
 // withClock returns the option that runs time-dependent core behavior on c.
 //
 // It is unexported because the clock type is internal: an outside module cannot
-// name it, so a public option could only ever be handed nil. Package f1
+// name it, so a public option could only ever be handed nil. Package brokerkit
 // registers it with internal/testhook during init for the module's own tests,
-// and the f1 tests call it directly. A nil clock is refused here rather than
+// and the brokerkit tests call it directly. A nil clock is refused here rather than
 // stored, because the zero value would panic at the first Now or Timer instead
 // of failing New with a message that names the option.
 func withClock(c clock.Clock) Option {
 	return func(options *clientOptions) error {
 		if isNil(c) {
-			return fmt.Errorf("f1: withClock requires a non-nil clock")
+			return fmt.Errorf("brokerkit: withClock requires a non-nil clock")
 		}
 		options.clock = c
 		return nil
@@ -150,7 +149,7 @@ func WithMiddleware(middleware ...Middleware) Option {
 	return func(options *clientOptions) error {
 		for _, item := range middleware {
 			if isNil(item) {
-				return fmt.Errorf("f1: WithMiddleware requires non-nil middleware")
+				return fmt.Errorf("brokerkit: WithMiddleware requires non-nil middleware")
 			}
 		}
 		options.middleware = append(options.middleware, middleware...)
@@ -172,7 +171,7 @@ func WithMiddleware(middleware ...Middleware) Option {
 func WithErrorHandler(handler func(context.Context, *Event, error)) Option {
 	return func(options *clientOptions) error {
 		if handler == nil {
-			return fmt.Errorf("f1: WithErrorHandler requires a non-nil handler")
+			return fmt.Errorf("brokerkit: WithErrorHandler requires a non-nil handler")
 		}
 		options.errorHandler = handler
 		return nil
@@ -194,11 +193,11 @@ func WithPublishTopics(topics ...string) Option {
 		canonical := make([]string, 0, len(topics))
 		for _, topic := range topics {
 			if strings.TrimSpace(topic) == "" {
-				return fmt.Errorf("f1: WithPublishTopics topic must not be empty or whitespace-only")
+				return fmt.Errorf("brokerkit: WithPublishTopics topic must not be empty or whitespace-only")
 			}
 			logical := topicFor(topic)
 			if _, ok := seen[logical]; ok {
-				return fmt.Errorf("f1: WithPublishTopics contains duplicate topic %q", topic)
+				return fmt.Errorf("brokerkit: WithPublishTopics contains duplicate topic %q", topic)
 			}
 			seen[logical] = struct{}{}
 			canonical = append(canonical, logical)
@@ -210,13 +209,12 @@ func WithPublishTopics(topics ...string) Option {
 }
 
 // WithTopology selects how the SDK handles required broker topology and
-// overrides configured policy. Without it, autoCreate selects declare,
-// verifyOnStart selects verify, and neither setting selects none. An unsupported
-// policy returns an error when New applies this option.
+// overrides configured topology.policy. An unsupported policy returns an error
+// when New applies this option. New refuses TopologyDeclare when Env is "prod".
 func WithTopology(p TopologyPolicy) Option {
 	return func(options *clientOptions) error {
 		if p < TopologyDeclare || p > TopologyNone {
-			return fmt.Errorf("f1: WithTopology received unsupported policy %d", p)
+			return fmt.Errorf("brokerkit: WithTopology received unsupported policy %d", p)
 		}
 		options.topologyPolicy = p
 		options.topologyPolicySet = true

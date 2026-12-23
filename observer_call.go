@@ -1,10 +1,10 @@
-package f1
+package brokerkit
 
 import (
 	"context"
 	"fmt"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 // observeStart invokes Start on the client's observer and falls back to the
@@ -40,28 +40,19 @@ func (c *Client) observeRecord(event PointEvent) {
 	})
 }
 
-// callObserver runs call against the client's observer and contains any
-// panic, reporting it once per kind through the client logger. The message
-// outcome is unchanged.
+// callObserver runs one observer call and contains its panic, so an observer
+// cannot change a message's outcome.
 func callObserver(c *Client, kind ObserverKind, phase string, call func(Observer)) {
-	observer := c.observerRef()
-	if observer == nil {
+	if c == nil || c.observer == nil {
 		return
 	}
+	observer := c.observer
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			c.recordObserverPanic(kind, phase, recovered)
 		}
 	}()
 	call(observer)
-}
-
-// observerRef returns the client's observer, or nil when none is set.
-func (c *Client) observerRef() Observer {
-	if c == nil {
-		return nil
-	}
-	return c.observer
 }
 
 // recordObserverPanic logs the first panic per kind. It takes c.mu and never
@@ -77,7 +68,7 @@ func (c *Client) recordObserverPanic(kind ObserverKind, phase string, recovered 
 	}
 	c.observerPanics[kind] = struct{}{}
 	c.mu.Unlock()
-	lastResortClientLogger(c).Warn("f1 observer panicked", "kind", kind, "phase", phase, "panic", fmt.Sprint(recovered))
+	lastResortClientLogger(c).Warn("brokerkit observer panicked", "kind", kind, "phase", phase, "panic", fmt.Sprint(recovered))
 }
 
 // observerFinishGuard ties one Start to its exactly-once Finish. Hold it as
@@ -94,6 +85,7 @@ type observerFinishGuard struct {
 	client   *Client
 	kind     ObserverKind
 	token    Token
+	base     FinishEvent // identity a consume-side Finish repeats from its Start
 	finished bool
 }
 
@@ -106,10 +98,7 @@ func (c *Client) newObserverGuard(kind ObserverKind, token Token) observerFinish
 // Kind and At from the guard and the client clock, emits once, and marks
 // the guard finished so a deferred abandon is a no-op.
 func (g *observerFinishGuard) finishWith(event FinishEvent) {
-	if g == nil || g.client == nil {
-		return
-	}
-	if g.finished {
+	if g == nil || g.client == nil || g.finished {
 		return
 	}
 	g.finished = true
@@ -118,27 +107,25 @@ func (g *observerFinishGuard) finishWith(event FinishEvent) {
 	g.client.observeFinish(g.token, event)
 }
 
+// finishErr finishes with the stage's identity and the outcome err implies.
+func (g *observerFinishGuard) finishErr(err error) {
+	event := g.base
+	event.Outcome = ObserverOutcomeOK
+	if err != nil {
+		event.Outcome, event.ErrorClass = ObserverOutcomeError, errorClassOf(err)
+	}
+	g.finishWith(event)
+}
+
 // abandon emits an abandoned Finish unless finish already ran.
 func (g *observerFinishGuard) abandon() {
-	if g == nil || g.client == nil {
-		return
-	}
-	if g.finished {
-		return
-	}
-	g.finished = true
-	event := FinishEvent{
-		Kind:    g.kind,
-		At:      g.client.options.clock.Now(),
-		Outcome: ObserverOutcomeAbandoned,
-	}
-	g.client.observeFinish(g.token, event)
+	g.finishWith(FinishEvent{Outcome: ObserverOutcomeAbandoned})
 }
 
 // errorClassOf maps err to the bounded ErrorClass carried on events. Nil
 // gives the empty class. It tests the handler's own classification first, in
-// the same order processOutcome uses: IsTerminal gives f1_terminal and
-// IsDropped gives f1_dropped, and an error carrying both a driver kind and one
+// the same order processOutcome uses: IsTerminal gives brokerkit_terminal and
+// IsDropped gives brokerkit_dropped, and an error carrying both a driver kind and one
 // of those markers reports the marker wherever it appears. Otherwise a
 // driver.Classify classified error gives driver_<kind>, and anything else
 // gives _OTHER. Death reasons ride on later consume-path events, not here.

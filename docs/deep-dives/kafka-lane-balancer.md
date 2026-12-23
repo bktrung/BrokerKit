@@ -2,13 +2,13 @@
 
 *By trungbk.*
 
-A handler can still be running when Kafka gives its partition to another member. Waiting forever would block the group; allowing the old member to commit without an ownership check could skip work the new member still owes. F1 uses a bounded wait and ends the old ownership, accepting duplicate work rather than letting an old delivery advance an unrelated offset.
+A handler can still be running when Kafka gives its partition to another member. Waiting forever would block the group; allowing the old member to commit without an ownership check could skip work the new member still owes. BrokerKit uses a bounded wait and ends the old ownership, accepting duplicate work rather than letting an old delivery advance an unrelated offset.
 
 ## Cooperative and eager assignment
 
-A cooperative assignment keeps partitions that do not need to move. An eager assignment revokes the whole assignment before distributing it again. Keeping unaffected partitions avoids restarting their work from the stored group position, which is why cooperative-sticky is F1's default.
+A cooperative assignment keeps partitions that do not need to move. An eager assignment revokes the whole assignment before distributing it again. Keeping unaffected partitions avoids restarting their work from the stored group position, which is why cooperative-sticky is BrokerKit's default.
 
-Protocol choice is a group-wide deployment decision: every member must advertise a compatible strategy. Switching to an eager protocol broadens the revoke and therefore the duplicate window. The [Kafka driver guide](/drivers/kafka#kafka-rebalancing) owns the supported settings; the [balancer selection source](https://github.com/bktrung/edm_sdk/blob/main/drivers/kafka/balancer.go) owns their mapping.
+Protocol choice is a group-wide deployment decision: every member must advertise a compatible strategy. Switching to an eager protocol broadens the revoke and therefore the duplicate window. The [Kafka driver guide](/drivers/kafka#kafka-rebalancing) owns the supported settings; the [balancer selection source](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/balancer.go) owns their mapping.
 
 ## One wait limit for the revoke
 
@@ -27,13 +27,15 @@ stateDiagram-v2
 
 Stopping new deliveries before waiting makes the wait finite: otherwise another record could replace each one that finishes. Ending the old trackers after the wait prevents late acks through that ownership. The final commit represents the finished prefix of delivered records, not a promise that every numeric offset existed.
 
+A consumer that is shutting down leaves the group once, and only after that final commit. Leaving earlier would end the group session the commit needs.
+
 A handler may outlive the wait. If another member owns the partition, the late ack is refused and the same record can be handled there while the old handler still runs. If a final commit returns an ambiguous error, the new owner resumes from whatever position Kafka actually stored, not necessarily the position the old member expected. Neither case makes handler effects exactly-once.
 
 ## Revoke is not lost ownership
 
-A revoke offers time to finish work before ownership transfer. A lost assignment means that opportunity has already ended, so waiting would not preserve the old member's right to commit. F1 drops lost ownership without a wait or a final commit. The [consumer ownership source](https://github.com/bktrung/edm_sdk/blob/main/drivers/kafka/consumer.go) owns both paths, including the separate handling of a consumer already shutting down.
+A revoke offers time to finish work before ownership transfer. A lost assignment means that opportunity has already ended, so waiting would not preserve the old member's right to commit. BrokerKit drops lost ownership without a wait or a final commit. The [consumer ownership source](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/rebalance.go) owns both paths, including the separate handling of a consumer already shutting down.
 
-The revoke wait must leave room for the final commit and rejoin in both the session and rebalance windows. Fitting only the rebalance window is insufficient. The [Kafka timeout rule](https://github.com/bktrung/edm_sdk/blob/main/internal/kafka/drain.go) is the executable constraint; [driver configuration](/drivers/kafka#kafka-rebalancing) points to the operator settings.
+The revoke wait must leave room for the final commit and rejoin in both the session and rebalance windows. Fitting only the rebalance window is insufficient. The [Kafka timeout rule](https://github.com/bktrung/brokerkit/blob/main/internal/kafka/drain.go) is the executable constraint; [driver configuration](/drivers/kafka#kafka-rebalancing) points to the operator settings.
 
 ## A warning can precede the final assignment
 

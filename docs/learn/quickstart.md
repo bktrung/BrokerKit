@@ -1,6 +1,6 @@
 # Quickstart
 
-F1 ships an in-memory driver that runs the whole publish and consume flow with no broker, container,
+BrokerKit ships an in-memory driver that runs the whole publish and consume flow with no broker, container,
 port, or credentials. From the repository root, create `inmem-first-run/main.go` with this program:
 
 ```go
@@ -13,8 +13,8 @@ import (
 	"log/slog"
 	"time"
 
-	f1 "github.com/bktrung/edm_sdk"
-	"github.com/bktrung/edm_sdk/drivers/inmem"
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/drivers/inmem"
 )
 
 type Greeting struct {
@@ -23,17 +23,17 @@ type Greeting struct {
 
 func main() {
 	ctx := context.Background()
-	client, err := f1.New(ctx, f1.Config{
+	client, err := brokerkit.New(ctx, brokerkit.Config{
 		Env:     "example",
 		Service: "in-memory-first-run",
-		Broker:  f1.BrokerConfig{Driver: "inmem"},
-		Topology: f1.TopologyConfig{
-			AutoCreate: true,
+		Broker:  brokerkit.BrokerConfig{Driver: "inmem"},
+		Topology: brokerkit.TopologyConfig{
+			Policy: brokerkit.TopologyDeclare,
 		},
 	},
-		f1.WithDriver(inmem.New()),
-		f1.WithPublishTopics("greetings.created"),
-		f1.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+		brokerkit.WithDriver(inmem.New()),
+		brokerkit.WithPublishTopics("greetings.created"),
+		brokerkit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 	)
 	if err != nil {
 		panic(err)
@@ -47,16 +47,16 @@ func main() {
 	}()
 
 	handled := make(chan struct{})
-	runner, err := client.Subscribe(ctx, f1.Subscription{
+	runner, err := client.Subscribe(ctx, brokerkit.Subscription{
 		Name:           "greeter",
 		Topics:         []string{"greetings.created"},
 		Concurrency:    1,
 		Prefetch:       1,
-		Priorities:     []f1.Priority{f1.PriorityMedium},
-		Retry:          f1.RetryConfig{MaxAttempts: 1},
+		Priorities:     []brokerkit.Priority{brokerkit.PriorityMedium},
+		Retry:          brokerkit.RetryConfig{MaxAttempts: 1},
 		HandlerTimeout: time.Second,
-		Handlers: map[string]f1.Handler{
-			"greetings.created.v1": f1.HandlerFunc(func(_ context.Context, event *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			"greetings.created.v1": brokerkit.HandlerFunc(func(_ context.Context, event *brokerkit.Event) error {
 				var greeting Greeting
 				if err := event.Decode(&greeting); err != nil {
 					return err

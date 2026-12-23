@@ -1,25 +1,22 @@
-package f1
+package brokerkit
 
 import (
 	"context"
 	"errors"
 	"log/slog"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/stretchr/testify/require"
+
+	"github.com/bktrung/brokerkit/driver"
 )
 
-// errorHandlerRecorder captures every WithErrorHandler invocation for
-// assertion, in call order, safe for concurrent use. Since the handler runs
-// on its own goroutine (runnerNotifyError never waits on it), tests observe
-// a call through notified rather than by reading count immediately after
-// triggering it.
+// errorHandlerRecorder records calls that arrive on the handler's own goroutine, so wait with
+// waitForCall before reading the count.
 type errorHandlerRecorder struct {
 	mu    sync.Mutex
 	calls []struct {
@@ -56,62 +53,43 @@ func (r *errorHandlerRecorder) count() int {
 	return len(r.calls)
 }
 
-// waitForCall blocks until the handler has recorded at least one call, or
-// fails the test after timeout.
 func (r *errorHandlerRecorder) waitForCall(t *testing.T, timeout time.Duration) {
 	t.Helper()
 	if r.count() > 0 {
 		return
 	}
-	timer := clock.NewReal().Timer(timeout)
-	defer timer.Stop()
-	select {
-	case <-r.notified:
-	case <-timer.C:
-		t.Fatal("error handler was not invoked in time")
-	}
+	waitSignal(t, r.notified, timeout, "error handler was not invoked in time")
 }
 
 func newErrorHandlerRunner(t *testing.T, producer driver.Producer, consumer *dispatchConsumer, handler func(context.Context, *Event, error)) (*Client, *Runner) {
 	t.Helper()
-	options := []Option{WithDriver(&dispatchDriver{conn: &dispatchConn{producer: dispatchProducerOrNil(producer), consumer: consumer, admin: &dispatchAdmin{}}})}
+	dp, _ := producer.(*dispatchProducer)
+	if dp == nil {
+		dp = &dispatchProducer{}
+	}
+	opts := []Option{WithDriver(&dispatchDriver{conn: &dispatchConn{producer: dp, consumer: consumer, admin: &dispatchAdmin{}}})}
 	if handler != nil {
-		options = append(options, WithErrorHandler(handler))
+		opts = append(opts, WithErrorHandler(handler))
 	}
-	client, err := New(context.Background(), testClientConfig(t), options...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	runner := &Runner{
+	client, err := New(context.Background(), testClientConfig(t), opts...)
+	require.NoError(t, err)
+	return client, &Runner{
 		client: client,
 		subscription: Subscription{
-			Name:       "orders",
-			Topics:     []string{"orders.created"},
-			Priorities: []Priority{PriorityHigh},
-			Retry:      RetryConfig{MaxAttempts: 3, Tiers: []time.Duration{time.Second}},
+			Name: "orders", Topics: []string{"orders.created"}, Priorities: []Priority{PriorityHigh},
+			Retry: RetryConfig{MaxAttempts: 3, Tiers: []time.Duration{time.Second}},
 		},
-		consumer:   consumer,
-		asyncGroup: new(sync.WaitGroup),
+		consumer: consumer,
 	}
-	return client, runner
 }
 
-// dispatchProducerOrNil lets tests that only exercise the consumer-error
-// path pass a nil producer without New rejecting it: dispatchConn.Producer
-// is only invoked once a publish is attempted.
-func dispatchProducerOrNil(producer driver.Producer) *dispatchProducer {
-	if producer == nil {
-		return &dispatchProducer{}
-	}
-	if p, ok := producer.(*dispatchProducer); ok {
-		return p
-	}
-	return &dispatchProducer{}
-}
+type failingPublishProducer struct{ err error }
 
-// TestErrorHandlerReceivesDriverError proves a driver-level error read from
-// Consumer.Errors() reaches WithErrorHandler, with a nil Event since the
-// error belongs to no single message.
+func (p *failingPublishProducer) Publish(context.Context, ...driver.OutboundMessage) error {
+	return p.err
+}
+func (p *failingPublishProducer) Close(context.Context) error { return nil }
+
 func TestErrorHandlerReceivesDriverError(t *testing.T) {
 	t.Parallel()
 	recorder := newErrorHandlerRecorder()
@@ -123,167 +101,79 @@ func TestErrorHandlerReceivesDriverError(t *testing.T) {
 	runner.cancel = cancel
 	driverErr := errors.New("connection lost")
 	consumer.errs <- driverErr
-
-	if err := consumeRunnerErrors(runner, ctx); err != nil {
-		t.Fatalf("consumeRunnerErrors() error = %v", err)
-	}
+	require.NoError(t, consumeRunnerErrors(runner, ctx))
 	recorder.waitForCall(t, time.Second)
-	if got := recorder.count(); got != 1 {
-		t.Fatalf("error handler calls = %d, want 1", got)
-	}
+	require.Equal(t, 1, recorder.count())
 	recorder.mu.Lock()
 	call := recorder.calls[0]
 	recorder.mu.Unlock()
-	if call.event != nil {
-		t.Fatalf("event = %+v, want nil for a connection-level error", call.event)
-	}
-	if !errors.Is(call.err, driverErr) {
-		t.Fatalf("error = %v, want it to wrap %v", call.err, driverErr)
-	}
+	require.Nil(t, call.event)
+	require.ErrorIs(t, call.err, driverErr)
 }
 
-// failingPublishProducer fails every publish with the cause it was given, so a
-// test can drive the successor hand-off path with a chosen cause.
-type failingPublishProducer struct{ err error }
-
-func (p *failingPublishProducer) Publish(context.Context, ...driver.OutboundMessage) error {
-	return p.err
-}
-
-func (p *failingPublishProducer) Close(context.Context) error { return nil }
-
-// TestErrorHandlerReceivesSuccessorHandoffFailure proves a terminal retry or
-// dead-letter hand-off failure reaches WithErrorHandler with a non-nil
-// Event identifying the delivery whose successor could not be published. It
-// also proves the reported error is the core's own hand-off failure: it keeps
-// the cause reachable, and it reports the classification the cause carries
-// rather than claiming a classified driver failure for an unclassified cause.
+// TestErrorHandlerReceivesSuccessorHandoffFailure pins that the report is the core's own hand-off
+// error. It must not claim a classified driver failure when the cause has none.
 func TestErrorHandlerReceivesSuccessorHandoffFailure(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
+	for _, tc := range []struct {
 		name           string
 		cause          error
 		wantKind       driver.Kind
 		wantClassified bool
 	}{
-		{
-			name:  "unclassified cause stays unclassified",
-			cause: errors.New("successor publish failed"),
-		},
-		{
-			name:           "classified cause keeps its kind",
-			cause:          &driver.Error{Driver: "test", Op: "publish", K: driver.KindNotFound, Err: errors.New("no route")},
-			wantKind:       driver.KindNotFound,
-			wantClassified: true,
-		},
-	}
-	for _, test := range cases {
-		t.Run(test.name, func(t *testing.T) {
+		{name: "unclassified_stays_unclassified", cause: errors.New("successor publish failed")},
+		{name: "classified_keeps_its_kind", cause: &driver.Error{Driver: "test", Op: "publish", K: driver.KindNotFound, Err: errors.New("no route")}, wantKind: driver.KindNotFound, wantClassified: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			recorder := newErrorHandlerRecorder()
-			consumer := newDispatchConsumer()
-			client, runner := newErrorHandlerRunner(t, nil, consumer, recorder.handle)
+			client, runner := newErrorHandlerRunner(t, nil, newDispatchConsumer(), recorder.handle)
 			defer func() { _ = client.Close(context.Background()) }()
-			client.producerHandle = &failingPublishProducer{err: test.cause}
+			client.producerHandle = &failingPublishProducer{err: tc.cause}
 
-			settler := &retryBridgeSettler{}
 			envelope := Envelope{
-				SpecVersion:     "1.0",
-				ID:              "handoff-failure",
-				Source:          "/test/orders",
-				Type:            "orders.created.v1",
-				DataContentType: "application/protobuf",
-				Priority:        PriorityHigh,
-				Attempt:         1,
+				SpecVersion: "1.0", ID: "handoff-failure", Source: "/test/orders",
+				Type: "orders.created.v1", DataContentType: "application/protobuf", Priority: PriorityHigh, Attempt: 1,
 			}
-			message := retryBridgeMessage(t, envelope, settler)
-			if retryAndSettle(runner, context.Background(), message, envelope, errors.New("temporary"), &deliveryState{}) {
-				t.Fatal("retry successor hand-off was reported as successful")
-			}
+			require.False(t, retryAndSettle(runner, context.Background(), retryBridgeMessage(t, envelope, &stubDelivery{}), envelope, errors.New("temporary"), &deliveryState{}))
 			recorder.waitForCall(t, time.Second)
-			if got := recorder.count(); got != 1 {
-				t.Fatalf("error handler calls = %d, want 1", got)
-			}
+			require.Equal(t, 1, recorder.count())
 			recorder.mu.Lock()
 			call := recorder.calls[0]
 			recorder.mu.Unlock()
-			if call.event == nil {
-				t.Fatal("event = nil, want the failed delivery's Event")
-			}
-			if got := call.event.ID(); got != envelope.ID {
-				t.Fatalf("event ID = %q, want %q", got, envelope.ID)
-			}
-			if err := call.event.Decode(&map[string]any{}); err == nil || err.Error() != "f1: event codec is unavailable" {
-				t.Fatalf("event.Decode() error = %v, want unavailable-codec error", err)
-			}
-			if !errors.Is(call.err, test.cause) {
-				t.Fatalf("error = %v, want the hand-off failure to carry the cause", call.err)
-			}
-			// The reported error is the core's own failure. Reporting a driver
-			// error here would claim an operation no driver performed, and the
-			// cause is what carries the hand-off's classification.
-			if _, ok := errors.AsType[*successorHandoffError](call.err); !ok {
-				t.Fatalf("error = %v, want the core's own hand-off failure", call.err)
-			}
-			if kind, classified := driver.Classify(call.err); classified != test.wantClassified || kind != test.wantKind {
-				t.Fatalf("driver.Classify(error) = %v, %v; want %v, %v", kind, classified, test.wantKind, test.wantClassified)
-			}
+			require.NotNil(t, call.event)
+			require.Equal(t, envelope.ID, call.event.ID())
+			require.EqualError(t, call.event.Decode(&map[string]any{}), "brokerkit: event codec is unavailable")
+			require.ErrorIs(t, call.err, tc.cause)
+			_, ok := errors.AsType[*successorHandoffError](call.err)
+			require.True(t, ok)
+			kind, classified := driver.Classify(call.err)
+			require.Equal(t, tc.wantClassified, classified)
+			require.Equal(t, tc.wantKind, kind)
 		})
 	}
 }
 
-// TestErrorHandlerNotInvokedForHandlerError proves an error returned by a
-// subscription's own handler function never reaches WithErrorHandler: it
-// already flows through the retry ladder, and reporting it here too would
-// double-report the same failure.
+// TestErrorHandlerNotInvokedForHandlerError pins that a handler error takes only the retry path.
+// Reporting it here as well would report one failure twice.
 func TestErrorHandlerNotInvokedForHandlerError(t *testing.T) {
 	t.Parallel()
 	recorder := newErrorHandlerRecorder()
 	producer := &dispatchProducer{}
-	consumer := newDispatchConsumer()
-	client, runner := newErrorHandlerRunner(t, producer, consumer, recorder.handle)
+	client, runner := newErrorHandlerRunner(t, producer, newDispatchConsumer(), recorder.handle)
 	defer func() { _ = client.Close(context.Background()) }()
-	runner.subscription.Handlers = map[string]Handler{
-		"orders.created.v1": HandlerFunc(func(context.Context, *Event) error {
-			return errors.New("handler failed")
-		}),
-	}
+	runner.subscription.Handlers = map[string]Handler{"orders.created.v1": HandlerFunc(func(context.Context, *Event) error { return errors.New("handler failed") })}
 	runner.subscription.HandlerTimeout = time.Second
 
-	settler := &dispatchSettler{}
-	envelope := Envelope{
-		SpecVersion: "1.0",
-		ID:          "handler-error",
-		Source:      "/test/orders",
-		Type:        "orders.created.v1",
-		Priority:    PriorityHigh,
-		Attempt:     1,
-	}
-	message := retryBridgeMessage(t, envelope, settler)
-	if !dispatchMessage(runner, context.Background(), message, &Envelope{}, new(bool), &deliveryState{}) {
-		t.Fatal("delivery with a failing handler was not settled via the retry ladder")
-	}
-	if len(producer.messages) != 1 {
-		t.Fatalf("retry copies = %d, want 1: the handler error should have produced a retry successor", len(producer.messages))
-	}
-	// The correct code path never spawns a notification goroutine for a
-	// handler error, so there is nothing to await; this grace window only
-	// guards against a wrongly introduced async call racing past the check.
-	grace := clock.NewReal().Timer(50 * time.Millisecond)
-	defer grace.Stop()
-	select {
-	case <-recorder.notified:
-		t.Fatal("error handler was invoked for a handler error")
-	case <-grace.C:
-	}
-	if got := recorder.count(); got != 0 {
-		t.Fatalf("error handler calls = %d, want 0: a handler error must not reach WithErrorHandler", got)
-	}
+	envelope := Envelope{SpecVersion: "1.0", ID: "handler-error", Source: "/test/orders", Type: "orders.created.v1", Priority: PriorityHigh, Attempt: 1}
+	require.True(t, dispatchMessage(runner, context.Background(), retryBridgeMessage(t, envelope, &dispatchSettler{}), &Envelope{}, new(bool), &deliveryState{}))
+	require.Len(t, producer.messages, 1)
+	// Correct code starts no notification at all, so the window is only there to catch a wrong
+	// asynchronous one.
+	requireNoSignal(t, recorder.notified, 50*time.Millisecond, "error handler was invoked for a handler error")
+	require.Zero(t, recorder.count())
 }
 
-// TestErrorHandlerDoesNotBlockRunner proves a slow WithErrorHandler callback
-// cannot stall the runner: consumeRunnerErrors must return as soon as it has
-// dispatched the notification, not wait for the handler to finish.
 func TestErrorHandlerDoesNotBlockRunner(t *testing.T) {
 	t.Parallel()
 	release := make(chan struct{})
@@ -296,32 +186,17 @@ func TestErrorHandlerDoesNotBlockRunner(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	runner.cancel = cancel
 	consumer.errs <- errors.New("connection lost")
-
 	returned := make(chan error, 1)
 	go func() { returned <- consumeRunnerErrors(runner, ctx) }()
-
-	returnDeadline := clock.NewReal().Timer(time.Second)
-	defer returnDeadline.Stop()
-	select {
-	case err := <-returned:
-		if err != nil {
-			t.Fatalf("consumeRunnerErrors() error = %v", err)
-		}
-	case <-returnDeadline.C:
-		t.Fatal("consumeRunnerErrors did not return while the error handler was still blocked")
-	}
-	if got := recorder.count(); got != 0 {
-		t.Fatalf("error handler calls = %d before release, want 0", got)
-	}
-
+	require.NoError(t, waitCh(t, returned, time.Second, "consumeRunnerErrors"))
+	require.Zero(t, recorder.count())
 	close(release)
 	recorder.waitForCall(t, 2*time.Second)
 }
 
 func TestErrorHandlerNotificationsAreBoundedAndDroppable(t *testing.T) {
 	defaultOutput := captureProcessDefault(t)
-	started := make(chan struct{}, 4)
-	finished := make(chan struct{}, 4)
+	started, finished := make(chan struct{}, 4), make(chan struct{}, 4)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	var active atomic.Int32
@@ -332,52 +207,26 @@ func TestErrorHandlerNotificationsAreBoundedAndDroppable(t *testing.T) {
 		active.Add(-1)
 		finished <- struct{}{}
 	})
-	defer func() {
-		releaseOnce.Do(func() { close(release) })
-		_ = client.Close(context.Background())
-	}()
+	defer func() { releaseOnce.Do(func() { close(release) }); _ = client.Close(context.Background()) }()
 	runner.subscription.Concurrency = 2
 
 	runnerNotifyError(runner, context.Background(), nil, errors.New("first"))
 	runnerNotifyError(runner, context.Background(), nil, errors.New("second"))
 	for range 2 {
-		timer := clock.NewReal().Timer(time.Second)
-		select {
-		case <-started:
-		case <-timer.C:
-			t.Fatal("error handler did not fill its concurrency bound")
-		}
-		timer.Stop()
+		waitSignal(t, started, time.Second, "error handler did not fill concurrency bound")
 	}
 	runnerNotifyError(runner, context.Background(), nil, errors.New("dropped"))
-	timer := clock.NewReal().Timer(50 * time.Millisecond)
-	select {
-	case <-started:
-		t.Fatal("error handler exceeded its concurrency bound")
-	case <-timer.C:
-	}
-	timer.Stop()
-	if got := active.Load(); got != 2 {
-		t.Fatalf("active error handlers = %d, want 2", got)
-	}
-	if got := defaultOutput.String(); !strings.Contains(got, "error handler notification dropped") || !strings.Contains(got, "dropped") {
-		t.Fatalf("process default output = %q, want dropped notification", got)
-	}
+	requireNoSignal(t, started, 50*time.Millisecond, "error handler exceeded concurrency bound")
+	require.Equal(t, int32(2), active.Load())
+	require.Contains(t, defaultOutput.String(), "error handler notification dropped")
+	require.Contains(t, defaultOutput.String(), "dropped")
 
 	releaseOnce.Do(func() { close(release) })
 	for range 2 {
-		timer := clock.NewReal().Timer(time.Second)
-		select {
-		case <-finished:
-		case <-timer.C:
-			t.Fatal("error handler did not finish after release")
-		}
-		timer.Stop()
+		waitSignal(t, finished, time.Second, "error handler did not finish after release")
 	}
 }
 
-// slotProbe is the cause a slot test notifies with: its handler blocks on
-// release, then returns or panics.
 type slotProbe struct {
 	release chan struct{}
 	panics  bool
@@ -385,10 +234,6 @@ type slotProbe struct {
 
 func (*slotProbe) Error() string { return "slot probe" }
 
-// TestErrorHandlerSlotFreesAfterHandlerReturns fills the error-handler bound,
-// releases it, and checks one more notification runs instead of being
-// dropped: once after handlers that return and once after handlers that
-// panic and are recovered.
 func TestErrorHandlerSlotFreesAfterHandlerReturns(t *testing.T) {
 	t.Parallel()
 	var started atomic.Int32
@@ -404,18 +249,16 @@ func TestErrorHandlerSlotFreesAfterHandlerReturns(t *testing.T) {
 	runner.subscription.Concurrency = 2
 
 	synctest.Test(t, func(t *testing.T) {
-		for _, round := range []struct {
+		for _, tc := range []struct {
 			name   string
 			panics bool
 		}{{name: "return"}, {name: "panic", panics: true}} {
 			before := started.Load()
-			fill := &slotProbe{release: make(chan struct{}), panics: round.panics}
+			fill := &slotProbe{release: make(chan struct{}), panics: tc.panics}
 			runnerNotifyError(runner, context.Background(), nil, fill)
 			runnerNotifyError(runner, context.Background(), nil, fill)
 			synctest.Wait()
-			if got := started.Load() - before; got != 2 {
-				t.Fatalf("%s: handlers started = %d, want 2 to fill the bound", round.name, got)
-			}
+			require.Equal(t, int32(2), started.Load()-before, tc.name)
 
 			close(fill.release)
 			synctest.Wait()
@@ -423,48 +266,30 @@ func TestErrorHandlerSlotFreesAfterHandlerReturns(t *testing.T) {
 			close(next.release)
 			runnerNotifyError(runner, context.Background(), nil, next)
 			synctest.Wait()
-			if got := started.Load() - before; got != 3 {
-				t.Fatalf("%s: handlers started = %d, want 3: a released slot was not freed", round.name, got)
-			}
+			require.Equal(t, int32(3), started.Load()-before, tc.name)
 		}
 	})
 }
 
-// TestFailedReleaseAfterAHandoffFailureEndsTheGeneration pins what happens when
-// a successor publish exhausts its budget and the consumer then refuses to be
-// released. A released consumer would close its stream and end the generation;
-// this one stays open holding the delivery, so the generation is ended instead
-// of fetching on, and the client keeps the consumer to release again.
+// TestFailedReleaseAfterAHandoffFailureEndsTheGeneration covers a consumer that refuses its
+// release. A released consumer closes its stream and so ends the generation. This one stays open
+// and still holds the delivery, so the generation must be cancelled and the client must keep the
+// consumer to release it later.
 func TestFailedReleaseAfterAHandoffFailureEndsTheGeneration(t *testing.T) {
 	t.Parallel()
 	client, runner := newErrorHandlerRunner(t, nil, newDispatchConsumer(), func(context.Context, *Event, error) {})
 	defer func() { _ = client.Close(context.Background()) }()
 	client.producerHandle = &failingPublishProducer{err: errors.New("successor publish failed")}
-	consumer := newAbortTeardownConsumer(nil, errors.New("consumer release failed"))
-	runner.consumer = consumer
+	runner.consumer = newAbortTeardownConsumer(nil, errors.New("consumer release failed"))
 	generation, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	runner.cancel = cancel
 
-	envelope := Envelope{
-		SpecVersion: "1.0",
-		ID:          "handoff-release-failure",
-		Source:      "/test/orders",
-		Type:        "orders.created.v1",
-		Priority:    PriorityHigh,
-		Attempt:     1,
-	}
-	message := retryBridgeMessage(t, envelope, &retryBridgeSettler{})
-	if retryAndSettle(runner, context.Background(), message, envelope, errors.New("temporary"), &deliveryState{}) {
-		t.Fatal("retry successor hand-off was reported as successful")
-	}
-	if generation.Err() == nil {
-		t.Fatal("the generation kept running on a consumer that refused to be released")
-	}
+	envelope := Envelope{SpecVersion: "1.0", ID: "handoff-release-failure", Source: "/test/orders", Type: "orders.created.v1", Priority: PriorityHigh, Attempt: 1}
+	require.False(t, retryAndSettle(runner, context.Background(), retryBridgeMessage(t, envelope, &stubDelivery{}), envelope, errors.New("temporary"), &deliveryState{}))
+	require.Error(t, generation.Err())
 	client.mu.Lock()
 	kept := len(client.unreleasedConsumers)
 	client.mu.Unlock()
-	if kept != 1 {
-		t.Fatalf("kept consumers = %d, want the one that refused to be released", kept)
-	}
+	require.Equal(t, 1, kept)
 }

@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 import (
 	"context"
@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 // panicTimerClock panics on one selected timer construction while preserving
@@ -39,7 +39,7 @@ func (s *recordingRequeueSettler) Nack(ctx context.Context, options driver.NackO
 func TestProcessDeliveryRecoversDispatchPanic(t *testing.T) {
 	fake := clock.NewFake(time.Unix(0, 0))
 	panicClock := &panicTimerClock{Fake: fake}
-	observer := &consumeRecordingObserver{}
+	observer := &stubObserver{}
 	producer := &dispatchProducer{}
 	client, err := New(context.Background(), testClientConfig(t),
 		WithDriver(&dispatchDriver{conn: &dispatchConn{producer: producer}}),
@@ -74,7 +74,6 @@ func TestProcessDeliveryRecoversDispatchPanic(t *testing.T) {
 				}),
 			},
 		},
-		inflight: newInflightRegistry(),
 	}
 	envelope := Envelope{SpecVersion: "1.0", ID: "panic-dispatch", Source: "/test/orders", Type: "orders.created", Attempt: 1}
 	headers, err := envelope.EncodeHeaders(CoreMaxHeaderBytes)
@@ -83,14 +82,14 @@ func TestProcessDeliveryRecoversDispatchPanic(t *testing.T) {
 	}
 	settler := &dispatchSettler{}
 	message := driver.InboundMessage{
-		Destination: "f1.test.orders.created.medium",
+		Destination: "brokerkit.test.orders.created.medium",
 		Headers:     headerSlice(headers),
 		Body:        []byte(`{}`),
 		Settle:      settler,
 	}
-	id := runner.inflight.Add()
+	runner.inflight.Add()
 	panicClock.panicNext.Store(true)
-	processDelivery(runner, context.Background(), delivery{id: id, message: message})
+	processDelivery(runner, context.Background(), delivery{message: message})
 	releaseHandler()
 	select {
 	case <-handlerDone:
@@ -104,10 +103,10 @@ func TestProcessDeliveryRecoversDispatchPanic(t *testing.T) {
 	if len(messages) != 1 {
 		t.Fatalf("successor messages = %d, want one dead-letter message", len(messages))
 	}
-	if got, want := messages[0].Destination, "f1.test.orders.created.dlq.orders"; got != want {
+	if got, want := messages[0].Destination, "brokerkit.test.orders.created.dlq.orders"; got != want {
 		t.Fatalf("dead-letter destination = %q, want %q", got, want)
 	}
-	if got, want := headerValue(messages[0].Headers, "f1deathreason"), ReasonPanic.String(); got != want {
+	if got, want := headerValue(messages[0].Headers, "brokerkitdeathreason"), ReasonPanic.String(); got != want {
 		t.Fatalf("dead-letter reason = %q, want %q", got, want)
 	}
 	settler.mu.Lock()
@@ -116,7 +115,7 @@ func TestProcessDeliveryRecoversDispatchPanic(t *testing.T) {
 	if !acked || nacked {
 		t.Fatalf("settlement = acked %t nacked %t, want acked true and nacked false", acked, nacked)
 	}
-	records, _, _, _ := observer.snapshot()
+	_, _, records := observer.snapshot()
 	found := false
 	for _, record := range records {
 		if record.Kind != ObserverDeadLetterPublished {
@@ -176,7 +175,6 @@ func TestProcessDeliveryKeepsPhaseTwoDrainUntilStuck(t *testing.T) {
 			},
 		},
 		settleCtx: context.Background(),
-		inflight:  newInflightRegistry(),
 	}
 	envelope := Envelope{SpecVersion: "1.0", ID: "stuck-drain", Source: "/test/orders", Type: "orders.created", Attempt: 1}
 	headers, err := envelope.EncodeHeaders(CoreMaxHeaderBytes)
@@ -184,17 +182,17 @@ func TestProcessDeliveryKeepsPhaseTwoDrainUntilStuck(t *testing.T) {
 		t.Fatal(err)
 	}
 	message := driver.InboundMessage{
-		Destination: "f1.test.orders.created.medium",
+		Destination: "brokerkit.test.orders.created.medium",
 		Headers:     headerSlice(headers),
 		Body:        []byte(`{}`),
 		Settle:      settler,
 	}
-	id := runner.inflight.Add()
+	runner.inflight.Add()
 	parent, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
-		processDelivery(runner, parent, delivery{id: id, message: message})
+		processDelivery(runner, parent, delivery{message: message})
 		close(done)
 	}()
 

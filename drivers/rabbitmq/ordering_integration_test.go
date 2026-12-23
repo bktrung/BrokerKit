@@ -12,11 +12,11 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 const (
-	liveOrderingQueue    = "f1.test.rabbitmq-ordering"
+	liveOrderingQueue    = "brokerkit.test.rabbitmq-ordering"
 	liveOrderingMessages = 48
 )
 

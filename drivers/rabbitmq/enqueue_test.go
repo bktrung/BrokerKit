@@ -7,8 +7,8 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 func TestInboundMessageEnqueueTime(t *testing.T) {
@@ -60,6 +60,14 @@ func TestInboundMessageEnqueueTime(t *testing.T) {
 			name:       "cloud events time beats delivery timestamp",
 			trust:      false,
 			headers:    amqp.Table{"cloudEvents:time": producerAt.Format(time.RFC3339Nano)},
+			deliveryAt: deliveryAt,
+			wantAt:     producerAt,
+			wantSource: driver.EnqueueSourceProducer,
+		},
+		{
+			name:       "cloud events time as bytes",
+			trust:      false,
+			headers:    amqp.Table{"cloudEvents:time": []byte(producerAt.Format(time.RFC3339Nano))},
 			deliveryAt: deliveryAt,
 			wantAt:     producerAt,
 			wantSource: driver.EnqueueSourceProducer,

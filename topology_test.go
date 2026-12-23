@@ -1,13 +1,16 @@
-package f1
+package brokerkit
 
 import (
+	"maps"
 	"reflect"
 	"slices"
 	"sort"
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/stretchr/testify/require"
+
+	"github.com/bktrung/brokerkit/driver"
 )
 
 func TestSubscriptionTopologyMatchesFanoutModes(t *testing.T) {
@@ -23,14 +26,14 @@ func TestSubscriptionTopologyMatchesFanoutModes(t *testing.T) {
 	}
 
 	wantRetry := []string{
-		"f1.prod.order.created.order-worker.high.retry.1",
-		"f1.prod.order.created.order-worker.high.retry.2",
-		"f1.prod.order.created.order-worker.medium.retry.1",
-		"f1.prod.order.created.order-worker.medium.retry.2",
+		"brokerkit.prod.order.created.order-worker.high.retry.1",
+		"brokerkit.prod.order.created.order-worker.high.retry.2",
+		"brokerkit.prod.order.created.order-worker.medium.retry.1",
+		"brokerkit.prod.order.created.order-worker.medium.retry.2",
 	}
-	wantDLQ := "f1.prod.order.created.dlq.order-worker"
+	wantDLQ := "brokerkit.prod.order.created.dlq.order-worker"
 	wantBackstop := wantDLQ + ".backstop"
-	wantUnknownDLQ := "f1.prod.unknown.dlq.order-worker"
+	wantUnknownDLQ := "brokerkit.prod.unknown.dlq.order-worker"
 
 	tests := []struct {
 		name         string
@@ -43,8 +46,8 @@ func TestSubscriptionTopologyMatchesFanoutModes(t *testing.T) {
 			name: "consume",
 			mode: driver.FanoutAtConsume,
 			main: []string{
-				"f1.prod.order.created.high",
-				"f1.prod.order.created.medium",
+				"brokerkit.prod.order.created.high",
+				"brokerkit.prod.order.created.medium",
 			},
 		},
 		{
@@ -52,16 +55,16 @@ func TestSubscriptionTopologyMatchesFanoutModes(t *testing.T) {
 			mode:      driver.FanoutAtConsume,
 			nativeDLQ: true,
 			main: []string{
-				"f1.prod.order.created.high",
-				"f1.prod.order.created.medium",
+				"brokerkit.prod.order.created.high",
+				"brokerkit.prod.order.created.medium",
 			},
 		},
 		{
 			name: "publish",
 			mode: driver.FanoutAtPublish,
 			main: []string{
-				"f1.prod.order.created.order-worker.high",
-				"f1.prod.order.created.order-worker.medium",
+				"brokerkit.prod.order.created.order-worker.high",
+				"brokerkit.prod.order.created.order-worker.medium",
 			},
 			wantExchange: true,
 		},
@@ -70,8 +73,8 @@ func TestSubscriptionTopologyMatchesFanoutModes(t *testing.T) {
 			mode:      driver.FanoutAtPublish,
 			nativeDLQ: true,
 			main: []string{
-				"f1.prod.order.created.order-worker.high",
-				"f1.prod.order.created.order-worker.medium",
+				"brokerkit.prod.order.created.order-worker.high",
+				"brokerkit.prod.order.created.order-worker.medium",
 			},
 			wantExchange: true,
 		},
@@ -92,7 +95,7 @@ func TestSubscriptionTopologyMatchesFanoutModes(t *testing.T) {
 			}
 			wantSubscribed := append(append([]string(nil), test.main...), wantRetry...)
 			sort.Strings(wantSubscribed)
-			if got := subscriptionDestinations(effective, source, sub); !reflect.DeepEqual(got, wantSubscribed) {
+			if got := slices.Sorted(maps.Keys(newConsumePlan(&Runner{client: &Client{}, subscription: sub}, effective, source).byDestination)); !reflect.DeepEqual(got, wantSubscribed) {
 				t.Fatalf("subscribed destinations = %v, want %v", got, wantSubscribed)
 			}
 
@@ -119,8 +122,8 @@ func TestSubscriptionTopologyMatchesFanoutModes(t *testing.T) {
 
 			if test.wantExchange {
 				wantExchanges := []string{
-					"f1.prod.order.created.high",
-					"f1.prod.order.created.medium",
+					"brokerkit.prod.order.created.high",
+					"brokerkit.prod.order.created.medium",
 				}
 				if got := exchangeNames(spec.Exchanges); !reflect.DeepEqual(got, wantExchanges) {
 					t.Fatalf("declared exchanges = %v, want %v", got, wantExchanges)
@@ -137,12 +140,9 @@ func TestSubscriptionTopologyMatchesFanoutModes(t *testing.T) {
 				t.Fatalf("consume topology has exchanges=%v bindings=%v", spec.Exchanges, spec.Bindings)
 			}
 
-			wantScope := []string{
-				"f1.prod.order.created.dlq.order-worker.",
-				"f1.prod.order.created.order-worker.",
-			}
-			if !reflect.DeepEqual(spec.Scope, wantScope) {
-				t.Fatalf("scope = %v, want %v", spec.Scope, wantScope)
+			// An orphan scan costs broker calls and the core reads no result.
+			if len(spec.Scope) != 0 {
+				t.Fatalf("scope = %v, want none", spec.Scope)
 			}
 		})
 	}
@@ -225,4 +225,23 @@ func exchangeNames(exchanges []driver.ExchangeSpec) []string {
 	}
 	sort.Strings(result)
 	return result
+}
+
+func TestSubscriptionTopologySpecsSetsSingleActiveConsumerForOrderedByKey(t *testing.T) {
+	caps := driver.Capabilities{Fanout: driver.FanoutAtPublish, NativeDLQ: true}
+	sub := Subscription{
+		Name:       "orders",
+		Topics:     []string{"orders.created"},
+		Mode:       OrderedByKey,
+		Priorities: []Priority{PriorityHigh},
+		Retry:      RetryConfig{MaxAttempts: 3, Tiers: []time.Duration{time.Second}},
+	}
+	for _, d := range subscriptionTopologySpecs(caps, "/test/svc", sub).Destinations {
+		want := d.Kind == driver.DestMain || d.Kind == driver.DestRetry
+		require.Equal(t, want, d.SingleActiveConsumer, "SingleActiveConsumer mismatch on %s", d.Name)
+	}
+	sub.Mode = Unordered
+	for _, d := range subscriptionTopologySpecs(caps, "/test/svc", sub).Destinations {
+		require.False(t, d.SingleActiveConsumer, "expected SingleActiveConsumer=false on %s", d.Name)
+	}
 }

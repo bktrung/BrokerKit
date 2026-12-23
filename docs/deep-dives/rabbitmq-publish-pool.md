@@ -2,7 +2,7 @@
 
 *By trungbk.*
 
-Retry and dead-letter copies need confirmation before F1 acks the original.
+Retry and dead-letter copies need confirmation before BrokerKit acks the original.
 Acking first would leave a loss window if the copy never reached the broker.
 A crash between confirmation and ack can leave both copies available,
 which is the intentional at-least-once trade-off. [Consume flow](/development/consume-flow)
@@ -26,7 +26,7 @@ undecided earlier one, even when the next uses another channel. Bounded
 segments also avoid encoding an entire large batch at once. Concurrent calls
 have no relative ordering guarantee.
 
-The [producer](https://github.com/bktrung/edm_sdk/blob/main/drivers/rabbitmq/producer.go)
+The [producer](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/producer.go)
 is the executable owner for channel selection, segment bounds, confirmation
 decisions, and recovery. These bounds are implementation choices, not
 deployment settings.
@@ -40,7 +40,7 @@ channel. Retry and dead-letter copies preserve identity, so concurrent
 redeliveries can publish copies with the same ID. An ID reservation keeps
 each return associated with one unresolved publish on that channel.
 
-The [return watcher](https://github.com/bktrung/edm_sdk/blob/main/drivers/rabbitmq/publish_watcher.go)
+The [return watcher](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/publish_watcher.go)
 owns matching and reservations. The design relies on the broker/client
 return-before-confirm contract; this is a design basis, not a live measurement
 reported here. That ordering alone is not enough: a return can still be
@@ -53,6 +53,13 @@ reported as published.
 Cancelling one call does not make another call's confirmations ambiguous:
 each has its own confirmation handles. Closing the shared channel on
 cancellation would disrupt unrelated callers.
+
+The deadline must also hold when the broker stops reading the connection. Under a
+memory alarm it can stop before it reports the block, and the socket write then
+hangs and ignores the caller's context. BrokerKit therefore runs the write apart
+from the caller, one write at a time per channel. The caller leaves at its
+deadline, and the write continues with its own copy of the message. That message
+can still arrive, so its outcome is unknown.
 
 Suppose call A publishes message X, then its context ends before confirmation.
 If cancellation released X's ID immediately, call B could reserve that ID

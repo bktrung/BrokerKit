@@ -1,27 +1,27 @@
 {
   "attributes": [
     {
-      "attribute": "f1attempt",
+      "attribute": "brokerkitattempt",
       "type": "int",
       "setBy": "core"
     },
     {
-      "attribute": "f1causationid",
+      "attribute": "brokerkitcausationid",
       "type": "string",
       "setBy": "core"
     },
     {
-      "attribute": "f1correlationid",
+      "attribute": "brokerkitcorrelationid",
       "type": "string",
       "setBy": "producer"
     },
     {
-      "attribute": "f1deatherror",
+      "attribute": "brokerkitdeatherror",
       "type": "string",
       "setBy": "core"
     },
     {
-      "attribute": "f1deathreason",
+      "attribute": "brokerkitdeathreason",
       "type": "enum (string)",
       "setBy": "core",
       "enum": [
@@ -35,42 +35,42 @@
       ]
     },
     {
-      "attribute": "f1deathtime",
+      "attribute": "brokerkitdeathtime",
       "type": "RFC3339",
       "setBy": "core"
     },
     {
-      "attribute": "f1duetime",
+      "attribute": "brokerkitduetime",
       "type": "RFC3339",
       "setBy": "core"
     },
     {
-      "attribute": "f1expiry",
+      "attribute": "brokerkitexpiry",
       "type": "RFC3339",
       "setBy": "producer"
     },
     {
-      "attribute": "f1idempotencykey",
+      "attribute": "brokerkitidempotencykey",
       "type": "string",
       "setBy": "producer or core"
     },
     {
-      "attribute": "f1maxattempts",
+      "attribute": "brokerkitmaxattempts",
       "type": "int",
       "setBy": "producer (optional cap) or core (on first retry copy)"
     },
     {
-      "attribute": "f1originaldest",
+      "attribute": "brokerkitoriginaldest",
       "type": "string",
       "setBy": "core"
     },
     {
-      "attribute": "f1partitionkey",
+      "attribute": "brokerkitpartitionkey",
       "type": "string",
       "setBy": "producer"
     },
     {
-      "attribute": "f1priority",
+      "attribute": "brokerkitpriority",
       "type": "enum (string)",
       "setBy": "producer",
       "enum": [
@@ -80,7 +80,7 @@
       ]
     },
     {
-      "attribute": "f1producer",
+      "attribute": "brokerkitproducer",
       "type": "string",
       "setBy": "core"
     }

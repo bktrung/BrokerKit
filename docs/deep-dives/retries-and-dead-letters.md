@@ -2,7 +2,7 @@
 
 *By trungbk.*
 
-A handler returns an ordinary error while processing `orders.created` attempt 1. A broker requeue would bring the message straight back, with no delay and no record that this was attempt 1. So I do not requeue it: F1 builds a new message that carries the next attempt and a due time, waits for the broker to store that copy, and only then [acks](/learn/glossary#settlement) the message that called the handler.
+A handler returns an ordinary error while processing `orders.created` attempt 1. A broker requeue would bring the message straight back, with no delay and no record that this was attempt 1. So I do not requeue it: BrokerKit builds a new message that carries the next attempt and a due time, waits for the broker to store that copy, and only then [acks](/learn/glossary#settlement) the message that called the handler.
 
 ## Background
 
@@ -34,7 +34,7 @@ flowchart TB
     X -.-> B
 ```
 
-F1 carries the received body and message key into the copy without applying
+BrokerKit carries the received body and message key into the copy without applying
 `codec.maxBodyBytes`, the application-publish body limit, again. The broker has
 already accepted those bytes once; rejecting them during recovery would create
 a new loss path. The broker's own size limit still applies.
@@ -73,13 +73,13 @@ drain window or a rescue window when that caller context has already ended;
 it is not a blanket timeout for healthy retry and dead-letter publishes.
 
 A temporarily unavailable destination is not a handler failure. If publishing
-still fails, F1 reports the error, releases the consumer, and leaves the
+still fails, BrokerKit reports the error, releases the consumer, and leaves the
 original unacked for redelivery. Release is not a nack and does not create
 another retry copy.
 
-An intrinsically bad copy follows a different path. If the copy cannot be encoded, or the broker rejects it as too large, trying again cannot make that same copy acceptable. F1 moves into dead-letter handling instead of stopping the subscription.
+An intrinsically bad copy follows a different path. If the copy cannot be encoded, or the broker rejects it as too large, trying again cannot make that same copy acceptable. BrokerKit moves into dead-letter handling instead of stopping the subscription.
 
-If the dead-letter copy is intrinsically unpublishable too, F1 acks the original
+If the dead-letter copy is intrinsically unpublishable too, BrokerKit acks the original
 and reports the deliberate drop after that ack succeeds. A poison message whose
 dead-letter route is missing is contained the same way; this exception does not
 apply to every missing route. The failed copy is visible to the observer, and
@@ -92,8 +92,11 @@ an intrinsically unpublishable copy needs visible containment instead of an
 endless redelivery loop. A corrupted attempt counter is also a poison case,
 not an ordinary handler that has exhausted its attempts.
 
-Destination derivation, poison detection, and the copy/drop decisions are in
-[`worker.go`](https://github.com/bktrung/edm_sdk/blob/main/worker.go).
+Destination derivation is in
+[`subscription_topology.go`](https://github.com/bktrung/brokerkit/blob/main/subscription_topology.go);
+poison detection and the copy/drop decisions are in
+[`worker.go`](https://github.com/bktrung/brokerkit/blob/main/worker.go) and
+[`successor.go`](https://github.com/bktrung/brokerkit/blob/main/successor.go).
 Use [Failure handling](/advanced-topics/failure-handling) for public policy
 and death reasons, and [Consume flow](/development/consume-flow) for the source
 map rather than a second destination or reason inventory here.

@@ -2,12 +2,11 @@ package kafka
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
-	"net"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,13 +15,47 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
-	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 	"github.com/twmb/franz-go/pkg/kversion"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
+
+func TestVerifyTopologyTreatsUnknownTopicIDAsMissing(t *testing.T) {
+	versions := kversion.FromString("2.8.0")
+	versions.SetMaxKeyVersion(18, -1)
+	versions.SetMaxKeyVersion(3, 10)
+	client := newWireKafkaClient(t, "127.0.0.1:9092", versions,
+		func(key uint16, version int16) bool { return key == 3 && version >= 9 },
+		func(key uint16, version int16, payload []byte) ([]byte, bool) {
+			if key != 3 || version > 10 {
+				return nil, false
+			}
+			req := kmsg.NewPtrMetadataRequest()
+			req.SetVersion(version)
+			if err := req.ReadFrom(payload); err != nil {
+				return nil, false
+			}
+			resp := req.ResponseKind().(*kmsg.MetadataResponse)
+			resp.SetVersion(version)
+			resp.Brokers = []kmsg.MetadataResponseBroker{{NodeID: 1, Host: "127.0.0.1", Port: 9092}}
+			resp.ControllerID = 1
+			if len(req.Topics) > 0 && req.Topics[0].Topic != nil {
+				resp.Topics = []kmsg.MetadataResponseTopic{{Topic: req.Topics[0].Topic, ErrorCode: kerr.UnknownTopicID.Code}}
+			}
+			return resp.AppendTo(nil), true
+		},
+	)
+	a := &admin{client: kadm.NewClient(client)}
+	_, err := a.verifyTopology(context.Background(), driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: "orders"}}})
+	if !errors.Is(err, driver.ErrDestinationMissing) {
+		t.Fatalf("verifyTopology = %v, want ErrDestinationMissing", err)
+	}
+	if kind, ok := driver.Classify(err); !ok || kind != driver.KindNotFound {
+		t.Fatalf("classification = (%v, %t), want (not_found, true)", kind, ok)
+	}
+}
 
 func TestEnsureTopologyCleanupPolicyWaitsForExistingTopicVisibility(t *testing.T) {
 	fakeClock := clock.NewFake(time.Unix(0, 0))
@@ -38,20 +71,17 @@ func TestEnsureTopologyCleanupPolicyWaitsForExistingTopicVisibility(t *testing.T
 		return visibleTopicDetails(names...), nil
 	})
 	a := topologyPolicyWireAdmin(t, []string{"shared-dlq"}, func(req *kmsg.DescribeConfigsRequest) []byte {
-		resource := topologyPolicyResource("shared-dlq", new("delete"))
+		res := topologyPolicyResource("shared-dlq", new("delete"))
 		if !visible.Load() {
-			resource.ErrorCode = kerr.UnknownTopicOrPartition.Code
+			res.ErrorCode = kerr.UnknownTopicOrPartition.Code
 		}
-		return topologyPolicyReply(req, []kmsg.DescribeConfigsResponseResource{resource})
+		return topologyPolicyReply(req, []kmsg.DescribeConfigsResponseResource{res})
 	})
 	diff, err := a.EnsureTopology(context.Background(), driver.TopologySpec{
 		Destinations: []driver.DestinationSpec{{Name: "shared-dlq", Kind: driver.DestDLQ}},
 	})
-	if err != nil {
-		t.Fatalf("concurrently created delete-only DLQ refused before becoming visible: %v", err)
-	}
-	if !slices.Equal(diff.ExistingDestinations, []string{"shared-dlq"}) {
-		t.Fatalf("ExistingDestinations = %v, want admitted shared DLQ", diff.ExistingDestinations)
+	if err != nil || !slices.Equal(diff.ExistingDestinations, []string{"shared-dlq"}) {
+		t.Fatalf("EnsureTopology = (%#v, %v), want admitted shared-dlq", diff, err)
 	}
 }
 
@@ -89,6 +119,10 @@ func TestEnsureTopologyCleanupPolicyBoundaryErrors(t *testing.T) {
 func TestEnsureTopologyCleanupPolicyTokens(t *testing.T) {
 	for _, policy := range []driver.TopologyPolicy{driver.TopologyDeclare, driver.TopologyVerify} {
 		for _, kind := range []driver.DestKind{driver.DestRetry, driver.DestDLQ} {
+			role := "retry"
+			if kind == driver.DestDLQ {
+				role = "dlq"
+			}
 			for _, tc := range []struct {
 				value   string
 				compact bool
@@ -99,10 +133,6 @@ func TestEnsureTopologyCleanupPolicyTokens(t *testing.T) {
 				{value: "delete"},
 				{value: " compacted , delete "},
 			} {
-				role := "retry"
-				if kind == driver.DestDLQ {
-					role = "dlq"
-				}
 				t.Run(topologyPolicyName(policy)+"/"+role+"/"+tc.value, func(t *testing.T) {
 					a := topologyPolicyWireAdmin(t, []string{role}, func(req *kmsg.DescribeConfigsRequest) []byte {
 						return topologyPolicyReply(req, []kmsg.DescribeConfigsResponseResource{topologyPolicyResource(role, &tc.value)})
@@ -110,13 +140,13 @@ func TestEnsureTopologyCleanupPolicyTokens(t *testing.T) {
 					_, err := a.EnsureTopology(context.Background(), driver.TopologySpec{Policy: policy, Destinations: []driver.DestinationSpec{{Name: role, Kind: kind}}})
 					if !tc.compact {
 						if err != nil {
-							t.Fatalf("non-compact cleanup.policy %q refused: %v", tc.value, err)
+							t.Fatalf("non-compact policy %q refused: %v", tc.value, err)
 						}
 						return
 					}
 					topologyPolicyAssertError(t, err, driver.KindFatal, nil)
 					if !strings.Contains(err.Error(), role) || !strings.Contains(err.Error(), "cleanup.policy="+fmt.Sprintf("%q", tc.value)) {
-						t.Fatalf("policy refusal lacks topic and observed policy: %v", err)
+						t.Fatalf("policy refusal lacks topic/policy: %v", err)
 					}
 				})
 			}
@@ -132,22 +162,22 @@ func TestEnsureTopologyCleanupPolicyBatchMatchesNames(t *testing.T) {
 				a := topologyPolicyWireAdmin(t, []string{"retry", "dlq", "main", "backstop"}, func(req *kmsg.DescribeConfigsRequest) []byte {
 					calls.Add(1)
 					var names []string
-					for _, resource := range req.Resources {
-						names = append(names, resource.ResourceName)
+					for _, r := range req.Resources {
+						names = append(names, r.ResourceName)
 					}
 					slices.Sort(names)
 					if !slices.Equal(names, []string{"dlq", "retry"}) {
-						t.Errorf("DescribeConfigs names = %v, want only dlq and retry in one batch", names)
+						t.Errorf("DescribeConfigs names = %v, want [dlq retry]", names)
 					}
-					resources := []kmsg.DescribeConfigsResponseResource{topologyPolicyResource("retry", new("delete"))}
+					res := []kmsg.DescribeConfigsResponseResource{topologyPolicyResource("retry", new("delete"))}
 					if name != "missing_second_resource" {
-						value := "delete"
+						val := "delete"
 						if name == "reordered_compact" {
-							value = "compact"
+							val = "compact"
 						}
-						resources = append([]kmsg.DescribeConfigsResponseResource{topologyPolicyResource("dlq", &value)}, resources...)
+						res = append([]kmsg.DescribeConfigsResponseResource{topologyPolicyResource("dlq", &val)}, res...)
 					}
-					return topologyPolicyReply(req, resources)
+					return topologyPolicyReply(req, res)
 				})
 				_, err := a.EnsureTopology(context.Background(), driver.TopologySpec{Policy: policy, Destinations: []driver.DestinationSpec{
 					{Name: "retry", Kind: driver.DestRetry},
@@ -155,15 +185,18 @@ func TestEnsureTopologyCleanupPolicyBatchMatchesNames(t *testing.T) {
 					{Name: "main", Kind: driver.DestMain},
 					{Name: "backstop", Kind: driver.DestBackstopDLQ},
 				}})
-				if name == "missing_second_resource" {
+				switch name {
+				case "missing_second_resource":
 					topologyPolicyAssertError(t, err, driver.KindNotFound, nil)
-				} else if name == "reordered_compact" {
+				case "reordered_compact":
 					topologyPolicyAssertError(t, err, driver.KindFatal, nil)
 					if !strings.Contains(err.Error(), `destination "dlq"`) {
-						t.Fatalf("reordered reply attributed compact policy to wrong topic: %v", err)
+						t.Fatalf("wrong topic attributed: %v", err)
 					}
-				} else if err != nil {
-					t.Fatalf("reordered complete reply refused: %v", err)
+				default:
+					if err != nil {
+						t.Fatalf("reordered complete reply refused: %v", err)
+					}
 				}
 				if calls.Load() != 1 {
 					t.Fatalf("DescribeConfigs calls = %d, want 1", calls.Load())
@@ -181,15 +214,15 @@ func TestEnsureTopologyCleanupPolicyIgnoredRolesAndNone(t *testing.T) {
 				calls.Add(1)
 				return topologyPolicyReply(req, nil)
 			})
-			destinations := []driver.DestinationSpec{{Name: "main", Kind: driver.DestMain}, {Name: "backstop", Kind: driver.DestBackstopDLQ}}
+			dests := []driver.DestinationSpec{{Name: "main", Kind: driver.DestMain}, {Name: "backstop", Kind: driver.DestBackstopDLQ}}
 			if policy == driver.TopologyNone {
-				destinations = append(destinations, driver.DestinationSpec{Name: "retry", Kind: driver.DestRetry})
+				dests = append(dests, driver.DestinationSpec{Name: "retry", Kind: driver.DestRetry})
 			}
-			if _, err := a.EnsureTopology(context.Background(), driver.TopologySpec{Policy: policy, Destinations: destinations}); err != nil {
+			if _, err := a.EnsureTopology(context.Background(), driver.TopologySpec{Policy: policy, Destinations: dests}); err != nil {
 				t.Fatalf("ignored roles/policy refused: %v", err)
 			}
 			if calls.Load() != 0 {
-				t.Fatalf("DescribeConfigs calls = %d, want none", calls.Load())
+				t.Fatalf("DescribeConfigs calls = %d, want 0", calls.Load())
 			}
 		})
 	}
@@ -197,9 +230,9 @@ func TestEnsureTopologyCleanupPolicyIgnoredRolesAndNone(t *testing.T) {
 
 func TestEnsureTopologyCleanupPolicyRequestFailures(t *testing.T) {
 	for _, policy := range []driver.TopologyPolicy{driver.TopologyDeclare, driver.TopologyVerify} {
-		for _, cancelRequest := range []bool{false, true} {
+		for _, cancelReq := range []bool{false, true} {
 			name := "malformed_reply"
-			if cancelRequest {
+			if cancelReq {
 				name = "cancel_inflight_describe"
 			}
 			t.Run(topologyPolicyName(policy)+"/"+name, func(t *testing.T) {
@@ -208,15 +241,15 @@ func TestEnsureTopologyCleanupPolicyRequestFailures(t *testing.T) {
 				var calls atomic.Int32
 				a := topologyPolicyWireAdmin(t, []string{"retry"}, func(_ *kmsg.DescribeConfigsRequest) []byte {
 					calls.Add(1)
-					if cancelRequest {
+					if cancelReq {
 						cancel()
 						return nil
 					}
-					return []byte{0} // A framed response with a truncated DescribeConfigs body.
+					return []byte{0}
 				})
 				_, err := a.EnsureTopology(ctx, driver.TopologySpec{Policy: policy, Destinations: []driver.DestinationSpec{{Name: "retry", Kind: driver.DestRetry}}})
 				var cause error
-				if cancelRequest {
+				if cancelReq {
 					cause = context.Canceled
 				}
 				topologyPolicyAssertError(t, err, driver.KindTransient, cause)
@@ -232,10 +265,10 @@ func topologyPolicyAssertError(t *testing.T, err error, kind driver.Kind, cause 
 	t.Helper()
 	var classified *driver.Error
 	if !errors.As(err, &classified) || classified.Driver != "kafka" || classified.Op != "ensure_topology" || classified.K != kind {
-		t.Fatalf("EnsureTopology error = %v, want *driver.Error kafka/ensure_topology/%v", err, kind)
+		t.Fatalf("error = %v, want *driver.Error kafka/ensure_topology/%v", err, kind)
 	}
 	if cause != nil && !errors.Is(err, cause) {
-		t.Fatalf("EnsureTopology error = %v, want preserved cause %v", err, cause)
+		t.Fatalf("error = %v, want cause %v", err, cause)
 	}
 }
 
@@ -264,145 +297,344 @@ func topologyPolicyReply(req *kmsg.DescribeConfigsRequest, resources []kmsg.Desc
 	return resp.AppendTo(nil)
 }
 
-// topologyPolicyWireAdmin is an isolated three-request wire fixture, not a Kafka
-// emulator. Metadata advertises existing one-partition topics; CreateTopics
-// returns TopicAlreadyExists. Only DescribeConfigs varies. net.Pipe prevents any
-// shared broker access, and version pins avoid ApiVersions and flexible headers.
 func topologyPolicyWireAdmin(t *testing.T, topics []string, describe func(*kmsg.DescribeConfigsRequest) []byte) *admin {
 	t.Helper()
+	return topologyWireAdmin(t, topics, nil, nil, describe)
+}
+
+func topologyWireAdmin(
+	t *testing.T,
+	topics []string,
+	onMeta func(*kmsg.MetadataRequest),
+	onCreate func(*kmsg.CreateTopicsRequest),
+	describe func(*kmsg.DescribeConfigsRequest) []byte,
+) *admin {
+	t.Helper()
+	// Kafka 2.0 has no flexible request versions, so the handler needs no tagged fields. It
+	// answers only the requests that topology code sends. It is not a broker emulator.
 	versions := kversion.FromString("2.0.0")
 	versions.SetMaxKeyVersion(18, -1)
 	versions.SetMaxKeyVersion(3, 4)
 	versions.SetMaxKeyVersion(19, 0)
 	versions.SetMaxKeyVersion(32, 0)
-	var mu sync.Mutex
-	var pipes []net.Conn
-	var closed bool
-	var workers sync.WaitGroup
-	client, err := kgo.NewClient(kgo.SeedBrokers("policy-wire:9092"), kgo.MaxVersions(versions), kgo.RequestRetries(0),
-		kgo.Dialer(func(_ context.Context, _, _ string) (net.Conn, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			if closed {
-				return nil, net.ErrClosed
-			}
-			front, back := net.Pipe()
-			pipes = append(pipes, front, back)
-			workers.Go(func() {
-				defer back.Close()
-				topologyPolicyServe(t, back, topics, describe)
-			})
-			return front, nil
-		}))
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
-	t.Cleanup(func() {
-		mu.Lock()
-		closed = true
-		for _, pipe := range pipes {
-			_ = pipe.Close()
-		}
-		mu.Unlock()
-		client.Close()
-		workers.Wait()
-	})
-	return &admin{client: kadm.NewClient(client)}
-}
-
-func topologyPolicyServe(t *testing.T, pipe net.Conn, topics []string, describe func(*kmsg.DescribeConfigsRequest) []byte) {
-	for {
-		var size [4]byte
-		if _, err := io.ReadFull(pipe, size[:]); err != nil {
-			return
-		}
-		n := binary.BigEndian.Uint32(size[:])
-		if n < 10 || n > 1<<20 {
-			t.Errorf("invalid policy fixture request size %d", n)
-			return
-		}
-		frame := make([]byte, n)
-		if _, err := io.ReadFull(pipe, frame); err != nil {
-			return
-		}
-		key := binary.BigEndian.Uint16(frame)
-		wireVersion := binary.BigEndian.Uint16(frame[2:])
-		if wireVersion > 4 {
-			t.Errorf("unexpected policy fixture API version %d", wireVersion)
-			return
-		}
-		version := int16(wireVersion)
-		clientIDLen := binary.BigEndian.Uint16(frame[8:])
-		offset := 10
-		if clientIDLen != 0xffff {
-			offset += int(clientIDLen)
-		}
-		if offset > len(frame) {
-			t.Error("truncated policy fixture request header")
-			return
-		}
-		var request kmsg.Request
+	client := newWireKafkaClient(t, "policy-wire:9092", versions, nil, func(key uint16, version int16, payload []byte) ([]byte, bool) {
 		switch key {
 		case 3:
-			request = kmsg.NewPtrMetadataRequest()
-		case 19:
-			request = kmsg.NewPtrCreateTopicsRequest()
-		case 32:
-			request = kmsg.NewPtrDescribeConfigsRequest()
-		default:
-			t.Errorf("unexpected policy fixture API key %d", key)
-			return
-		}
-		request.SetVersion(version)
-		if err := request.ReadFrom(frame[offset:]); err != nil {
-			t.Errorf("reading policy fixture request: %v", err)
-			return
-		}
-		var body []byte
-		switch req := request.(type) {
-		case *kmsg.MetadataRequest:
+			req := kmsg.NewPtrMetadataRequest()
+			req.SetVersion(version)
+			if err := req.ReadFrom(payload); err != nil {
+				t.Errorf("reading MetadataRequest: %v", err)
+				return nil, false
+			}
+			if onMeta != nil {
+				onMeta(req)
+			}
 			resp := kmsg.NewPtrMetadataResponse()
 			resp.Version = version
 			resp.ControllerID = 1
 			resp.Brokers = []kmsg.MetadataResponseBroker{{NodeID: 1, Host: "policy-wire", Port: 9092}}
 			for _, name := range topics {
 				requested := len(req.Topics) == 0
-				for _, topic := range req.Topics {
-					if topic.Topic != nil && *topic.Topic == name {
+				for _, tp := range req.Topics {
+					if tp.Topic != nil && *tp.Topic == name {
 						requested = true
 						break
 					}
 				}
-				if !requested {
-					continue
+				if requested {
+					resp.Topics = append(resp.Topics, kmsg.MetadataResponseTopic{
+						Topic: &name, Partitions: []kmsg.MetadataResponseTopicPartition{{Partition: 0, Leader: 1, Replicas: []int32{1}, ISR: []int32{1}}},
+					})
 				}
-				resp.Topics = append(resp.Topics, kmsg.MetadataResponseTopic{Topic: &name, Partitions: []kmsg.MetadataResponseTopicPartition{{Partition: 0, Leader: 1, Replicas: []int32{1}, ISR: []int32{1}}}})
 			}
-			body = resp.AppendTo(nil)
-		case *kmsg.CreateTopicsRequest:
+			return resp.AppendTo(nil), true
+		case 19:
+			req := kmsg.NewPtrCreateTopicsRequest()
+			req.SetVersion(version)
+			if err := req.ReadFrom(payload); err != nil {
+				t.Errorf("reading CreateTopicsRequest: %v", err)
+				return nil, false
+			}
+			if onCreate != nil {
+				onCreate(req)
+			}
 			resp := kmsg.NewPtrCreateTopicsResponse()
 			resp.Version = version
-			for _, topic := range req.Topics {
-				resp.Topics = append(resp.Topics, kmsg.CreateTopicsResponseTopic{Topic: topic.Topic, ErrorCode: kerr.TopicAlreadyExists.Code})
+			for _, tp := range req.Topics {
+				resp.Topics = append(resp.Topics, kmsg.CreateTopicsResponseTopic{Topic: tp.Topic, ErrorCode: kerr.TopicAlreadyExists.Code})
 			}
-			body = resp.AppendTo(nil)
-		case *kmsg.DescribeConfigsRequest:
-			body = describe(req)
+			return resp.AppendTo(nil), true
+		case 32:
+			req := kmsg.NewPtrDescribeConfigsRequest()
+			req.SetVersion(version)
+			if err := req.ReadFrom(payload); err != nil {
+				t.Errorf("reading DescribeConfigsRequest: %v", err)
+				return nil, false
+			}
+			return describe(req), true
+		default:
+			t.Errorf("unexpected wire API key %d", key)
+			return nil, false
 		}
-		if body == nil {
-			continue // Cancellation test deliberately leaves the request unanswered.
-		}
-		responseSize := 4 + len(body)
-		if responseSize < 4 || responseSize > 1<<20 {
-			t.Errorf("invalid policy fixture response size %d", responseSize)
-			return
-		}
-		response := make([]byte, 8, 4+responseSize)
-		binary.BigEndian.PutUint32(response, uint32(responseSize))
-		copy(response[4:], frame[4:8])
-		response = append(response, body...)
-		if _, err := pipe.Write(response); err != nil {
-			return
+	})
+	return &admin{client: kadm.NewClient(client)}
+}
+
+func TestPartitionCountAndReplicationDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		partitions int
+		want       int32
+	}{
+		{name: "unset", want: -1},
+		{name: "zero", partitions: 0, want: -1},
+		{name: "negative", partitions: -3, want: -1},
+		{name: "positive", partitions: 7, want: 7},
+		{name: "max_int32", partitions: math.MaxInt32, want: math.MaxInt32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := translateDestination(driver.DestinationSpec{Partitions: tc.partitions})
+			if d.partitions != tc.want || d.replicationFactor != -1 {
+				t.Fatalf("translateDestination(%d) = (parts=%d, rf=%d), want (%d, -1)", tc.partitions, d.partitions, d.replicationFactor, tc.want)
+			}
+		})
+	}
+	for _, partitions := range []int{math.MaxInt32 + 1, 4294967297} {
+		t.Run("overflow/"+strconv.Itoa(partitions), func(t *testing.T) {
+			_, err := (&admin{}).EnsureTopology(context.Background(), driver.TopologySpec{
+				Destinations: []driver.DestinationSpec{{Name: "out-of-range", Partitions: partitions}},
+			})
+			var classified *driver.Error
+			if !errors.As(err, &classified) || classified.Kind() != driver.KindFatal || !strings.Contains(err.Error(), "out-of-range") {
+				t.Fatalf("EnsureTopology(%d) = %v, want fatal naming out-of-range", partitions, err)
+			}
+		})
+	}
+}
+
+func TestBindingsAndExchangesAreIgnored(t *testing.T) {
+	withRouting := translateTopology(driver.TopologySpec{
+		Exchanges:    []driver.ExchangeSpec{{Name: "events", Kind: "fanout", Durable: true}},
+		Destinations: []driver.DestinationSpec{{Name: "orders"}},
+		Bindings:     []driver.BindingSpec{{Source: "events", Destination: "orders"}},
+		Effective:    driver.Capabilities{Fanout: driver.FanoutAtConsume},
+	})
+	withoutRouting := translateTopology(driver.TopologySpec{
+		Destinations: []driver.DestinationSpec{{Name: "orders"}},
+		Effective:    driver.Capabilities{Fanout: driver.FanoutAtConsume},
+	})
+	if !slices.Equal(withRouting.destinations, withoutRouting.destinations) || len(withRouting.destinations) != 1 || withRouting.destinations[0].name != "orders" {
+		t.Fatalf("destinations = %#v, want [orders] matching without routing", withRouting.destinations)
+	}
+}
+
+func TestDescribeTopologyReportsMissingDestinationPure(t *testing.T) {
+	_, err := evaluateTopicDepths([]string{"pure-missing"}, kadm.ListedOffsets{}, kadm.ListedOffsets{})
+	if !errors.Is(err, driver.ErrDestinationMissing) {
+		t.Fatalf("err = %v, want ErrDestinationMissing", err)
+	}
+	if kind, ok := driver.Classify(err); !ok || kind != driver.KindNotFound {
+		t.Fatalf("classification = (%v, %t), want (not_found, true)", kind, ok)
+	}
+}
+
+func TestEnsureTopologyBatchesCreateTopicsAndFloorChecks(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		createBatches  [][]string
+		describeCalls  int
+		metadataCalls  int
+		floorMetaNames [][]string
+	)
+	a := topologyWireAdmin(t, []string{"main-a", "main-b", "retry-a", "dlq-a"},
+		func(req *kmsg.MetadataRequest) {
+			mu.Lock()
+			defer mu.Unlock()
+			metadataCalls++
+			if len(req.Topics) > 0 {
+				names := make([]string, 0, len(req.Topics))
+				for _, tp := range req.Topics {
+					if tp.Topic != nil {
+						names = append(names, *tp.Topic)
+					}
+				}
+				floorMetaNames = append(floorMetaNames, names)
+			}
+		},
+		func(req *kmsg.CreateTopicsRequest) {
+			batch := make([]string, 0, len(req.Topics))
+			for _, tp := range req.Topics {
+				batch = append(batch, tp.Topic)
+			}
+			slices.Sort(batch)
+			mu.Lock()
+			createBatches = append(createBatches, batch)
+			mu.Unlock()
+		},
+		func(req *kmsg.DescribeConfigsRequest) []byte {
+			mu.Lock()
+			describeCalls++
+			mu.Unlock()
+			res := make([]kmsg.DescribeConfigsResponseResource, 0, len(req.Resources))
+			for _, r := range req.Resources {
+				res = append(res, topologyPolicyResource(r.ResourceName, new("delete")))
+			}
+			return topologyPolicyReply(req, res)
+		},
+	)
+	a.conn = &conn{driverOptions: map[string]string{"kafka.maxExpectedInstances": "1"}}
+	diff, err := a.EnsureTopology(context.Background(), driver.TopologySpec{
+		Policy: driver.TopologyDeclare,
+		Destinations: []driver.DestinationSpec{
+			{Name: "main-a", Kind: driver.DestMain, Partitions: 1},
+			{Name: "retry-a", Kind: driver.DestRetry, Partitions: 1},
+			{Name: "main-b", Kind: driver.DestMain, Partitions: 1},
+			{Name: "dlq-a", Kind: driver.DestDLQ, Partitions: 1},
+		},
+	})
+	if err != nil || !slices.Equal(diff.ExistingDestinations, []string{"main-a", "retry-a", "main-b", "dlq-a"}) {
+		t.Fatalf("EnsureTopology = (%#v, %v)", diff, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(createBatches) != 2 || !slices.Equal(createBatches[0], []string{"main-a", "main-b"}) || !slices.Equal(createBatches[1], []string{"dlq-a", "retry-a"}) {
+		t.Fatalf("CreateTopics batches = %v, want [[main-a main-b] [dlq-a retry-a]]", createBatches)
+	}
+	if describeCalls != 1 {
+		t.Fatalf("DescribeConfigs calls = %d, want 1", describeCalls)
+	}
+	batched := 0
+	for _, names := range floorMetaNames {
+		if len(names) == 4 {
+			batched++
 		}
 	}
+	if batched < 2 {
+		t.Fatalf("batched 4-topic floor metadata checks = %d (calls=%d, names=%v), want >= 2", batched, metadataCalls, floorMetaNames)
+	}
+}
+
+func TestTopicDepthPartitionGrowthAndSnapshotMismatch(t *testing.T) {
+	t.Run("missing start partition when topic exists in start snapshot", func(t *testing.T) {
+		starts := kadm.ListedOffsets{"orders": {0: {Offset: 10}}}
+		ends := kadm.ListedOffsets{"orders": {0: {Offset: 15}, 1: {Offset: 4}}}
+		_, present, err := topicDepth("orders", starts, ends)
+		if present || !errors.Is(err, errOffsetSnapshotMismatch) {
+			t.Fatalf("topicDepth = (present=%t, err=%v), want (false, errOffsetSnapshotMismatch)", present, err)
+		}
+		_, evalErr := evaluateTopicDepths([]string{"orders"}, starts, ends)
+		if kind, ok := driver.Classify(evalErr); !ok || kind != driver.KindTransient {
+			t.Fatalf("evaluateTopicDepths = %v (kind=%v ok=%t), want transient", evalErr, kind, ok)
+		}
+	})
+
+	t.Run("mixed valid and UnknownTopicOrPartition is snapshot mismatch", func(t *testing.T) {
+		starts := kadm.ListedOffsets{"orders": {0: {Offset: 1}, 1: {Offset: 0}}}
+		ends := kadm.ListedOffsets{"orders": {0: {Offset: 6}, 1: {Err: kerr.UnknownTopicOrPartition}}}
+		_, present, err := topicDepth("orders", starts, ends)
+		if present || !errors.Is(err, errOffsetSnapshotMismatch) {
+			t.Fatalf("topicDepth = (present=%t, err=%v), want (false, errOffsetSnapshotMismatch)", present, err)
+		}
+	})
+
+	t.Run("all partitions UnknownTopicOrPartition remains missing", func(t *testing.T) {
+		starts := kadm.ListedOffsets{"orders": {0: {Offset: 1}}}
+		ends := kadm.ListedOffsets{"orders": {0: {Err: kerr.UnknownTopicOrPartition}}}
+		depth, present, err := topicDepth("orders", starts, ends)
+		if depth != 0 || present || err != nil {
+			t.Fatalf("topicDepth = (%d, %t, %v), want (0, false, nil)", depth, present, err)
+		}
+	})
+
+	t.Run("describeTopology retries once on snapshot mismatch", func(t *testing.T) {
+		for _, recoverOnRetry := range []bool{true, false} {
+			name := "recovers"
+			if !recoverOnRetry {
+				name = "surfaces_transient"
+			}
+			t.Run(name, func(t *testing.T) {
+				var listOffsetsCalls atomic.Int32
+				versions := kversion.FromString("2.0.0")
+				versions.SetMaxKeyVersion(18, -1)
+				versions.SetMaxKeyVersion(3, 4)
+				versions.SetMaxKeyVersion(2, 2)
+				client := newWireKafkaClient(t, "snapshot-wire:9092", versions, nil, func(key uint16, version int16, payload []byte) ([]byte, bool) {
+					switch key {
+					case 3:
+						req := kmsg.NewPtrMetadataRequest()
+						req.SetVersion(version)
+						if err := req.ReadFrom(payload); err != nil {
+							t.Errorf("reading MetadataRequest: %v", err)
+							return nil, false
+						}
+						topic := "orders"
+						resp := kmsg.NewPtrMetadataResponse()
+						resp.Version = version
+						resp.ControllerID = 1
+						resp.Brokers = []kmsg.MetadataResponseBroker{{NodeID: 1, Host: "snapshot-wire", Port: 9092}}
+						resp.Topics = []kmsg.MetadataResponseTopic{{
+							Topic: &topic,
+							Partitions: []kmsg.MetadataResponseTopicPartition{
+								{Partition: 0, Leader: 1, Replicas: []int32{1}, ISR: []int32{1}},
+								{Partition: 1, Leader: 1, Replicas: []int32{1}, ISR: []int32{1}},
+							},
+						}}
+						return resp.AppendTo(nil), true
+					case 2:
+						call := listOffsetsCalls.Add(1)
+						req := kmsg.NewPtrListOffsetsRequest()
+						req.SetVersion(version)
+						if err := req.ReadFrom(payload); err != nil {
+							t.Errorf("reading ListOffsetsRequest: %v", err)
+							return nil, false
+						}
+						resp := kmsg.NewPtrListOffsetsResponse()
+						resp.Version = version
+						for _, topic := range req.Topics {
+							rt := kmsg.ListOffsetsResponseTopic{Topic: topic.Topic}
+							for _, part := range topic.Partitions {
+								offset := int64(0)
+								if part.Timestamp == -1 { // end offset
+									offset = 5
+								}
+								// First attempt: start snapshot (call 1) omits partition 1; end snapshot (call 2) includes it.
+								// If !recoverOnRetry, repeat mismatch on attempt 2 (calls 3 & 4).
+								if (call == 1 || (!recoverOnRetry && call == 3)) && part.Partition == 1 {
+									rt.Partitions = append(rt.Partitions, kmsg.ListOffsetsResponseTopicPartition{
+										Partition: part.Partition, ErrorCode: kerr.UnknownTopicOrPartition.Code,
+									})
+									continue
+								}
+								rt.Partitions = append(rt.Partitions, kmsg.ListOffsetsResponseTopicPartition{
+									Partition: part.Partition, Offset: offset,
+								})
+							}
+							resp.Topics = append(resp.Topics, rt)
+						}
+						return resp.AppendTo(nil), true
+					default:
+						t.Errorf("unexpected API key %d", key)
+						return nil, false
+					}
+				})
+				a := &admin{client: kadm.NewClient(client)}
+				state, err := a.describeTopology(context.Background(), []string{"orders"})
+				if recoverOnRetry {
+					if err != nil {
+						t.Fatalf("describeTopology = %v, want nil after retry", err)
+					}
+					if state.Depth["orders"] != 10 {
+						t.Fatalf("depth = %d, want 10", state.Depth["orders"])
+					}
+				} else {
+					if kind, ok := driver.Classify(err); !ok || kind != driver.KindTransient || !errors.Is(err, errOffsetSnapshotMismatch) {
+						t.Fatalf("describeTopology = %v (kind=%v ok=%t), want transient snapshot mismatch", err, kind, ok)
+					}
+				}
+				if got := listOffsetsCalls.Load(); got != 4 {
+					t.Fatalf("ListOffsets calls = %d, want 4 (two start/end attempts)", got)
+				}
+			})
+		}
+	})
 }

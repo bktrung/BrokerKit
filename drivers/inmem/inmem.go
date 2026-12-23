@@ -1,6 +1,7 @@
 package inmem
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -9,9 +10,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/testhook"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/testhook"
 )
 
 // Driver opens in-memory broker connections. Its zero value and the value returned by New create an isolated broker for each Open call.
@@ -23,21 +24,16 @@ type Driver struct {
 }
 
 const (
-	// These limits exercise the driver's limit-reporting and enforcement paths;
-	// they are deliberately independent of the in-memory store's capacity.
+	// These limits exercise limit reporting and enforcement. They do not reflect the
+	// capacity of the in-memory store.
 	maxMessageBytes = 1 << 20
 	maxHeaderBytes  = 64 << 10
 
-	// maxDestinationHistory bounds how many published messages a destination
-	// retains to replay for a consumer group that attaches from earliest
-	// after every prior consumer has already left. Every already-attached
-	// consumer group is served from the live per-destination queue, not from
-	// history, so history exists only for that late-attach replay case; left
-	// unbounded, a destination with a long-lived attached consumer and
-	// continuous publishing grows it for the life of the connection. Once
-	// capped, a group attaching from earliest sees the newest
-	// maxDestinationHistory messages, oldest evicted first - the same
-	// trade-off a real broker with bounded retention makes.
+	// maxDestinationHistory bounds the messages a destination retains to replay for a
+	// group that joins from earliest after they left the queue. Groups that have already
+	// joined are served from the queue, not from history. Without a bound, continuous
+	// publishing grows it for the life of the connection. At the cap the oldest entry is
+	// evicted first, as on a broker with bounded retention.
 	maxDestinationHistory = 10000
 )
 
@@ -52,10 +48,9 @@ func NewShared() Driver {
 	return Driver{shared: &sharedBroker{}}
 }
 
-// init hands the module's own tests a way to build on a fake clock. The clock
-// type is internal, so New cannot take one from an outside caller, and the
-// deferred-delivery queue has to share the test's clock or a test that advances
-// time measures nothing.
+// init registers a fake-clock driver factory for tests in this module. The clock type is
+// internal, so New cannot accept one, and deferred delivery must share the test's clock
+// or advancing it releases nothing.
 func init() {
 	testhook.RegisterDriver(func(c clock.Clock) driver.Driver { return Driver{clock: c} })
 }
@@ -78,11 +73,9 @@ func (d Driver) Capabilities() driver.Capabilities {
 		MaxHeaderBytes:      maxHeaderBytes,
 	}
 	if d.minimal {
-		// This is the one deliberate non-native declaration: the capability
-		// suite needs to execute both sides of preserved declarations. The
-		// driver still implements the partition-bound behavior (one consumer
-		// is exercised), while the zero limits and denied ordering path are
-		// enforced from Effective exactly like the normal declaration.
+		// minimal weakens declarations so the capability suite runs the denied side of each
+		// one. ScalingPartitionBound is declared only to run that branch: dispatch does not
+		// enforce it, so the checks must use one consumer.
 		caps.OrderedByKey = false
 		caps.ConsumerScaling = driver.ScalingPartitionBound
 		caps.MaxMessageBytes = 0
@@ -140,21 +133,77 @@ func (d Driver) Open(ctx context.Context, _ driver.Config) (driver.Conn, error) 
 
 type sharedConn struct {
 	driver.Conn
-	broker *sharedBroker
-	mu     sync.Mutex
-	closed bool
+	broker    *sharedBroker
+	mu        sync.RWMutex
+	closed    bool
+	producers int
+	consumers int
+}
+
+type sharedProducer struct {
+	*producer
+	handle   *sharedConn
+	released bool
+}
+
+func (p *sharedProducer) Close(ctx context.Context) error {
+	p.handle.mu.Lock()
+	defer p.handle.mu.Unlock()
+	if err := p.producer.Close(ctx); err != nil {
+		return err
+	}
+	if !p.released {
+		p.released = true
+		p.handle.producers--
+	}
+	return nil
+}
+
+type sharedConsumer struct {
+	*consumer
+	handle   *sharedConn
+	released bool
+}
+
+func (c *sharedConsumer) Stop(ctx context.Context) error {
+	c.handle.mu.Lock()
+	defer c.handle.mu.Unlock()
+	if err := c.consumer.Stop(ctx); err != nil {
+		return err
+	}
+	if !c.released {
+		c.released = true
+		c.handle.consumers--
+	}
+	return nil
+}
+
+func (c *sharedConsumer) Release(ctx context.Context) error {
+	c.handle.mu.Lock()
+	defer c.handle.mu.Unlock()
+	if err := c.consumer.Release(ctx); err != nil {
+		return err
+	}
+	if !c.released {
+		c.released = true
+		c.handle.consumers--
+	}
+	return nil
 }
 
 // Close releases this handle to a shared broker. The underlying connection
 // closes when the last handle closes and its producers and consumers are closed.
 func (c *sharedConn) Close(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
-		return err
+		return classify("close", driver.KindTransient, err)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return nil
+	}
+	if c.producers != 0 || c.consumers != 0 {
+		return classify("close", driver.KindFatal, driver.ErrResourcesOutstanding)
 	}
 	c.broker.mu.Lock()
 	defer c.broker.mu.Unlock()
@@ -172,20 +221,18 @@ func (c *sharedConn) Close(ctx context.Context) error {
 	return nil
 }
 
-// isClosed reports whether this handle has been closed. It takes only the handle
-// lock because Close takes handle.mu before conn.mu. A check that held conn.mu
-// first would invert that order when a concurrent Close waits on the connection.
+// isClosed checks handle.mu only so it never inverts the handle.mu -> conn.mu lock order.
 func (c *sharedConn) isClosed() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.closed
 }
 
-// Admin returns the topology administration surface for this handle. Its
-// operations refuse once this handle closes, even while the shared connection
-// stays open for other handles.
+// Admin returns the topology administration surface for this handle. Its operations
+// refuse once this handle closes, even while other handles keep the shared connection
+// open.
 func (c *sharedConn) Admin() driver.Admin {
-	return &admin{operations: &adminOperations{conn: c.Conn.(*conn), handle: c}}
+	return &admin{conn: c.Conn.(*conn), handle: c}
 }
 
 // Producer refuses on a closed handle with the error a closed connection returns.
@@ -193,10 +240,17 @@ func (c *sharedConn) Producer(ctx context.Context, cfg driver.ProducerConfig) (d
 	if err := ctx.Err(); err != nil {
 		return nil, classify("producer", driver.KindTransient, err)
 	}
-	if c.isClosed() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
 		return nil, classify("producer", driver.KindFatal, driver.ErrResourcesOutstanding)
 	}
-	return c.Conn.Producer(ctx, cfg)
+	p, err := c.Conn.Producer(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	c.producers++
+	return &sharedProducer{producer: p.(*producer), handle: c}, nil
 }
 
 // Consumer refuses on a closed handle with the error a closed connection returns.
@@ -204,10 +258,17 @@ func (c *sharedConn) Consumer(ctx context.Context, cfg driver.ConsumerConfig) (d
 	if err := ctx.Err(); err != nil {
 		return nil, classify("consumer", driver.KindTransient, err)
 	}
-	if c.isClosed() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
 		return nil, classify("consumer", driver.KindFatal, driver.ErrResourcesOutstanding)
 	}
-	return c.Conn.Consumer(ctx, cfg)
+	cs, err := c.Conn.Consumer(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	c.consumers++
+	return &sharedConsumer{consumer: cs.(*consumer), handle: c}, nil
 }
 
 // Ping reports a closed handle as a closed connection, even while the shared
@@ -216,7 +277,9 @@ func (c *sharedConn) Ping(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return classify("ping", driver.KindTransient, err)
 	}
-	if c.isClosed() {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
 		return classify("ping", driver.KindTransient, errors.New("connection closed"))
 	}
 	return c.Conn.Ping(ctx)
@@ -253,38 +316,41 @@ type conn struct {
 var _ driver.Conn = (*conn)(nil)
 
 type destination struct {
-	spec      driver.DestinationSpec
-	messages  []*queuedMessage
-	consumers map[*consumer]struct{}
-	affinity  map[affinityKey]*consumer
-	order     []*consumer
-	// next holds one round-robin cursor per group, created with the
-	// destination.
-	next             map[string]int
-	dispatchCursor   int
-	dispatchKnownLen int
-	dispatchPrepends int
-	dispatchStates   map[*consumer]dispatchConsumerState
-	dispatchNextDue  time.Time
-	dispatchScanned  uint64
+	spec         driver.DestinationSpec
+	messages     []*queuedMessage
+	consumers    map[*consumer]struct{}
+	affinity     map[affinityKey]*consumer
+	order        []*consumer
+	next         map[string]int
+	delayChanged bool
 }
 
-// affinityKey identifies one group's key affinity on one destination. Holding
-// affinity per group is what lets two groups on a destination each keep their
-// own consumer for a key: a single holder would duplicate the message into the
-// group that already has it and withhold it from the other.
+// affinityKey identifies one group's key affinity on one destination. A single holder per
+// key would give the message twice to the holder's group and withhold it from the others.
 type affinityKey struct {
 	group string
 	key   string
 }
 
+// groupState is one named group's claim on destinations. positions holds the sequence
+// floor set when the group joined a destination; settlement never moves it. members
+// outlives the group's consumers, so a message the group has not received is not retired
+// by the groups that are still attached.
 type groupState struct {
 	positions map[string]uint64
-	// members holds every destination this group has attached to, for the
-	// life of the connection. Membership outlives the consumers that created
-	// it, so a message the group has not been given is not retired by the
-	// groups that are still attached.
-	members map[string]bool
+	members   map[string]bool
+}
+
+// deliveryTarget identifies the scope of per-target retry state: a named
+// consumer group, or an individual ungrouped consumer.
+type deliveryTarget struct {
+	group    string
+	consumer *consumer
+}
+
+type messageAttempt struct {
+	deliveryCount int
+	due           time.Time
 }
 
 type queuedMessage struct {
@@ -296,14 +362,46 @@ type queuedMessage struct {
 	due             time.Time
 	key             string
 	deliveredGroups map[string]bool
+	attempts        map[deliveryTarget]messageAttempt
 }
 
-type dispatchConsumerState struct {
-	stopped     bool
-	draining    bool
-	paused      bool
-	outstanding int
-	unsettled   int
+func (m *queuedMessage) attemptKey(cs *consumer) deliveryTarget {
+	if cs.cfg.Group != "" {
+		return deliveryTarget{group: cs.cfg.Group}
+	}
+	return deliveryTarget{consumer: cs}
+}
+
+func (m *queuedMessage) effectiveDue(cs *consumer) time.Time {
+	if cs != nil && m.attempts != nil {
+		if att, ok := m.attempts[m.attemptKey(cs)]; ok && !att.due.IsZero() {
+			return att.due
+		}
+	}
+	return m.due
+}
+
+func (m *queuedMessage) effectiveDeliveryCount(cs *consumer) int {
+	if cs != nil && m.attempts != nil {
+		if att, ok := m.attempts[m.attemptKey(cs)]; ok {
+			return att.deliveryCount
+		}
+	}
+	return m.deliveryCount
+}
+
+func (m *queuedMessage) recordRequeue(cs *consumer, now time.Time) {
+	if m.attempts == nil {
+		m.attempts = make(map[deliveryTarget]messageAttempt)
+	}
+	key := m.attemptKey(cs)
+	att := m.attempts[key]
+	att.deliveryCount++
+	att.due = now
+	m.attempts[key] = att
+	if m.deliveredGroups != nil {
+		delete(m.deliveredGroups, cs.cfg.Group)
+	}
 }
 
 // Capabilities returns the capabilities of this connection.
@@ -313,7 +411,7 @@ func (c *conn) Capabilities() driver.Capabilities { return c.caps }
 func (c *conn) BrokerInfo() driver.BrokerInfo { return c.info }
 
 // Admin returns the topology administration surface for this connection.
-func (c *conn) Admin() driver.Admin { return &admin{operations: &adminOperations{conn: c}} }
+func (c *conn) Admin() driver.Admin { return &admin{conn: c} }
 
 // Producer creates a producer using cfg.
 func (c *conn) Producer(ctx context.Context, cfg driver.ProducerConfig) (driver.Producer, error) {
@@ -334,6 +432,9 @@ func (c *conn) Consumer(ctx context.Context, cfg driver.ConsumerConfig) (driver.
 	return c.newConsumer(ctx, cfg, 0)
 }
 
+// newConsumer creates a consumer. A positive ackDeadline requeues a delivery left
+// unsettled for that long, in place of a broker's consumer timeout. Only the conformance
+// deadline fixture sets one.
 func (c *conn) newConsumer(ctx context.Context, cfg driver.ConsumerConfig, ackDeadline time.Duration) (driver.Consumer, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, classify("consumer", driver.KindTransient, err)
@@ -341,58 +442,67 @@ func (c *conn) newConsumer(ctx context.Context, cfg driver.ConsumerConfig, ackDe
 	if len(cfg.Destinations) == 0 {
 		return nil, classify("consumer", driver.KindFatal, errors.New("no destinations"))
 	}
+	destinations := dedupStrings(cfg.Destinations)
+	cfg.Destinations = append([]string(nil), destinations...)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || c.closing {
 		return nil, classify("consumer", driver.KindFatal, driver.ErrResourcesOutstanding)
 	}
-	for _, name := range cfg.Destinations {
+	for _, name := range destinations {
 		if _, ok := c.destinations[name]; !ok {
 			return nil, classify("consumer", driver.KindNotFound, driver.ErrDestinationMissing)
 		}
 	}
-	for _, name := range cfg.Destinations {
+	for _, name := range destinations {
 		for existing := range c.destinations[name].consumers {
-			if cfg.Exclusive || existing.cfg.Exclusive {
+			if existing.cfg.Group == cfg.Group && (cfg.Exclusive || existing.cfg.Exclusive) {
 				return nil, classify("consumer", driver.KindFatal, errors.New("exclusive consumer already attached"))
 			}
 		}
 	}
-	var group *groupState
-	createdGroup := false
-	startAfter := make(map[string]uint64, len(cfg.Destinations))
+	startAfter := make(map[string]uint64, len(destinations))
 	if cfg.Group != "" {
-		group = c.groups[cfg.Group]
+		group := c.groups[cfg.Group]
 		if group == nil {
-			createdGroup = true
 			group = &groupState{
-				positions: make(map[string]uint64, len(cfg.Destinations)),
-				members:   make(map[string]bool, len(cfg.Destinations)),
+				positions: make(map[string]uint64, len(destinations)),
+				members:   make(map[string]bool, len(destinations)),
 			}
 			c.groups[cfg.Group] = group
-			if cfg.StartAt == driver.StartLatest {
-				for _, name := range cfg.Destinations {
+		}
+		var newlyJoined []string
+		for _, name := range destinations {
+			if !group.members[name] {
+				group.members[name] = true
+				if cfg.StartAt == driver.StartLatest {
 					group.positions[name] = c.nextMessage.Load()
+				} else {
+					newlyJoined = append(newlyJoined, name)
 				}
 			}
-		}
-		for _, name := range cfg.Destinations {
 			startAfter[name] = group.positions[name]
-			group.members[name] = true
 		}
-		if createdGroup && cfg.StartAt != driver.StartLatest {
-			c.replayHistoryLocked(cfg.Group, cfg.Destinations, startAfter)
+		if len(newlyJoined) > 0 {
+			c.replayHistoryLocked(cfg.Group, newlyJoined, startAfter)
 		}
 	} else if cfg.StartAt == driver.StartLatest {
-		for _, name := range cfg.Destinations {
+		for _, name := range destinations {
 			startAfter[name] = c.nextMessage.Load()
 		}
 	}
-	capacity := max(cfg.Prefetch, 1)
+	// The channel holds every delivery the budget admits, so a dispatch never blocks.
+	capacity := cfg.Prefetch
+	if capacity <= 0 {
+		capacity = 0
+		for _, name := range destinations {
+			capacity += destinationLimit(cfg, name)
+		}
+	}
 	cs := &consumer{
 		conn:         c,
 		cfg:          cfg,
-		destinations: append([]string(nil), cfg.Destinations...),
+		destinations: destinations,
 		messages:     make(chan driver.InboundMessage, capacity),
 		errs:         make(chan error, 1),
 		paused:       make(map[string]bool),
@@ -402,7 +512,7 @@ func (c *conn) newConsumer(ctx context.Context, cfg driver.ConsumerConfig, ackDe
 		ackDeadline:  ackDeadline,
 		inflight:     make(map[*settler]struct{}),
 	}
-	for _, name := range cfg.Destinations {
+	for _, name := range destinations {
 		c.destinations[name].consumers[cs] = struct{}{}
 		c.destinations[name].order = append(c.destinations[name].order, cs)
 	}
@@ -428,19 +538,15 @@ func (c *conn) replayHistoryLocked(group string, destinations []string, startAft
 			}
 			deliveredGroups := make(map[string]bool, len(c.groups))
 			for existing, state := range c.groups {
-				// A group that never attached to this destination is not a
-				// member of it, so the replayed copy must not wait on a group
-				// that will never be given the message.
+				// This group never joined the destination, so the copy must not wait for it.
 				if !state.members[name] {
 					continue
 				}
 				deliveredGroups[existing] = existing != group
 			}
-			// The anonymous group has no groupState, so the loop above never
-			// sets it. Replay runs only for a newly created named group, so the
-			// anonymous group has no claim on the copy. Leaving its entry false
-			// would make messageComplete hold the copy for an attached ungrouped
-			// consumer that was already offered the original.
+			// Replay serves only a new named group, and the loop above does not cover the
+			// anonymous group. Leaving it unmarked would offer the copy to an attached
+			// ungrouped consumer that already received the original.
 			deliveredGroups[""] = true
 			dest.messages = append(dest.messages, &queuedMessage{
 				message:         cloneOutbound(original.message),
@@ -448,22 +554,17 @@ func (c *conn) replayHistoryLocked(group string, destinations []string, startAft
 				deliveryCount:   original.deliveryCount,
 				sequence:        original.sequence,
 				due:             original.due,
+				key:             string(original.message.Key),
 				deliveredGroups: deliveredGroups,
 			})
 		}
+		slices.SortStableFunc(dest.messages, func(a, b *queuedMessage) int { return cmp.Compare(a.sequence, b.sequence) })
 	}
 }
 
-// recordHistoryLocked appends entry to destination's replay history, evicting
-// the oldest entry once the history holds maxDestinationHistory of them. The
-// caller must hold c.mu.
-//
-// Eviction drops the oldest entry and appends the new one to what is left, so
-// the copy the append needs happens only when the backing array runs out of
-// room rather than on every publish at the cap: the slice the readers see stays
-// exactly maxDestinationHistory entries, holding the newest ones, while the
-// capacity the append consumes shrinks by one per publish and is rebuilt once
-// per fraction of the cap.
+// recordHistoryLocked appends entry to destination's replay history, evicting the oldest entry at capacity.
+// Eviction re-slices, so a publish at capacity copies the history only when append runs
+// out of backing array, not every time.
 func (c *conn) recordHistoryLocked(destination string, entry *queuedMessage) {
 	entry.enqueuedAt = c.clock.Now()
 	entries := c.history[destination]
@@ -552,9 +653,10 @@ func (c *conn) pump() {
 			c.mu.Unlock()
 			return
 		}
-		c.expireDeadlinesLocked()
-		c.dispatchLocked()
-		next, ok := c.nextDueLocked()
+		now := c.clock.Now()
+		c.expireDeadlinesAtLocked(now)
+		c.dispatchAtLocked(now)
+		next, ok := c.nextDueAtLocked(now)
 		c.mu.Unlock()
 		if !ok {
 			select {
@@ -564,7 +666,7 @@ func (c *conn) pump() {
 			}
 			continue
 		}
-		d := max(next.Sub(c.clock.Now()), 0)
+		d := max(next.Sub(now), 0)
 		t := c.clock.Timer(d)
 		select {
 		case <-t.C:
@@ -577,31 +679,29 @@ func (c *conn) pump() {
 	}
 }
 
-// nextDueLocked returns the earliest time the pump has work to do. A past-due
-// message no group can take is left out: its due time never clears, so counting
-// it would arm a zero-length timer on every pass for as long as it waits. That
-// is safe only because every change that can make it takeable (attach, resume,
-// settle, stop, release, requeue and the injected fault) dispatches and calls
-// signalWake under c.mu, and ack-deadline expiry runs in the pump itself.
-//
-// A message takingGroup accepts but whose consumer channel is full stays
-// counted, and the pump keeps polling it. The application drains Messages()
-// directly, so nothing would wake the pump when space appears.
-func (c *conn) nextDueLocked() (time.Time, bool) {
-	now := c.clock.Now()
+// nextDueAtLocked returns the earliest future timer wake time for deferred
+// messages, retry backoffs, and ack deadlines. Past-due messages are skipped
+// because dispatchAtLocked(now) just attempted every eligible non-full consumer.
+// Counting one that no consumer can take would arm a zero-length timer on every pass.
+// Skipping it is safe only because every change that can make it takeable (attach,
+// resume, settle, stop, release, requeue) dispatches and calls signalWake under c.mu.
+func (c *conn) nextDueAtLocked(now time.Time) (time.Time, bool) {
 	var next time.Time
 	for _, dest := range c.destinations {
 		for _, message := range dest.messages {
-			if message.due.IsZero() {
-				continue
+			if !message.due.IsZero() && now.Before(message.due) {
+				next = minTime(next, message.due)
 			}
-			if !now.Before(message.due) {
-				if _, holder, members := dest.takingGroup(message); holder == nil && members == 0 {
+			for target, att := range message.attempts {
+				if att.due.IsZero() || message.deliveredGroups[target.group] {
 					continue
 				}
-			}
-			if next.IsZero() || message.due.Before(next) {
-				next = message.due
+				if target.consumer != nil && (target.consumer.stopped || target.consumer.draining) {
+					continue
+				}
+				if now.Before(att.due) {
+					next = minTime(next, att.due)
+				}
 			}
 		}
 	}
@@ -611,24 +711,48 @@ func (c *conn) nextDueLocked() (time.Time, bool) {
 		}
 		for delivery := range consumer.inflight {
 			due := delivery.deliveredAt.Add(consumer.ackDeadline)
-			if next.IsZero() || due.Before(next) {
-				next = due
-			}
+			next = minTime(next, due)
 		}
 	}
 	return next, !next.IsZero()
 }
 
+func minTime(current, candidate time.Time) time.Time {
+	if candidate.IsZero() {
+		return current
+	}
+	if current.IsZero() || candidate.Before(current) {
+		return candidate
+	}
+	return current
+}
+
+func sortedInflight(inflight map[*settler]struct{}, filter func(*settler) bool) []*settler {
+	out := make([]*settler, 0, len(inflight))
+	for delivery := range inflight {
+		if filter == nil || filter(delivery) {
+			out = append(out, delivery)
+		}
+	}
+	slices.SortFunc(out, func(a, b *settler) int {
+		return cmp.Compare(a.message.sequence, b.message.sequence)
+	})
+	return out
+}
+
 func (c *conn) expireDeadlinesLocked() {
-	now := c.clock.Now()
+	c.expireDeadlinesAtLocked(c.clock.Now())
+}
+
+func (c *conn) expireDeadlinesAtLocked(now time.Time) {
 	for consumer := range c.consumers {
 		if consumer.ackDeadline <= 0 {
 			continue
 		}
-		for delivery := range consumer.inflight {
-			if now.Before(delivery.deliveredAt.Add(consumer.ackDeadline)) {
-				continue
-			}
+		deliveries := sortedInflight(consumer.inflight, func(d *settler) bool {
+			return !now.Before(d.deliveredAt.Add(consumer.ackDeadline))
+		})
+		for _, delivery := range deliveries {
 			c.requeueDeliveryLocked(delivery, now)
 		}
 	}
@@ -642,31 +766,66 @@ func (c *conn) requeueDeliveryLocked(delivery *settler, now time.Time) {
 	}
 	delivery.retireLocked()
 	delivery.mu.Unlock()
+	delivery.consumer.drainRetiredLocked()
 	consumer := delivery.consumer
 	name := delivery.message.message.Destination
-	delivery.message.deliveryCount++
-	delivery.message.due = now
-	if delivery.message.deliveredGroups != nil {
-		delete(delivery.message.deliveredGroups, consumer.cfg.Group)
-	}
+	delivery.message.recordRequeue(consumer, now)
 	if dest, ok := c.destinations[name]; ok {
 		dest.requeueLocked(delivery.message)
 	}
 }
 
-// requeueLocked returns message to the head of the destination's queue unless
-// it is already there. A message stays queued while any member group has not
-// been given it, so a requeue from a group that already holds it must not add a
-// second entry: the duplicate would outlive the delivery that created it,
-// because every group would already hold the message and no consumer would
-// ever be eligible for the extra copy.
+// drainRetiredLocked removes already-retired deliveries sitting unread in
+// cs.messages while preserving the FIFO order of live deliveries.
+// Caller must hold c.mu.
+func (cs *consumer) drainRetiredLocked() {
+	if cs.stopped {
+		return
+	}
+	n := len(cs.messages)
+	if n == 0 {
+		return
+	}
+	var kept []driver.InboundMessage
+	for range n {
+		select {
+		case msg, ok := <-cs.messages:
+			if !ok {
+				return
+			}
+			if s, ok := msg.Settle.(*settler); ok && s.settled {
+				continue
+			}
+			kept = append(kept, msg)
+		default:
+			goto restore
+		}
+	}
+restore:
+	for _, msg := range kept {
+		select {
+		case cs.messages <- msg:
+		default:
+		}
+	}
+}
+
+// requeueLocked inserts message at its ascending sequence position unless it is
+// already present in the destination queue. A message stays queued while any member
+// group still lacks it, so a requeue can find it there. A second entry would never
+// leave: once every group holds the message, no consumer is eligible for the extra copy.
 func (d *destination) requeueLocked(message *queuedMessage) {
 	if slices.Contains(d.messages, message) {
 		return
 	}
-	d.messages = append([]*queuedMessage{message}, d.messages...)
-	d.dispatchCursor = 0
-	d.dispatchPrepends++
+	idx := len(d.messages)
+	for i, existing := range d.messages {
+		if message.sequence < existing.sequence {
+			idx = i
+			break
+		}
+	}
+	d.messages = slices.Insert(d.messages, idx, message)
 }
 
 func (c *conn) dropInFlightLocked(op string) {
@@ -676,49 +835,12 @@ func (c *conn) dropInFlightLocked(op string) {
 		case consumer.errs <- classify(op, driver.KindTransient, errors.New("injected connection fault")):
 		default:
 		}
-		for delivery := range consumer.inflight {
+		for _, delivery := range sortedInflight(consumer.inflight, nil) {
 			c.requeueDeliveryLocked(delivery, now)
 		}
 	}
 	c.dispatchLocked()
 	c.signalWake()
-}
-
-func (d *destination) resetDispatchLocked() {
-	d.dispatchCursor = 0
-	d.dispatchKnownLen = 0
-	d.dispatchPrepends = 0
-	d.dispatchNextDue = time.Time{}
-}
-
-func (d *destination) prepareDispatch(now time.Time) {
-	if len(d.messages) < d.dispatchKnownLen {
-		d.resetDispatchLocked()
-	}
-	if d.dispatchPrepends > 0 {
-		d.dispatchCursor = 0
-	}
-	newMessages := len(d.messages) - d.dispatchKnownLen - d.dispatchPrepends
-	if newMessages <= 0 {
-		d.dispatchKnownLen = len(d.messages)
-		d.dispatchPrepends = 0
-		return
-	}
-	start := len(d.messages) - newMessages
-	for _, message := range d.messages[start:] {
-		if message.enqueuedAt.IsZero() {
-			message.enqueuedAt = now
-		}
-		if message.key == "" && len(message.message.Key) != 0 {
-			message.key = string(message.message.Key)
-		}
-		if !message.due.IsZero() &&
-			(d.dispatchNextDue.IsZero() || message.due.Before(d.dispatchNextDue)) {
-			d.dispatchNextDue = message.due
-		}
-	}
-	d.dispatchKnownLen = len(d.messages)
-	d.dispatchPrepends = 0
 }
 
 func (d *destination) hasEligibleConsumer() bool {
@@ -733,109 +855,47 @@ func (d *destination) hasEligibleConsumer() bool {
 	return false
 }
 
-func (d *destination) dispatchStateChanged() bool {
-	if d.dispatchStates == nil {
-		d.dispatchStates = make(map[*consumer]dispatchConsumerState)
-		return true
+func (c *conn) recordDeliveryLocked(dest *destination, cs *consumer, msg *queuedMessage, delivery *settler, idx int) {
+	cs.outstanding++
+	cs.unsettled[dest.spec.Name]++
+	cs.inflight[delivery] = struct{}{}
+	if msg.deliveredGroups == nil {
+		msg.deliveredGroups = make(map[string]bool)
 	}
-	if len(d.dispatchStates) != len(d.order) {
-		return true
+	msg.deliveredGroups[cs.cfg.Group] = true
+	key := msg.key
+	if key != "" {
+		dest.affinity[affinityKey{group: cs.cfg.Group, key: key}] = cs
+		cs.unsettledKey[deliveryKey{destination: dest.spec.Name, key: key}]++
 	}
-	for _, consumer := range d.order {
-		previous, ok := d.dispatchStates[consumer]
-		if !ok || previous != d.consumerState(consumer) {
-			return true
-		}
-	}
-	return false
-}
-
-func (d *destination) rememberDispatchState() {
-	clear(d.dispatchStates)
-	for _, consumer := range d.order {
-		d.dispatchStates[consumer] = d.consumerState(consumer)
-	}
-}
-
-func (d *destination) consumerState(consumer *consumer) dispatchConsumerState {
-	return dispatchConsumerState{
-		stopped:     consumer.stopped,
-		draining:    consumer.draining,
-		paused:      consumer.paused[d.spec.Name],
-		outstanding: consumer.outstanding,
-		unsettled:   consumer.unsettled[d.spec.Name],
+	if idx >= 0 && c.messageComplete(dest, msg) {
+		dest.messages = append(dest.messages[:idx], dest.messages[idx+1:]...)
 	}
 }
 
 func (c *conn) dispatchLocked() {
-	now := c.clock.Now()
-destinationLoop:
+	c.dispatchAtLocked(c.clock.Now())
+}
+
+func (c *conn) dispatchAtLocked(now time.Time) {
 	for _, name := range c.destinationNamesLocked() {
 		dest := c.destinations[name]
-		dest.prepareDispatch(now)
-		stateChanged := dest.dispatchStateChanged()
-		if stateChanged {
-			dest.dispatchCursor = 0
-			if !dest.dispatchNextDue.IsZero() && !now.Before(dest.dispatchNextDue) {
-				dest.dispatchNextDue = time.Time{}
-			}
-		}
-		if !dest.hasEligibleConsumer() {
-			dest.rememberDispatchState()
-			continue
-		}
-		if !dest.dispatchNextDue.IsZero() && !now.Before(dest.dispatchNextDue) {
-			dest.dispatchCursor = 0
-			dest.dispatchNextDue = time.Time{}
-		}
-		if dest.dispatchCursor > len(dest.messages) {
-			dest.dispatchCursor = 0
-		}
-	dispatchLoop:
-		for dest.dispatchCursor < len(dest.messages) {
-			i := dest.dispatchCursor
+		for i := 0; i < len(dest.messages) && dest.hasEligibleConsumer(); {
 			msg := dest.messages[i]
-			dest.dispatchCursor++
-			dest.dispatchScanned++
-			if !msg.due.IsZero() && now.Before(msg.due) {
-				if dest.dispatchNextDue.IsZero() || msg.due.Before(dest.dispatchNextDue) {
-					dest.dispatchNextDue = msg.due
-				}
-				continue
+			if msg.attempts == nil && !dest.delayChanged && now.Before(msg.due) {
+				break // Messages are in sequence order under one delay, so every later one is due later still.
 			}
-			cs := dest.pickConsumer(msg)
+			cs := dest.selectConsumer(msg, now)
 			if cs == nil {
+				i++
 				continue
 			}
-			inbound, delivery := c.inboundLocked(cs, dest.spec.Name, msg)
-			select {
-			case cs.messages <- inbound:
-				cs.outstanding++
-				cs.unsettled[dest.spec.Name]++
-				cs.inflight[delivery] = struct{}{}
-				if msg.deliveredGroups == nil {
-					msg.deliveredGroups = make(map[string]bool)
-				}
-				msg.deliveredGroups[cs.cfg.Group] = true
-				key := msg.key
-				if key != "" {
-					dest.affinity[affinityKey{group: cs.cfg.Group, key: key}] = cs
-					cs.unsettledKey[deliveryKey{destination: dest.spec.Name, key: key}]++
-				}
-				if c.messageComplete(dest, msg) {
-					dest.messages = append(dest.messages[:i], dest.messages[i+1:]...)
-					dest.dispatchKnownLen = len(dest.messages)
-				}
-				dest.dispatchCursor = i
-				if !dest.hasEligibleConsumer() {
-					break dispatchLoop
-				}
-			default:
-				continue destinationLoop
-			}
+			inbound, delivery := c.inboundAtLocked(cs, dest.spec.Name, msg, now)
+			// This cannot block while c.mu is held: the channel has room for the whole
+			// budget, and a retired delivery leaves it before its slot is freed.
+			cs.messages <- inbound
+			c.recordDeliveryLocked(dest, cs, msg, delivery, i)
 		}
-		dest.dispatchKnownLen = len(dest.messages)
-		dest.rememberDispatchState()
 	}
 }
 
@@ -848,98 +908,50 @@ func (c *conn) destinationNamesLocked() []string {
 	return names
 }
 
-// pickConsumer selects the consumer that takes message next, or nil when no
-// group can take it now. The group comes from takingGroup. A group with an
-// affinity consumer for the key uses it. A group with no affinity for the key
-// round-robins among its own eligible consumers, so one group's keys never
-// select another group's consumer.
-func (d *destination) pickConsumer(message *queuedMessage) *consumer {
-	group, holder, members := d.takingGroup(message)
-	if holder != nil {
-		return holder
-	}
-	if members == 0 {
-		return nil
-	}
-	next := d.next[group] % members
-	d.next[group] = next + 1
-	for _, candidate := range d.order {
-		if candidate.cfg.Group != group || !candidate.eligibleFor(message, d.spec.Name) {
+// selectConsumer picks the next consumer message can be handed to now. Groups are
+// tried in attach order; a key held by one consumer goes only to that consumer. A holder
+// that cannot take the message makes only its own group wait, not the groups behind it.
+func (d *destination) selectConsumer(message *queuedMessage, now time.Time) *consumer {
+	for i, first := range d.order {
+		group := first.cfg.Group
+		if message.deliveredGroups[group] || slices.ContainsFunc(d.order[:i], func(cs *consumer) bool { return cs.cfg.Group == group }) {
 			continue
 		}
-		if next == 0 {
-			return candidate
+		holder := d.affinity[affinityKey{group: group, key: message.key}]
+		var ready []*consumer
+		for _, cs := range d.order[i:] {
+			if cs.cfg.Group != group || (holder != nil && cs != holder) || !cs.eligibleFor(message, d.spec.Name) {
+				continue
+			}
+			if now.Before(message.effectiveDue(cs)) {
+				continue
+			}
+			ready = append(ready, cs)
 		}
-		next--
+		if len(ready) == 0 {
+			continue
+		}
+		if holder != nil {
+			return holder
+		}
+		// A consumer without a prefetch budget gets a second message only when no group peer is idle.
+		busy := func(cs *consumer) bool { return cs.cfg.Prefetch <= 0 && len(cs.messages) > 0 }
+		if slices.ContainsFunc(ready, func(cs *consumer) bool { return !busy(cs) }) {
+			ready = slices.DeleteFunc(ready, busy)
+		}
+		next := d.next[group] % len(ready)
+		d.next[group] = next + 1
+		return ready[next]
 	}
 	return nil
 }
 
-// takingGroup finds the group that takes message next, without changing any
-// dispatch state, so the pump's deadline asks the same question pickConsumer
-// does. Groups are considered one at a time, in the order their consumers
-// attached, and each group is considered once per selection, at the first
-// consumer that still represents it. A group that already holds the message has
-// nothing to take. A group with an affinity consumer for the key returns it as
-// the holder, and is skipped for now when that consumer cannot take the
-// message, so one group's holder never withholds the message from the groups
-// behind it. Otherwise the count is the group's eligible consumers. A nil
-// holder with a zero count means no group can take the message now.
-func (d *destination) takingGroup(message *queuedMessage) (string, *consumer, int) {
-	key := message.key
-	for index, cs := range d.order {
-		group := cs.cfg.Group
-		if message.deliveredGroups[group] {
-			continue
-		}
-		// The first attached consumer of a group has no earlier consumer that
-		// could have represented it, and this runs once per queued message per
-		// dispatch pass, so that case skips the scan.
-		if index > 0 && representedEarlier(d.order[:index], group) {
-			continue
-		}
-		if key != "" {
-			if holder := d.affinity[affinityKey{group: group, key: key}]; holder != nil {
-				if holder.eligibleFor(message, d.spec.Name) {
-					return group, holder, 0
-				}
-				continue
-			}
-		}
-		count := 0
-		for _, candidate := range d.order {
-			if candidate.cfg.Group == group && candidate.eligibleFor(message, d.spec.Name) {
-				count++
-			}
-		}
-		if count > 0 {
-			return group, nil, count
-		}
-	}
-	return "", nil, 0
-}
-
-// representedEarlier reports whether a consumer attached before the one being
-// considered already stands for group, so each group is considered once.
-func representedEarlier(earlier []*consumer, group string) bool {
-	for _, cs := range earlier {
-		if cs.cfg.Group == group {
-			return true
-		}
-	}
-	return false
-}
-
-// messageComplete reports whether every group with a claim on the destination
-// has been given message. A named group keeps its claim after its consumers
-// leave, so a message that group has not been given keeps waiting for it. A
-// group created after the message was published has no claim on it: its floor
-// on the destination is at or above the message's sequence, and visible can
-// never offer it the message, so waiting for it would strand the message for
-// the life of the connection. The anonymous group has no claim of its own and
-// counts only while an ungrouped consumer is attached, which is what keeps
-// ungrouped delivery stateless. A destination with no group at all retires
-// nothing.
+// messageComplete reports whether every group with a claim on dest has received message.
+// A named group keeps its claim after its consumers leave, so the message waits for it. A
+// group whose floor is at or above the message has no claim: visible never offers it the
+// message, so waiting for it would strand the message for the life of the connection. The
+// anonymous group counts only while an ungrouped consumer is attached. A destination with
+// no claim at all retires nothing.
 func (c *conn) messageComplete(dest *destination, message *queuedMessage) bool {
 	groups := 0
 	for name, group := range c.groups {
@@ -955,6 +967,9 @@ func (c *conn) messageComplete(dest *destination, message *queuedMessage) bool {
 		if cs.stopped || cs.draining || cs.cfg.Group != "" {
 			continue
 		}
+		if message.sequence <= cs.startAfter[dest.spec.Name] {
+			continue
+		}
 		groups++
 		if !message.deliveredGroups[""] {
 			return false
@@ -967,14 +982,15 @@ func (c *consumer) canReceive(destination string) bool {
 	if c.cfg.Prefetch > 0 && c.outstanding >= c.cfg.Prefetch {
 		return false
 	}
-	limit, ok := c.cfg.PerDestination[destination]
+	return c.unsettled[destination] < destinationLimit(c.cfg, destination)
+}
+
+func destinationLimit(cfg driver.ConsumerConfig, destination string) int {
+	limit, ok := cfg.PerDestination[destination]
 	if !ok {
-		limit = c.cfg.Prefetch
+		limit = cfg.Prefetch
 	}
-	if limit < 1 {
-		limit = 1
-	}
-	return c.unsettled[destination] < limit
+	return max(limit, 1)
 }
 
 func (c *consumer) visible(message *queuedMessage, destination string) bool {
@@ -990,16 +1006,16 @@ func (c *consumer) eligibleFor(message *queuedMessage, destination string) bool 
 		c.canReceive(destination) && c.visible(message, destination)
 }
 
-func (c *conn) inboundLocked(cs *consumer, destination string, msg *queuedMessage) (driver.InboundMessage, *settler) {
+func (c *conn) inboundAtLocked(cs *consumer, destination string, msg *queuedMessage, now time.Time) (driver.InboundMessage, *settler) {
 	c.nextRef.Add(1)
-	delivery := &settler{conn: c, consumer: cs, message: msg, deliveredAt: c.clock.Now()}
+	delivery := &settler{conn: c, consumer: cs, message: msg, deliveredAt: now}
 	return driver.InboundMessage{
 		Destination:      destination,
 		Key:              cloneBytes(msg.message.Key),
 		Headers:          cloneHeaders(msg.message.Headers),
 		Body:             cloneBytes(msg.message.Body),
-		DeliveryCount:    deliveryCount(cs.cfg.Effective, msg.deliveryCount),
-		ReceivedAt:       c.clock.Now(),
+		DeliveryCount:    deliveryCount(cs.effectiveCapabilities(), msg.effectiveDeliveryCount(cs)),
+		ReceivedAt:       now,
 		EnqueuedAt:       msg.enqueuedAt,
 		EnqueuedAtSource: driver.EnqueueSourceBroker,
 		Ref:              driver.BrokerRef{Tag: c.nextRef.Load(), Raw: destination},
@@ -1012,7 +1028,7 @@ func (c *consumer) Backlog(ctx context.Context) (map[string]driver.BacklogSample
 	if err := ctx.Err(); err != nil {
 		return nil, classify("backlog", driver.KindTransient, err)
 	}
-	if !c.cfg.Effective.LagQueryable {
+	if !c.effectiveCapabilities().LagQueryable {
 		return nil, classify("backlog", driver.KindFatal, driver.ErrUnsupported)
 	}
 	c.conn.mu.Lock()
@@ -1026,22 +1042,38 @@ func (c *consumer) Backlog(ctx context.Context) (map[string]driver.BacklogSample
 		if !ok {
 			return nil, classify("backlog", driver.KindNotFound, driver.ErrDestinationMissing)
 		}
-		messages := destination.messages
-		sample := driver.BacklogSample{Lag: int64(len(messages))}
-		for _, message := range messages {
-			if message.enqueuedAt.IsZero() {
-				continue
-			}
-			if sample.HeadEnqueuedAt.IsZero() || message.enqueuedAt.Before(sample.HeadEnqueuedAt) {
-				sample.HeadEnqueuedAt = message.enqueuedAt
-			}
-		}
-		if !sample.HeadEnqueuedAt.IsZero() {
-			sample.HeadSource = driver.EnqueueSourceBroker
-		}
-		out[name] = sample
+		out[name] = c.backlogSampleLocked(destination, name)
 	}
 	return out, nil
+}
+
+func (c *consumer) backlogSampleLocked(dest *destination, name string) driver.BacklogSample {
+	var sample driver.BacklogSample
+	group := c.cfg.Group
+	for _, message := range dest.messages {
+		if !c.visible(message, name) || message.deliveredGroups[group] {
+			continue
+		}
+		sample.Lag++
+		if !message.enqueuedAt.IsZero() &&
+			(sample.HeadEnqueuedAt.IsZero() || message.enqueuedAt.Before(sample.HeadEnqueuedAt)) {
+			sample.HeadEnqueuedAt = message.enqueuedAt
+		}
+	}
+	if !sample.HeadEnqueuedAt.IsZero() {
+		sample.HeadSource = driver.EnqueueSourceBroker
+	}
+	return sample
+}
+
+func dedupStrings(values []string) []string {
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if !slices.Contains(out, value) {
+			out = append(out, value)
+		}
+	}
+	return out
 }
 
 func deliveryCount(caps driver.Capabilities, count int) int {

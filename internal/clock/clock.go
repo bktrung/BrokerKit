@@ -17,11 +17,11 @@ type Clock interface {
 // Timer fires once and can be stopped before it fires.
 type Timer struct {
 	C    <-chan time.Time
-	stop func() bool
+	impl interface{ Stop() bool }
 }
 
 // Stop prevents the Timer from firing and reports whether it was stopped.
-func (t Timer) Stop() bool { return t.stop() }
+func (t Timer) Stop() bool { return t.impl.Stop() }
 
 // Ticker fires repeatedly until stopped. Stop does not close C.
 type Ticker struct {

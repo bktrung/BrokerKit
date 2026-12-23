@@ -1,56 +1,30 @@
-package f1
+package brokerkit
 
 import (
-	"net"
 	"net/url"
 	"strconv"
 	"strings"
 )
 
-// endpointAddress parses the first configured endpoint into its host and port.
-// A string with a scheme uses net/url so userinfo, path and query never reach
-// the result. One without a scheme uses net.SplitHostPort and falls back to
-// the bare host. Empty or unparsable input gives "", 0.
+// endpointAddress parses the first configured endpoint into its host and port,
+// so userinfo, path and query never reach the result. Empty or unparsable input
+// gives "", 0, and a missing port gives 0.
 func endpointAddress(endpoint string) (string, int) {
-	if endpoint == "" {
+	if !strings.Contains(endpoint, "://") {
+		endpoint = "//" + endpoint
+	}
+	parsed, err := url.Parse(endpoint)
+	if err != nil || parsed.Hostname() == "" {
 		return "", 0
 	}
-	if strings.Contains(endpoint, "://") {
-		parsed, err := url.Parse(endpoint)
-		if err != nil {
-			return "", 0
-		}
-		host := parsed.Hostname()
-		if host == "" {
-			return "", 0
-		}
-		portText := parsed.Port()
-		if portText == "" {
-			return host, 0
-		}
-		port, err := strconv.Atoi(portText)
-		if err != nil {
-			return "", 0
-		}
-		return host, port
-	}
-	host, portText, err := net.SplitHostPort(endpoint)
-	if err == nil {
-		if host == "" {
-			return "", 0
-		}
-		port, convErr := strconv.Atoi(portText)
-		if convErr != nil {
-			return "", 0
-		}
-		return host, port
-	}
-	if strings.ContainsAny(endpoint, " /?#@") {
+	// url.Parse splits an unbracketed IPv6 address or a joined endpoint list at
+	// its last colon, which would report a host that does not exist.
+	if !strings.HasPrefix(parsed.Host, "[") && strings.Count(parsed.Host, ":") > 1 {
 		return "", 0
 	}
-	trimmed := strings.Trim(endpoint, "[]")
-	if trimmed == "" || strings.Contains(trimmed, ":") {
+	port, err := strconv.Atoi(parsed.Port())
+	if err != nil && parsed.Port() != "" {
 		return "", 0
 	}
-	return trimmed, 0
+	return parsed.Hostname(), port
 }

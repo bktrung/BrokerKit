@@ -1,9 +1,9 @@
-package f1
+package brokerkit
 
 import (
 	"time"
 
-	"github.com/bktrung/edm_sdk/internal/sched"
+	"github.com/bktrung/brokerkit/internal/sched"
 )
 
 // deadlinePromotionWindow bounds deadline_promoted to one event per lane per
@@ -34,7 +34,7 @@ type promotionLimiter struct {
 // checks the observer: runDispatchPipeline calls it only when
 // r.client.observer is set, which is what keeps the nil path free of maps.
 func newPromotionLimiter(r *Runner) *promotionLimiter {
-	plan := runnerLanePlan(r)
+	plan := r.currentPlan().lanes
 	table := make(map[string]runnerLane, len(plan))
 	for _, lane := range plan {
 		table[lane.id] = lane

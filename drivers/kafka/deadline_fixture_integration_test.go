@@ -11,14 +11,15 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/driver/conformance"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/driver/conformance"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
-// deadlineFixture models a Kafka consumer that dies before committing. Kafka has
-// no per-message ack deadline, so Advance returns delivered, unsettled records
-// by releasing and reopening the consumer on the same group.
+// deadlineFixture models an ack deadline, which Kafka does not have, as a consumer that dies
+// before committing. When Advance expires any outstanding delivery, it releases the consumer and
+// reopens it on the same group. The release gives back every unsettled record, not only the
+// expired one.
 type deadlineFixture struct {
 	conn        *conn
 	mu          sync.Mutex
@@ -49,20 +50,18 @@ func (f *deadlineFixture) Consumer(ctx context.Context, deadline time.Duration, 
 		}
 		cfg.Group = group
 	}
-	consumer, err := f.conn.Consumer(ctx, cfg)
+	c, err := f.conn.Consumer(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	managed := newDeadlineConsumer(f, ctx, deadline, cfg, consumer)
+	managed := newDeadlineConsumer(f, ctx, deadline, cfg, c)
 	f.mu.Lock()
 	f.consumers[managed] = struct{}{}
 	f.mu.Unlock()
 	return managed, nil
 }
 
-func (f *deadlineFixture) Now() time.Time {
-	return clock.NewReal().Now()
-}
+func (f *deadlineFixture) Now() time.Time { return clock.NewReal().Now() }
 
 func (f *deadlineFixture) syntheticNow() time.Time {
 	f.mu.Lock()
@@ -75,30 +74,23 @@ func (f *deadlineFixture) Advance(duration time.Duration) {
 	f.deadlineNow = f.deadlineNow.Add(duration)
 	now := f.deadlineNow
 	consumers := make([]*deadlineConsumer, 0, len(f.consumers))
-	for consumer := range f.consumers {
-		consumers = append(consumers, consumer)
+	for c := range f.consumers {
+		consumers = append(consumers, c)
 	}
 	f.mu.Unlock()
-
-	expired := make([]*deadlineConsumer, 0, len(consumers))
-	for _, consumer := range consumers {
-		if consumer.expired(now) {
-			expired = append(expired, consumer)
+	for _, c := range consumers {
+		if c.hasExpiredLocked(now) {
+			c.expire(now)
 		}
 	}
-	for _, consumer := range expired {
-		consumer.expire(now)
-	}
 }
 
-func (f *deadlineFixture) remove(consumer *deadlineConsumer) {
+func (f *deadlineFixture) remove(c *deadlineConsumer) {
 	f.mu.Lock()
-	delete(f.consumers, consumer)
+	delete(f.consumers, c)
 	f.mu.Unlock()
 }
 
-// deadlineConsumer presents one stable consumer to the conformance harness while
-// replacing its Kafka consumer after an expired synthetic deadline.
 type deadlineConsumer struct {
 	fixture  *deadlineFixture
 	conn     *conn
@@ -118,97 +110,91 @@ type deadlineConsumer struct {
 	errors      chan error
 }
 
-func newDeadlineConsumer(
-	fixture *deadlineFixture,
-	ctx context.Context,
-	deadline time.Duration,
-	cfg driver.ConsumerConfig,
-	consumer driver.Consumer,
-) *deadlineConsumer {
-	managed := &deadlineConsumer{
-		fixture:     fixture,
-		conn:        fixture.conn,
-		ctx:         ctx,
-		deadline:    deadline,
-		cfg:         cfg,
-		current:     consumer,
-		outstanding: make(map[*deadlineSettler]time.Time),
-		wake:        make(chan struct{}),
-		done:        make(chan struct{}),
-		messages:    make(chan driver.InboundMessage),
-		errors:      make(chan error, 8),
+func newDeadlineConsumer(f *deadlineFixture, ctx context.Context, deadline time.Duration, cfg driver.ConsumerConfig, c driver.Consumer) *deadlineConsumer {
+	m := &deadlineConsumer{
+		fixture: f, conn: f.conn, ctx: ctx, deadline: deadline, cfg: cfg,
+		current: c, outstanding: make(map[*deadlineSettler]time.Time),
+		wake: make(chan struct{}), done: make(chan struct{}),
+		messages: make(chan driver.InboundMessage), errors: make(chan error, 8),
 	}
-	go managed.forwardMessages()
-	go managed.forwardErrors()
-	return managed
+	go forwardDeadlineChan(m, func(c driver.Consumer) <-chan driver.InboundMessage { return c.Messages() }, m.messages, m.wrapMessage)
+	go forwardDeadlineChan(m, func(c driver.Consumer) <-chan error { return c.Errors() }, m.errors, func(err error) (error, func(), bool) { return err, nil, true }) //nolint:staticcheck // generic channel-wrapper callback signature
+	return m
 }
 
 func (c *deadlineConsumer) Messages() <-chan driver.InboundMessage { return c.messages }
+func (c *deadlineConsumer) Errors() <-chan error                   { return c.errors }
 
-func (c *deadlineConsumer) Errors() <-chan error { return c.errors }
+// active locks opMu and returns the live underlying consumer, or (nil, false)
+// if already closed.
+func (c *deadlineConsumer) active() (driver.Consumer, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, true, nil
+	}
+	if c.current == nil {
+		return nil, false, errors.New("kafka deadline fixture consumer is unavailable")
+	}
+	return c.current, false, nil
+}
 
 func (c *deadlineConsumer) Pause(destinations ...string) error {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil
+	cur, closed, err := c.active()
+	if closed || err != nil {
+		return err
 	}
-	consumer := c.current
-	c.mu.Unlock()
-	if consumer == nil {
-		return errors.New("kafka deadline fixture consumer is unavailable")
+	pauser, ok := cur.(driver.Pauser)
+	if !ok {
+		return driver.ErrUnsupported
 	}
-	return consumer.Pause(destinations...)
+	return pauser.Pause(destinations...)
 }
 
 func (c *deadlineConsumer) Resume(destinations ...string) error {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil
+	cur, closed, err := c.active()
+	if closed || err != nil {
+		return err
 	}
-	consumer := c.current
-	c.mu.Unlock()
-	if consumer == nil {
-		return errors.New("kafka deadline fixture consumer is unavailable")
+	pauser, ok := cur.(driver.Pauser)
+	if !ok {
+		return driver.ErrUnsupported
 	}
-	return consumer.Resume(destinations...)
+	return pauser.Resume(destinations...)
 }
 
 func (c *deadlineConsumer) Drain(ctx context.Context) error {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil
+	cur, closed, err := c.active()
+	if closed || err != nil {
+		return err
 	}
-	consumer := c.current
-	c.mu.Unlock()
-	if consumer == nil {
-		return errors.New("kafka deadline fixture consumer is unavailable")
+	return cur.Drain(ctx)
+}
+
+func (c *deadlineConsumer) Lag(ctx context.Context) (map[string]int64, error) {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	cur, closed, err := c.active()
+	if closed || err != nil {
+		return nil, err
 	}
-	return consumer.Drain(ctx)
+	return cur.Lag(ctx)
 }
 
 func (c *deadlineConsumer) Stop(ctx context.Context) error {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil
+	cur, closed, err := c.active()
+	if closed || err != nil {
+		return err
 	}
-	consumer := c.current
-	c.mu.Unlock()
-	if consumer == nil {
-		return errors.New("kafka deadline fixture consumer is unavailable")
-	}
-	if err := consumer.Stop(ctx); err != nil {
+	if err := cur.Stop(ctx); err != nil {
 		return err
 	}
 	return c.finish(ctx)
@@ -217,46 +203,24 @@ func (c *deadlineConsumer) Stop(ctx context.Context) error {
 func (c *deadlineConsumer) Release(ctx context.Context) error {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil
+	cur, closed, err := c.active()
+	if closed || err != nil {
+		return err
 	}
-	consumer := c.current
-	c.mu.Unlock()
-	if consumer == nil {
-		return errors.New("kafka deadline fixture consumer is unavailable")
-	}
-	if err := consumer.Release(ctx); err != nil {
+	if err := cur.Release(ctx); err != nil {
 		return err
 	}
 	return c.finish(ctx)
 }
 
-func (c *deadlineConsumer) Lag(ctx context.Context) (map[string]int64, error) {
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil, nil
-	}
-	consumer := c.current
-	c.mu.Unlock()
-	if consumer == nil {
-		return nil, errors.New("kafka deadline fixture consumer is unavailable")
-	}
-	return consumer.Lag(ctx)
-}
-
-func (c *deadlineConsumer) expired(now time.Time) bool {
+func (c *deadlineConsumer) hasExpiredLocked(now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return false
 	}
-	for _, expiresAt := range c.outstanding {
-		if !now.Before(expiresAt) {
+	for _, exp := range c.outstanding {
+		if !now.Before(exp) {
 			return true
 		}
 	}
@@ -266,15 +230,14 @@ func (c *deadlineConsumer) expired(now time.Time) bool {
 func (c *deadlineConsumer) expire(now time.Time) {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
-
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.current == nil {
 		c.mu.Unlock()
 		return
 	}
-	var expired bool
-	for _, expiresAt := range c.outstanding {
-		if !now.Before(expiresAt) {
+	expired := false
+	for _, exp := range c.outstanding {
+		if !now.Before(exp) {
 			expired = true
 			break
 		}
@@ -284,15 +247,10 @@ func (c *deadlineConsumer) expire(now time.Time) {
 		return
 	}
 	old := c.current
-	if old == nil {
-		c.mu.Unlock()
-		return
-	}
 	c.current = nil
 	c.signalWakeLocked()
 	c.mu.Unlock()
 
-	// Kafka's Release operation returns every unsettled record in the group.
 	if err := old.Release(c.ctx); err != nil {
 		c.mu.Lock()
 		if !c.closed {
@@ -303,7 +261,6 @@ func (c *deadlineConsumer) expire(now time.Time) {
 		c.reportError(err)
 		return
 	}
-
 	replacement, err := c.conn.Consumer(c.ctx, c.cfg)
 	if err != nil {
 		c.reportError(err)
@@ -327,12 +284,11 @@ func (c *deadlineConsumer) finish(ctx context.Context) error {
 		c.signalWakeLocked()
 		c.mu.Unlock()
 		c.fixture.remove(c)
-
-		response, err := kadm.NewClient(c.conn.client).DeleteGroup(ctx, c.cfg.Group)
+		resp, err := kadm.NewClient(c.conn.client).DeleteGroup(ctx, c.cfg.Group)
 		if err != nil && !errors.Is(err, kerr.GroupIDNotFound) {
 			deleteErr = err
-		} else if response.Err != nil && !errors.Is(response.Err, kerr.GroupIDNotFound) {
-			deleteErr = response.Err
+		} else if resp.Err != nil && !errors.Is(resp.Err, kerr.GroupIDNotFound) {
+			deleteErr = resp.Err
 		}
 	})
 	return deleteErr
@@ -350,14 +306,29 @@ func (c *deadlineConsumer) reportError(err error) {
 	}
 }
 
-func (c *deadlineConsumer) forwardMessages() {
-	defer close(c.messages)
+func (c *deadlineConsumer) wrapMessage(msg driver.InboundMessage) (driver.InboundMessage, func(), bool) {
+	if msg.Settle == nil {
+		return msg, nil, true
+	}
+	s := &deadlineSettler{owner: c, inner: msg.Settle}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return driver.InboundMessage{}, nil, false
+	}
+	c.outstanding[s] = c.fixture.syntheticNow().Add(c.deadline)
+	c.mu.Unlock()
+	msg.Settle = s
+	return msg, s.finish, true
+}
+
+func forwardDeadlineChan[T any](c *deadlineConsumer, src func(driver.Consumer) <-chan T, dst chan<- T, wrap func(T) (T, func(), bool)) {
+	defer close(dst)
 	for {
 		c.mu.Lock()
-		consumer := c.current
-		wake := c.wake
+		cur, wake := c.current, c.wake
 		c.mu.Unlock()
-		if consumer == nil {
+		if cur == nil {
 			select {
 			case <-c.done:
 				return
@@ -365,105 +336,48 @@ func (c *deadlineConsumer) forwardMessages() {
 				continue
 			}
 		}
-		input := consumer.Messages()
+		in := src(cur)
+	pump:
 		for {
 			select {
-			case message, ok := <-input:
+			case val, ok := <-in:
 				if !ok {
 					select {
 					case <-c.done:
 						return
 					case <-wake:
-						break
+						break pump
 					}
-					goto nextConsumer
 				}
-				if !c.forwardMessage(message) {
+				wrapped, cancel, keep := wrap(val)
+				if !keep {
 					return
-				}
-			case <-c.done:
-				return
-			case <-wake:
-				goto nextConsumer
-			}
-		}
-	nextConsumer:
-	}
-}
-
-func (c *deadlineConsumer) forwardMessage(message driver.InboundMessage) bool {
-	var settler *deadlineSettler
-	if message.Settle != nil {
-		expiresAt := c.fixture.syntheticNow().Add(c.deadline)
-		settler = &deadlineSettler{owner: c, inner: message.Settle}
-		c.mu.Lock()
-		if c.closed {
-			c.mu.Unlock()
-			return false
-		}
-		c.outstanding[settler] = expiresAt
-		c.mu.Unlock()
-		message.Settle = settler
-	}
-	select {
-	case c.messages <- message:
-		return true
-	case <-c.done:
-		if settler != nil {
-			settler.finish()
-		}
-		return false
-	}
-}
-
-func (c *deadlineConsumer) forwardErrors() {
-	defer close(c.errors)
-	for {
-		c.mu.Lock()
-		consumer := c.current
-		wake := c.wake
-		c.mu.Unlock()
-		if consumer == nil {
-			select {
-			case <-c.done:
-				return
-			case <-wake:
-				continue
-			}
-		}
-		input := consumer.Errors()
-		for {
-			select {
-			case err, ok := <-input:
-				if !ok {
-					select {
-					case <-c.done:
-						return
-					case <-wake:
-						break
-					}
-					goto nextConsumer
 				}
 				select {
-				case c.errors <- err:
+				case dst <- wrapped:
 				case <-c.done:
+					if cancel != nil {
+						cancel()
+					}
 					return
 				case <-wake:
-					goto nextConsumer
+					if cancel != nil {
+						cancel()
+					}
+					break pump
 				}
 			case <-c.done:
 				return
 			case <-wake:
-				goto nextConsumer
+				break pump
 			}
 		}
-	nextConsumer:
 	}
 }
 
-func (c *deadlineConsumer) forget(settler *deadlineSettler) {
+func (c *deadlineConsumer) forget(s *deadlineSettler) {
 	c.mu.Lock()
-	delete(c.outstanding, settler)
+	delete(c.outstanding, s)
 	c.mu.Unlock()
 }
 
@@ -481,14 +395,12 @@ func (s *deadlineSettler) Ack(ctx context.Context) error {
 	return err
 }
 
-func (s *deadlineSettler) Nack(ctx context.Context, options driver.NackOptions) error {
-	err := s.inner.Nack(ctx, options)
+func (s *deadlineSettler) Nack(ctx context.Context, opts driver.NackOptions) error {
+	err := s.inner.Nack(ctx, opts)
 	if err == nil {
 		s.finish()
 	}
 	return err
 }
 
-func (s *deadlineSettler) finish() {
-	s.once.Do(func() { s.owner.forget(s) })
-}
+func (s *deadlineSettler) finish() { s.once.Do(func() { s.owner.forget(s) }) }

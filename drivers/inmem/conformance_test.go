@@ -7,16 +7,24 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/driver/conformance"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/stretchr/testify/require"
+
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/driver/conformance"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
+// stabilityWindow is shorter than the suite's default because an in-memory
+// dispatch takes microseconds, not a broker round trip.
+const stabilityWindow = 25 * time.Millisecond
+
 func newInspector(raw driver.Conn) (conformance.Inspect, error) {
-	conn, ok := raw.(*conn)
+	c, ok := raw.(*conn)
 	if !ok {
 		return nil, errors.New("inmem conformance inspector received a different connection")
 	}
@@ -24,35 +32,31 @@ func newInspector(raw driver.Conn) (conformance.Inspect, error) {
 		if err := ctx.Err(); err != nil {
 			return conformance.BrokerView{}, err
 		}
-		conn.mu.Lock()
-		defer conn.mu.Unlock()
-		item, ok := conn.destinations[destination]
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		item, ok := c.destinations[destination]
 		if !ok {
 			return conformance.BrokerView{}, driver.ErrDestinationMissing
 		}
 		var unsettled int64
-		for consumer := range item.consumers {
-			unsettled += int64(consumer.unsettled[destination])
+		for cs := range item.consumers {
+			unsettled += int64(cs.unsettled[destination])
 		}
-		now := conn.clock.Now()
+		now := c.clock.Now()
 		var ready, auxiliary int64
-		for _, message := range item.messages {
-			if !message.due.IsZero() && now.Before(message.due) {
+		for _, msg := range item.messages {
+			if !msg.due.IsZero() && now.Before(msg.due) {
 				auxiliary++
 				continue
 			}
 			ready++
 		}
-		return conformance.BrokerView{
-			Ready:     ready,
-			Unsettled: unsettled,
-			Auxiliary: auxiliary,
-		}, nil
+		return conformance.BrokerView{Ready: ready, Unsettled: unsettled, Auxiliary: auxiliary}, nil
 	}, nil
 }
 
 func newFaultInjector(raw driver.Conn) (conformance.FaultInjector, error) {
-	conn, ok := raw.(*conn)
+	c, ok := raw.(*conn)
 	if !ok {
 		return nil, errors.New("inmem conformance injector received a different connection")
 	}
@@ -60,40 +64,24 @@ func newFaultInjector(raw driver.Conn) (conformance.FaultInjector, error) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if kind != conformance.FaultPublishFailure {
-			switch kind {
-			case conformance.FaultConnectionDrop:
-				conn.mu.Lock()
-				conn.dropInFlightLocked("connection")
-				conn.mu.Unlock()
-				return nil
-			case conformance.FaultLaneChannelClose:
-				conn.mu.Lock()
-				conn.dropLaneLocked("lane channel")
-				conn.mu.Unlock()
-				return nil
-			case conformance.FaultDeliveryFailure:
-				conn.mu.Lock()
-				conn.dropInFlightLocked("delivery")
-				conn.mu.Unlock()
-				return nil
-			case conformance.FaultFatalPublish:
-				conn.mu.Lock()
-				conn.failPublishFatal = true
-				conn.mu.Unlock()
-				return nil
-			case conformance.FaultCloseFailure:
-				conn.mu.Lock()
-				conn.closeFault = true
-				conn.mu.Unlock()
-				return nil
-			default:
-				return errors.New("unsupported conformance fault")
-			}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		switch kind {
+		case conformance.FaultPublishFailure:
+			c.failPublish = true
+		case conformance.FaultConnectionDrop:
+			c.dropInFlightLocked("connection")
+		case conformance.FaultLaneChannelClose:
+			c.dropLaneLocked("lane channel")
+		case conformance.FaultDeliveryFailure:
+			c.dropInFlightLocked("delivery")
+		case conformance.FaultFatalPublish:
+			c.failPublishFatal = true
+		case conformance.FaultCloseFailure:
+			c.closeFault = true
+		default:
+			return errors.New("unsupported conformance fault")
 		}
-		conn.mu.Lock()
-		defer conn.mu.Unlock()
-		conn.failPublish = true
 		return nil
 	}, nil
 }
@@ -107,8 +95,7 @@ func (c *conn) dropLaneLocked(op string) {
 		}
 		for _, name := range item.destinations {
 			if destination == "" || name < destination {
-				target = item
-				destination = name
+				target, destination = item, name
 			}
 		}
 	}
@@ -116,10 +103,11 @@ func (c *conn) dropLaneLocked(op string) {
 		return
 	}
 	now := c.clock.Now()
-	for delivery := range target.inflight {
-		if delivery.message.message.Destination == destination {
-			c.requeueDeliveryLocked(delivery, now)
-		}
+	deliveries := sortedInflight(target.inflight, func(d *settler) bool {
+		return d.message.message.Destination == destination
+	})
+	for _, delivery := range deliveries {
+		c.requeueDeliveryLocked(delivery, now)
 	}
 	if dest, ok := c.destinations[destination]; ok {
 		delete(dest.consumers, target)
@@ -128,9 +116,6 @@ func (c *conn) dropLaneLocked(op string) {
 				dest.order = append(dest.order[:i], dest.order[i+1:]...)
 				break
 			}
-		}
-		if len(dest.consumers) == 0 {
-			c.history[destination] = nil
 		}
 	}
 	select {
@@ -147,15 +132,15 @@ type deadlineFixture struct {
 }
 
 func newDeadlineFixture(raw driver.Conn) (conformance.DeadlineFixture, error) {
-	conn, ok := raw.(*conn)
+	c, ok := raw.(*conn)
 	if !ok {
 		return nil, errors.New("inmem conformance deadline fixture received a different connection")
 	}
-	fake, ok := conn.clock.(*clock.Fake)
+	fake, ok := c.clock.(*clock.Fake)
 	if !ok {
 		return nil, errors.New("inmem conformance deadline fixture requires a fake clock")
 	}
-	return &deadlineFixture{conn: conn, fake: fake}, nil
+	return &deadlineFixture{conn: c, fake: fake}, nil
 }
 
 func (f *deadlineFixture) Consumer(ctx context.Context, deadline time.Duration, cfg driver.ConsumerConfig) (driver.Consumer, error) {
@@ -174,71 +159,35 @@ func (f *deadlineFixture) Advance(duration time.Duration) {
 }
 
 func TestInspectorSeparatesDeferredMessages(t *testing.T) {
-	ctx := context.Background()
-	raw, err := (Driver{}).Open(ctx, driver.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = raw.Close(ctx) }()
-	const destination = "conformance.inspector.deferred"
-	if _, err := raw.Admin().EnsureTopology(ctx, driver.TopologySpec{
-		Destinations: []driver.DestinationSpec{{Name: destination}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	producer, err := raw.Producer(ctx, driver.ProducerConfig{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = producer.Close(ctx) }()
-	if err := producer.Publish(ctx, driver.OutboundMessage{Destination: destination}); err != nil {
-		t.Fatal(err)
-	}
-	// Redeclared with a delay, so the second message parks while the first
-	// stays ready on the same destination.
-	if _, err := raw.Admin().EnsureTopology(ctx, driver.TopologySpec{
-		Destinations: []driver.DestinationSpec{{Name: destination, Delay: time.Hour}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := producer.Publish(ctx, driver.OutboundMessage{Destination: destination}); err != nil {
-		t.Fatal(err)
-	}
+	const dest = "conformance.inspector.deferred"
+	ctx, raw, p := openTest(t, nil, driver.DestinationSpec{Name: dest})
+	t.Cleanup(func() { _ = p.Close(ctx); _ = raw.Close(ctx) })
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: dest})
+	// Redeclared with a delay, so the second message parks while the first stays ready.
+	_, err := raw.Admin().EnsureTopology(ctx, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: dest, Delay: time.Hour}}})
+	require.NoError(t, err)
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: dest})
 	inspect, err := newInspector(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	view, err := inspect(ctx, destination)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if view.Ready != 1 || view.Auxiliary != 1 {
-		t.Fatalf("deferred message was not separated from ready state: %+v", view)
-	}
+	require.NoError(t, err)
+	view, err := inspect(ctx, dest)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), view.Ready)
+	require.Equal(t, int64(1), view.Auxiliary)
 }
 
 func TestConformance(t *testing.T) {
 	t.Parallel()
 	var output bytes.Buffer
-	// The whole suite shares this fake clock so deferred checks can advance broker
-	// time deterministically. Its origin is arbitrary now that receiveBefore spends
-	// its own waitTimeout budget instead of time.Until of a fixture instant.
-	fake := clock.NewFake(clock.NewReal().Now())
-	report := runConformance(t, Driver{clock: fake})
-	assertNoDeferredSkips(t, report)
-	if err := report.WriteMarkdown(&output); err != nil {
-		t.Fatal(err)
-	}
+	report := runConformance(t, Driver{clock: clock.NewFake(clock.NewReal().Now())})
+	assertOnlyBacklogSkips(t, report)
+	assertEveryCapabilityHasEvidence(t, report)
+	require.NoError(t, report.WriteMarkdown(&output))
 	t.Log(output.String())
 }
 
 func TestConformanceMinimalCapabilities(t *testing.T) {
 	t.Parallel()
-	fake := clock.NewFake(clock.NewReal().Now())
-	// This named fixture only weakens native declarations and removes limits;
-	// ScalingPartitionBound is the one preserved declaration needed to execute
-	// that capability's branch, and the check uses one consumer accordingly.
-	runConformance(t, Driver{clock: fake, minimal: true})
+	assertEveryCapabilityHasEvidence(t, runConformance(t, Driver{clock: clock.NewFake(clock.NewReal().Now()), minimal: true}))
 }
 
 func runConformance(t *testing.T, candidate Driver) conformance.Report {
@@ -249,33 +198,61 @@ func runConformance(t *testing.T, candidate Driver) conformance.Report {
 		NewInspector:       newInspector,
 		NewFaultInjector:   newFaultInjector,
 		NewDeadlineFixture: newDeadlineFixture,
+		StabilityWindow:    stabilityWindow,
 	})
 }
 
-// assertNoDeferredSkips requires the deferred group to have skipped nothing in
-// either profile. A check that should have run and was skipped instead leaves
-// the group green, so the skip list is the only thing that tells a full run
-// from one with a hole in it.
-func assertNoDeferredSkips(t *testing.T, report conformance.Report) {
+// assertEveryCapabilityHasEvidence pins the capability rows of both profiles, so
+// a probe that returns early without recording its result is noticed.
+func assertEveryCapabilityHasEvidence(t *testing.T, report conformance.Report) {
 	t.Helper()
-	if len(report.Profiles) != 2 {
-		t.Fatalf("conformance ran %d profiles, want 2", len(report.Profiles))
+	recorded := make(map[conformance.Profile][]string)
+	for _, result := range report.Capabilities {
+		recorded[result.Profile] = append(recorded[result.Profile], result.Capability)
 	}
-	for _, profile := range report.Profiles {
-		var skipped []conformance.CheckSkip
-		for _, group := range profile.Groups {
-			if group.Name == "deferred" {
-				skipped = group.Skipped
-			}
-		}
-		if len(skipped) != 0 {
-			t.Fatalf("profile %s skipped deferred checks %+v, want none", profile.Profile, skipped)
-		}
+	for _, profile := range []conformance.Profile{conformance.ProfileFull, conformance.ProfileStrictPortability} {
+		require.ElementsMatch(t, []string{
+			"PerMessageAck", "PerMessageAck/independent",
+			"OrderedByKey", "OrderedByKey/receipt",
+			"Fanout", "Fanout/delivery",
+			"NativeDelay", "NativeDelay/delivery",
+			"NativeDeliveryCount", "NativeDeliveryCount/redelivery",
+			"NativeDLQ", "NackRequeueFalse/settlement",
+			"ConsumerScaling", "ConsumerScaling/delivery",
+			"LagQueryable", "LagQueryable/query",
+			"MaxMessageBytes", "MaxMessageBytes/probe",
+			"MaxHeaderBytes", "MaxHeaderBytes/probe",
+			"Exclusive/competition",
+		}, recorded[profile], "%s profile", profile)
 	}
 }
 
-// Run the real bounded check in a child because testing.T failures from a
-// deliberately early or late adapter must be observed without failing its parent.
+// assertOnlyBacklogSkips pins the exact skips. The strict profile turns backlog
+// reporting off; any other skip means the suite stopped seeing something the
+// driver implements.
+func assertOnlyBacklogSkips(t *testing.T, report conformance.Report) {
+	t.Helper()
+	require.Len(t, report.Profiles, 2)
+	skipped := make(map[conformance.Profile][]string)
+	for _, profile := range report.Profiles {
+		for _, group := range profile.Groups {
+			for _, skip := range group.Skipped {
+				skipped[profile.Profile] = append(skipped[profile.Profile], group.Name+"/"+skip.Name)
+			}
+		}
+	}
+	require.Empty(t, skipped[conformance.ProfileFull])
+	require.ElementsMatch(t, []string{
+		"enqueue/backlog counts match Lag",
+		"enqueue/backlog head is in the publish window or unknown",
+		"enqueue/empty destination has an unknown backlog head",
+		"enqueue/backlog head does not get younger",
+	}, skipped[conformance.ProfileStrictPortability])
+}
+
+// TestConformanceBoundedTiming runs the real bounded-lateness check in a child process,
+// because a deliberately early or late driver must fail a testing.T without failing this
+// test.
 func TestConformanceBoundedTiming(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"publication-latency", "early", "late"} {
@@ -283,27 +260,16 @@ func TestConformanceBoundedTiming(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=^TestConformanceBoundedTimingHelper$/^(full|strict)$/^deferred$/.*bounded.*", "-test.v") //nolint:gosec // intentionally re-executes the test binary.
 			cmd.Env = append(os.Environ(), "INMEM_BOUNDED_TIMING_MODE="+mode)
 			output, err := cmd.CombinedOutput()
-			if mode == "publication-latency" {
-				if err != nil {
-					t.Fatalf("correct delayed publication failed: %v\n%s", err, output)
-				}
-			} else {
-				if err == nil {
-					t.Fatalf("%s delivery passed conformance:\n%s", mode, output)
-				}
-				if !strings.Contains(string(output), "ReceivedAt=") {
-					t.Fatalf("%s failed without rejecting its delivery timestamp:\n%s", mode, output)
-				}
-			}
 			status := "PASS"
-			if mode != "publication-latency" {
+			if mode == "publication-latency" {
+				require.NoError(t, err, "%s", output)
+			} else {
 				status = "FAIL"
+				require.Error(t, err, "%s", output)
+				require.Contains(t, string(output), "ReceivedAt=")
 			}
 			for _, profile := range []string{"full", "strict"} {
-				want := "--- " + status + ": TestConformanceBoundedTimingHelper/" + profile + "/deferred/deferred_delivery_is_bounded_in_lateness"
-				if !strings.Contains(string(output), want) {
-					t.Fatalf("missing %s result for %s:\n%s", status, profile, output)
-				}
+				require.Contains(t, string(output), "--- "+status+": TestConformanceBoundedTimingHelper/"+profile+"/deferred/deferred_delivery_is_bounded_in_lateness")
 			}
 		})
 	}
@@ -327,6 +293,7 @@ func TestConformanceBoundedTimingHelper(t *testing.T) {
 			}
 			return boundedTimingFixture{DeadlineFixture: fixture, mode: mode}, nil
 		},
+		StabilityWindow: stabilityWindow,
 	})
 }
 
@@ -351,11 +318,11 @@ type boundedTimingConn struct {
 }
 
 func (c *boundedTimingConn) Producer(ctx context.Context, cfg driver.ProducerConfig) (driver.Producer, error) {
-	producer, err := c.conn.Producer(ctx, cfg)
+	p, err := c.conn.Producer(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return boundedTimingProducer{Producer: producer, conn: c}, nil
+	return boundedTimingProducer{Producer: p, conn: c}, nil
 }
 
 type boundedTimingProducer struct {
@@ -364,22 +331,22 @@ type boundedTimingProducer struct {
 }
 
 func (p boundedTimingProducer) Publish(ctx context.Context, messages ...driver.OutboundMessage) error {
-	for _, message := range messages {
-		if !strings.HasSuffix(message.Destination, ".bounded-late") {
+	for _, msg := range messages {
+		if !strings.HasSuffix(msg.Destination, ".bounded-late") {
 			continue
 		}
 		switch p.conn.mode {
 		case "publication-latency":
-			// The broker accepts after publication spends one second. Its actual
-			// deferred due time is therefore one second later than the first sample.
+			// Publishing takes one second before the broker accepts, so the message is
+			// really due one second later than the check's first clock sample.
 			p.conn.fake.Advance(time.Second)
 		case "early":
 			p.conn.mu.Lock()
-			p.conn.destinations[message.Destination].spec.Delay = 0
+			p.conn.destinations[msg.Destination].spec.Delay = 0
 			p.conn.mu.Unlock()
 		case "late":
 			p.conn.mu.Lock()
-			p.conn.destinations[message.Destination].spec.Delay = 1250 * time.Millisecond
+			p.conn.destinations[msg.Destination].spec.Delay = 1250 * time.Millisecond
 			p.conn.mu.Unlock()
 		}
 	}
@@ -392,10 +359,52 @@ type boundedTimingFixture struct {
 }
 
 func (f boundedTimingFixture) Advance(duration time.Duration) {
-	// Release the intentionally late adapter's delivery beyond the upper bound
-	// so the real check rejects its ReceivedAt, rather than merely timing out.
+	// Advance far enough to release the late delivery, so the check rejects its
+	// ReceivedAt instead of timing out.
 	if f.mode == "late" {
 		duration += time.Second
 	}
 	f.DeadlineFixture.Advance(duration)
+}
+
+func TestPublisherOnlyClientReachesSeparateSubscriber(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := testBrokerConfig("orders", "publisher-topology-test", time.Minute, 5*time.Second, 10*time.Second)
+	shared := NewShared()
+	publisher, err := brokerkit.New(ctx, cfg, brokerkit.WithDriver(shared), brokerkit.WithPublishTopics("orders.created"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = publisher.Close(context.Background()) })
+	subscriber, err := brokerkit.New(ctx, cfg, brokerkit.WithDriver(shared), brokerkit.WithTopology(brokerkit.TopologyNone))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = subscriber.Close(context.Background()) })
+
+	handled := make(chan struct{})
+	var once sync.Once
+	runner, err := subscriber.Subscribe(ctx, brokerkit.Subscription{
+		Name: "orders-worker", Topics: []string{"orders.created"}, Concurrency: 1, Prefetch: 1,
+		Priorities: []brokerkit.Priority{brokerkit.PriorityMedium}, Retry: brokerkit.RetryConfig{MaxAttempts: 1},
+		Handlers: map[string]brokerkit.Handler{
+			"orders.created.v1": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
+				once.Do(func() { close(handled) })
+				return nil
+			}),
+		},
+	})
+	require.NoError(t, err)
+	runDone := make(chan error, 1)
+	go func() { runDone <- runner.Run(ctx) }()
+	_, err = publisher.Publisher().Publish(ctx, "orders.created.v1", map[string]string{"id": "o1"})
+	require.NoError(t, err)
+	waitSettlementSignal(t, handled, "separate subscriber did not receive publisher-only message")
+	require.NoError(t, publisher.Close(context.Background()))
+	require.NoError(t, subscriber.Health(context.Background()))
+	cancel()
+	timer := clock.NewReal().Timer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-runDone:
+	case <-timer.C:
+		t.Fatal("subscriber runner did not stop")
+	}
 }

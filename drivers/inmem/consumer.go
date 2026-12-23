@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 type consumer struct {
@@ -24,14 +24,8 @@ type consumer struct {
 	outstanding  int
 	unsettled    map[string]int
 	unsettledKey map[deliveryKey]int
-	// ackDeadline is the interval after which an unsettled delivery is
-	// requeued, the in-memory stand-in for the broker's consumer timeout. It is
-	// set only by the conformance deadline fixture, which needs a controllable
-	// ack deadline to prove that a parked delivery never consumes one; a
-	// consumer created through Consumer takes no deadline.
-	ackDeadline             time.Duration
-	inflight                map[*settler]struct{}
-	stopOutstandingFailures uint64
+	ackDeadline  time.Duration
+	inflight     map[*settler]struct{}
 }
 
 type deliveryKey struct {
@@ -67,7 +61,7 @@ func (c *consumer) setPaused(destinations []string, paused bool) error {
 		destinations = c.destinations
 	}
 	for _, name := range destinations {
-		if !contains(c.destinations, name) {
+		if !slices.Contains(c.destinations, name) {
 			return classify("consumer", driver.KindNotFound, driver.ErrDestinationMissing)
 		}
 	}
@@ -105,7 +99,6 @@ func (c *consumer) Stop(ctx context.Context) error {
 		return nil
 	}
 	if c.outstanding != 0 {
-		c.stopOutstandingFailures++
 		return classify("stop", driver.KindFatal, fmt.Errorf("%w: cannot stop with %d outstanding messages", driver.ErrResourcesOutstanding, c.outstanding))
 	}
 	c.stopped = true
@@ -127,8 +120,9 @@ func (c *consumer) Release(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return classify("release", driver.KindTransient, err)
 	}
-	for delivery := range c.inflight {
-		c.conn.requeueDeliveryLocked(delivery, c.conn.clock.Now())
+	now := c.conn.clock.Now()
+	for _, delivery := range sortedInflight(c.inflight, nil) {
+		c.conn.requeueDeliveryLocked(delivery, now)
 	}
 	c.stopped = true
 	c.detachLocked()
@@ -139,37 +133,42 @@ func (c *consumer) Release(ctx context.Context) error {
 	return nil
 }
 
-// detachLocked removes the consumer from the connection and from every
-// destination it is attached to, and clears a destination's replay history
-// once its last consumer leaves. History is only a replay source for a group
-// that attaches after every prior consumer has gone, so keeping it past the
-// last detach would hand a later group entries from before the destination
-// went idle. The caller must have marked the consumer stopped and must hold
-// c.conn.mu.
+// detachLocked removes the consumer from its destinations. Replay history stays, so a
+// group that joins later from earliest still receives it.
+// Caller must hold c.conn.mu.
 func (c *consumer) detachLocked() {
 	for _, name := range c.destinations {
 		destination := c.conn.destinations[name]
 		delete(destination.consumers, c)
-		order := destination.order
-		for i, current := range order {
-			if current == c {
-				destination.order = append(order[:i], order[i+1:]...)
-				break
+		destination.order = slices.DeleteFunc(destination.order, func(current *consumer) bool {
+			return current == c
+		})
+		if c.cfg.Group == "" {
+			for _, message := range destination.messages {
+				if message.attempts != nil {
+					delete(message.attempts, deliveryTarget{consumer: c})
+				}
 			}
-		}
-		if len(destination.consumers) == 0 {
-			c.conn.history[name] = nil
 		}
 	}
 	delete(c.conn.consumers, c)
 }
 
-// Lag returns a backlog count for each destination assigned to this consumer.
+var _ driver.Pauser = (*consumer)(nil)
+
+func (c *consumer) effectiveCapabilities() driver.Capabilities {
+	if c.cfg.Effective == nil {
+		return c.conn.caps
+	}
+	return *c.cfg.Effective
+}
+
+// Lag returns the eligible backlog count for each destination assigned to this consumer.
 func (c *consumer) Lag(ctx context.Context) (map[string]int64, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, classify("lag", driver.KindTransient, err)
 	}
-	if !c.cfg.Effective.LagQueryable {
+	if !c.effectiveCapabilities().LagQueryable {
 		return nil, classify("lag", driver.KindFatal, driver.ErrUnsupported)
 	}
 	c.conn.mu.Lock()
@@ -183,13 +182,9 @@ func (c *consumer) Lag(ctx context.Context) (map[string]int64, error) {
 		if !ok {
 			return nil, classify("lag", driver.KindNotFound, driver.ErrDestinationMissing)
 		}
-		out[name] = int64(len(destination.messages))
+		out[name] = c.backlogSampleLocked(destination, name).Lag
 	}
 	return out, nil
-}
-
-func contains(values []string, want string) bool {
-	return slices.Contains(values, want)
 }
 
 type settler struct {
@@ -234,11 +229,7 @@ func (s *settler) settle(ctx context.Context, opt driver.NackOptions, nack bool)
 	}
 	s.retireLocked()
 	if nack && opt.Requeue {
-		s.message.deliveryCount++
-		s.message.due = s.conn.clock.Now()
-		if s.message.deliveredGroups != nil {
-			delete(s.message.deliveredGroups, s.consumer.cfg.Group)
-		}
+		s.message.recordRequeue(s.consumer, s.conn.clock.Now())
 		if dest, ok := s.conn.destinations[s.message.message.Destination]; ok {
 			dest.requeueLocked(s.message)
 		}
@@ -260,7 +251,11 @@ func (s *settler) retireLocked() {
 	if s.consumer.unsettled[name] > 0 {
 		s.consumer.unsettled[name]--
 	}
-	key := string(s.message.message.Key)
+	key := s.message.key
+	if key == "" && len(s.message.message.Key) != 0 {
+		key = string(s.message.message.Key)
+		s.message.key = key
+	}
 	if key != "" {
 		keyID := deliveryKey{destination: name, key: key}
 		if s.consumer.unsettledKey[keyID] > 1 {

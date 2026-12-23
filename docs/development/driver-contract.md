@@ -1,15 +1,15 @@
 # Driver contract
 
-An F1 driver implements the broker-facing interfaces in the `driver` package,
+A BrokerKit driver implements the broker-facing interfaces in the `driver` package,
 and this page is the guide for writing one. The
-interfaces and comments in [`driver/driver.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/driver.go),
-[`driver/message.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/message.go),
-[`driver/capability.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/capability.go),
-[`driver/topology.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/topology.go), and
-[`driver/errors.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/errors.go) are the executable contract. This
+interfaces and comments in [`driver/driver.go`](https://github.com/bktrung/brokerkit/blob/main/driver/driver.go),
+[`driver/message.go`](https://github.com/bktrung/brokerkit/blob/main/driver/message.go),
+[`driver/capability.go`](https://github.com/bktrung/brokerkit/blob/main/driver/capability.go),
+[`driver/topology.go`](https://github.com/bktrung/brokerkit/blob/main/driver/topology.go), and
+[`driver/errors.go`](https://github.com/bktrung/brokerkit/blob/main/driver/errors.go) are the executable contract. This
 page explains the boundaries and the behavioral rules behind them.
 
-The driver port is broker-independent. The core owns F1 semantics and logical
+The driver port is broker-independent. The core owns BrokerKit semantics and logical
 routing; a driver owns broker clients, physical destinations, confirmations,
 offsets, exchanges, queues, partitions, consumer groups, and broker-specific
 resource management.
@@ -18,7 +18,7 @@ resource management.
 
 ```mermaid
 flowchart TB
-    CORE[Root package f1]
+    CORE[Root package brokerkit]
     DRIVER[driver.Driver]
     CONN[driver.Conn]
     ADMIN[driver.Admin]
@@ -69,7 +69,7 @@ value and `Conn.Capabilities` may refine it downward for the live connection.
 It must never refine a capability upward beyond the driver's declared ceiling.
 
 The public interface and shared connection configuration are in
-[`driver/driver.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/driver.go).
+[`driver/driver.go`](https://github.com/bktrung/brokerkit/blob/main/driver/driver.go).
 
 ## `driver.Conn`
 
@@ -94,7 +94,7 @@ The core may create producer and consumer resources concurrently. A driver must
 protect connection state accordingly.
 
 `Conn.Close` must not silently tear down resources that the core still owns. A
-driver should return [`ErrResourcesOutstanding`](https://github.com/bktrung/edm_sdk/blob/main/driver/errors.go) when
+driver should return [`ErrResourcesOutstanding`](https://github.com/bktrung/brokerkit/blob/main/driver/errors.go) when
 the caller violates the close order. The client close sequence is documented in
 [Lifecycle and shutdown](/advanced-topics/lifecycle-and-shutdown).
 
@@ -103,26 +103,24 @@ the caller violates the close order. The client close sequence is documented in
 There is no type named `driver.Message` in the current port. The message
 contract is split deliberately:
 
-- [`driver.OutboundMessage`](https://github.com/bktrung/edm_sdk/blob/main/driver/message.go) is the portable value the
+- [`driver.OutboundMessage`](https://github.com/bktrung/brokerkit/blob/main/driver/message.go) is the portable value the
   core gives to a producer;
-- [`driver.InboundMessage`](https://github.com/bktrung/edm_sdk/blob/main/driver/message.go) is the delivery a consumer
+- [`driver.InboundMessage`](https://github.com/bktrung/brokerkit/blob/main/driver/message.go) is the delivery a consumer
   gives to the core;
-- [`driver.Header`](https://github.com/bktrung/edm_sdk/blob/main/driver/message.go) carries opaque key/value metadata;
-- [`driver.BrokerRef`](https://github.com/bktrung/edm_sdk/blob/main/driver/message.go) carries broker identity without
+- [`driver.Header`](https://github.com/bktrung/brokerkit/blob/main/driver/message.go) carries opaque key/value metadata;
+- [`driver.BrokerRef`](https://github.com/bktrung/brokerkit/blob/main/driver/message.go) carries broker identity without
   exposing its fields to core routing; and
-- [`driver.Settler`](https://github.com/bktrung/edm_sdk/blob/main/driver/message.go) finishes one inbound delivery.
+- [`driver.Settler`](https://github.com/bktrung/brokerkit/blob/main/driver/message.go) finishes one inbound delivery.
 
 ### `OutboundMessage`
 
 The core has already selected the physical `Destination`. Drivers must use it
-as provided and must not parse it, rebuild F1 names, or infer whether it is a
+as provided and must not parse it, rebuild BrokerKit names, or infer whether it is a
 publish entry point from the name. The `EntryPoint` flag is also core-owned and
 must be honored as supplied.
 
-Drivers transport the body, headers, key, and optional priority hint. A broker
-that cannot implement a native hint must rely on the effective capability
-profile and the portable path selected by the core; it must not change the
-observable F1 result silently.
+Drivers transport the body, headers, and key. Priority is already part of the
+physical destination, because the core schedules priority lanes itself.
 
 A message carries no due time of its own. A message sent to a destination that
 declares a `Delay` is owed delivery at its publish instant plus that delay, and
@@ -132,8 +130,8 @@ delivered in the order they were published.
 ### `InboundMessage`
 
 An inbound message must include the physical destination, body, headers, broker
-reference, and a valid `Settler`. `Key` is the message key; the core uses it
-to pick the worker in ordered mode. `ReceivedAt` is when the driver received
+reference, and a valid `Settler`. `Key` is the message key; in ordered mode
+the core handles deliveries with equal keys one at a time. `ReceivedAt` is when the driver received
 the delivery and must not be zero. `EnqueuedAt` is when the broker or producer
 enqueued the event, with `EnqueuedAtSource` saying which; both stay zero when
 unknown, and the conformance suite checks that they are set together. `DeliveryCount` is the previous broker
@@ -148,7 +146,7 @@ before the next delivery can mutate the storage.
 
 `Settler` provides per-delivery `Ack` and `Nack`. A driver must not allow the
 same delivery to be settled twice; subsequent calls should expose
-[`ErrAlreadySettled`](https://github.com/bktrung/edm_sdk/blob/main/driver/errors.go) or the equivalent documented
+[`ErrAlreadySettled`](https://github.com/bktrung/brokerkit/blob/main/driver/errors.go) or the equivalent documented
 portable error.
 
 For Kafka's partition cursor and commit ordering, see [the Kafka ack tracker](/deep-dives/kafka-ack-tracker).
@@ -157,9 +155,6 @@ For Kafka's partition cursor and commit ordering, see [the Kafka ack tracker](/d
 - `Nack` asks the broker to redeliver or apply broker failure policy according
   to `NackOptions`.
 - `NackOptions.Requeue` requests redelivery.
-- `NackOptions.CountAsFailure` requests a broker failure count when the broker
-  supports that distinction; it is best effort because some brokers count all
-  rejects.
 
 The core uses these operations only after it has classified the message. A
 driver must not convert an ack into a requeue or a requeue nack into a durable
@@ -178,7 +173,7 @@ on a provider default. The exact confirmation mechanism is provider-specific,
 but a local buffer write or an unconfirmed client enqueue is not sufficient.
 
 `Publish` accepts multiple messages and must be safe for concurrent use. It may
-return a [`PublishError`](https://github.com/bktrung/edm_sdk/blob/main/driver/errors.go) when only some indexes failed.
+return a [`PublishError`](https://github.com/bktrung/brokerkit/blob/main/driver/errors.go) when only some indexes failed.
 The `Failed` map uses input indexes and contains the individual causes for
 messages that were not acknowledged. The core maps that result into per-message
 batch outcomes; it does not treat a batch as atomic.
@@ -199,9 +194,9 @@ has made the resource unusable.
 
 Concrete producer implementations are the source of provider mechanics:
 
-- [`drivers/inmem/producer.go`](https://github.com/bktrung/edm_sdk/blob/main/drivers/inmem/producer.go)
-- [`drivers/rabbitmq/producer.go`](https://github.com/bktrung/edm_sdk/blob/main/drivers/rabbitmq/producer.go)
-- [`drivers/kafka/producer.go`](https://github.com/bktrung/edm_sdk/blob/main/drivers/kafka/producer.go)
+- [`drivers/inmem/producer.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/inmem/producer.go)
+- [`drivers/rabbitmq/producer.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/producer.go)
+- [`drivers/kafka/producer.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/producer.go)
 
 ## `driver.Consumer`
 
@@ -220,6 +215,12 @@ whether to repair the generation or reconnect the connection.
 failures that do not belong to one message. Fatal errors must be distinguishable
 from routine notifications and transient errors through `driver.Classify`.
 
+Report errors in the order they happened, and never block delivery or settlement
+on a full channel. If the buffer is bounded, drop routine reports first: losing a
+fatal error or a transient one leaves a dead consumer running silently. When a
+consumer ends, the core reads the errors still queued, so a fatal error behind a
+transient one still counts.
+
 Do not send an error on `Errors` and then close `Messages` before the core has a
 chance to observe the error and release or drain outstanding deliveries.
 
@@ -227,7 +228,10 @@ chance to observe the error and release or drain outstanding deliveries.
 
 `Pause` stops delivery without leaving the consumer group. `Resume` restarts
 delivery. An empty destination list applies the operation to all destinations
-owned by the consumer.
+owned by the consumer. If any named destination is not held, both return
+`ErrDestinationMissing` and change nothing.
+
+They belong to the optional `driver.Pauser` interface, not to `Consumer`.
 
 Pause must preserve both SDK admission ceilings in `ConsumerConfig`. Transport
 buffering is separate and must remain bounded during an outage or paused lane;
@@ -255,11 +259,11 @@ settle or explicitly return it.
 `Stop` is final consumer shutdown after outstanding deliveries have been
 settled. It must flush committed positions or equivalent broker progress before
 returning. If the context expires first, return
-[`ErrDrainTimeout`](https://github.com/bktrung/edm_sdk/blob/main/driver/errors.go), preserving the distinction from a
+[`ErrDrainTimeout`](https://github.com/bktrung/brokerkit/blob/main/driver/errors.go), preserving the distinction from a
 caller's ordinary resource or protocol failure.
 
 Calling `Stop` while the driver still owns unsettled deliveries is a contract
-violation. A driver should return [`ErrResourcesOutstanding`](https://github.com/bktrung/edm_sdk/blob/main/driver/errors.go)
+violation. A driver should return [`ErrResourcesOutstanding`](https://github.com/bktrung/brokerkit/blob/main/driver/errors.go)
 instead of silently committing past those deliveries.
 
 ### Release
@@ -279,7 +283,7 @@ A `Release` that returned an error has not released. The core keeps that
 consumer and calls `Release` again before it closes the connection, so the next
 call must finish the teardown rather than return nil for a release that never
 happened. Concurrent calls must not tear the consumer down twice. A broker
-that cannot return unsettled work must return [`ErrUnsupported`](https://github.com/bktrung/edm_sdk/blob/main/driver/errors.go).
+that cannot return unsettled work must return [`ErrUnsupported`](https://github.com/bktrung/brokerkit/blob/main/driver/errors.go).
 
 ### Lag
 
@@ -288,13 +292,13 @@ without a reliable lag query returns `ErrUnsupported`; it must not invent a
 zero backlog.
 
 The complete consumer interface is in
-[`driver/driver.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/driver.go). The core's use of these operations
+[`driver/driver.go`](https://github.com/bktrung/brokerkit/blob/main/driver/driver.go). The core's use of these operations
 is traced in [Consume flow](/development/consume-flow).
 
 ## `driver.Admin` and topology
 
 `Admin` is the required topology administration surface. The core owns the
-logical F1 topology and passes a declarative [`TopologySpec`](https://github.com/bktrung/edm_sdk/blob/main/driver/topology.go).
+logical BrokerKit topology and passes a declarative [`TopologySpec`](https://github.com/bktrung/brokerkit/blob/main/driver/topology.go).
 The driver owns how that spec maps to broker objects.
 
 ### Policies
@@ -320,7 +324,9 @@ dead-letter names.
 `EnsureTopology` must be idempotent, must not delete, and must report created
 and existing objects in its `TopologyDiff`. When `Scope` is provided, it must
 report in-scope orphaned core-owned destinations. If scanning is unavailable,
-populate `OrphanScanError` rather than claiming the scan was clean.
+populate `OrphanScanError` rather than claiming the scan was clean. An empty
+`Scope` means no scan, and `OrphanScanError` says so. The core leaves `Scope`
+empty; the conformance suite sets it.
 
 Under `TopologyVerify`, a driver must verify arguments represented by the spec.
 If its primary broker API cannot expose those arguments, it must use an
@@ -331,7 +337,7 @@ return a clean diff it did not actually verify.
 missing destination from an existing empty destination.
 
 The topology structures and their ownership rules are defined in
-[`driver/topology.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/topology.go). Optional destructive
+[`driver/topology.go`](https://github.com/bktrung/brokerkit/blob/main/driver/topology.go). Optional destructive
 operations are exposed separately through `driver.Maintenance`; they are not
 part of the required `Admin` contract. `Purge` empties a destination and keeps
 it. `Prune` is the only delete in the port: it deletes a destination only when
@@ -343,9 +349,11 @@ deleted.
 ## Configuration passed to a driver
 
 `driver.Config` contains the portable connection inputs: endpoints, client and
-instance identity, reconnect/drain timing, TLS, SASL, and opaque
-`DriverOptions`. Credentials must not be logged. Driver-specific options may be
-interpreted only by that driver.
+instance identity, the connect and rebalance-drain time limits, TLS, SASL, a logger, and
+`DriverOptions`. Credentials must not be logged.
+
+Option keys start with the driver's name. The core checks the full key only for
+the built-in drivers, so a custom driver must reject unknown keys itself in `Open`.
 
 `ProducerConfig` carries `Effective`, the capability profile selected by the
 core.
@@ -379,13 +387,13 @@ exceeds it.
 
 ## Capability reporting
 
-[`Capabilities`](https://github.com/bktrung/edm_sdk/blob/main/driver/capability.go) describes native mechanisms and
-physical constraints. It does not redefine F1 semantics. The core must produce
+[`Capabilities`](https://github.com/bktrung/brokerkit/blob/main/driver/capability.go) describes native mechanisms and
+physical constraints. It does not redefine BrokerKit semantics. The core must produce
 the same observable result when a portable capability is forced off; a driver
 must therefore report an optimization only when it can actually provide it.
 
 The fields cover per-message settlement, equal-key ordering, fanout, native
-priority, delay, delivery count, broker DLQ, consumer scaling, physical message
+delay, delivery count, broker DLQ, consumer scaling, physical message
 and header limits, and lag queries.
 
 Capability reporting has three stages:
@@ -406,13 +414,13 @@ portable fallbacks. It preserves facts that are not optional optimizations:
 - consumer scaling constraints; and
 - physical message/header limits.
 
-The strict profile clears native per-message ack, native priority, native delay,
-native delivery count, native broker DLQ, and lag-query declarations. A driver
-must branch on `TopologySpec.Effective`, `ProducerConfig.Effective`, and
+The strict profile clears native per-message ack, native delay, native delivery
+count, native broker DLQ, and lag-query declarations. A driver must branch on
+`TopologySpec.Effective`, `ProducerConfig.Effective`, and
 `ConsumerConfig.Effective`, not on its own raw connection capability cache.
 
 The strict behavior is tested in
-[`driver/capability_test.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/capability_test.go) and compared
+[`driver/capability_test.go`](https://github.com/bktrung/brokerkit/blob/main/driver/capability_test.go) and compared
 against the full profile by the conformance suite.
 
 ## Errors and classification
@@ -434,8 +442,8 @@ Drivers may wrap these errors so `errors.Is` remains useful.
 
 ### Classified errors
 
-Implement [`ClassifiedError`](https://github.com/bktrung/edm_sdk/blob/main/driver/errors.go), or return the standard
-[`driver.Error`](https://github.com/bktrung/edm_sdk/blob/main/driver/errors.go), for errors where the core needs a
+Implement [`ClassifiedError`](https://github.com/bktrung/brokerkit/blob/main/driver/errors.go), or return the standard
+[`driver.Error`](https://github.com/bktrung/brokerkit/blob/main/driver/errors.go), for errors where the core needs a
 portable class:
 
 - `KindTransient` - retryable network, timeout, or leader-election failure;
@@ -451,11 +459,11 @@ being mistaken for success, but drivers should classify known errors at the
 boundary and preserve the broker cause through `Unwrap`.
 
 `PublishError` aggregates per-message causes. Its `Kind` is the most severe
-classification among the failed indexes, not counting notifications, and
-`Retryable` is true only when all failed messages are transient. When every
-cause is a notification, `Kind` is `KindNotification` and `Retryable` is false.
+classification among the failed indexes, not counting notifications, so it is
+`KindTransient` only when every other failure is transient. When every cause is
+a notification, `Kind` is `KindNotification`.
 
-The rules are exercised by [`driver/errors_test.go`](https://github.com/bktrung/edm_sdk/blob/main/driver/errors_test.go)
+The rules are exercised by [`driver/errors_test.go`](https://github.com/bktrung/brokerkit/blob/main/driver/errors_test.go)
 and the provider error tests.
 
 ## Context cancellation
@@ -470,6 +478,16 @@ Every operation that can block accepts a context. A driver must:
   the provider allows the resource to remain usable; and
 - preserve the distinction between caller cancellation, drain timeout, and a
   broker failure.
+
+A broker client may ignore the context. RabbitMQ's socket write does, and a broker
+under a memory alarm stops reading, so the write can hang. The RabbitMQ driver
+runs that write apart from the caller, which leaves when its context ends:
+
+- `Publish` gives the write its own copy of the body, because the write can outlive
+  the call. The outcome is unknown, and the message can still arrive.
+- `Ack` and `Nack` keep the delivery settled after a timeout. Repeating the same
+  call waits for the same write; a different one gets `ErrAlreadySettled`. If the
+  write fails, the delivery can be settled again.
 
 `Open` must not return an unusable connection after its context expires.
 `Consumer.Stop`, `Drain`, and `Release` must honor their contexts while
@@ -503,7 +521,7 @@ shared support, but not another concrete driver. The conformance package tests
 the port and never imports a concrete adapter.
 
 These rules are enforced by the `depguard` configuration in
-[`.golangci.yml`](https://github.com/bktrung/edm_sdk/blob/main/.golangci.yml) and [`make verify-agnostic`](https://github.com/bktrung/edm_sdk/blob/main/Makefile).
+[`.golangci.yml`](https://github.com/bktrung/brokerkit/blob/main/.golangci.yml) and [`make verify-agnostic`](https://github.com/bktrung/brokerkit/blob/main/Makefile).
 Do not add a broker convenience path to the core to work around an incomplete
 driver; add or correct the port contract when the behavior is genuinely
 portable.

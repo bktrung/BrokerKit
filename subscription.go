@@ -1,6 +1,7 @@
-package f1
+package brokerkit
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,12 +9,13 @@ import (
 	"maps"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/dispatch"
-	"github.com/bktrung/edm_sdk/internal/lifecycle"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/dispatch"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
 // Subscription declares one consumer group, its topics and delivery policy,
@@ -104,9 +106,10 @@ const (
 	DiscardDropped DiscardReason = "dropped"
 )
 
-func discardUnmatched(envelope Envelope, body []byte) Discarded {
-	return Discarded{Envelope: envelope, Body: body, Reason: DiscardUnmatched}
-}
+const retryDestinationSegment = "retry"
+
+// maxOrderedBufferEntries bounds concurrency x prefetch in ordered mode.
+const maxOrderedBufferEntries = 1 << 21
 
 // Runner executes the validated Subscription returned by Client.Subscribe.
 // Call Run once to start delivery and Drain to stop it gracefully. Its zero
@@ -114,34 +117,22 @@ func discardUnmatched(envelope Envelope, body []byte) Discarded {
 type Runner struct {
 	client       *Client
 	subscription Subscription
-	config       SubscriptionConfig
 	mu           sync.Mutex
 	consumer     driver.Consumer
 	// consumerEpoch is the connection incarnation the stored consumer was
-	// opened on. A failed Release keeps the consumer against that connection,
-	// because that is the one the driver still carries it on.
+	// opened on; a failed Release keeps the consumer against that epoch.
 	consumerEpoch uint64
-	// teardown is the one teardown the stored consumer gets: the first of the
-	// terminal drain, a reconnect abandon, a lane-repair release and a
-	// successor-handoff release claims it, and the rest join its result. The
-	// run loop clears it when it admits a consumer, so an attempt always names
-	// the driver object whose sequence must happen once and never a consumer
-	// the runner has replaced. It is guarded by mu.
+	// teardown is the single teardown claimed for the stored consumer; cleared
+	// when a new consumer is admitted. Guarded by mu.
 	teardown *consumerTeardown
-	group    *sync.WaitGroup
 	// asyncGroup owns handler and terminal-callback goroutines. finishRunner
-	// cancels their contexts but does not wait: a non-cooperative handler or
-	// callback cannot be force-stopped, and waiting would violate drain's bound.
-	asyncGroup *sync.WaitGroup
-	// Leftover accounting belongs to the runner, not a consumer generation:
-	// a rebuilt consumer cannot release user goroutines from its predecessor.
-	leftoverCount  int
-	leftoverFailed bool
-	leftoverLimit  chan struct{}
-	// errorSlots bounds error-handler notifications: a notification holds one
-	// slot while its handler runs. Nothing waits for the slots to empty, because
-	// a non-cooperative callback cannot be force-stopped without extending
-	// shutdown.
+	// cancels their contexts without waiting so shutdown stays bounded.
+	asyncGroup sync.WaitGroup
+	// Leftover accounting belongs to the runner, not a consumer generation: a
+	// rebuilt consumer does not end its predecessor's user goroutines.
+	leftoverCount         int
+	leftoverFailed        bool
+	leftoverLimit         chan struct{}
 	errorSlots            chan struct{}
 	handlerCtx            context.Context
 	handlerCancel         context.CancelFunc
@@ -151,31 +142,18 @@ type Runner struct {
 	settleCancel          context.CancelFunc
 	cancel                context.CancelFunc
 	done                  chan struct{}
-	// events carries every report the runner's other goroutines make to the
-	// one goroutine that owns its state. Run creates it before any source
-	// starts and never replaces it, so a source always has somewhere to report
-	// and the owner always has exactly one thing to read.
-	events       chan runnerEvent
-	started      bool
-	draining     bool
-	drainStarted chan struct{}
-	finished     bool
-	runErr       error
-	// recordedFailure reports whether this runner has already recorded a
-	// failure against its subscription name. It is guarded by client.mu, not
-	// by mu: every record site holds that lock, and Run refuses a second start,
-	// so a runner records at most once. The exit record reads it in the same
-	// critical section that decides whether the entry it would replace is still
-	// this runner's.
-	recordedFailure     bool
-	inflight            *inflightRegistry
-	destinationMetadata map[string]destinationMetadata
-	// lanePlan is the lane plan the runner's consumer open established: its
-	// destinations are the ones that open declared and its capacities are the
-	// ones the driver's per-destination caps were keyed on. It is nil until the
-	// first open, so a runner that has not opened derives a plan from the
-	// client's live capabilities instead.
-	lanePlan  []runnerLane
+	events                chan runnerEvent
+	started               bool
+	draining              bool
+	drainStarted          chan struct{}
+	finished              bool
+	runErr                error
+	// recordedFailure is guarded by client.mu; a runner records at most once.
+	recordedFailure bool
+	inflight        dispatch.Registry
+	// handled records that this generation settled at least one handled delivery.
+	handled   atomic.Bool
+	plan      atomic.Pointer[consumePlan]
 	lifecycle *lifecycle.Machine
 }
 
@@ -187,52 +165,42 @@ type userInvocation struct {
 	leftover bool
 }
 
-// startUserInvocation admits one piece of user work and launches it on group,
-// returning the state its caller marks as abandoned or completes. It returns nil
-// once the leftover threshold has latched, so every handler and terminal
-// callback funnels its admission decision through here.
-//
-// group must be non-nil: both call sites resolve one, and a runner built without
-// Run gets its throwaway group from the caller, which is where that fallback
-// belongs. A nil is a caller bug, not a state to absorb here.
-func (r *Runner) startUserInvocation(group *sync.WaitGroup, run func(*userInvocation)) *userInvocation {
+// admitUserInvocation checks the leftover latch and registers work on
+// asyncGroup under r.mu, so admission and the latch have one order. Returns nil
+// once the threshold has latched; work admitted before that still runs.
+func (r *Runner) admitUserInvocation() *userInvocation {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.leftoverFailed {
 		return nil
 	}
-	inv := new(userInvocation)
-	// Launch under mu so admission and the failure latch have one ordering.
-	// Already-admitted work may run after the latch; no user code holds mu.
-	group.Go(func() {
-		defer r.completeUserInvocation(inv)
-		run(inv)
-	})
-	return inv
+	r.asyncGroup.Add(1)
+	return new(userInvocation)
 }
 
-// markUserLeftover records that user code has outlived the runner's patience
-// with it: a handler abandoned at four times its timeout, or a terminal callback
-// whose context ended. It counts at most once per invocation, and it is where
-// the threshold latches.
+func (r *Runner) launchUserInvocation(inv *userInvocation, run func(*userInvocation)) {
+	go func() {
+		defer r.asyncGroup.Done()
+		defer r.completeUserInvocation(inv)
+		run(inv)
+	}()
+}
+
+// markUserLeftover records user code that outlived its timeout budget, at most
+// once per invocation, and latches failure when the count reaches Concurrency.
 func (r *Runner) markUserLeftover(inv *userInvocation) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	// A timeout watcher can select expiry just as user code returns. If the
-	// user's completion acquires mu first, returned prevents a stale increment.
-	// If this watcher acquires it first, completion removes that increment.
+	// A timeout watcher can fire just as the user code returns. If the completion
+	// takes r.mu first, returned stops a stale count here. If this call takes it
+	// first, the completion gives the count back.
 	if inv.returned || inv.leftover {
 		return
 	}
-	// A runner that is already stopping takes no further messages, so a
-	// leftover appearing now cannot make it consume less than it will anyway,
-	// and counting it would fail a subscription that is merely shutting down:
-	// Drain and Close abandon in-flight handlers on their own budget, and those
-	// exits must stay successful. The count that means something is the one a
-	// consuming runner accumulates. Drain sets draining under this same mutex
-	// before it cancels anything, so a mark that interleaves with the start of
-	// a drain sees either the whole count or no drain at all, never a count the
-	// drain itself caused.
+	// Do not fail a runner that is already stopping/draining: Drain and Close
+	// abandon in-flight work on their own budget and must exit cleanly. Drain sets
+	// draining under r.mu before it cancels anything, so a leftover the drain
+	// itself causes is never counted.
 	if r.runnerStoppingLocked() {
 		return
 	}
@@ -248,20 +216,12 @@ func (r *Runner) markUserLeftover(inv *userInvocation) {
 	}
 }
 
-// runnerStoppingLocked reports that this runner is ending, so it will consume
-// nothing further and a leftover cannot be a reason to stop it. The caller holds
-// r.mu.
-//
-// Four ways in, and each covers a stop the others miss. Drain sets draining
-// before it cancels anything. The lifecycle reaches Draining on the runner's own
-// end-of-run drain, which the exported flag never marks, and reaches Failed when
-// the runner already has a reason to stop. Run's cancellation and the exit of
-// Run reach the two handler contexts, which is the only signal left once the
-// lifecycle has stopped moving.
-//
-// A generation that ends while the runner still expects to consume - a consumer
-// error awaiting repair, or a stream that closed - is deliberately not in this
-// set: its leftovers are exactly what the threshold exists to count.
+// runnerStoppingLocked reports that the runner is ending and will not consume
+// further messages. Each check covers a stop the others miss: Drain sets draining
+// first, a run that ends on its own only moves the lifecycle, and the handler
+// contexts are the only sign that Run's context was canceled. A generation that
+// ends while the runner still expects to consume is excluded, because its
+// leftovers are what the threshold exists to count. Caller holds r.mu.
 func (r *Runner) runnerStoppingLocked() bool {
 	if r.draining {
 		return true
@@ -278,10 +238,8 @@ func (r *Runner) runnerStoppingLocked() bool {
 	return r.handlerShutdownCtx != nil && r.handlerShutdownCtx.Err() != nil
 }
 
-// completeUserInvocation records that user code actually returned. It is
-// idempotent, because both the launch wrapper and the user path call it, and it
-// releases a leftover's slot exactly once. It never clears the failure latch:
-// work that returns after the threshold does not reopen admission.
+// completeUserInvocation is idempotent and releases a leftover slot once.
+// Returning after the threshold latches never reopens admission.
 func (r *Runner) completeUserInvocation(inv *userInvocation) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -332,18 +290,11 @@ func runnerNotifyDiscarded(r *Runner, parent context.Context, payload Discarded)
 	runnerNotify(r, parent, func(ctx context.Context) { r.subscription.OnDiscarded(ctx, payload) }, "discarded")
 }
 
-// runnerNotifyError delivers an asynchronous error to the client's
-// WithErrorHandler callback, if one is configured. event is nil for a
-// connection-level error that belongs to no message.
-//
-// Unlike runnerNotify above, this call never waits on the handler: one of
-// its two call sites is failSuccessorHandoff, on the synchronous
-// delivery/settlement path, so waiting even briefly here would let a slow
-// handler stall a delivery. The handler holds one of r.errorSlots and runs on
-// its own goroutine, with panic recovery and a terminalNotificationTimeout
-// deadline passed through its context; the deadline is advisory (Go cannot
-// force-stop a goroutine that ignores ctx), but the caller itself never blocks
-// on it.
+// runnerNotifyError delivers an async error to WithErrorHandler without blocking:
+// it is called on the settlement path, where a slow handler would stall a
+// delivery. With every slot taken the notification is logged and dropped. The
+// handler's deadline is advisory, since a goroutine that ignores its context
+// cannot be stopped. event is nil for an error that belongs to no message.
 func runnerNotifyError(r *Runner, parent context.Context, event *Event, cause error) {
 	if r == nil || r.client == nil || r.client.options.errorHandler == nil || cause == nil || parent == nil {
 		return
@@ -360,7 +311,7 @@ func runnerNotifyError(r *Runner, parent context.Context, event *Event, cause er
 	select {
 	case slots <- struct{}{}:
 	default:
-		logger.LogAttrs(parent, slog.LevelError, "f1 error handler notification dropped",
+		logger.LogAttrs(parent, slog.LevelError, "brokerkit error handler notification dropped",
 			slog.String("subscription", r.subscription.Name),
 			slog.Any("cause", cause))
 		return
@@ -371,7 +322,7 @@ func runnerNotifyError(r *Runner, parent context.Context, event *Event, cause er
 		defer func() { <-slots }()
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				logger.LogAttrs(parent, slog.LevelWarn, "f1 error handler panicked",
+				logger.LogAttrs(parent, slog.LevelWarn, "brokerkit error handler panicked",
 					slog.Any("panic", recovered))
 			}
 		}()
@@ -385,20 +336,11 @@ func runnerNotify(r *Runner, parent context.Context, callback func(context.Conte
 	if parent == nil {
 		return
 	}
-	r.mu.Lock()
-	group := r.asyncGroup
-	if group == nil {
-		group = new(sync.WaitGroup)
-		r.asyncGroup = group
-	}
-	r.mu.Unlock()
-	notifyOwned(r, parent, callback, group, lastResortRunnerLogger(r), kind)
-}
-
-func notifyOwned(r *Runner, parent context.Context, callback func(context.Context), group *sync.WaitGroup, logger *slog.Logger, kind string) {
-	if callback == nil || group == nil || parent == nil {
+	inv := r.admitUserInvocation()
+	if inv == nil {
 		return
 	}
+	logger := lastResortRunnerLogger(r)
 	var clk clock.Clock = clock.Real{}
 	if r.client != nil && r.client.options.clock != nil {
 		clk = r.client.options.clock
@@ -411,7 +353,7 @@ func notifyOwned(r *Runner, parent context.Context, callback func(context.Contex
 	ctx := terminalCallbackContext{Context: base, deadline: deadline}
 	timer := clk.Timer(max(deadline.Sub(clk.Now()), 0))
 	done := make(chan struct{})
-	inv := r.startUserInvocation(group, func(inv *userInvocation) {
+	r.launchUserInvocation(inv, func(inv *userInvocation) {
 		defer close(done)
 		// Publish completion accounting before done: otherwise the watcher
 		// could observe expiry after callback return but before the wrapper's
@@ -419,7 +361,7 @@ func notifyOwned(r *Runner, parent context.Context, callback func(context.Contex
 		defer r.completeUserInvocation(inv)
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				logger.LogAttrs(parent, slog.LevelWarn, "f1 terminal notification panicked",
+				logger.LogAttrs(parent, slog.LevelWarn, "brokerkit terminal notification panicked",
 					slog.String("kind", kind),
 					slog.Any("panic", recovered))
 			}
@@ -428,12 +370,7 @@ func notifyOwned(r *Runner, parent context.Context, callback func(context.Contex
 		// watcher below is its only expiry, so a fake clock drives it.
 		callback(ctx) //nolint:contextcheck // the callback context is deliberate, not derived here.
 	})
-	if inv == nil {
-		timer.Stop()
-		cancel(context.Canceled)
-		return
-	}
-	group.Go(func() {
+	r.asyncGroup.Go(func() {
 		defer timer.Stop()
 		defer cancel(context.Canceled)
 		select {
@@ -455,7 +392,7 @@ func notifyOwned(r *Runner, parent context.Context, callback func(context.Contex
 			}
 		}
 		r.markUserLeftover(inv)
-		logger.LogAttrs(parent, slog.LevelWarn, "f1 terminal notification timed out",
+		logger.LogAttrs(parent, slog.LevelWarn, "brokerkit terminal notification timed out",
 			slog.String("kind", kind),
 			slog.Duration("timeout", terminalNotificationTimeout))
 	})
@@ -466,7 +403,7 @@ func notifyOwned(r *Runner, parent context.Context, callback func(context.Contex
 // before non-zero fields in sub override them.
 func (c *Client) Subscribe(ctx context.Context, sub Subscription) (*Runner, error) {
 	if c == nil {
-		return nil, errors.New("f1: client is not connected")
+		return nil, errors.New("brokerkit: client is not connected")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -489,7 +426,7 @@ func (c *Client) Subscribe(ctx context.Context, sub Subscription) (*Runner, erro
 	effectiveCapabilities := c.effective
 	c.mu.Unlock()
 	if resolved.Mode == OrderedByKey && !effectiveCapabilities.OrderedByKey {
-		return nil, fmt.Errorf("f1: subscription %s requests ordered_by_key, but feature is unavailable", sub.Name)
+		return nil, fmt.Errorf("brokerkit: subscription %s requests ordered_by_key, but feature is unavailable", sub.Name)
 	}
 	effective := sub
 	effective.Topics = append([]string(nil), resolved.Topics...)
@@ -502,7 +439,7 @@ func (c *Client) Subscribe(ctx context.Context, sub Subscription) (*Runner, erro
 	effective.HandlerTimeout = resolved.HandlerTimeout
 	effective.UnmatchedPolicy = resolved.UnmatchedPolicy
 	effective.Handlers = wrapHandlers(c.options.middleware, sub.Handlers)
-	runner := &Runner{client: c, subscription: effective, config: resolved}
+	runner := &Runner{client: c, subscription: effective}
 	c.mu.Lock()
 	if err := c.admit(workSubscribe, 0); err != nil {
 		c.mu.Unlock()
@@ -527,86 +464,53 @@ func wrapHandlers(middleware []Middleware, handlers map[string]Handler) map[stri
 func resolveSubscription(c *Client, sub Subscription) (SubscriptionConfig, error) {
 	resolved := defaultSubscription()
 	if loaded, ok := c.config.Subscriptions[sub.Name]; ok {
-		overlayLoadedSubscription(&resolved, loaded)
+		overlaySubscription(&resolved, loaded)
 	}
 	if err := applySubscriptionEnvironment(sub.Name, &resolved); err != nil {
 		return SubscriptionConfig{}, err
 	}
-	overlayExplicitSubscription(&resolved, sub)
-	resolved.Prefetch = resolvePrefetch(resolved.Prefetch, c.config.Broker.DefaultPrefetch)
+	overlaySubscription(&resolved, SubscriptionConfig{
+		Topics: sub.Topics, Mode: sub.Mode, Concurrency: sub.Concurrency,
+		Prefetch: sub.Prefetch, Priorities: sub.Priorities, Fairness: sub.Fairness,
+		Retry: sub.Retry, HandlerTimeout: sub.HandlerTimeout, UnmatchedPolicy: sub.UnmatchedPolicy,
+	})
+	resolved.Prefetch = cmp.Or(resolved.Prefetch, c.config.Broker.DefaultPrefetch)
 	return resolved, nil
 }
 
-func overlayLoadedSubscription(dst *SubscriptionConfig, src SubscriptionConfig) {
+func overlaySubscription(dst *SubscriptionConfig, src SubscriptionConfig) {
 	p := src.presence
-	if p.Topics || len(src.Topics) > 0 {
+	if p["topics"] || len(src.Topics) > 0 {
 		dst.Topics = append([]string(nil), src.Topics...)
 	}
-	if p.Mode || src.Mode != Unordered {
+	if p["mode"] || src.Mode != Unordered {
 		dst.Mode = src.Mode
 	}
-	if p.Concurrency || src.Concurrency != 0 {
+	if p["concurrency"] || src.Concurrency != 0 {
 		dst.Concurrency = src.Concurrency
 	}
-	if p.Prefetch || src.Prefetch != 0 {
+	if p["prefetch"] || src.Prefetch != 0 {
 		dst.Prefetch = src.Prefetch
 	}
-	if p.Priorities || len(src.Priorities) > 0 {
+	if p["priorities"] || len(src.Priorities) > 0 {
 		dst.Priorities = append([]Priority(nil), src.Priorities...)
 	}
-	// A YAML-named fairness or retry block is decoded over the full defaults,
-	// so the struct is complete and replaces the default wholesale, which is
-	// what preserves an explicit YAML zero. A Go-built config sets no presence
-	// and its struct is partial, so it merges field by field, the rule the
-	// explicit subscription overlay already uses.
-	if p.Fairness || !fairnessZero(src.Fairness) {
-		if p.Fairness {
-			dst.Fairness = cloneFairness(src.Fairness)
-		} else {
-			dst.Fairness = mergeFairness(dst.Fairness, src.Fairness)
-		}
-	}
-	if p.Retry || !retryZero(src.Retry) {
-		if p.Retry {
-			dst.Retry = cloneRetry(src.Retry)
-		} else {
-			dst.Retry = mergeRetry(dst.Retry, src.Retry)
-		}
-	}
-	if p.HandlerTimeout || src.HandlerTimeout != 0 {
-		dst.HandlerTimeout = src.HandlerTimeout
-	}
-	if p.UnmatchedPolicy || src.UnmatchedPolicy != Ignore {
-		dst.UnmatchedPolicy = src.UnmatchedPolicy
-	}
-}
-
-func overlayExplicitSubscription(dst *SubscriptionConfig, src Subscription) {
-	if len(src.Topics) > 0 {
-		dst.Topics = append([]string(nil), src.Topics...)
-	}
-	if src.Mode != Unordered {
-		dst.Mode = src.Mode
-	}
-	if src.Concurrency != 0 {
-		dst.Concurrency = src.Concurrency
-	}
-	if src.Prefetch != 0 {
-		dst.Prefetch = src.Prefetch
-	}
-	if len(src.Priorities) > 0 {
-		dst.Priorities = append([]Priority(nil), src.Priorities...)
-	}
-	if !fairnessZero(src.Fairness) {
+	// A YAML-named fairness or retry block is decoded over defaults, so presence
+	// replaces wholesale to preserve explicit zeros; Go structs merge partial fields.
+	if p["fairness"] {
+		dst.Fairness = cloneFairness(src.Fairness)
+	} else if !fairnessZero(src.Fairness) {
 		dst.Fairness = mergeFairness(dst.Fairness, src.Fairness)
 	}
-	if !retryZero(src.Retry) {
+	if p["retry"] {
+		dst.Retry = cloneRetry(src.Retry)
+	} else if !retryZero(src.Retry) {
 		dst.Retry = mergeRetry(dst.Retry, src.Retry)
 	}
-	if src.HandlerTimeout != 0 {
+	if p["handlerTimeout"] || src.HandlerTimeout != 0 {
 		dst.HandlerTimeout = src.HandlerTimeout
 	}
-	if src.UnmatchedPolicy != Ignore {
+	if p["unmatchedPolicy"] || src.UnmatchedPolicy != Ignore {
 		dst.UnmatchedPolicy = src.UnmatchedPolicy
 	}
 }
@@ -615,28 +519,28 @@ func overlayExplicitSubscription(dst *SubscriptionConfig, src Subscription) {
 // Subscribe both call it, so a subscription that loads is one that subscribes.
 func validateSubscription(cfg Config, driverName, name string, sub SubscriptionConfig) error {
 	if name == "" {
-		return errors.New("f1: subscription name must not be empty")
+		return errors.New("brokerkit: subscription name must not be empty")
 	}
 	if !isNameSegment(name) {
-		return fmt.Errorf("f1: subscription name %q must contain only letters, digits, '-' and '_'", name)
+		return fmt.Errorf("brokerkit: subscription name %q must contain only letters, digits, '-' and '_'", name)
 	}
 	if len(sub.Topics) == 0 {
-		return fmt.Errorf("f1: subscriptions.%s.topics must not be empty", name)
+		return fmt.Errorf("brokerkit: subscriptions.%s.topics must not be empty", name)
 	}
 	topics := make(map[string]string, len(sub.Topics))
 	for _, topic := range sub.Topics {
 		if strings.TrimSpace(topic) == "" {
-			return fmt.Errorf("f1: subscriptions.%s.topics must not contain an empty topic", name)
+			return fmt.Errorf("brokerkit: subscriptions.%s.topics must not contain an empty topic", name)
 		}
 		// Two entries naming one topic would share its lanes while the
 		// prefetch floor below counted them twice.
 		if first, ok := topics[topicFor(topic)]; ok {
-			return fmt.Errorf("f1: subscriptions.%s.topics %q and %q name the same topic", name, first, topic)
+			return fmt.Errorf("brokerkit: subscriptions.%s.topics %q and %q name the same topic", name, first, topic)
 		}
 		topics[topicFor(topic)] = topic
 	}
 	if sub.Concurrency < 1 || sub.Concurrency > 1024 {
-		return fmt.Errorf("f1: subscriptions.%s.concurrency must be between 1 and 1024", name)
+		return fmt.Errorf("brokerkit: subscriptions.%s.concurrency must be between 1 and 1024", name)
 	}
 	if err := validateSubscriptionModeAndPolicy(name, sub.Mode, sub.UnmatchedPolicy); err != nil {
 		return err
@@ -651,28 +555,28 @@ func validateSubscription(cfg Config, driverName, name string, sub SubscriptionC
 		return err
 	}
 	if sub.HandlerTimeout <= 0 {
-		return fmt.Errorf("f1: subscriptions.%s.handlerTimeout must be positive", name)
+		return fmt.Errorf("brokerkit: subscriptions.%s.handlerTimeout must be positive", name)
 	}
 	if cfg.Lifecycle.DrainTimeout <= sub.HandlerTimeout {
-		return fmt.Errorf("f1: lifecycle.drainTimeout must exceed subscriptions.%s.handlerTimeout", name)
+		return fmt.Errorf("brokerkit: lifecycle.drainTimeout must exceed subscriptions.%s.handlerTimeout", name)
 	}
 	for priority, weight := range sub.Fairness.Weights {
 		if !priority.Valid() || weight < 1 || weight > maxFairnessWeight {
-			return fmt.Errorf("f1: subscriptions.%s.fairness.weights.%s must be between 1 and %d", name, priority, maxFairnessWeight)
+			return fmt.Errorf("brokerkit: subscriptions.%s.fairness.weights.%s must be between 1 and %d", name, priority, maxFairnessWeight)
 		}
 	}
 	for priority, budget := range sub.Fairness.Budgets {
 		if !priority.Valid() || budget < 0 {
-			return fmt.Errorf("f1: subscriptions.%s.fairness.budgets.%s must not be negative", name, priority)
+			return fmt.Errorf("brokerkit: subscriptions.%s.fairness.budgets.%s must not be negative", name, priority)
 		}
 	}
 	// Zero leaves the default in place; a negative value is a typo the lane
 	// plan would otherwise replace with the default without a word.
 	if sub.Fairness.RetryWeightDivisor < 0 {
-		return fmt.Errorf("f1: subscriptions.%s.fairness.retryWeightDivisor must not be negative", name)
+		return fmt.Errorf("brokerkit: subscriptions.%s.fairness.retryWeightDivisor must not be negative", name)
 	}
 	if sub.Fairness.PrefetchFactor < 0 {
-		return fmt.Errorf("f1: subscriptions.%s.fairness.prefetchFactor must not be negative", name)
+		return fmt.Errorf("brokerkit: subscriptions.%s.fairness.prefetchFactor must not be negative", name)
 	}
 	prefetch := sub.Prefetch
 	if prefetch == 0 {
@@ -681,8 +585,8 @@ func validateSubscription(cfg Config, driverName, name string, sub SubscriptionC
 			return err
 		}
 	}
-	if sub.Mode == OrderedByKey && sub.Concurrency > dispatch.MaxOrderedBufferEntries/prefetch {
-		return fmt.Errorf("f1: subscriptions.%s: ordered mode needs concurrency x prefetch at most %d, got %d x %d", name, dispatch.MaxOrderedBufferEntries, sub.Concurrency, prefetch)
+	if sub.Mode == OrderedByKey && sub.Concurrency > maxOrderedBufferEntries/prefetch {
+		return fmt.Errorf("brokerkit: subscriptions.%s: ordered mode needs concurrency x prefetch at most %d, got %d x %d", name, maxOrderedBufferEntries, sub.Concurrency, prefetch)
 	}
 	if driverName == "rabbitmq" {
 		consumerTimeout, err := durationOption(cfg.Broker.DriverOptions, "rabbitmq.consumerTimeout", 90*time.Second)
@@ -690,7 +594,7 @@ func validateSubscription(cfg Config, driverName, name string, sub SubscriptionC
 			return err
 		}
 		if sub.HandlerTimeout > consumerTimeout/3 {
-			return fmt.Errorf("f1: broker.rabbitmq.consumerTimeout must be at least subscriptions.%s.handlerTimeout x 3", name)
+			return fmt.Errorf("brokerkit: broker.rabbitmq.consumerTimeout must be at least subscriptions.%s.handlerTimeout x 3", name)
 		}
 	}
 	return nil
@@ -698,10 +602,10 @@ func validateSubscription(cfg Config, driverName, name string, sub SubscriptionC
 
 func validateSubscriptionModeAndPolicy(name string, mode Mode, policy UnmatchedPolicy) error {
 	if mode != Unordered && mode != OrderedByKey {
-		return fmt.Errorf("f1: subscriptions.%s.mode is unsupported", name)
+		return fmt.Errorf("brokerkit: subscriptions.%s.mode is unsupported", name)
 	}
 	if policy != Ignore && policy != DeadLetter {
-		return fmt.Errorf("f1: subscriptions.%s.unmatchedPolicy is unsupported", name)
+		return fmt.Errorf("brokerkit: subscriptions.%s.unmatchedPolicy is unsupported", name)
 	}
 	return nil
 }
@@ -719,10 +623,20 @@ func cloneRetry(value RetryConfig) RetryConfig {
 
 func mergeFairness(base, override FairnessConfig) FairnessConfig {
 	if override.Weights != nil {
-		base.Weights = maps.Clone(override.Weights)
+		merged := maps.Clone(base.Weights)
+		if merged == nil {
+			merged = make(map[Priority]int, len(override.Weights))
+		}
+		maps.Copy(merged, override.Weights)
+		base.Weights = merged
 	}
 	if override.Budgets != nil {
-		base.Budgets = maps.Clone(override.Budgets)
+		merged := maps.Clone(base.Budgets)
+		if merged == nil {
+			merged = make(map[Priority]time.Duration, len(override.Budgets))
+		}
+		maps.Copy(merged, override.Budgets)
+		base.Budgets = merged
 	}
 	if override.RetryWeightDivisor != 0 {
 		base.RetryWeightDivisor = override.RetryWeightDivisor

@@ -2,14 +2,10 @@ package kafka
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,17 +21,14 @@ import (
 	"github.com/twmb/franz-go/pkg/sasl/plain"
 	"github.com/twmb/franz-go/pkg/sasl/scram"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
-	"github.com/bktrung/edm_sdk/internal/version"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/bktrung/brokerkit/internal/util"
+	"github.com/bktrung/brokerkit/internal/version"
 )
 
-// A Conn owns one client for Ping, metadata, and broker configuration. The
-// producer-class and consumer clients will be created lazily by their
-// resource factories and share this Conn's client identity.
-//
-// franz-go v1.21.6 is pinned for the Kafka 4.2.1 fixture and its fetch,
-// pause, commit, and rebalance behavior.
+// franz-go is pinned for the Kafka 4.2.1 fixture and its fetch, pause, commit,
+// and rebalance behavior.
 
 var (
 	_ driver.Driver = Driver{}
@@ -45,8 +38,7 @@ var (
 
 var (
 	errMissingEndpoints = errors.New("kafka: broker endpoints must not be empty")
-	// errEndpointNotHostPort is fixed text on purpose: an endpoint written as a
-	// URI can carry a user name and password, and the error must not echo it.
+	// Fixed text so URI credentials are never echoed in errors.
 	errEndpointNotHostPort = errors.New("kafka: broker endpoints must be host:port; put credentials in broker.sasl")
 	errBrokerConfig        = errors.New("kafka: invalid broker configuration")
 	errProtocolResponse    = errors.New("kafka: invalid protocol response")
@@ -62,18 +54,105 @@ const (
 	kafkaV2RecordBatchBaseBytes = 65
 )
 
-// delayDeclaration is one delay a destination declared to EnsureTopology and
-// the instant it declared it.
-type delayDeclaration struct {
-	at    time.Time
-	delay time.Duration
+// parsedOptions holds all broker.kafka.* options parsed once in Open.
+type parsedOptions struct {
+	parsed               bool
+	staticMembership     bool
+	balancer             kgo.GroupBalancer
+	compression          []kgo.CompressionCodec
+	batchLinger          time.Duration
+	fetchMaxBytes        int32
+	fetchMaxWait         time.Duration
+	sessionTimeout       time.Duration
+	rebalanceTimeout     time.Duration
+	maxExpectedInstances int32
 }
 
-// conn owns the single client used for connection, producer, and metadata
-// operations. Consumer instances use cloned options so each can own its group.
+func defaultParsedOptions() parsedOptions {
+	return parsedOptions{
+		staticMembership: true,
+		balancer:         kgo.CooperativeStickyBalancer(),
+		compression:      []kgo.CompressionCodec{kgo.SnappyCompression(), kgo.NoCompression()},
+		batchLinger:      defaultKafkaBatchLinger,
+		fetchMaxBytes:    defaultKafkaFetchMaxBytes,
+		fetchMaxWait:     defaultKafkaFetchMaxWait,
+		sessionTimeout:   defaultKafkaSessionTimeout,
+		rebalanceTimeout: defaultKafkaRebalanceTimeout,
+	}
+}
+
+func parseOptions(options map[string]string) (parsedOptions, error) {
+	staticMembership, err := resolveStaticMembership(options)
+	if err != nil {
+		return parsedOptions{}, err
+	}
+	balancer, err := resolveBalancer(options)
+	if err != nil {
+		return parsedOptions{}, err
+	}
+	compression, err := resolveCompression(options)
+	if err != nil {
+		return parsedOptions{}, err
+	}
+	batchLinger, err := resolveBatchLinger(options)
+	if err != nil {
+		return parsedOptions{}, err
+	}
+	fetchMaxBytes, err := resolveFetchMaxBytes(options)
+	if err != nil {
+		return parsedOptions{}, err
+	}
+	fetchMaxWait, err := resolveFetchMaxWait(options)
+	if err != nil {
+		return parsedOptions{}, err
+	}
+	sessionTimeout, err := resolveSessionTimeout(options)
+	if err != nil {
+		return parsedOptions{}, err
+	}
+	rebalanceTimeout, err := resolveRebalanceTimeoutOption(options)
+	if err != nil {
+		return parsedOptions{}, err
+	}
+	maxExpectedInstances, err := resolveMaxExpectedInstances(options)
+	if err != nil {
+		return parsedOptions{}, err
+	}
+	return parsedOptions{
+		parsed:               true,
+		staticMembership:     staticMembership,
+		balancer:             balancer,
+		compression:          compression,
+		batchLinger:          batchLinger,
+		fetchMaxBytes:        fetchMaxBytes,
+		fetchMaxWait:         fetchMaxWait,
+		sessionTimeout:       sessionTimeout,
+		rebalanceTimeout:     rebalanceTimeout,
+		maxExpectedInstances: maxExpectedInstances,
+	}, nil
+}
+
+func (o parsedOptions) producerOpts() []kgo.Opt {
+	return []kgo.Opt{
+		kgo.ProducerBatchCompression(o.compression...),
+		kgo.ProducerLinger(o.batchLinger),
+	}
+}
+
+func (o parsedOptions) consumerOpts() []kgo.Opt {
+	return []kgo.Opt{
+		kgo.FetchMaxBytes(o.fetchMaxBytes),
+		kgo.SessionTimeout(o.sessionTimeout),
+		kgo.RebalanceTimeout(o.rebalanceTimeout),
+	}
+}
+
+// conn owns the client used for connection, producer, and metadata operations.
+// Consumer instances clone clientOpts so each can own its consumer group.
 type conn struct {
 	client                *kgo.Client
 	clientOpts            []kgo.Opt
+	opts                  parsedOptions
 	driverOptions         map[string]string
 	instanceID            string
 	logger                *slog.Logger
@@ -92,31 +171,35 @@ type conn struct {
 	closeFault            atomic.Bool
 	closing               bool
 	closed                bool
-	// maintenanceGate serializes destructive metadata sequences for this
-	// connection. Conn.Admin creates a fresh facade for each call, so a
-	// receiver mutex on admin would not coordinate facades sharing this
-	// client; a package-level gate would serialize unrelated brokers.
+	// maintenanceGate serializes destructive metadata sequences. It is on the conn because Admin
+	// returns a new facade per call, so a mutex on admin would not coordinate them.
 	maintenanceGate chan struct{}
-	// delays is the delay history of each destination, appended to by
-	// EnsureTopology. The consume path never reads it: a consumer takes its due
-	// times from the delay its own config carries, which is the core's resolved
-	// subscription. Its one reader is the conformance inspector, which reports
-	// how many of a destination's records are not yet due, and a destination
-	// whose records are all still waiting can have no consumer and therefore no
-	// config to read the delay from.
-	delays map[string][]delayDeclaration
+}
+
+// effectiveOptions returns the pre-parsed options from Open, falling back to
+// parsing driverOptions when a test builds or mutates a conn directly.
+func (c *conn) effectiveOptions() (parsedOptions, error) {
+	if c == nil {
+		return defaultParsedOptions(), nil
+	}
+	if c.driverOptions != nil {
+		return parseOptions(c.driverOptions)
+	}
+	if c.opts.parsed {
+		return c.opts, nil
+	}
+	opts := defaultParsedOptions()
+	opts.staticMembership = c.staticMembership
+	if c.balancer != nil {
+		opts.balancer = c.balancer
+	}
+	return opts, nil
 }
 
 // Name returns the stable Kafka driver key.
-func (Driver) Name() string {
-	return "kafka"
-}
+func (Driver) Name() string { return "kafka" }
 
 // Capabilities reports the Kafka features available to every connection.
-// Consumer scaling is bounded by topic partitions. Settlements commit offsets
-// rather than individual messages, and native delivery counts and dead-letter
-// queues are unavailable. The driver supports key ordering, fanout at consume
-// time, and lag queries, but does not advertise native delay support.
 func (Driver) Capabilities() driver.Capabilities {
 	return driver.Capabilities{
 		PerMessageAck:       false,
@@ -129,36 +212,15 @@ func (Driver) Capabilities() driver.Capabilities {
 	}
 }
 
-// Open establishes a Kafka connection and returns only after the broker has
-// answered a liveness, metadata, broker-config, and API-version request.
+// Open establishes a Kafka connection after verifying liveness, metadata,
+// broker configuration, and API versions.
 func (Driver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, classify("open", driver.KindTransient, err)
 	}
-
-	staticMembership, err := resolveStaticMembership(cfg.DriverOptions)
-	if err != nil {
-		return nil, classify("open", driver.KindFatal, err)
-	}
-	balancer, err := resolveBalancer(cfg.DriverOptions)
-	if err != nil {
-		return nil, classify("open", driver.KindFatal, err)
-	}
-	// Resolve the remaining knobs before anything touches the broker, so a
-	// value the driver cannot translate is refused here, naming its key, rather
-	// than surfacing later as a connection or group failure.
-	producerOpts, err := resolveProducerOptions(cfg.DriverOptions)
-	if err != nil {
-		return nil, classify("open", driver.KindFatal, err)
-	}
-	consumerOpts, err := resolveConsumerOptions(cfg.DriverOptions)
-	if err != nil {
-		return nil, classify("open", driver.KindFatal, err)
-	}
-	if _, err := resolveFetchMaxWait(cfg.DriverOptions); err != nil {
-		return nil, classify("open", driver.KindFatal, err)
-	}
-	sessionTimeout, err := resolveSessionTimeout(cfg.DriverOptions)
+	// Resolve every option before dialing, so a bad value is reported by its key and not as a
+	// later connection or group failure.
+	parsedOpts, err := parseOptions(cfg.DriverOptions)
 	if err != nil {
 		return nil, classify("open", driver.KindFatal, err)
 	}
@@ -178,10 +240,9 @@ func (Driver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) 
 		defer cancel()
 	}
 
-	// The port's durability promise must not depend on franz-go's defaults. No
-	// repository test can observe a leader-only acknowledgement during a broker
-	// failure, so keep all-ISR acknowledgements explicit. Idempotent writes
-	// remain enabled by not opting into DisableIdempotentWrite.
+	// Durability must not depend on franz-go defaults, and no test here can observe a
+	// leader-only acknowledgement during a broker failure, so keep all-ISR acknowledgements
+	// explicit. Idempotent writes stay enabled by default.
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.Endpoints...),
 		kgo.ClientID(cfg.ClientID),
@@ -191,7 +252,7 @@ func (Driver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) 
 		if err := validateTLSConfig(cfg.Endpoints, cfg.TLS); err != nil {
 			return nil, classify("open", driver.KindFatal, err)
 		}
-		tlsConfig, err := makeTLSConfig(cfg.TLS)
+		tlsConfig, err := util.BuildTLSConfig(cfg.TLS, "kafka")
 		if err != nil {
 			return nil, classify("open", driver.KindFatal, err)
 		}
@@ -204,21 +265,17 @@ func (Driver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) 
 	if mechanism != nil {
 		opts = append(opts, kgo.SASL(mechanism))
 	}
-	producerBatchBytes := int32(franzMinProducerBatchBytes)
+	var producerBatchBytes atomic.Int32
+	producerBatchBytes.Store(int32(franzMinProducerBatchBytes))
 	opts = append(opts, kgo.ProducerBatchMaxBytesFn(func(string) int32 {
-		return producerBatchBytes
+		return producerBatchBytes.Load()
 	}))
-	// The consume-path knobs belong in this list rather than on the consumer
-	// alone: the consumer factory clones this slice, and the client that owns
-	// the group is the consumer's, so the group and fetch settings have to be
-	// in what it clones.
-	opts = append(opts, consumerOpts...)
-	// The produce-path knobs stay out of that list, on the client that
-	// produces. franz-go's DefaultCompressor compacts the codec slice it is
-	// handed in place while a client is built, and every consumer client is
-	// built from a clone of this list, so a codec slice shared through it would
-	// be written by each consumer constructed at the same time.
-	producerClientOpts := append(append([]kgo.Opt(nil), opts...), producerOpts...)
+	// Consumer options go in the shared list because each consumer clones it for the client that
+	// owns its group.
+	opts = append(opts, parsedOpts.consumerOpts()...)
+	// Keep producer opts off opts: franz-go compacts the codec slice in place,
+	// and consumers clone opts concurrently.
+	producerClientOpts := append(append([]kgo.Opt(nil), opts...), parsedOpts.producerOpts()...)
 
 	client, err := kgo.NewClient(producerClientOpts...)
 	if err != nil {
@@ -231,7 +288,7 @@ func (Driver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) 
 		}
 	}()
 
-	admin := kadm.NewClient(client)
+	adm := kadm.NewClient(client)
 	var (
 		metadata        kadm.Metadata
 		brokerSettings  brokerConfig
@@ -244,21 +301,21 @@ func (Driver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) 
 			}
 			continue
 		}
-		metadata, err = admin.BrokerMetadata(openCtx)
+		metadata, err = adm.BrokerMetadata(openCtx)
 		if err != nil {
 			if retryErr := retryOpen(openCtx, err); retryErr != nil {
 				return nil, retryErr
 			}
 			continue
 		}
-		brokerSettings, err = readBrokerConfig(openCtx, admin, metadata.Controller)
+		brokerSettings, err = readBrokerConfig(openCtx, adm, metadata.Controller)
 		if err != nil {
 			if retryErr := retryOpen(openCtx, err); retryErr != nil {
 				return nil, retryErr
 			}
 			continue
 		}
-		if err := validateKafkaSessionTimeout(sessionTimeout, brokerSettings); err != nil {
+		if err := validateKafkaSessionTimeout(parsedOpts.sessionTimeout, brokerSettings); err != nil {
 			return nil, classify("open", driver.KindFatal, err)
 		}
 		versionResponse, err = apiVersions(openCtx, client)
@@ -275,33 +332,28 @@ func (Driver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) 
 	if err != nil {
 		return nil, classify("open", driver.KindFatal, err)
 	}
-	producerBatchBytes = int32(effectiveBatchBytes) //nolint:gosec // effectiveProducerBatchBytes bounds the value to the int32 range.
+	producerBatchBytes.Store(int32(effectiveBatchBytes)) //nolint:gosec // effectiveProducerBatchBytes bounds the value to the int32 range.
 
-	info := brokerInfo(metadata, versionResponse)
-	caps := brokerCapabilities(maxKafkaBodyBytes(effectiveBatchBytes))
-	keepClient = true
 	rebalanceDrainTimeout := cfg.RebalanceDrainTimeout
 	if rebalanceDrainTimeout == 0 {
-		rebalanceDrainTimeout = 25 * time.Second
+		rebalanceDrainTimeout = defaultKafkaRebalanceDrainTimeout
 	}
-	// Resolve the fallback once, at construction, so the consume path reads a
-	// non-nil logger without repeating the check.
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
+	keepClient = true
 	return &conn{
 		client:                client,
 		clientOpts:            append([]kgo.Opt(nil), opts...),
-		driverOptions:         maps.Clone(cfg.DriverOptions),
+		opts:                  parsedOpts,
 		instanceID:            cfg.InstanceID,
 		logger:                logger,
 		rebalanceDrainTimeout: rebalanceDrainTimeout,
-		staticMembership:      staticMembership,
-		balancer:              balancer,
-		delays:                make(map[string][]delayDeclaration),
-		caps:                  caps,
-		info:                  info,
+		staticMembership:      parsedOpts.staticMembership,
+		balancer:              parsedOpts.balancer,
+		caps:                  brokerCapabilities(maxKafkaBodyBytes(effectiveBatchBytes)),
+		info:                  brokerInfo(metadata, versionResponse),
 		consumers:             make(map[*consumer]struct{}),
 		producers:             make(map[*producer]struct{}),
 		maintenanceGate:       make(chan struct{}, 1),
@@ -339,7 +391,6 @@ func maxKafkaBodyBytes(batchLimit int) int {
 	if batchLimit <= kafkaV2RecordBatchBaseBytes {
 		return 0
 	}
-
 	low, high := 0, batchLimit-kafkaV2RecordBatchBaseBytes
 	for low < high {
 		mid := low + (high-low+1)/2
@@ -378,12 +429,11 @@ func kafkaBareRecordBatchBytes(bodyBytes int) int {
 	return kafkaV2RecordBatchBaseBytes + kafkaPositiveVarintLen(recordLength) + recordLength
 }
 
-// brokerCapabilities adds the limits the broker reports to the driver's
-// declaration. Everything else stays as Driver.Capabilities states it.
+// brokerCapabilities adds the broker's size limit to the driver's capabilities. Kafka reports no
+// header limit, so MaxHeaderBytes stays undeclared.
 func brokerCapabilities(maxMessageBytes int) driver.Capabilities {
 	caps := Driver{}.Capabilities()
 	caps.MaxMessageBytes = maxMessageBytes
-	// Kafka exposes no header limit, so MaxHeaderBytes remains undeclared.
 	caps.MaxHeaderBytes = 0
 	return caps
 }
@@ -396,15 +446,15 @@ type brokerConfig struct {
 	hasGroupMaxSessionTimeout bool
 }
 
-func readBrokerConfig(ctx context.Context, admin *kadm.Client, controller int32) (brokerConfig, error) {
+func readBrokerConfig(ctx context.Context, adm *kadm.Client, controller int32) (brokerConfig, error) {
 	var (
 		configs kadm.ResourceConfigs
 		err     error
 	)
 	if controller >= 0 {
-		configs, err = admin.DescribeBrokerConfigs(ctx, controller)
+		configs, err = adm.DescribeBrokerConfigs(ctx, controller)
 	} else {
-		configs, err = admin.DescribeBrokerConfigs(ctx)
+		configs, err = adm.DescribeBrokerConfigs(ctx)
 	}
 	if err != nil {
 		return brokerConfig{}, err
@@ -480,10 +530,10 @@ func validateKafkaSessionTimeout(timeout time.Duration, settings brokerConfig) e
 	return nil
 }
 
-// kafkaSoftwareVersion fits version to the characters Kafka accepts in
-// ClientSoftwareVersion, letters, digits, '.' and '-', beginning and ending
-// with a letter or digit. A broker refuses the whole ApiVersions request
-// otherwise, so "(devel)" becomes "devel" and "v1.2.3+dirty" "v1.2.3-dirty".
+// kafkaSoftwareVersion normalizes version to Kafka's accepted ClientSoftwareVersion pattern
+// (alphanumeric, '.', '-', with an alphanumeric first and last character). A broker refuses the
+// whole ApiVersions request otherwise, so "(devel)" becomes "devel" and "v1.2.3+dirty" becomes
+// "v1.2.3-dirty".
 func kafkaSoftwareVersion(version string) string {
 	mapped := strings.Map(func(r rune) rune {
 		switch {
@@ -493,17 +543,16 @@ func kafkaSoftwareVersion(version string) string {
 			return '-'
 		}
 	}, version)
-	trimmed := strings.Trim(mapped, ".-")
-	if trimmed == "" {
-		return "unknown"
+	if trimmed := strings.Trim(mapped, ".-"); trimmed != "" {
+		return trimmed
 	}
-	return trimmed
+	return "unknown"
 }
 
 func apiVersions(ctx context.Context, client *kgo.Client) (*kmsg.ApiVersionsResponse, error) {
 	request := kmsg.NewPtrApiVersionsRequest()
 	request.Version = 4
-	request.ClientSoftwareName = "f1-kafka-driver"
+	request.ClientSoftwareName = "brokerkit-kafka-driver"
 	request.ClientSoftwareVersion = kafkaSoftwareVersion(version.SDK())
 	response, err := client.Request(ctx, request)
 	if err != nil {
@@ -519,12 +568,12 @@ func apiVersions(ctx context.Context, client *kgo.Client) (*kmsg.ApiVersionsResp
 	return versions, nil
 }
 
+// brokerInfo leaves Version empty because Kafka does not report a release string.
 func brokerInfo(metadata kadm.Metadata, versions *kmsg.ApiVersionsResponse) driver.BrokerInfo {
 	info := driver.BrokerInfo{
-		Kind:    "kafka",
-		Version: "", // Core code must use BrokerInfo.Display() rather than Version directly; Kafka does not report a release string.
-		Nodes:   make([]string, 0, len(metadata.Brokers)),
-		Extra:   make(map[string]string),
+		Kind:  "kafka",
+		Nodes: make([]string, 0, len(metadata.Brokers)),
+		Extra: make(map[string]string),
 	}
 	for _, broker := range metadata.Brokers {
 		info.Nodes = append(info.Nodes, net.JoinHostPort(broker.Host, strconv.Itoa(int(broker.Port))))
@@ -544,12 +593,7 @@ func brokerInfo(metadata kadm.Metadata, versions *kmsg.ApiVersionsResponse) driv
 func (c *conn) Capabilities() driver.Capabilities { return c.caps }
 
 // BrokerInfo returns metadata for the connected Kafka brokers.
-func (c *conn) BrokerInfo() driver.BrokerInfo {
-	info := c.info
-	info.Nodes = append([]string(nil), c.info.Nodes...)
-	info.Extra = maps.Clone(c.info.Extra)
-	return info
-}
+func (c *conn) BrokerInfo() driver.BrokerInfo { return util.CopyBrokerInfo(c.info) }
 
 // Producer creates a producer using cfg.
 func (c *conn) Producer(ctx context.Context, cfg driver.ProducerConfig) (driver.Producer, error) {
@@ -599,9 +643,7 @@ func (c *conn) acquireLifecycle(ctx context.Context) error {
 	}
 }
 
-func (c *conn) releaseLifecycle() {
-	<-c.lifecycleMu
-}
+func (c *conn) releaseLifecycle() { <-c.lifecycleMu }
 
 func (c *conn) acquireMaintenance(ctx context.Context) error {
 	select {
@@ -612,14 +654,8 @@ func (c *conn) acquireMaintenance(ctx context.Context) error {
 	}
 }
 
-func (c *conn) releaseMaintenance() {
-	<-c.maintenanceGate
-}
+func (c *conn) releaseMaintenance() { <-c.maintenanceGate }
 
-// log returns the connection's logger, falling back to the process default.
-// Open resolves a nil Config.Logger when it builds the connection; this keeps
-// the zero conn no worse than a nil Config, so a driver diagnostic never panics
-// on a missing logger.
 func (c *conn) log() *slog.Logger {
 	if c.logger == nil {
 		return slog.Default()
@@ -678,9 +714,9 @@ func (c *conn) Close(ctx context.Context) error {
 	return nil
 }
 
-func (c *conn) removeProducer(producer *producer) {
+func (c *conn) removeProducer(p *producer) {
 	c.mu.Lock()
-	delete(c.producers, producer)
+	delete(c.producers, p)
 	c.mu.Unlock()
 }
 
@@ -719,46 +755,10 @@ func makeSASLMechanism(settings *driver.SASLConfig) (sasl.Mechanism, error) {
 }
 
 func validateTLSConfig(endpoints []string, settings *driver.TLSConfig) error {
-	if settings != nil && settings.Enabled && settings.InsecureSkipVerify && !isTestEndpoint(endpoints) {
+	if settings != nil && settings.Enabled && settings.InsecureSkipVerify && !util.IsTestEndpoint(endpoints, isLoopbackEndpoint) {
 		return errors.New("kafka: insecure TLS is only allowed for a test endpoint")
 	}
-	return nil
-}
-
-func makeTLSConfig(settings *driver.TLSConfig) (*tls.Config, error) {
-	config := &tls.Config{InsecureSkipVerify: settings.InsecureSkipVerify, ServerName: settings.ServerName} //nolint:gosec // explicitly controlled by the driver config
-	if settings.CAFile != "" {
-		pem, err := os.ReadFile(settings.CAFile)
-		if err != nil {
-			return nil, fmt.Errorf("kafka: read TLS CA file: %w", err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, errors.New("kafka: TLS CA file contains no certificates")
-		}
-		config.RootCAs = pool
-	}
-	if settings.CertFile == "" && settings.KeyFile == "" {
-		return config, nil
-	}
-	certificate, err := tls.LoadX509KeyPair(settings.CertFile, settings.KeyFile)
-	if err != nil {
-		return nil, fmt.Errorf("kafka: load TLS client certificate: %w", err)
-	}
-	config.Certificates = []tls.Certificate{certificate}
-	return config, nil
-}
-
-func isTestEndpoint(endpoints []string) bool {
-	if len(endpoints) == 0 {
-		return false
-	}
-	for _, endpoint := range endpoints {
-		if !isLoopbackEndpoint(endpoint) {
-			return false
-		}
-	}
-	return true
+	return util.ValidateTLSConfig(settings)
 }
 
 func isLoopbackEndpoint(endpoint string) bool {
@@ -770,11 +770,7 @@ func isLoopbackEndpoint(endpoint string) bool {
 		ip := net.ParseIP(host)
 		return ip != nil && ip.IsLoopback()
 	}
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return util.IsLoopbackHost(host)
 }
 
 func retryOpen(ctx context.Context, err error) error {
@@ -782,7 +778,7 @@ func retryOpen(ctx context.Context, err error) error {
 	if kind != driver.KindTransient {
 		return classify("open", kind, err)
 	}
-	if waitErr := waitRetry(ctx); waitErr != nil {
+	if waitErr := util.WaitRetry(ctx, 250*time.Millisecond); waitErr != nil {
 		return classify("open", driver.KindTransient, errors.Join(waitErr, err))
 	}
 	return nil
@@ -796,9 +792,10 @@ func kafkaErrorKind(err error) driver.Kind {
 		errors.Is(err, kerr.TransactionalIDAuthorizationFailed),
 		errors.Is(err, kerr.DelegationTokenAuthorizationFailed):
 		return driver.KindPermission
-	case errors.Is(err, kerr.MessageTooLarge):
+	case errors.Is(err, kerr.MessageTooLarge),
+		errors.Is(err, kerr.RecordListTooLarge):
 		return driver.KindTooLarge
-	case errors.Is(err, kerr.UnknownTopicOrPartition):
+	case errors.Is(err, kerr.UnknownTopicOrPartition), errors.Is(err, kerr.UnknownTopicID):
 		return driver.KindNotFound
 	case errors.Is(err, kerr.SaslAuthenticationFailed),
 		errors.Is(err, kerr.UnsupportedSaslMechanism),
@@ -806,22 +803,19 @@ func kafkaErrorKind(err error) driver.Kind {
 		errors.Is(err, kerr.UnsupportedVersion),
 		errors.Is(err, kerr.InvalidRequest),
 		errors.Is(err, kerr.SecurityDisabled),
+		errors.Is(err, kerr.FencedInstanceID),
+		errors.Is(err, kerr.InvalidTopicException),
+		errors.Is(err, kerr.InvalidRecord),
+		errors.Is(err, kerr.InvalidTimestamp),
+		errors.Is(err, kerr.InvalidGroupID),
+		errors.Is(err, kerr.InconsistentGroupProtocol),
+		errors.Is(err, kerr.InvalidSessionTimeout),
+		errors.Is(err, kerr.UnreleasedInstanceID),
 		errors.Is(err, errBrokerConfig),
 		errors.Is(err, errProtocolResponse):
 		return driver.KindFatal
 	default:
 		return driver.KindTransient
-	}
-}
-
-func waitRetry(ctx context.Context) error {
-	timer := time.NewTimer(250 * time.Millisecond) //nolint:forbidigo // Open retries wait for broker recovery and require a wall-clock delay
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
 	}
 }
 

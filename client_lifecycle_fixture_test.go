@@ -1,7 +1,7 @@
-package f1
+package brokerkit
 
 import (
-	"github.com/bktrung/edm_sdk/internal/lifecycle"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
 // This file builds the client lifecycle state a fixture means, so a test that

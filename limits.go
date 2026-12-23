@@ -1,7 +1,7 @@
-package f1
+package brokerkit
 
 import (
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 // Limits describes the selected driver's capabilities and the mode used for
@@ -54,8 +54,7 @@ const (
 // capabilityRequired reports whether a capability the connected driver reports
 // as unavailable is one the loaded configuration asks for, which is the case
 // that logs a warning rather than an information line. Ordered delivery is the
-// one: the core emulates it, so a subscription that asked for it runs on a
-// promise the driver does not make.
+// one: Subscribe refuses an ordered subscription on a driver without it.
 //
 // The reported feature is a string because FeatureStatus.Feature is the public
 // name a caller reads, so the comparison converts the declared name here, in
@@ -136,9 +135,13 @@ func limitsFor(driverName string, info driver.BrokerInfo, caps driver.Capabiliti
 	} else {
 		dlqBackstop.Detail = "the core's dead-letter path publishes a successor and settles the source after publication; this feature reports only broker-native dead-letter routing"
 	}
+	orderedByKey := feature(capabilityOrderedByKey, caps.OrderedByKey, FeatureUnavailable)
+	if driverName == "rabbitmq" && caps.OrderedByKey {
+		orderedByKey.Detail = "queues declared for OrderedByKey use x-single-active-consumer with non-exclusive consumers for rolling deploys; existing non-SAC queues fall back to exclusive consumers and report drift until recreated"
+	}
 	return Limits{Driver: driverName, Broker: info.Display(), Features: []FeatureStatus{
 		perMessageAck,
-		feature(capabilityOrderedByKey, caps.OrderedByKey, FeatureUnavailable),
+		orderedByKey,
 		priorityFairness,
 		nativeDelay,
 		deliveryCount,

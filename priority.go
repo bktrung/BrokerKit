@@ -1,6 +1,6 @@
-package f1
+package brokerkit
 
-import "github.com/bktrung/edm_sdk/internal/wire"
+import "github.com/bktrung/brokerkit/internal/wire"
 
 // Priority identifies a delivery lane. Its zero value is PriorityMedium;
 // numeric values are identifiers, not an ordering.

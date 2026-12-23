@@ -1,6 +1,6 @@
 # RabbitMQ driver
 
-F1's RabbitMQ driver sends and receives messages over AMQP and reads the broker's queues and bindings through the RabbitMQ management HTTP API.
+BrokerKit's RabbitMQ driver sends and receives messages over AMQP and reads the broker's queues and bindings through the RabbitMQ management HTTP API.
 
 For shared configuration and security, see [Drivers and capabilities](/drivers-and-capabilities).
 
@@ -8,20 +8,20 @@ For shared configuration and security, see [Drivers and capabilities](/drivers-a
 
 The RabbitMQ adapter translates the port into AMQP and management operations.
 The provider-specific ownership is split across these files in
-[`drivers/rabbitmq`](https://github.com/bktrung/edm_sdk/tree/main/drivers/rabbitmq):
+[`drivers/rabbitmq`](https://github.com/bktrung/brokerkit/tree/main/drivers/rabbitmq):
 
 - `rabbitmq.go` for connection, TLS/SASL,
   and the feature list;
 - `producer.go` for publishing, confirms,
   returns, and delayed messages;
-- `consumer.go` for delivery lanes,
-  pause/resume, drain, and lag;
+- `consumer.go` for pause/resume and lag, `consumer_lane.go` for delivery lanes,
+  and `consumer_shutdown.go` for drain;
 - `settlement.go` for ack/nack
   serialization;
 - `topology.go` for exchanges, queues,
   bindings, and the broker's own dead-letter routes; and
-- `management.go` for inspection and
-  pruning.
+- `management.go` for the management HTTP API, and `admin.go` for inspection,
+  purging, and pruning.
 
 Use the RabbitMQ suite for queue, exchange, management, confirmation,
 reconnect, TLS, and broker-specific flow control. Use conformance when
@@ -33,7 +33,7 @@ Application publishes, retry copies, and dead-letter copies share the producer's
 confirm-mode channels. A call waits for its own per-message confirmations
 without exclusively holding a channel through that wait.
 
-[`producer.go`](https://github.com/bktrung/edm_sdk/blob/main/drivers/rabbitmq/producer.go)
+[`producer.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/producer.go)
 owns the channel count, bounded batch segments, ID reservations, cancellation,
 and channel-failure recovery. Order is preserved within each call; later
 segments can use other channels after the earlier segment's outcomes are
@@ -46,6 +46,18 @@ The [publish-channel rationale](/deep-dives/rabbitmq-publish-pool) explains why
 returns need message IDs, why cancellation leaves a shared channel usable,
 and why recovery after a channel failure must account for ordering and
 duplicates.
+
+### When the broker stops reading
+
+RabbitMQ stops reading from publishing connections while a memory or disk alarm
+is active. A publish then returns at its context deadline instead of waiting for the
+broker to recover, so give every publish a deadline. The message being written at
+that moment can still reach the broker later, so the outcome is unknown, as with
+any publish that ends before its confirmation.
+
+An ack or nack also ends at its time limit, with a transient error, and the write
+goes on in the background. `Client.Health` reports
+`rabbitmq: connection blocked by broker` until the alarm clears.
 
 ### The management HTTP API is a deployment requirement
 
@@ -84,11 +96,11 @@ which credentials, so check it before deploying.
 RabbitMQ has no built-in delayed delivery, so the adapter builds it from a
 message expiration and a dead-letter route back to the destination.
 
-Each delayed destination, which in F1 means each [retry step](/learn/glossary#retry-tier),
+Each delayed destination, which in BrokerKit means each [retry step](/learn/glossary#retry-tier),
 has exactly one parking queue, named `<destination>.park`, for example
 `orders.retry.2.park`. Every message published to the destination is routed to
 that queue and carries the destination's delay, rounded up to whole
-milliseconds, as its expiration. When it expires, RabbitMQ dead-letters it
+milliseconds plus one, as its expiration. When it expires, RabbitMQ dead-letters it
 through the default exchange into the destination, where the consumer reads it.
 
 The queue carries no TTL of its own, and its name carries no delay, so changing
@@ -104,11 +116,12 @@ picks it up, or when a handler finishes. See
 [Parking retries on RabbitMQ](/deep-dives/rabbitmq-delay-ladder) for the
 illustrative queue sequence and failure trade-offs.
 
-The longest delay a message expiration holds is 2,147,483,647 ms, about 24.8
-days; the adapter refuses a longer one at topology time under every policy.
+The longest expiration a message can carry is 2,147,483,647 ms, about 24.8
+days; the adapter refuses a delay that does not fit at topology time under every
+policy.
 
-The name shape is reserved: a destination may not end in `.park`, because that
-shape belongs to parking queues.
+Names ending in `.park` belong to parking queues. BrokerKit does not check for a
+clash, so do not create other queues with that ending.
 
 The parking queue is declared for every destination with a delay, and which
 policy makes it exist is the same split as any other destination:
@@ -164,14 +177,30 @@ the upgrade path for a deployment whose destination queues already exist.
 
 A default deployment runs `TopologyVerify`. Against an existing queue, startup
 compares `x-consumer-timeout` with the requested value. It logs a warning under
-`f1 topology argument drift` with `argument=x-consumer-timeout` instead of
+`brokerkit topology argument drift` with `argument=x-consumer-timeout` instead of
 failing, and the queue keeps the broker default.
 
-Under `topology.autoCreate` (`TopologyDeclare`), there is no drift check. The
+Under `topology.policy: declare` (`TopologyDeclare`), there is no drift check. The
 existing queue is found and left as it was. The adapter never actively
 redeclares the argument because the broker refuses that operation with
 `406 PRECONDITION_FAILED`. Delete and recreate an existing queue to gain the
 setting; the drift warning is the signal to do so.
+
+### `OrderedByKey` queues and `x-single-active-consumer`
+
+Main and retry queues declared for `OrderedByKey` subscriptions include
+`x-single-active-consumer: true` so the consumer can attach with
+`exclusive=false`. This allows a replacement pod to open a standby consumer
+during a rolling deploy and take over automatically when the active consumer
+closes.
+
+Existing queues created without `x-single-active-consumer` cannot be altered
+in place (RabbitMQ rejects redeclaration with `406 PRECONDITION_FAILED`). Under
+`TopologyVerify`, startup logs argument drift for `x-single-active-consumer` and
+falls back to `exclusive=true` until the queue is deleted and recreated; under
+`TopologyDeclare`, the driver checks the queue's arguments and likewise keeps
+`exclusive=true` when `x-single-active-consumer` is absent. `TopologyNone` checks
+nothing, so consumers there always use `exclusive=true`.
 
 ## RabbitMQ options
 
@@ -191,6 +220,10 @@ both vhosts. Leave it empty to use each endpoint's own vhost; AMQP routing never
 changes. The AMQP parser reads `amqp://host/orders` as `orders`, no path as `/`,
 and `amqp://host/%2Forders` as `/orders`; compare the decoded vhost name.
 
+`Open` checks every option above before it dials, so a bad value is a fatal error
+even while the broker is unreachable. A connection attempt that times out during
+the handshake is a transient error, not a credentials error.
+
 Extra broker credit carries a RabbitMQ-specific risk. On a quorum queue, losing
 the channel or connection with deliveries unacknowledged, a crash for example,
 increments the broker delivery count for each of them; a graceful consumer
@@ -206,16 +239,16 @@ scheduling](/advanced-topics/ordering-and-scheduling#configure-execution-capacit
 ### Delivery counts
 
 RabbitMQ `DeliveryCount` describes broker delivery/acquisition history. It
-must be interpreted separately from the F1 retry attempt, the number of
+must be interpreted separately from the BrokerKit retry attempt, the number of
 handler invocations, and the number of business side effects. A delivery held
 by broker prefetch can contribute to that history when the consumer is
 released even if no handler ran.
 
-[`consumer.go`](https://github.com/bktrung/edm_sdk/blob/main/drivers/rabbitmq/consumer.go),
+[`inbound.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/inbound.go),
 at `deliveryCount`, owns the mapping from broker metadata, including the
 priority of `x-acquired-count` over `x-delivery-count` and the unavailable-count
 sentinel. The
-[broker-prefetch integration scenario](https://github.com/bktrung/edm_sdk/blob/main/drivers/rabbitmq/broker_prefetch_integration_test.go)
+[broker-prefetch integration scenario](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/broker_prefetch_integration_test.go)
 is the evidence owner for held-delivery redelivery.
 
 

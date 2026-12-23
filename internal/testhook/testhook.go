@@ -4,7 +4,7 @@
 // Both constructors take an internal/clock.Clock, so neither can be part of an
 // exported API: an outside module cannot name that type and could only ever pass
 // nil, which is what made the client option and the driver argument unusable.
-// Package f1 and package inmem each register their constructor here during init,
+// Package brokerkit and package inmem each register their constructor here during init,
 // and only this module's own tests and test helpers call them.
 //
 // The clock state is process-wide and set once per package init, so the hooks
@@ -13,8 +13,8 @@
 package testhook
 
 import (
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 var (
@@ -22,7 +22,7 @@ var (
 	driverOnClock func(clock.Clock) driver.Driver
 )
 
-// RegisterClientOption records how package f1 builds a client option that runs
+// RegisterClientOption records how package brokerkit builds a client option that runs
 // the core on a given clock. It is meant to be called once, from an init
 // function.
 func RegisterClientOption(construct func(clock.Clock) any) { clientOption = construct }
@@ -33,11 +33,11 @@ func RegisterDriver(construct func(clock.Clock) driver.Driver) { driverOnClock =
 
 // ClientOption returns the option that runs the core on c. The caller asserts
 // the result to the root package's Option type, which this package cannot name.
-// It panics when package f1 registered no constructor, which means the test that
+// It panics when package brokerkit registered no constructor, which means the test that
 // called it does not link the root package.
 func ClientOption(c clock.Clock) any {
 	if clientOption == nil {
-		panic("testhook: package f1 registered no client clock option")
+		panic("testhook: package brokerkit registered no client clock option")
 	}
 	return clientOption(c)
 }

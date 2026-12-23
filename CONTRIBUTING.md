@@ -1,8 +1,8 @@
-# Contributing to F1
+# Contributing to BrokerKit
 
 ## Start here
 
-F1 is a broker-agnostic event-driven messaging SDK. Read [README.md](README.md), then [ARCHITECTURE.md](ARCHITECTURE.md), then [the source-reading guide](docs/development/source-reading-guide.md), and finally [AGENTS.md](AGENTS.md).
+BrokerKit is a broker-agnostic event-driven messaging SDK. Read [README.md](README.md), then [ARCHITECTURE.md](ARCHITECTURE.md), and finally [the source-reading guide](docs/development/source-reading-guide.md).
 
 ## Before you open a pull request
 
@@ -19,18 +19,16 @@ make verify-agnostic
 make verify-self-contained
 make check-doc-source-links
 make check-observer-events
-make check-api-surface
-make check-api-surface-f1otel
 make check-api-diff
 make otlp-boundary
 make test-fast
 ```
 
-CI runs the same gates and the broker-backed suites on every pull request; running them locally first keeps the review loop short. See [Testing strategy](docs/development/testing.md) for broker-backed runs and port variables.
+CI runs the same gates and the broker-backed suites on every pull request; running them locally first keeps the review loop short. CI also rejects a new `// TENTATIVE` comment in Go code that has no issue number or link on the same line. See [Testing strategy](docs/development/testing.md) for broker-backed runs and port variables.
 
 ## Public API changes
 
-Read [API compatibility](docs/development/api-compatibility.md) before changing a public API. Run `make check-api-diff`; record compatible additions with `make record-api-diff-baseline`. A breaking change needs explicit approval recorded in the commit that makes it.
+Read [API compatibility](docs/development/api-compatibility.md) before changing a public API. Run `make check-api-diff`; record compatible additions with `make record-api-diff-baseline` and copy the changes it prints into the commit message. A breaking change needs explicit approval recorded in the commit that makes it.
 
 ## Changelog
 
@@ -38,4 +36,4 @@ User-visible changes add a bullet under an `## [Unreleased]` section at the top 
 
 ## Commits
 
-Follow the [commit style in AGENTS.md](AGENTS.md#commit-style).
+Make one logical change per commit. Write the subject in [Conventional Commits](https://www.conventionalcommits.org/) form, `<type>(<scope>): <what changed>`, in lowercase and without a trailing period. Add `!` after the scope for a breaking API change.

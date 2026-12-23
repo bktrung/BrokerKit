@@ -1,22 +1,22 @@
 # Getting started
 
-F1 is a Go SDK for publishing and consuming events without writing broker code.
+BrokerKit is a Go SDK for publishing and consuming events without writing broker code.
 
-An HTTP handler never reads a request off a socket; `net/http` does that for it. F1 does the same job
+An HTTP handler never reads a request off a socket; `net/http` does that for it. BrokerKit does the same job
 for message brokers. The RabbitMQ and Kafka client libraries hand you raw deliveries and leave the
 hard parts to you: when to ack, how to retry after a delay, where a message that keeps failing goes,
-and how to shut down without dropping what is in flight. F1 solves those once, the same way on every
+and how to shut down without dropping what is in flight. BrokerKit solves those once, the same way on every
 supported broker.
 
-A service author writes handlers and event structs. F1 handles envelope construction, delivery
+A service author writes handlers and event structs. BrokerKit handles envelope construction, delivery
 guarantees, acknowledgement, retry delays, dead-letter routing, poison-message, priorities,
 zero-loss shutdown, and observability.
 
 New to a term? See the [glossary](/learn/glossary).
 
-F1 ships three drivers: in-memory for tests and local runs, RabbitMQ, and Kafka. You choose one in
+BrokerKit ships three drivers: in-memory for tests and local runs, RabbitMQ, and Kafka. You choose one in
 configuration, and your handlers never talk to a broker client, so switching brokers does not change
-them. When a broker lacks a feature, such as delayed retries on RabbitMQ, F1 provides it;
+them. When a broker lacks a feature, such as delayed retries on RabbitMQ, BrokerKit provides it;
 `Client.Limits()` lists what the connected broker supports.
 
 The minimal program follows one lifecycle: create the client, declare the subscription, start the runner, publish, handle, acknowledge, and close.
@@ -24,19 +24,19 @@ The minimal program follows one lifecycle: create the client, declare the subscr
 ```mermaid
 sequenceDiagram
     participant app
-    participant F1
+    participant BrokerKit
     participant broker
     participant handler
-    app->>F1: New
-    app->>F1: Subscribe
-    app->>F1: Run (F1 starts consuming)
-    app->>F1: Publish
-    F1->>broker: Publish
-    broker-->>F1: deliver
-    F1->>handler: call handler
-    handler-->>F1: return nil
-    F1->>broker: ack
-    app->>F1: Close
+    app->>BrokerKit: New
+    app->>BrokerKit: Subscribe
+    app->>BrokerKit: Run (BrokerKit starts consuming)
+    app->>BrokerKit: Publish
+    BrokerKit->>broker: Publish
+    broker-->>BrokerKit: deliver
+    BrokerKit->>handler: call handler
+    handler-->>BrokerKit: return nil
+    BrokerKit->>broker: ack
+    app->>BrokerKit: Close
 ```
 
 ## Install
@@ -44,17 +44,17 @@ sequenceDiagram
 Add the module to your application:
 
 ```sh
-go get github.com/bktrung/edm_sdk
+go get github.com/bktrung/brokerkit
 ```
 
-Use the Go version declared in [`go.mod`](https://github.com/bktrung/edm_sdk/blob/main/go.mod),
+Use the Go version declared in [`go.mod`](https://github.com/bktrung/brokerkit/blob/main/go.mod),
 and keep endpoints, credentials, and driver settings in the application's configuration rather than
 in handler code. [Quickstart](/learn/quickstart) runs a complete program with no broker at all.
 
 ## The one-minute background
 
 An event has two names. Its **event type** is the contract being handled, such as
-`orders.placed.v1`. Its **topic** is the name your code uses for the stream carrying related events: F1 derives
+`orders.placed.v1`. Its **topic** is the name your code uses for the stream carrying related events: BrokerKit derives
 `orders.placed` from `orders.placed.v1` by removing the trailing version segment. The publisher
 encodes the payload and attaches an [**envelope**](/learn/glossary#envelope) carrying the event type, ID, subject, routing
 metadata, and delivery metadata. A subscription reads topics and routes each event to the handler
@@ -68,25 +68,25 @@ changes, and keep the old handler until its events are retired.
 
 ## Connect the client
 
-F1 needs a resolved [`f1.Config`](https://github.com/bktrung/edm_sdk/blob/main/config.go),
-normally loaded with `f1.LoadConfig`, and the concrete
-[`driver.Driver`](https://github.com/bktrung/edm_sdk/blob/main/driver/driver.go)
+BrokerKit needs a resolved [`brokerkit.Config`](https://github.com/bktrung/brokerkit/blob/main/config.go),
+normally loaded with `brokerkit.LoadConfig`, and the concrete
+[`driver.Driver`](https://github.com/bktrung/brokerkit/blob/main/driver/driver.go)
 your composition layer selected:
 
 ```go
 // selectedDriver is built by the application's composition layer.
-func connect(ctx context.Context, configPath string, selectedDriver driver.Driver) (*f1.Client, error) {
-	cfg, err := f1.LoadConfig(configPath)
+func connect(ctx context.Context, configPath string, selectedDriver driver.Driver) (*brokerkit.Client, error) {
+	cfg, err := brokerkit.LoadConfig(configPath)
 	if err != nil {
-		return nil, fmt.Errorf("load F1 config: %w", err)
+		return nil, fmt.Errorf("load BrokerKit config: %w", err)
 	}
-	return f1.New(ctx, cfg, f1.WithDriver(selectedDriver))
+	return brokerkit.New(ctx, cfg, brokerkit.WithDriver(selectedDriver))
 }
 ```
 
-`f1.New` opens the driver before it returns, so a startup failure surfaces at the connection
-boundary. Keep `broker.driver` aligned with `selectedDriver.Name()`: F1 logs a driver-identity
-mismatch so a configuration split is visible. Add `f1.WithPublishTopics(...)` when F1 should set up
+`brokerkit.New` opens the driver before it returns, so a startup failure surfaces at the connection
+boundary. Keep `broker.driver` aligned with `selectedDriver.Name()`: with `WithLogger` set, BrokerKit logs a driver-identity
+mismatch so a configuration split is visible. Add `brokerkit.WithPublishTopics(...)` when BrokerKit should set up
 the publisher's topology at startup; production topology is normally provisioned separately. Every
 driver setting is in [Drivers and capabilities](/drivers-and-capabilities).
 
@@ -99,13 +99,13 @@ type OrderPlaced struct {
 	OrderID string `json:"orderId"`
 }
 
-func publishOrder(ctx context.Context, client *f1.Client, orderID string) error {
+func publishOrder(ctx context.Context, client *brokerkit.Client, orderID string) error {
 	_, err := client.Publisher().Publish(
 		ctx,
 		"orders.placed.v1",
 		OrderPlaced{OrderID: orderID},
-		f1.WithKey(orderID),
-		f1.WithIdempotencyKey("order-placed:"+orderID),
+		brokerkit.WithKey(orderID),
+		brokerkit.WithIdempotencyKey("order-placed:"+orderID),
 	)
 	if err != nil {
 		return fmt.Errorf("publish order %s: %w", orderID, err)
@@ -117,7 +117,7 @@ func publishOrder(ctx context.Context, client *f1.Client, orderID string) error 
 `Publish` returns only after the selected driver reports durable broker acknowledgement, and it
 returns the generated event ID, which is useful in logs and traces. `WithKey` carries the business
 routing key and is also the key the driver uses when nothing else is supplied, so a stable value
-such as an order ID beats a random one. Use `f1.WithTopic` only to override the derived topic.
+such as an order ID beats a random one. Use `brokerkit.WithTopic` only to override the derived topic.
 
 ## Subscribe and handle events
 
@@ -125,15 +125,15 @@ A subscription names its [consumer group](/learn/glossary#consumer-group), decla
 to handlers:
 
 ```go
-func subscribeOrders(ctx context.Context, client *f1.Client) (*f1.Runner, error) {
-	return client.Subscribe(ctx, f1.Subscription{
+func subscribeOrders(ctx context.Context, client *brokerkit.Client) (*brokerkit.Runner, error) {
+	return client.Subscribe(ctx, brokerkit.Subscription{
 		Name:   "order-projector",
 		Topics: []string{"orders.placed"},
-		Handlers: map[string]f1.Handler{
-			"orders.placed.v1": f1.HandlerFunc(func(ctx context.Context, event *f1.Event) error {
+		Handlers: map[string]brokerkit.Handler{
+			"orders.placed.v1": brokerkit.HandlerFunc(func(ctx context.Context, event *brokerkit.Event) error {
 				var placed OrderPlaced
 				if err := event.Decode(&placed); err != nil {
-					return f1.Terminal(fmt.Errorf("decode %s: %w", event.Type(), err))
+					return brokerkit.Terminal(fmt.Errorf("decode %s: %w", event.Type(), err))
 				}
 				// Replace this with the application's idempotent side effect.
 				return applyOrder(ctx, event.IdempotencyKey(), placed)
@@ -145,13 +145,13 @@ func subscribeOrders(ctx context.Context, client *f1.Client) (*f1.Runner, error)
 
 The handler's result decides the [ack or nack](/learn/glossary#settlement):
 
-- return `nil` after the side effect succeeds, and F1 acks the event as handled;
-- return an ordinary error for a transient failure, and F1 applies the configured retry policy; and
-- wrap an unrecoverable error with `f1.Terminal` when retrying cannot help.
+- return `nil` after the side effect succeeds, and BrokerKit acks the event as handled;
+- return an ordinary error for a transient failure, and BrokerKit applies the configured retry policy; and
+- wrap an unrecoverable error with `brokerkit.Terminal` when retrying cannot help.
 
 The `applyOrder` call stands for the application's side effect, which should record or update state
 under the idempotency key so a redelivery cannot apply the same operation twice. With no handler
-registered for an event type, the subscription's `UnmatchedPolicy` decides whether F1 ignores or
+registered for an event type, the subscription's `UnmatchedPolicy` decides whether BrokerKit ignores or
 dead-letters the event.
 
 ## Run and shut down
@@ -160,7 +160,7 @@ dead-letters the event.
 the delivery loop and blocks until its context is cancelled or the runner stops with an error:
 
 ```go
-func runOrders(ctx context.Context, client *f1.Client, runner *f1.Runner) error {
+func runOrders(ctx context.Context, client *brokerkit.Client, runner *brokerkit.Runner) error {
 	runDone := make(chan error, 1)
 	// Run keeps the values ctx carries, but not its cancellation: the shutdown
 	// trigger must not cut in-flight handlers off.
@@ -171,7 +171,7 @@ func runOrders(ctx context.Context, client *f1.Client, runner *f1.Runner) error 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if err := client.Close(shutdownCtx); err != nil {
-		return fmt.Errorf("close F1 client: %w", err)
+		return fmt.Errorf("close BrokerKit client: %w", err)
 	}
 
 	// Close drains the runner, so Run returns even though its context was never cancelled.
@@ -191,29 +191,29 @@ shutdown](/advanced-topics/lifecycle-and-shutdown) shows the signal-driven patte
 
 ## Observe it
 
-One `f1.WithObserver` option is all the instrumentation a service needs. The `f1otel` adapter turns
-F1's lifecycle events into standard OpenTelemetry metrics and spans:
+One `brokerkit.WithObserver` option is all the instrumentation a service needs. The `otelkit` adapter turns
+BrokerKit's lifecycle events into standard OpenTelemetry metrics and spans:
 
 ```go
-observer, err := f1otel.New(f1otel.WithMeterProvider(meterProvider))
+observer, err := otelkit.New(otelkit.WithMeterProvider(meterProvider))
 if err != nil {
 	return err
 }
-client, err := f1.New(ctx, cfg, f1.WithDriver(selectedDriver), f1.WithObserver(observer))
+client, err := brokerkit.New(ctx, cfg, brokerkit.WithDriver(selectedDriver), brokerkit.WithObserver(observer))
 ```
 
 For the adapter setup, the metric names, and the broker timestamp settings, see
 [Observability](/advanced-topics/observability); [Observer](/basics/observer) explains the model.
 
-## What F1 guarantees
+## What BrokerKit guarantees
 
 Each guarantee below is tested, and the repository gates exercise them.
 
 <!--@include: ../../README.md#guarantees-->
 
-For poison-message loss, see [exceptions and prevention](/advanced-topics/failure-handling#follow-a-failed-delivery), the `f1otel` [`f1.messaging.poison_dropped` counter](/advanced-topics/observability#opentelemetry-metrics), and its [drop alert](/advanced-topics/alerts#poison-messages-dropped-without-a-retained-copy).
+For poison-message loss, see [exceptions and prevention](/advanced-topics/failure-handling#follow-a-failed-delivery), the `otelkit` [`brokerkit.messaging.poison_dropped` counter](/advanced-topics/observability#opentelemetry-metrics), and its [drop alert](/advanced-topics/alerts#poison-messages-dropped-without-a-retained-copy).
 
-## What F1 does not do
+## What BrokerKit does not do
 
 These are out of scope for v1. Plan for them in the application or the platform rather than
 expecting the SDK to cover them.

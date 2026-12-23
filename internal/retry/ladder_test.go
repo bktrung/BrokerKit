@@ -1,6 +1,7 @@
 package retry
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -124,6 +125,15 @@ func TestDelayForCapsBeforeDurationOverflow(t *testing.T) {
 	cfg = Config{InitialInterval: time.Duration(1 << 62), Multiplier: 4, MaxInterval: time.Duration(1<<63 - 1)}
 	if got := cfg.DelayFor(2); got != cfg.MaxInterval {
 		t.Fatalf("overflow-clamped delay = %s, want %s", got, cfg.MaxInterval)
+	}
+}
+
+func TestDelayForSaturatesOnOverflowWithoutMaxInterval(t *testing.T) {
+	cfg := Config{InitialInterval: time.Second, Multiplier: 5}
+	for _, attempt := range []int{16, 100} {
+		if got := cfg.DelayFor(attempt); got != math.MaxInt64 {
+			t.Fatalf("DelayFor(%d) = %s, want math.MaxInt64", attempt, got)
+		}
 	}
 }
 

@@ -96,20 +96,11 @@ type Consumer interface {
 
 	// Errors returns asynchronous errors reported for this consumer, such as
 	// connection loss, rebalance notifications, or transport decode failures.
-	// The core logs and counts these; fatal errors stop only this subscription.
+	// The core logs and counts these. KindFatal, KindNotFound, and
+	// KindPermission end the generation and fail only this subscription;
+	// KindTooLarge is reported for the current generation without stopping the
+	// consumer.
 	Errors() <-chan error
-
-	// Pause stops delivery without leaving the consumer group. Accumulation must
-	// remain within the destination's prefetch share; callers own outage policy.
-	// An empty destinations list applies to every destination held by the consumer.
-	// If any named destination is not held, Pause returns ErrDestinationMissing
-	// without changing any destination.
-	Pause(destinations ...string) error
-
-	// Resume restarts delivery after Pause. An empty destinations list applies to
-	// every destination held by the consumer. If any named destination is not
-	// held, Resume returns ErrDestinationMissing without changing any destination.
-	Resume(destinations ...string) error
 
 	// Drain stops fetching new messages while keeping outstanding messages
 	// settleable. Messages yields nothing new after Drain returns.
@@ -138,6 +129,22 @@ type Consumer interface {
 	// Lag reports per-destination backlog. Drivers that cannot determine lag
 	// return ErrUnsupported.
 	Lag(ctx context.Context) (map[string]int64, error)
+}
+
+// Pauser is an optional Consumer interface for pausing and resuming delivery
+// without leaving the consumer group.
+type Pauser interface {
+	// Pause stops delivery without leaving the consumer group. Accumulation must
+	// remain within the destination's prefetch share; callers own outage policy.
+	// An empty destinations list applies to every destination held by the consumer.
+	// If any named destination is not held, Pause returns ErrDestinationMissing
+	// without changing any destination.
+	Pause(destinations ...string) error
+
+	// Resume restarts delivery after Pause. An empty destinations list applies to
+	// every destination held by the consumer. If any named destination is not
+	// held, Resume returns ErrDestinationMissing without changing any destination.
+	Resume(destinations ...string) error
 }
 
 // Admin provisions and inspects broker destinations.
@@ -214,8 +221,10 @@ type SASLConfig struct {
 
 // ProducerConfig configures a Producer.
 type ProducerConfig struct {
-	// Effective is the capability set selected by the core.
-	Effective Capabilities
+	// Effective is the capability set selected by the core. A nil pointer means
+	// unset; a non-nil pointer to a zero Capabilities value selects the all-zero
+	// profile explicitly.
+	Effective *Capabilities
 }
 
 // ConsumerConfig configures a Consumer over one subscription's destinations.
@@ -227,7 +236,7 @@ type ConsumerConfig struct {
 	// destinations when positive. The core always supplies a positive budget:
 	// automatic sizing uses the sum of lane capacities, and explicit budgets
 	// are capped by that sum. Broker/client transport read-ahead is separate.
-	// In ordered mode, the effective prefetch is also the worker queue depth.
+	// In ordered mode it also bounds the deliveries waiting behind their key.
 	Prefetch int
 	// PerDestination gives an additional admission ceiling for each physical
 	// destination. Its entries may sum above Prefetch; both bounds apply.
@@ -244,16 +253,12 @@ type ConsumerConfig struct {
 	Exclusive bool          // Exclusive requests single-active-consumer semantics.
 	StartAt   StartPosition // StartAt selects the start position for a new group.
 
-	// Effective is the capability set selected by the core. The zero value is
-	// the unset sentinel: the driver resolves a capability it also learns from
-	// the connection there instead of from this field. The Kafka consumer
-	// resolves every capability that way and the RabbitMQ consumer resolves its
-	// delivery count that way; a capability a driver reads only from this field
-	// is taken as it stands, so a zero value asks for the driver's unset
-	// behaviour rather than for what the connection can do. The core sets it
-	// on every call, but a strict-portability profile can itself be all zero,
-	// and a driver cannot tell that apart from unset.
-	Effective Capabilities
+	// Effective is the capability set selected by the core. A nil pointer is the
+	// unset sentinel: a driver resolves capabilities it also learns from the
+	// connection there instead of from this field. A non-nil pointer is taken
+	// verbatim, including when it points to an all-zero Capabilities value
+	// produced by a strict-portability profile.
+	Effective *Capabilities
 }
 
 // DestinationPrefetch returns the in-flight capacity of Destinations[index]:

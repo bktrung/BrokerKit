@@ -1,4 +1,4 @@
-f1:
+brokerkit:
   env: dev
   service: quickstart
   instanceId: local
@@ -12,9 +12,9 @@ f1:
     # for a broker that requires them; do not commit real credentials here.
     # tls:
     #   enabled: true
-    #   caFile: /etc/f1/tls/ca.pem
-    #   certFile: /etc/f1/tls/client.crt
-    #   keyFile: /etc/f1/tls/client.key
+    #   caFile: /etc/brokerkit/tls/ca.pem
+    #   certFile: /etc/brokerkit/tls/client.crt
+    #   keyFile: /etc/brokerkit/tls/client.key
     #   insecureSkipVerify: false
     # sasl:
     #   mechanism: plain
@@ -23,8 +23,7 @@ f1:
     defaultPrefetch: 1
   topology:
     # Development creates entry points and queues; production should provision them instead.
-    autoCreate: true
-    verifyOnStart: false
+    policy: declare
     priorities: [medium]
   subscriptions:
     quickstart:

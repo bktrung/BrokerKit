@@ -4,7 +4,7 @@ import { codeBreaksPlugin } from './plugins/code-breaks'
 
 export default defineConfig({
   lang: 'en-US',
-  title: 'F1 Event-Driven Messaging SDK',
+  title: 'BrokerKit Event-Driven Messaging SDK',
   description: 'Reliable event-driven messaging for Go services.',
   cleanUrls: true,
   markdown: {
@@ -17,7 +17,7 @@ export default defineConfig({
   themeConfig: {
     // The full title stays in `title` for browser tabs and search results;
     // the header gets a short form that fits beside the nav on small screens.
-    siteTitle: 'F1 Messaging',
+    siteTitle: 'BrokerKit Messaging',
     appearance: true,
     outline: {
       level: [2, 3],
@@ -117,7 +117,7 @@ export default defineConfig({
           { text: 'Retries and dead letters', link: '/deep-dives/retries-and-dead-letters' },
           { text: 'Reconnecting without mixing up connections', link: '/deep-dives/reconnect-and-generations' },
           { text: 'One owner per runner', link: '/deep-dives/runner-owner-loop' },
-          { text: 'How F1 picks the next message', link: '/deep-dives/scheduler' },
+          { text: 'How BrokerKit picks the next message', link: '/deep-dives/scheduler' },
           { text: 'Kafka ack tracker', link: '/deep-dives/kafka-ack-tracker' },
           { text: 'Kafka rebalance ownership', link: '/deep-dives/kafka-lane-balancer' },
           { text: 'RabbitMQ retry parking', link: '/deep-dives/rabbitmq-delay-ladder' },
@@ -128,11 +128,11 @@ export default defineConfig({
       },
     ],
     editLink: {
-      pattern: 'https://github.com/bktrung/edm_sdk/edit/main/docs/:path',
+      pattern: 'https://github.com/bktrung/brokerkit/edit/main/docs/:path',
       text: 'Edit this page',
     },
     footer: {
-      message: 'F1 Event-Driven Messaging SDK',
+      message: 'BrokerKit Event-Driven Messaging SDK',
     },
   },
 })

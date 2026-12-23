@@ -16,24 +16,22 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/util"
 )
 
-const defaultManagementTimeout = 30 * time.Second
-
-const managementPortOption = "rabbitmq.managementPort"
-
-// errQueueNotFound marks a management API 404 for one queue, distinct from a
-// transport or authorisation failure so callers can decide separately
-// whether "the queue is gone" is expected.
-var errQueueNotFound = errors.New("rabbitmq: queue not found")
+const (
+	defaultManagementTimeout = 30 * time.Second
+	managementPortOption     = "rabbitmq.managementPort"
+)
 
 type managementClient struct {
-	baseURL  string
-	username string
-	password string
-	vhost    string
-	client   http.Client
+	baseURL        string
+	username       string
+	password       string
+	vhost          string
+	client         http.Client
+	requestTimeout time.Duration
 }
 
 type managementQueue struct {
@@ -44,6 +42,7 @@ type managementQueue struct {
 	Arguments            map[string]any `json:"arguments"` // broker-reported argument values are heterogeneous JSON scalars
 	HeadMessageTimestamp int64          `json:"head_message_timestamp"`
 }
+
 type managementExchange struct {
 	Name string `json:"name"`
 }
@@ -55,10 +54,7 @@ type managementBinding struct {
 	RoutingKey      string `json:"routing_key"`
 }
 
-// invalidEndpointError reports an endpoint that cannot be read as an AMQP URI
-// without repeating the endpoint: a malformed one can carry credential-looking
-// text. net/url quotes its input in the error it returns, so drop that layer
-// before wrapping.
+// invalidEndpointError strips the *url.Error wrapper so malformed endpoint text (possibly credentials) is not echoed.
 func invalidEndpointError(err error) error {
 	if urlErr, ok := errors.AsType[*url.Error](err); ok {
 		err = urlErr.Err
@@ -66,11 +62,9 @@ func invalidEndpointError(err error) error {
 	return fmt.Errorf("rabbitmq: invalid management endpoint: %w", err)
 }
 
-// managementTransport returns the transport that reaches the management API
-// over TLS. It starts from a clone of http.DefaultTransport while that is the
-// standard transport, and from a fresh one with the standard transport's
-// timeouts when an application or an instrumentation library has replaced it
-// with another RoundTripper, which has no TLS configuration to set.
+// managementTransport clones http.DefaultTransport while that is the standard type. An application
+// or an instrumentation library may have replaced it with another RoundTripper, which has no TLS
+// settings to change, so the fallback repeats the standard timeouts.
 func managementTransport(tlsClientConfig *tls.Config) *http.Transport {
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
@@ -148,43 +142,52 @@ func managementClientForEndpoint(endpoint resolvedEndpoint, cfg driver.Config) (
 	if parsed.Scheme == "amqps" || (cfg.TLS != nil && cfg.TLS.Enabled) {
 		scheme = "https"
 	}
-	managementPort, portErr := resolveManagementPort(parsed, cfg)
-	if portErr != nil {
-		return nil, portErr
+	managementPort, err := resolveManagementPort(parsed, cfg)
+	if err != nil {
+		return nil, err
 	}
-	host := net.JoinHostPort(parsed.Hostname(), strconv.Itoa(managementPort))
-	timeout := cfg.ConnectTimeout
-	if timeout <= 0 {
-		timeout = defaultManagementTimeout
-	}
-	client := http.Client{Timeout: timeout}
+	connectTimeout := resolveConnectTimeout(cfg.ConnectTimeout)
+	var tlsClientConfig *tls.Config
 	if cfg.TLS != nil && cfg.TLS.Enabled {
-		tlsSettings := *cfg.TLS
-		tlsSettings.InsecureSkipVerify = cfg.TLS.InsecureSkipVerify
-		tlsClientConfig, tlsErr := tlsConfig(&tlsSettings)
+		var tlsErr error
+		tlsClientConfig, tlsErr = util.BuildTLSConfig(cfg.TLS, "rabbitmq")
 		if tlsErr != nil {
 			return nil, tlsErr
 		}
-		client.Transport = managementTransport(tlsClientConfig)
 	}
+	transport := managementTransport(tlsClientConfig)
+	transport.DialContext = (&net.Dialer{
+		Timeout:   connectTimeout,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	transport.TLSHandshakeTimeout = connectTimeout
 	return &managementClient{
-		baseURL:  scheme + "://" + host,
-		username: endpoint.username,
-		password: endpoint.password,
-		vhost:    endpoint.vhost,
-		client:   client,
+		baseURL:        scheme + "://" + net.JoinHostPort(parsed.Hostname(), strconv.Itoa(managementPort)),
+		username:       endpoint.username,
+		password:       endpoint.password,
+		vhost:          endpoint.vhost,
+		client:         http.Client{Transport: transport},
+		requestTimeout: max(defaultManagementTimeout, connectTimeout),
 	}, nil
 }
 
-func resolveManagementPort(endpoint *url.URL, cfg driver.Config) (int, error) {
-	if configured := strings.TrimSpace(cfg.DriverOptions[managementPortOption]); configured != "" {
-		port, err := strconv.Atoi(configured)
-		if err != nil || port < 1 || port > 65535 {
-			return 0, fmt.Errorf("rabbitmq: invalid %s %q: want a port from 1 to 65535", managementPortOption, configured)
-		}
-		return port, nil
+// configuredManagementPort returns the port set in options, or zero when unset.
+func configuredManagementPort(options map[string]string) (int, error) {
+	configured := strings.TrimSpace(options[managementPortOption])
+	if configured == "" {
+		return 0, nil
 	}
+	port, err := strconv.Atoi(configured)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("rabbitmq: invalid %s %q: want a port from 1 to 65535", managementPortOption, configured)
+	}
+	return port, nil
+}
 
+func resolveManagementPort(endpoint *url.URL, cfg driver.Config) (int, error) {
+	if configured, err := configuredManagementPort(cfg.DriverOptions); err != nil || configured != 0 {
+		return configured, err
+	}
 	amqpPort := endpoint.Port()
 	if amqpPort == "" {
 		amqpPort = "5672"
@@ -222,15 +225,46 @@ func (m *managementClient) bindingsPath() string {
 	return m.baseURL + "/api/bindings/" + url.PathEscape(m.vhost)
 }
 
-// do sends an authenticated management request. The caller closes the
-// response body.
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *cancelOnCloseBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel()
+	return err
+}
+
 func (m *managementClient) do(ctx context.Context, method, path string) (*http.Response, error) {
-	request, err := http.NewRequestWithContext(ctx, method, path, nil)
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		timeout := m.requestTimeout
+		if timeout <= 0 {
+			timeout = defaultManagementTimeout
+		}
+		reqCtx, cancel = context.WithTimeout(ctx, timeout)
+	}
+	request, err := http.NewRequestWithContext(reqCtx, method, path, nil)
 	if err != nil {
+		if cancel != nil {
+			cancel()
+		}
 		return nil, err
 	}
 	request.SetBasicAuth(m.username, m.password)
-	return m.client.Do(request)
+	response, err := m.client.Do(request)
+	if err != nil {
+		if cancel != nil {
+			cancel()
+		}
+		return nil, err
+	}
+	if cancel != nil {
+		response.Body = &cancelOnCloseBody{ReadCloser: response.Body, cancel: cancel}
+	}
+	return response, nil
 }
 
 type managementHTTPError struct {
@@ -241,7 +275,6 @@ type managementHTTPError struct {
 	body       string
 }
 
-// Error preserves the management response's diagnostic text.
 func (e *managementHTTPError) Error() string {
 	return fmt.Sprintf("management API %s %s: %s: %s", e.method, e.resource, e.status, e.body)
 }
@@ -292,40 +325,29 @@ func (m *managementClient) listExchanges(ctx context.Context) ([]managementExcha
 	return managementGet[[]managementExchange](ctx, m, m.exchangesPath(), "exchanges")
 }
 
-// getQueue fetches one queue's current state, including its broker-recorded
-// arguments. Unlike QueueDeclarePassive, this reports what the broker
-// actually holds, which is what argument-drift detection compares against.
+// getQueue reports the arguments the broker actually holds, which QueueDeclarePassive does not.
 func (m *managementClient) getQueue(ctx context.Context, name string) (managementQueue, error) {
-	response, err := m.do(ctx, http.MethodGet, m.queuePath(name))
-	if err != nil {
-		return managementQueue{}, err
-	}
-	defer response.Body.Close()
-	if response.StatusCode == http.StatusNotFound {
-		return managementQueue{}, fmt.Errorf("management API GET queue %q: %w", name, errQueueNotFound)
-	}
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return managementQueue{}, newManagementHTTPError(response, http.MethodGet, fmt.Sprintf("queue %q", name))
-	}
-	var queue managementQueue
-	if err := json.NewDecoder(response.Body).Decode(&queue); err != nil {
-		return managementQueue{}, fmt.Errorf("management API decode queue %q: %w", name, err)
-	}
-	return queue, nil
+	return managementGet[managementQueue](ctx, m, m.queuePath(name), fmt.Sprintf("queue %q", name))
 }
 
 func (m *managementClient) listBindings(ctx context.Context) ([]managementBinding, error) {
 	return managementGet[[]managementBinding](ctx, m, m.bindingsPath(), "bindings")
 }
 
+var errExchangeInUse = errors.New("rabbitmq: exchange is in use")
+
 func (m *managementClient) deleteExchange(ctx context.Context, name string) (bool, error) {
-	response, err := m.do(ctx, http.MethodDelete, m.exchangePath(name))
+	response, err := m.do(ctx, http.MethodDelete, m.exchangePath(name)+"?if-unused=true")
 	if err != nil {
 		return false, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusNotFound {
 		return false, nil
+	}
+	if response.StatusCode == http.StatusBadRequest {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		return false, errExchangeInUse
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		return false, newManagementHTTPError(response, http.MethodDelete, fmt.Sprintf("exchange %q", name))

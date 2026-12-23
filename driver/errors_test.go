@@ -30,12 +30,9 @@ func TestPublishError_FatalOutranksEveryOtherKind(t *testing.T) {
 	if got := err.Kind(); got != KindFatal {
 		t.Fatalf("PublishError.Kind() = %v, want %v", got, KindFatal)
 	}
-	if err.Retryable() {
-		t.Fatal("fatal partial publish was marked retryable")
-	}
 }
 
-func TestPublishError_NotificationOnlyIsNotRetryable(t *testing.T) {
+func TestPublishError_NotificationOnlyKeepsItsKind(t *testing.T) {
 	t.Parallel()
 
 	notification := func() error {
@@ -45,9 +42,6 @@ func TestPublishError_NotificationOnlyIsNotRetryable(t *testing.T) {
 	if got := err.Kind(); got != KindNotification {
 		t.Fatalf("notification-only PublishError.Kind() = %v, want %v", got, KindNotification)
 	}
-	if err.Retryable() {
-		t.Fatal("notification-only PublishError was marked retryable")
-	}
 
 	mixed := &PublishError{Failed: map[int]error{
 		0: notification(),
@@ -56,16 +50,10 @@ func TestPublishError_NotificationOnlyIsNotRetryable(t *testing.T) {
 	if got := mixed.Kind(); got != KindTransient {
 		t.Fatalf("PublishError.Kind() with one transient cause = %v, want %v", got, KindTransient)
 	}
-	if !mixed.Retryable() {
-		t.Fatal("PublishError with one transient cause was not retryable")
-	}
 
 	nilCause := &PublishError{Failed: map[int]error{0: nil}}
 	if got := nilCause.Kind(); got != KindTransient {
 		t.Fatalf("PublishError.Kind() with a nil cause = %v, want %v", got, KindTransient)
-	}
-	if !nilCause.Retryable() {
-		t.Fatal("PublishError with a nil cause was not retryable")
 	}
 }
 
@@ -76,10 +64,7 @@ func TestPublishError_EmptyFailedIsRejected(t *testing.T) {
 	if got := err.Kind(); got != KindFatal {
 		t.Fatalf("empty PublishError.Kind() = %v, want %v", got, KindFatal)
 	}
-	if err.Retryable() {
-		t.Fatal("empty PublishError was marked retryable")
-	}
-	if got := err.Error(); got != "f1/driver: publish error has no failed messages" {
+	if got := err.Error(); got != "brokerkit/driver: publish error has no failed messages" {
 		t.Fatalf("empty PublishError.Error() = %q", got)
 	}
 }
@@ -93,7 +78,7 @@ func TestPublishError_ErrorNamesTheCauseAtTheLowestIndex(t *testing.T) {
 	}{
 		"one failure": {
 			failed: map[int]error{0: errors.New("connection reset")},
-			want:   "f1/driver: 1 of the published messages failed; first at index 0: connection reset",
+			want:   "brokerkit/driver: 1 of the published messages failed; first at index 0: connection reset",
 		},
 		"first cause at a non-zero index": {
 			failed: map[int]error{
@@ -102,15 +87,15 @@ func TestPublishError_ErrorNamesTheCauseAtTheLowestIndex(t *testing.T) {
 				4: errors.New("connection reset"),
 				5: errors.New("denied"),
 			},
-			want: "f1/driver: 4 of the published messages failed; first at index 2: missing destination",
+			want: "brokerkit/driver: 4 of the published messages failed; first at index 2: missing destination",
 		},
 		"nil entry below the first cause": {
 			failed: map[int]error{0: nil, 1: errors.New("connection reset"), 4: errors.New("too large")},
-			want:   "f1/driver: 3 of the published messages failed; first at index 1: connection reset",
+			want:   "brokerkit/driver: 3 of the published messages failed; first at index 1: connection reset",
 		},
 		"every entry nil": {
 			failed: map[int]error{0: nil, 3: nil},
-			want:   "f1/driver: 2 of the published messages failed",
+			want:   "brokerkit/driver: 2 of the published messages failed",
 		},
 	}
 	for name, test := range tests {
@@ -136,8 +121,8 @@ func TestPublishError_ErrorNamesTheCauseThroughARetryWrap(t *testing.T) {
 	}}
 	err := &Error{Driver: "rabbitmq", Op: "retry", K: KindNotFound, Err: pe}
 
-	const before = "f1/rabbitmq: retry: f1/driver: 1 of the published messages failed (not_found)"
-	want := `f1/rabbitmq: retry: f1/driver: 1 of the published messages failed; ` +
+	const before = "brokerkit/rabbitmq: retry: brokerkit/driver: 1 of the published messages failed (not_found)"
+	want := `brokerkit/rabbitmq: retry: brokerkit/driver: 1 of the published messages failed; ` +
 		`first at index 0: rabbitmq: parking destination "orders" is missing (not_found)`
 	if got := err.Error(); got != want {
 		t.Fatalf("retry-wrapped PublishError.Error() = %q, want %q; before it was %q", got, want, before)
@@ -183,20 +168,20 @@ func TestError_FormatsUnwrapsAndClassifies(t *testing.T) {
 		K:      KindTransient,
 		Err:    cause,
 	}
-	if got, want := err.Error(), "f1/rabbitmq: publish: broker closed (transient)"; got != want {
+	if got, want := err.Error(), "brokerkit/rabbitmq: publish: broker closed (transient)"; got != want {
 		t.Fatalf("Error() = %q, want %q", got, want)
 	}
 	if !errors.Is(err, cause) {
 		t.Fatal("Error did not unwrap the broker cause")
 	}
-	if err.Kind() != KindTransient || !err.Retryable() {
-		t.Fatal("transient Error was not classified as retryable")
+	if err.Kind() != KindTransient {
+		t.Fatal("transient Error did not keep its kind")
 	}
 
 	for _, kind := range []Kind{KindFatal, KindNotFound, KindTooLarge, KindPermission} {
 		err.K = kind
-		if err.Kind() != kind || err.Retryable() {
-			t.Errorf("Error with kind %v has Kind()=%v Retryable()=%t", kind, err.Kind(), err.Retryable())
+		if err.Kind() != kind {
+			t.Errorf("Error with kind %v has Kind()=%v", kind, err.Kind())
 		}
 	}
 }
@@ -214,7 +199,7 @@ func TestClassifyToleratesATypedNilError(t *testing.T) {
 	if errors.Is(err, ErrDestinationMissing) {
 		t.Fatal("a typed nil matched an unrelated sentinel")
 	}
-	if !typed.Retryable() || typed.Error() == "" {
-		t.Fatal("a typed nil must read as a retryable error with text")
+	if typed.Kind() != KindTransient || typed.Error() == "" {
+		t.Fatal("a typed nil must read as a transient error with text")
 	}
 }

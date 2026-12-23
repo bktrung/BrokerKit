@@ -44,7 +44,7 @@ func (f *Fake) Timer(d time.Duration) Timer {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	w := f.registerLocked(d, 0)
-	return Timer{C: w.c, stop: func() bool { return f.remove(w) }}
+	return Timer{C: w.c, impl: fakeTimer{f, w}}
 }
 
 // Ticker returns a repeating ticker. It panics when d is not positive.
@@ -139,6 +139,13 @@ func (f *Fake) registerLocked(d, interval time.Duration) *waiter {
 		interval: interval,
 		c:        make(chan time.Time, 1),
 	}
+	// Match time.NewTimer(d): non-positive one-shots fire immediately without
+	// registering a pending waiter, so Stop() reports false and Sleep returns
+	// without waiting for Advance.
+	if interval == 0 && d <= 0 {
+		w.c <- f.now
+		return w
+	}
 	f.waiters = append(f.waiters, w)
 	f.cond.Broadcast()
 	return w
@@ -169,3 +176,10 @@ func earliestDue(waiters []*waiter, now time.Time) int {
 	}
 	return idx
 }
+
+type fakeTimer struct {
+	fake *Fake
+	w    *waiter
+}
+
+func (t fakeTimer) Stop() bool { return t.fake.remove(t.w) }

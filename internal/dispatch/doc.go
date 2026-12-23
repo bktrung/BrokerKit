@@ -1,2 +1,2 @@
-// Package dispatch contains the worker pool and in-flight delivery registry.
+// Package dispatch counts in-flight deliveries.
 package dispatch

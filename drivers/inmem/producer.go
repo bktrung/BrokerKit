@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
 )
 
 type producer struct {
@@ -39,13 +39,17 @@ func (p *producer) Publish(ctx context.Context, messages ...driver.OutboundMessa
 		return classify("publish", driver.KindTransient, errors.New("injected publish failure"))
 	}
 	failed := make(map[int]error)
+	var caps driver.Capabilities
+	if p.cfg.Effective != nil {
+		caps = *p.cfg.Effective
+	}
 	for i, message := range messages {
-		if p.cfg.Effective.MaxMessageBytes > 0 && len(message.Body) > p.cfg.Effective.MaxMessageBytes {
-			failed[i] = classify("publish", driver.KindTooLarge, fmt.Errorf("message body exceeds MaxMessageBytes (%d)", p.cfg.Effective.MaxMessageBytes))
+		if caps.MaxMessageBytes > 0 && len(message.Body) > caps.MaxMessageBytes {
+			failed[i] = classify("publish", driver.KindTooLarge, fmt.Errorf("message body exceeds MaxMessageBytes (%d)", caps.MaxMessageBytes))
 			continue
 		}
-		if p.cfg.Effective.MaxHeaderBytes > 0 && headerBytes(message.Headers) > p.cfg.Effective.MaxHeaderBytes {
-			failed[i] = classify("publish", driver.KindTooLarge, fmt.Errorf("message headers exceed MaxHeaderBytes (%d)", p.cfg.Effective.MaxHeaderBytes))
+		if caps.MaxHeaderBytes > 0 && headerBytes(message.Headers) > caps.MaxHeaderBytes {
+			failed[i] = classify("publish", driver.KindTooLarge, fmt.Errorf("message headers exceed MaxHeaderBytes (%d)", caps.MaxHeaderBytes))
 			continue
 		}
 		dest, ok := p.conn.destinations[message.Destination]
@@ -59,9 +63,11 @@ func (p *producer) Publish(ctx context.Context, messages ...driver.OutboundMessa
 		}
 		message = cloneOutbound(message)
 		queued := &queuedMessage{
-			message:  message,
-			sequence: p.conn.nextMessage.Add(1),
-			due:      due,
+			message:    message,
+			enqueuedAt: p.conn.clock.Now(),
+			sequence:   p.conn.nextMessage.Add(1),
+			due:        due,
+			key:        string(message.Key),
 		}
 		dest.messages = append(dest.messages, queued)
 		p.conn.recordHistoryLocked(message.Destination, &queuedMessage{

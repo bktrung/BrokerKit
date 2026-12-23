@@ -1,6 +1,6 @@
 # Alerts
 
-F1 alert queries use names produced by the configured OpenTelemetry Prometheus exporter. That exporter normally changes dots to underscores, appends unit suffixes such as `_seconds`, and adds `_total` to counters. The thresholds here are starting points, not SDK guarantees.
+BrokerKit alert queries use names produced by the configured OpenTelemetry Prometheus exporter. That exporter normally changes dots to underscores, appends unit suffixes such as `_seconds`, and adds `_total` to counters. The thresholds here are starting points, not SDK guarantees.
 
 ## Triage every alert first
 
@@ -26,11 +26,11 @@ Each query is a starting point. Tune its window, labels, and threshold to the de
 
 ## Dead letters appearing
 
-A non-zero rate means F1 confirmed a dead-letter publication or routing. Group by error class and death reason to identify the failing path.
+A non-zero rate means BrokerKit confirmed a dead-letter publication or routing. Group by error class and death reason to identify the failing path.
 
 ```text
-sum by (messaging_system, messaging_destination_name, messaging_consumer_group_name, f1_priority, error_type, reason) (
-  rate(f1_messaging_dead_letters_total[5m])
+sum by (messaging_system, messaging_destination_name, messaging_consumer_group_name, brokerkit_priority, error_type, reason) (
+  rate(brokerkit_messaging_dead_letters_total[5m])
 ) > 0
 ```
 
@@ -43,8 +43,8 @@ Check the matching handler, decode, and poison-message errors. Then inspect the 
 Alert on any non-zero rate: these messages were acknowledged without a retained copy, not successfully dead-lettered.
 
 ```text
-sum by (messaging_system, messaging_destination_name, messaging_consumer_group_name, f1_priority, error_type, reason) (
-  rate(f1_messaging_poison_dropped_total[5m])
+sum by (messaging_system, messaging_destination_name, messaging_consumer_group_name, brokerkit_priority, error_type, reason) (
+  rate(brokerkit_messaging_poison_dropped_total[5m])
 ) > 0
 ```
 
@@ -57,7 +57,7 @@ A high retry ratio means recovery work consumes a material share of deliveries. 
 ```text
 (
   sum by (messaging_system, messaging_consumer_group_name) (
-    rate(f1_messaging_retries_total[5m])
+    rate(brokerkit_messaging_retries_total[5m])
   )
   /
   clamp_min(
@@ -78,9 +78,9 @@ Break retries down by error type, confirm the query targets the intended group, 
 A growing backlog is a positive 15-minute derivative above a small floor, which avoids paging on a few transient messages.
 
 ```text
-deriv(f1_messaging_backlog_messages[15m]) > 0
+deriv(brokerkit_messaging_backlog_messages[15m]) > 0
 and
-f1_messaging_backlog_messages > 10
+brokerkit_messaging_backlog_messages > 10
 ```
 
 Start with a floor of 10 messages. Check membership, assigned work, concurrency, paused destinations, handler latency, retry or dead-letter rates, and broker lag.
@@ -90,7 +90,7 @@ Start with a floor of 10 messages. Check membership, assigned work, concurrency,
 The oldest-age signal is meaningful when a broker supplies a trusted head timestamp. For Kafka, configure `message.timestamp.type=LogAppendTime`; RabbitMQ does not report this metric for its default quorum queue type.
 
 ```text
-f1_messaging_backlog_oldest_age_seconds{messaging_system="f1.kafka"} > 300
+brokerkit_messaging_backlog_oldest_age_seconds{messaging_system="brokerkit.kafka"} > 300
 ```
 
 Start at five minutes and tune it to the destination latency objective. Verify the Kafka timestamp setting, then check backlog by destination and group, partition assignment, consumer health, and handler latency.
@@ -102,7 +102,7 @@ A p99 process duration near `handlerTimeout` leaves little room for [the final a
 ```text
 histogram_quantile(
   0.99,
-  sum by (le, messaging_system, messaging_destination_name, messaging_consumer_group_name, f1_priority) (
+  sum by (le, messaging_system, messaging_destination_name, messaging_consumer_group_name, brokerkit_priority) (
     rate(messaging_process_duration_seconds_bucket[5m])
   )
 ) > 24
@@ -112,13 +112,13 @@ The query uses 24 seconds as an example for a 30-second timeout. Replace it with
 
 ## Broker wait high
 
-Broker wait measures time from a trusted broker enqueue timestamp to delivery. It exists only when F1 has that timestamp.
+Broker wait measures time from a trusted broker enqueue timestamp to delivery. It exists only when BrokerKit has that timestamp.
 
 ```text
 histogram_quantile(
   0.99,
   sum by (le, messaging_system, messaging_consumer_group_name) (
-    rate(f1_messaging_broker_wait_duration_seconds_bucket[5m])
+    rate(brokerkit_messaging_broker_wait_duration_seconds_bucket[5m])
   )
 ) > 1
 ```
@@ -127,7 +127,7 @@ Start at one second over five minutes. Verify Kafka `LogAppendTime` or RabbitMQ'
 
 ## No consumption while backlog is positive
 
-This signal means F1 sees backlog but no received-message rate for the same messaging system and consumer group.
+This signal means BrokerKit sees backlog but no received-message rate for the same messaging system and consumer group.
 
 ```text
 (
@@ -138,7 +138,7 @@ This signal means F1 sees backlog but no received-message rate for the same mess
     or on (messaging_system, messaging_consumer_group_name)
     (
       0 * sum by (messaging_system, messaging_consumer_group_name) (
-        f1_messaging_backlog_messages
+        brokerkit_messaging_backlog_messages
       )
     )
   ) == 0
@@ -146,14 +146,14 @@ This signal means F1 sees backlog but no received-message rate for the same mess
 and on (messaging_system, messaging_consumer_group_name)
 (
   sum by (messaging_system, messaging_consumer_group_name) (
-    f1_messaging_backlog_messages
+    brokerkit_messaging_backlog_messages
   ) > 0
 )
 ```
 
 Start after five minutes of zero consumption while backlog remains positive. Check process health, group membership, assignment, connection errors, broker permissions, paused destinations, and the configured error handler.
 
-F1 does not emit a metric for connection lost or connection restored. Use the error handler and logs for those signals instead of adding an alert for a nonexistent series.
+BrokerKit does not emit a metric for connection lost or connection restored. Use the error handler and logs for those signals instead of adding an alert for a nonexistent series.
 
 ## Go further
 

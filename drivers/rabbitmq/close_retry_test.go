@@ -7,18 +7,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 type closeBarrierConn struct {
 	net.Conn
-	entered     chan struct{}
-	release     chan struct{}
-	finished    chan struct{}
-	enterOnce   sync.Once
-	releaseOnce sync.Once
-	finishOnce  sync.Once
+	entered, release, finished         chan struct{}
+	enterOnce, releaseOnce, finishOnce sync.Once
 }
 
 func (c *closeBarrierConn) Close() error {
@@ -29,27 +25,22 @@ func (c *closeBarrierConn) Close() error {
 	return err
 }
 
-func (c *closeBarrierConn) unblock() {
-	c.releaseOnce.Do(func() { close(c.release) })
-}
+func (c *closeBarrierConn) unblock() { c.releaseOnce.Do(func() { close(c.release) }) }
 
 func newCloseBarrierPeer(t *testing.T) (*conn, *channelOpenPeer, *closeBarrierConn) {
 	t.Helper()
-	barrier := &closeBarrierConn{entered: make(chan struct{}), release: make(chan struct{}), finished: make(chan struct{})}
-	c, peer := newChannelOpenPeer(t, func(socket net.Conn) net.Conn {
-		barrier.Conn = socket
-		return barrier
-	})
-	t.Cleanup(barrier.unblock)
-	return c, peer, barrier
+	b := &closeBarrierConn{entered: make(chan struct{}), release: make(chan struct{}), finished: make(chan struct{})}
+	c, peer := newChannelOpenPeer(t, func(s net.Conn) net.Conn { b.Conn = s; return b })
+	t.Cleanup(b.unblock)
+	return c, peer, b
 }
 
-func waitCloseSignal(t *testing.T, signal <-chan struct{}) {
+func waitCloseSignal(t *testing.T, sig <-chan struct{}) {
 	t.Helper()
 	timer := clock.NewReal().Timer(channelOpenTestLimit)
 	defer timer.Stop()
 	select {
-	case <-signal:
+	case <-sig:
 	case <-timer.C:
 		t.Fatal("close barrier did not complete")
 	}
@@ -62,6 +53,28 @@ func closeWithin(t *testing.T, c *conn) {
 	if err := c.Close(ctx); err != nil {
 		t.Fatalf("Close after release: %v", err)
 	}
+}
+
+type closeObservedCtx struct {
+	context.Context
+	doneObserved     chan struct{}
+	deadlineObserved chan struct{}
+	doneOnce         sync.Once
+	deadlineOnce     sync.Once
+}
+
+func (c *closeObservedCtx) Done() <-chan struct{} {
+	if c.doneObserved != nil {
+		c.doneOnce.Do(func() { close(c.doneObserved) })
+	}
+	return c.Context.Done()
+}
+
+func (c *closeObservedCtx) Deadline() (time.Time, bool) {
+	if c.deadlineObserved != nil {
+		c.deadlineOnce.Do(func() { close(c.deadlineObserved) })
+	}
+	return c.Context.Deadline()
 }
 
 func TestCloseRetryJoinsCancelledAttempt(t *testing.T) {
@@ -113,12 +126,12 @@ func TestConcurrentCloseJoinsRunningAttempt(t *testing.T) {
 		peer.next(t, 10, 50)
 		joinCtx, cancelJoin := context.WithTimeout(context.Background(), channelOpenTestLimit)
 		defer cancelJoin()
-		observed := &closeWaitObserved{Context: joinCtx, waiting: make(chan struct{})}
+		obs := &closeObservedCtx{Context: joinCtx, doneObserved: make(chan struct{})}
 		joined := make(chan error, 1)
-		go func() { joined <- c.Close(observed) }()
-		// Done is evaluated only after Close captures the running outcome.
-		// Keep transport Close gated until the joiner is actually waiting.
-		waitCloseSignal(t, observed.waiting)
+		go func() { joined <- c.Close(obs) }()
+		// Close asks for Done only after it has joined the running attempt, so from here on the
+		// second caller is known to be waiting.
+		waitCloseSignal(t, obs.doneObserved)
 		waitCloseSignal(t, barrier.entered)
 		assertChannelOpenTransient(t, channelOpenOutcome(t, result), context.DeadlineExceeded)
 		select {
@@ -133,17 +146,6 @@ func TestConcurrentCloseJoinsRunningAttempt(t *testing.T) {
 		waitCloseSignal(t, barrier.finished)
 		waitCloseSignal(t, peer.done)
 	})
-}
-
-type closeWaitObserved struct {
-	context.Context
-	waiting chan struct{}
-	once    sync.Once
-}
-
-func (c *closeWaitObserved) Done() <-chan struct{} {
-	c.once.Do(func() { close(c.waiting) })
-	return c.Context.Done()
 }
 
 func TestCloseDeadlineCancellationKeepsAttemptOwned(t *testing.T) {
@@ -167,14 +169,10 @@ func TestCloseDeadlineCancellationKeepsAttemptOwned(t *testing.T) {
 
 func TestCloseJoinsTransportShutdownBeforeDetachedWork(t *testing.T) {
 	c, peer, barrier := newCloseBarrierPeer(t)
-	release := make(chan struct{})
+	release, finished := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	t.Cleanup(func() { once.Do(func() { close(release) }) })
-	finished := make(chan struct{})
-	c.startChannelCloseWithFinish(func() error {
-		<-release
-		return nil
-	}, func(error) { close(finished) })
+	c.startChannelCloseWithFinish(func() error { <-release; return nil }, func(error) { close(finished) })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	result := make(chan error, 1)
@@ -183,8 +181,8 @@ func TestCloseJoinsTransportShutdownBeforeDetachedWork(t *testing.T) {
 	waitCloseSignal(t, barrier.entered)
 	cancel()
 	assertChannelOpenTransient(t, channelOpenOutcome(t, result), context.Canceled)
-	// Releasing detached work must not allow a retry to escape a live transport.
 	once.Do(func() { close(release) })
+	// The detached work is done, but a retry must still wait for the transport to close.
 	waitCloseSignal(t, finished)
 	retryCtx, cancelRetry := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancelRetry()
@@ -194,18 +192,6 @@ func TestCloseJoinsTransportShutdownBeforeDetachedWork(t *testing.T) {
 	closeWithin(t, c)
 	waitCloseSignal(t, barrier.finished)
 	waitCloseSignal(t, peer.done)
-}
-
-type closeDeadlineObserved struct {
-	context.Context
-	observed chan struct{}
-	once     sync.Once
-}
-
-func (c *closeDeadlineObserved) Deadline() (time.Time, bool) {
-	deadline, ok := c.Context.Deadline()
-	c.once.Do(func() { close(c.observed) })
-	return deadline, ok
 }
 
 func TestCloseFaultRetryPreservesAdmission(t *testing.T) {
@@ -219,10 +205,10 @@ func TestCloseFaultRetryPreservesAdmission(t *testing.T) {
 				ctx, cancel = context.WithTimeout(ctx, channelOpenTestLimit)
 			}
 			defer cancel()
-			observed := &closeDeadlineObserved{Context: ctx, observed: make(chan struct{})}
+			obs := &closeObservedCtx{Context: ctx, deadlineObserved: make(chan struct{})}
 			result := make(chan error, 1)
-			go func() { result <- c.Close(observed) }()
-			waitCloseSignal(t, observed.observed)
+			go func() { result <- c.Close(obs) }()
+			waitCloseSignal(t, obs.deadlineObserved)
 			if name == "deadline" {
 				joinCtx, cancelJoin := context.WithTimeout(context.Background(), 20*time.Millisecond)
 				defer cancelJoin()
@@ -231,11 +217,7 @@ func TestCloseFaultRetryPreservesAdmission(t *testing.T) {
 				assertChannelOpenTransient(t, channelOpenOutcome(t, result), context.Canceled)
 			} else {
 				err := channelOpenOutcome(t, result)
-				if err == nil {
-					t.Fatal("injected Close succeeded")
-				}
-				kind, classified := driver.Classify(err)
-				if !classified || kind != driver.KindTransient {
+				if kind, ok := driver.Classify(err); err == nil || !ok || kind != driver.KindTransient {
 					t.Fatalf("injected Close = %v, want classified transient", err)
 				}
 			}

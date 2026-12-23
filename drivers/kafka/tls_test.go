@@ -6,7 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bktrung/edm_sdk/driver"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/util"
 )
 
 func TestInsecureTLSRefusedOffLoopback(t *testing.T) {
@@ -73,9 +74,9 @@ func TestMakeTLSConfigUsesConfiguredServerName(t *testing.T) {
 		{name: "empty"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			config, err := makeTLSConfig(&driver.TLSConfig{ServerName: test.serverName})
+			config, err := util.BuildTLSConfig(&driver.TLSConfig{ServerName: test.serverName}, "kafka")
 			if err != nil {
-				t.Fatalf("makeTLSConfig() error = %v", err)
+				t.Fatalf("util.BuildTLSConfig() error = %v", err)
 			}
 			if config.ServerName != test.serverName {
 				t.Fatalf("tls.Config.ServerName = %q, want %q", config.ServerName, test.serverName)

@@ -10,8 +10,8 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kgo"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 type producer struct {
@@ -83,7 +83,7 @@ func (p *producer) Publish(ctx context.Context, msgs ...driver.OutboundMessage) 
 	records := make([]*kgo.Record, 0, len(msgs))
 	recordIndexes := make([]int, 0, len(msgs))
 	for i, msg := range msgs {
-		if p.cfg.Effective.MaxMessageBytes > 0 && len(msg.Body) > p.cfg.Effective.MaxMessageBytes {
+		if p.cfg.Effective != nil && p.cfg.Effective.MaxMessageBytes > 0 && len(msg.Body) > p.cfg.Effective.MaxMessageBytes {
 			failed[i] = classify("publish", driver.KindTooLarge, fmt.Errorf("message body exceeds MaxMessageBytes (%d)", p.cfg.Effective.MaxMessageBytes))
 			continue
 		}
@@ -112,10 +112,8 @@ func (p *producer) currentTime() time.Time {
 	return p.clock.Now()
 }
 
-// recordForMessage builds the record a publish carries. Timestamp is the
-// producer's clock, and the consumer derives a deferred destination's due time
-// from that timestamp plus the destination's delay, so the broker is the only
-// carrier of when the record was published.
+// recordForMessage builds the outgoing record using the producer clock so
+// delayed destinations can compute due time from the broker-stored timestamp.
 func recordForMessage(msg driver.OutboundMessage, now time.Time) *kgo.Record {
 	record := &kgo.Record{
 		Topic:     msg.Destination,
@@ -166,37 +164,12 @@ func failedPublishIndexes(records []*kgo.Record, results kgo.ProduceResults) (ma
 	return failed, nil
 }
 
-// defaultKafkaBatchLinger is franz-go's own producer linger default. It is
-// passed explicitly rather than left unset so that the value in force is the
-// driver's, and so a reader can see it without reading the client library.
+// defaultKafkaBatchLinger equals franz-go's own default. It is passed explicitly so the value in
+// force is the driver's.
 const defaultKafkaBatchLinger = 10 * time.Millisecond
 
-// resolveProducerOptions translates the broker.kafka.* keys that govern the
-// produce path into franz-go options. It returns an option for every knob,
-// including the ones the operator left unset, so the produce settings in force
-// never depend on a client library default the driver did not choose.
-func resolveProducerOptions(options map[string]string) ([]kgo.Opt, error) {
-	codecs, err := resolveCompression(options)
-	if err != nil {
-		return nil, err
-	}
-	linger, err := resolveBatchLinger(options)
-	if err != nil {
-		return nil, err
-	}
-	return []kgo.Opt{
-		kgo.ProducerBatchCompression(codecs...),
-		kgo.ProducerLinger(linger),
-	}, nil
-}
-
-// resolveCompression maps kafka.compression onto a franz-go codec preference.
-// A named codec stands alone: adding a fallback would let the producer publish
-// an encoding the configuration does not describe, and a batch encoded with a
-// codec the operator did not choose is a surprise the operator cannot see.
-//
-// The unset default is franz-go's own preference, snappy with an uncompressed
-// fallback, so an operator who sets nothing keeps the behaviour they had.
+// resolveCompression returns the codec preference for kafka.compression. A named codec gets no
+// fallback: a fallback could publish an encoding the operator did not choose and cannot see.
 func resolveCompression(options map[string]string) ([]kgo.CompressionCodec, error) {
 	value, ok := options["kafka.compression"]
 	if !ok {
@@ -218,11 +191,8 @@ func resolveCompression(options map[string]string) ([]kgo.CompressionCodec, erro
 	}
 }
 
-// resolveBatchLinger maps kafka.batchLinger onto the producer's linger. Zero is
-// valid and disables lingering, which franz-go expresses as a zero duration. A
-// negative duration is refused rather than clamped to zero: an operator who
-// mistypes the key gets the key named back, not a producer that silently never
-// lingers.
+// resolveBatchLinger accepts zero, which disables lingering. It refuses a negative value instead
+// of clamping it, so a typo does not silently turn lingering off.
 func resolveBatchLinger(options map[string]string) (time.Duration, error) {
 	value, ok := options["kafka.batchLinger"]
 	if !ok {

@@ -12,8 +12,8 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/internal/clock"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 type countingRoundTripper struct {
@@ -77,7 +77,7 @@ func backlogTestConsumer(connection *conn, destination string) *consumer {
 	return &consumer{
 		conn:  connection,
 		clock: clock.NewReal(),
-		cfg:   driver.ConsumerConfig{Effective: driver.Capabilities{LagQueryable: true}},
+		cfg:   driver.ConsumerConfig{Effective: &driver.Capabilities{LagQueryable: true}},
 		lanes: []*lane{{destination: destination}},
 	}
 }
@@ -124,7 +124,7 @@ func TestRabbitMQBacklogClassicReportsHead(t *testing.T) {
 	publishBacklogMessages(t, ctx, channel, destination, first, second)
 
 	var sample driver.BacklogSample
-	ticker := time.NewTicker(100 * time.Millisecond) //nolint:forbidigo // bounded polling interval for broker statistics
+	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		backlog, err := consumer.Backlog(ctx)

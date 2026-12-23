@@ -7,8 +7,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/bktrung/edm_sdk/driver"
-	"github.com/bktrung/edm_sdk/driver/conformance"
+	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/driver/conformance"
 )
 
 func TestConformance(t *testing.T) {
@@ -30,8 +30,8 @@ func rabbitInspector(raw driver.Conn) (conformance.Inspect, error) {
 		if err := ctx.Err(); err != nil {
 			return conformance.BrokerView{}, err
 		}
-		admin := &adminOperations{conn: conn}
-		ready, err := admin.inspectQueue(ctx, destination)
+		a := &admin{conn: conn}
+		ready, err := a.inspectQueue(ctx, destination)
 		if err != nil {
 			return conformance.BrokerView{}, errors.Join(driver.ErrDestinationMissing, err)
 		}
@@ -43,7 +43,7 @@ func rabbitInspector(raw driver.Conn) (conformance.Inspect, error) {
 		}
 		conn.mu.RUnlock()
 		if parkName, isDeferred := conn.parkingOf(destination); isDeferred {
-			park, parkErr := admin.inspectQueue(ctx, parkName)
+			park, parkErr := a.inspectQueue(ctx, parkName)
 			if parkErr != nil && !isNotFound(parkErr) {
 				return conformance.BrokerView{}, parkErr
 			}
@@ -53,16 +53,14 @@ func rabbitInspector(raw driver.Conn) (conformance.Inspect, error) {
 		for _, item := range active {
 			item.mu.Lock()
 			for settler := range item.settlers {
-				if settler.destination == destination {
+				if settler.lane.destination == destination {
 					unsettled++
 				}
 			}
 			for _, lane := range item.lanes {
 				if lane.destination == destination {
-					lane.mu.Lock()
 					deliveries, _ := lane.deliveriesState()
-					unsettled += int64(len(lane.pending) + len(deliveries) + lane.emitting)
-					lane.mu.Unlock()
+					unsettled += int64(len(lane.pending)+len(deliveries)) + int64(lane.emitting.Load())
 				}
 			}
 			item.mu.Unlock()

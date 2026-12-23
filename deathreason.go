@@ -1,4 +1,4 @@
-package f1
+package brokerkit
 
 // DeathReason identifies why a message was dead-lettered.
 type DeathReason string

@@ -21,10 +21,6 @@ type OutboundMessage struct {
 	Headers []Header
 	// Body contains the message payload bytes.
 	Body []byte
-
-	// Priority is an optional broker-priority hint. The core does not depend on
-	// broker priority for correctness.
-	Priority uint8
 }
 
 // InboundMessage is a message received from a broker.
@@ -93,7 +89,4 @@ type NackOptions struct {
 	// Requeue asks the broker to deliver the message again. False means let the
 	// broker discard or dead-letter it according to policy.
 	Requeue bool
-	// CountAsFailure asks the driver to count this as a failed delivery. This is
-	// best effort because some brokers count every rejected delivery.
-	CountAsFailure bool
 }

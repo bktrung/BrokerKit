@@ -1,26 +1,26 @@
 # Publisher and subscriber
 
-F1's pub/sub model separates application work from transport details. An
+BrokerKit's pub/sub model separates application work from transport details. An
 application publishes typed events and registers handlers; the selected driver
 connects those operations to the messaging system used by the deployment.
 
 This page explains the boundary between the two sides. For the event envelope,
 payload, headers, and message types themselves, see [Message](/basics/message).
 
-## The F1 boundary
+## The BrokerKit boundary
 
-F1 does not expose one generic `Subscriber` object. The public application
+BrokerKit does not expose one generic `Subscriber` object. The public application
 surface is split into a client, a publisher, a subscription, and a runner:
 
-| Responsibility | F1 entry point | What it owns |
+| Responsibility | BrokerKit entry point | What it owns |
 | --- | --- | --- |
-| Connect to the selected transport | [`f1.New`](https://github.com/bktrung/edm_sdk/blob/main/client.go) with `f1.WithDriver` | Driver connection and client resources |
+| Connect to the selected transport | [`brokerkit.New`](https://github.com/bktrung/brokerkit/blob/main/client.go) with `brokerkit.WithDriver` | Driver connection and client resources |
 | Publish events | `Client.Publisher` | Encoding, envelope construction, and durable publish acknowledgement |
-| Declare consumption | [`Client.Subscribe`](https://github.com/bktrung/edm_sdk/blob/main/subscription.go) | Subscription validation, topics, handlers, and delivery policy |
-| Run consumption | [`Runner.Run`](https://github.com/bktrung/edm_sdk/blob/main/worker.go) | Fetching, dispatch, retries, [the final ack or nack](/learn/glossary#settlement), and reconnect behavior |
-| Stop consumption | [`Runner.Drain`](https://github.com/bktrung/edm_sdk/blob/main/worker.go) or [`Client.Close`](https://github.com/bktrung/edm_sdk/blob/main/client.go) | Stop fetching, finish in-flight work, and release resources |
+| Declare consumption | [`Client.Subscribe`](https://github.com/bktrung/brokerkit/blob/main/subscription.go) | Subscription validation, topics, handlers, and delivery policy |
+| Run consumption | [`Runner.Run`](https://github.com/bktrung/brokerkit/blob/main/runner.go) | Fetching, dispatch, retries, [the final ack or nack](/learn/glossary#settlement), and reconnect behavior |
+| Stop consumption | [`Runner.Drain`](https://github.com/bktrung/brokerkit/blob/main/runner.go) or [`Client.Close`](https://github.com/bktrung/brokerkit/blob/main/client.go) | Stop fetching, finish in-flight work, and release resources |
 
-The application-facing code stays on the F1 side of this boundary. A concrete
+The application-facing code stays on the BrokerKit side of this boundary. A concrete
 driver is selected in composition code and passed through `WithDriver`; handler
 code should not import a concrete driver package.
 
@@ -33,8 +33,8 @@ eventID, err := client.Publisher().Publish(
 	ctx,
 	"orders.placed.v1",
 	OrderPlaced{OrderID: orderID},
-	f1.WithKey(orderID),
-	f1.WithIdempotencyKey("order-placed:"+orderID),
+	brokerkit.WithKey(orderID),
+	brokerkit.WithIdempotencyKey("order-placed:"+orderID),
 )
 if err != nil {
 	return fmt.Errorf("publish order: %w", err)
@@ -47,7 +47,7 @@ selected driver, and waits for durable acknowledgement before returning. Its
 context controls the publish operation; use a context with an appropriate
 deadline rather than an unbounded background operation.
 
-The event type is the handler lookup key. F1 derives the [topic](/learn/glossary#logical-topic) by
+The event type is the handler lookup key. BrokerKit derives the [topic](/learn/glossary#logical-topic) by
 removing a trailing version segment such as `.v1`; use `WithTopic` only when an
 explicit topic is part of the application contract. Routing and workflow
 metadata are added with `PublishOption` constructors such as `WithKey`,
@@ -60,12 +60,12 @@ Use `PublishBatch` when several independent events should be submitted in one
 call:
 
 ```go
-result, err := client.Publisher().PublishBatch(ctx, []f1.Message{
+result, err := client.Publisher().PublishBatch(ctx, []brokerkit.Message{
 	{
 		EventType: "orders.placed.v1",
 		Payload:   OrderPlaced{OrderID: orderID},
-		Opts: []f1.PublishOption{
-			f1.WithKey(orderID),
+		Opts: []brokerkit.PublishOption{
+			brokerkit.WithKey(orderID),
 		},
 	},
 	{
@@ -97,16 +97,16 @@ and close interaction.
 not start fetching messages. The runner starts only when `Run` is called:
 
 ```go
-runner, err := client.Subscribe(ctx, f1.Subscription{
+runner, err := client.Subscribe(ctx, brokerkit.Subscription{
 	Name:           "order-projector",
 	Topics:         []string{"orders.placed"},
 	Concurrency:    4,
 	Prefetch:       16,
-	Retry:          f1.RetryConfig{MaxAttempts: 3},
+	Retry:          brokerkit.RetryConfig{MaxAttempts: 3},
 	HandlerTimeout: 10 * time.Second,
-	Handlers: map[string]f1.Handler{
-		"orders.placed.v1":  f1.HandlerFunc(handleOrderPlaced),
-		"orders.shipped.v1": f1.Typed(handleOrderShipped),
+	Handlers: map[string]brokerkit.Handler{
+		"orders.placed.v1":  brokerkit.HandlerFunc(handleOrderPlaced),
+		"orders.shipped.v1": brokerkit.Typed(handleOrderShipped),
 	},
 })
 if err != nil {
@@ -123,7 +123,7 @@ The subscription name identifies the [consumer group](/learn/glossary#consumer-g
 scope. A new subscription with the same name joins that scope; a different name creates an independent
 scope. The name becomes one segment of the destination names, so it may use only letters, digits, `-`, and `_`. Topics select the destinations to consume, and each topic may appear once: `orders` and `orders.v2` name the same topic. The handler map first checks for an exact
 event-type key. When no exact key exists, a key ending in `*` matches by prefix, and the longest matching
-prefix wins. If no key matches, `UnmatchedPolicy` decides whether F1 ignores or dead-letters the event.
+prefix wins. If no key matches, `UnmatchedPolicy` decides whether BrokerKit ignores or dead-letters the event.
 
 | Handler keys | Event type | Handler |
 | --- | --- | --- |
@@ -136,14 +136,14 @@ subscription policy; their owning fields are documented in `Subscription`,
 and [Ordering and scheduling](/advanced-topics/ordering-and-scheduling) explains how the
 concurrency, prefetch, and fairness fields interact.
 
-The handler receives an `*f1.Event`, not a driver message. Decode the payload into a service-owned
+The handler receives an `*brokerkit.Event`, not a driver message. Decode the payload into a service-owned
 type and return an error when the effect was not completed:
 
 ```go
-func handleOrderCreated(ctx context.Context, event *f1.Event) error {
+func handleOrderCreated(ctx context.Context, event *brokerkit.Event) error {
 	var payload OrderCreated
 	if err := event.Decode(&payload); err != nil {
-		return f1.Terminal(fmt.Errorf("decode order event: %w", err))
+		return brokerkit.Terminal(fmt.Errorf("decode order event: %w", err))
 	}
 	if err := processOrder(ctx, payload); err != nil {
 		return err
@@ -152,11 +152,11 @@ func handleOrderCreated(ctx context.Context, event *f1.Event) error {
 }
 ```
 
-For a known payload type, `f1.Typed` performs the decode and makes a decode failure terminal on the
+For a known payload type, `brokerkit.Typed` performs the decode and makes a decode failure terminal on the
 first attempt:
 
 ```go
-func handleOrderShipped(ctx context.Context, event *f1.Event, payload OrderShipped) error {
+func handleOrderShipped(ctx context.Context, event *brokerkit.Event, payload OrderShipped) error {
 	return processOrder(ctx, payload)
 }
 ```
@@ -167,8 +167,8 @@ applying an effect that must be safe across redelivery.
 
 ## Handler results decide the ack
 
-F1 does not require application handlers to call `Ack` or `Nack`. The returned
-error decides the outcome, and F1 performs the matching ack or nack. The full
+BrokerKit does not require application handlers to call `Ack` or `Nack`. The returned
+error decides the outcome, and BrokerKit performs the matching ack or nack. The full
 table of results is in [Message](/basics/message#the-handler-result-decides-the-ack).
 
 Decode failures and permanent validation failures should normally be terminal.
@@ -178,7 +178,7 @@ effect has completed.
 
 ## At-least-once delivery
 
-F1 is designed for at-least-once handling. A handler may receive the same event
+BrokerKit is designed for at-least-once handling. A handler may receive the same event
 again after a retry, reconnect, or process restart. Make the application side
 effect idempotent:
 
@@ -189,7 +189,7 @@ effect idempotent:
 - use `WithKey` consistently when the application needs per-key routing or
   ordering and the connected driver advertises that capability.
 
-F1 does not maintain a universal deduplication store for application effects.
+BrokerKit does not maintain a universal deduplication store for application effects.
 The service that owns the side effect owns its idempotency decision. The
 [message guide](/basics/message) covers the envelope and identity fields in detail.
 
@@ -208,7 +208,7 @@ shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 defer cancel()
 
 if err := client.Close(shutdownCtx); err != nil {
-	return fmt.Errorf("close F1 client: %w", err)
+	return fmt.Errorf("close BrokerKit client: %w", err)
 }
 ```
 
@@ -218,7 +218,7 @@ and [Lifecycle and shutdown](/advanced-topics/lifecycle-and-shutdown).
 ## Driver portability
 
 The `driver.Driver` interface is the transport
-boundary. F1 opens the selected driver, creates producer and consumer resources,
+boundary. BrokerKit opens the selected driver, creates producer and consumer resources,
 and keeps envelope, routing, retry, and handler semantics in the core.
 
 This separation lets the same publisher and subscription code run with a
@@ -234,7 +234,7 @@ access broker-specific behavior.
 
 ## Testing the pub/sub boundary
 
-Use `f1test` for deterministic handler tests. It
+Use `testkit` for deterministic handler tests. It
 provides the normal client and runner APIs backed by an in-memory driver, plus
 helpers for delivering events, observing accepted messages, advancing deferred
 delivery time, and inspecting dead-letter output.
