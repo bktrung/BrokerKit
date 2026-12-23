@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"cmp"
 	"context"
 	cryptorand "crypto/rand"
 	"encoding/hex"
@@ -309,7 +310,7 @@ func runProfile(
 				drv: suite.Driver, cfg: suite.Config, injectFactory: suite.NewFaultInjector,
 				checkNames: make(map[string]struct{}),
 				skips:      make(map[string]string), deadline: deadline,
-				runID: runID, destinations: named,
+				runID: runID, destinations: named, stabilityWindow: cmp.Or(suite.StabilityWindow, defaultStabilityWindow),
 			}
 			entry.run(groupResult)
 		})

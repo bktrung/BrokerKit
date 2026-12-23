@@ -130,27 +130,29 @@ func (c *probeRetryBudgetContext) Deadline() (time.Time, bool) {
 }
 
 func TestInspectProbeTeardownReportsAnUnreclaimedDestination(t *testing.T) {
-	conn := newFakeConn(fakeOptions{pruneForever: true})
-	const dest = "conformance.inspect.unreclaimed.probe"
-	if _, err := conn.Admin().EnsureTopology(context.Background(), driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: dest}}}); err != nil {
-		t.Fatalf("EnsureTopology: %v", err)
-	}
-	var loopDeadline time.Time
-	ctx := &probeRetryBudgetContext{Context: context.Background(), loopDeadline: &loopDeadline, deadline: realNow().Add(24 * time.Hour)}
-	start := realNow()
-	errs := cleanupProfileErrors(ctx, conn, nil, nil, dest)
-	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "retry budget exhausted") || !strings.Contains(errs[0].Error(), "after 5 attempts") {
-		t.Fatalf("cleanup errors = %v", errs)
-	}
-	if conn.pruneCalls != 5 || len(conn.pruneDeadlines) != 5 {
-		t.Fatalf("pruneCalls=%d deadlines=%d", conn.pruneCalls, len(conn.pruneDeadlines))
-	}
-	if final := conn.pruneDeadlines[len(conn.pruneDeadlines)-1]; !final.After(loopDeadline) {
-		t.Fatalf("final deadline %s not after loop deadline %s", final, loopDeadline)
-	}
-	if elapsed := realNow().Sub(start); elapsed > pruneRetryBudget+pruneAttemptTimeout+pruneRetryDelay {
-		t.Fatalf("elapsed = %s exceeded budget", elapsed)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		conn := newFakeConn(fakeOptions{pruneForever: true})
+		const dest = "conformance.inspect.unreclaimed.probe"
+		if _, err := conn.Admin().EnsureTopology(context.Background(), driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: dest}}}); err != nil {
+			t.Fatalf("EnsureTopology: %v", err)
+		}
+		var loopDeadline time.Time
+		ctx := &probeRetryBudgetContext{Context: context.Background(), loopDeadline: &loopDeadline, deadline: realNow().Add(24 * time.Hour)}
+		start := realNow()
+		errs := cleanupProfileErrors(ctx, conn, nil, nil, dest)
+		if len(errs) != 1 || !strings.Contains(errs[0].Error(), "retry budget exhausted") || !strings.Contains(errs[0].Error(), "after 5 attempts") {
+			t.Fatalf("cleanup errors = %v", errs)
+		}
+		if conn.pruneCalls != 5 || len(conn.pruneDeadlines) != 5 {
+			t.Fatalf("pruneCalls=%d deadlines=%d", conn.pruneCalls, len(conn.pruneDeadlines))
+		}
+		if final := conn.pruneDeadlines[len(conn.pruneDeadlines)-1]; !final.After(loopDeadline) {
+			t.Fatalf("final deadline %s not after loop deadline %s", final, loopDeadline)
+		}
+		if elapsed := realNow().Sub(start); elapsed > pruneRetryBudget+pruneAttemptTimeout+pruneRetryDelay {
+			t.Fatalf("elapsed = %s exceeded budget", elapsed)
+		}
+	})
 }
 
 func TestInspectProbeTeardownSurvivesARefusedStop(t *testing.T) {

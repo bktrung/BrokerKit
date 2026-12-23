@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/bktrung/brokerkit/driver"
 )
@@ -51,6 +52,7 @@ type groupContext struct {
 	runID               string
 	checkFilter         func(string) bool
 	destinations        map[string]struct{} // every name dest returned under this profile
+	stabilityWindow     time.Duration
 }
 
 func (g *groupContext) capability(capability, declared, status, evidence string) {

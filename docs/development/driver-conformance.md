@@ -279,6 +279,8 @@ When a new adapter is ready to implement the port, use this sequence:
 4. Register a fault injector when the provider can deterministically exercise
    the shared failure contract. Register a deadline fixture only when the
    provider needs adapter-specific clock or acknowledgement-deadline control.
+   Set `Suite.StabilityWindow` below its 250 ms default only for a driver that
+   dispatches without a network round trip.
 5. Make provider cleanup safe for failed groups. The harness releases a consumer
    that refuses to stop and deletes destinations through `driver.Maintenance`
    when the driver implements it, but the adapter must still tolerate the cleanup

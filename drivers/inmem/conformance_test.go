@@ -19,6 +19,10 @@ import (
 	"github.com/bktrung/brokerkit/internal/clock"
 )
 
+// stabilityWindow is shorter than the suite's default because an in-memory
+// dispatch takes microseconds, not a broker round trip.
+const stabilityWindow = 25 * time.Millisecond
+
 func newInspector(raw driver.Conn) (conformance.Inspect, error) {
 	c, ok := raw.(*conn)
 	if !ok {
@@ -193,6 +197,7 @@ func runConformance(t *testing.T, candidate Driver) conformance.Report {
 		NewInspector:       newInspector,
 		NewFaultInjector:   newFaultInjector,
 		NewDeadlineFixture: newDeadlineFixture,
+		StabilityWindow:    stabilityWindow,
 	})
 }
 
@@ -284,6 +289,7 @@ func TestConformanceBoundedTimingHelper(t *testing.T) {
 			}
 			return boundedTimingFixture{DeadlineFixture: fixture, mode: mode}, nil
 		},
+		StabilityWindow: stabilityWindow,
 	})
 }
 

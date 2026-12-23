@@ -57,7 +57,7 @@ const (
 
 	// The stability window only needs to outlast the next dispatch, which is the mechanism
 	// that can violate the current empty-channel and upper-bound assertions.
-	stabilityWindow = 250 * time.Millisecond
+	defaultStabilityWindow = 250 * time.Millisecond
 )
 
 // dest scopes a check's destination, exchange, or scope prefix to this run and
@@ -208,7 +208,7 @@ func waitForDrained(t *testing.T, group *groupContext, destination string) {
 
 func assertNoDelivery(t *testing.T, group *groupContext, consumer driver.Consumer, what string) {
 	t.Helper()
-	assertNoDeliveryFor(t, group, consumer, stabilityWindow, what)
+	assertNoDeliveryFor(t, group, consumer, group.stabilityWindow, what)
 }
 
 func assertNoDeliveryFor(t *testing.T, group *groupContext, consumer driver.Consumer, window time.Duration, what string) {
@@ -298,7 +298,7 @@ func waitFor(t *testing.T, group *groupContext, what string, condition func() (b
 
 func waitForStable(t *testing.T, group *groupContext, what string, condition func() (bool, string)) {
 	t.Helper()
-	waitForUntil(t, group, what, condition, true, stabilityWindow)
+	waitForUntil(t, group, what, condition, true, group.stabilityWindow)
 }
 
 // waitForStableFor is waitForStable over a caller-chosen window.

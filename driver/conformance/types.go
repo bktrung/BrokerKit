@@ -96,6 +96,10 @@ type Suite struct {
 	NewFaultInjector func(driver.Conn) (FaultInjector, error)
 	// NewDeadlineFixture optionally creates the deadline fixture used by Run.
 	NewDeadlineFixture DeadlineFixtureFactory
+	// StabilityWindow is how long a check watches for something that must not
+	// happen, such as a redelivery. It must outlast the driver's next dispatch.
+	// Zero means 250 ms, which suits a networked broker.
+	StabilityWindow time.Duration
 }
 
 // BehaviorEvent is one observable event in a behavior vector.

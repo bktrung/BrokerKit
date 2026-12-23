@@ -267,7 +267,7 @@ func advanceDeferredTo(group *groupContext, target time.Time) {
 
 func assertNoDeliveryBefore(t *testing.T, group *groupContext, consumer driver.Consumer, due time.Time, what string) {
 	t.Helper()
-	window := min(stabilityWindow, due.Sub(deferredNow(group)))
+	window := min(group.stabilityWindow, due.Sub(deferredNow(group)))
 	if window <= 0 {
 		return
 	}
