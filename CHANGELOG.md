@@ -67,6 +67,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Mainly for code that calls the RabbitMQ driver directly: a consumer `Stop` that overlaps a failing
+  `Release` waits for the consumer's readers and keeps to its deadline. It could close the message
+  channel while a reader was still running, or wait on a stuck channel close with no limit. The SDK
+  calls `Release` only after `Stop` fails or times out, so it is very unlikely to hit this.
 - `LoadConfig` rejects unknown keys under `broker.tls` and `broker.sasl`. A misspelled key such as
   `tls.enable` was ignored, which left TLS off without an error.
 - A subscription that is draining no longer makes the client replace its connection when releasing

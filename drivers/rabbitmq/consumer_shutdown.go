@@ -248,7 +248,7 @@ func (c *consumer) teardown(ctx context.Context, op string) error {
 
 		var err error
 		if op == "stop" {
-			if prepared && prepareErr == nil {
+			if !stopped {
 				err = c.closeLanesWithContext(context.Background(), "stop") //nolint:contextcheck // preserve Stop's unbounded final lane close after drain
 			} else {
 				// Taking over from a failed Release. Join the close it started and close the other lanes

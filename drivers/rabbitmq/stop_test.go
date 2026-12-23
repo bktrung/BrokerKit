@@ -3,6 +3,7 @@ package rabbitmq
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -562,7 +563,17 @@ func TestConsumerStopBoundsFailedReleaseTakeover(t *testing.T) {
 	}
 }
 
-func TestConsumerStopResumesAfterReleaseClaimsBeforeDrain(t *testing.T) {
+// TestConsumerStopTakeoverHonorsItsDeadline has a Release claim the teardown before Stop's drain and
+// then fail. Stop's drain did nothing, so Stop must still join the readers, and its deadline must
+// bound both that join and the closes.
+func TestConsumerStopTakeoverHonorsItsDeadline(t *testing.T) {
+	for _, closeStuck := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closeStuck=%t", closeStuck), func(t *testing.T) { testStopTakeoverDeadline(t, closeStuck) })
+	}
+}
+
+func testStopTakeoverDeadline(t *testing.T, closeStuck bool) {
+	t.Helper()
 	c := newForwarderTestConsumer()
 	c.clock = clock.NewFake(time.Unix(0, 0))
 	c.conn.active = map[*consumer]struct{}{c: {}}
@@ -570,10 +581,11 @@ func TestConsumerStopResumesAfterReleaseClaimsBeforeDrain(t *testing.T) {
 	first := &lane{owner: c, destination: "first-close"}
 	second := &lane{owner: c, destination: "reader-left-open", deliveries: deliveries, generation: 1, pending: make(chan laneDelivery)}
 	c.lanes = []*lane{first, second}
-	firstStarted, secondStarted, allowFirst := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	firstStarted, secondStarted, allowFirst, allowSecond := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var firstStarts, secondStarts atomic.Int32
-	var firstOnce, deliveriesOnce, drainOnce sync.Once
+	var firstOnce, secondOnce, deliveriesOnce, drainOnce sync.Once
 	unblockFirst := func() { firstOnce.Do(func() { close(allowFirst) }) }
+	unblockSecond := func() { secondOnce.Do(func() { close(allowSecond) }) }
 	closeDeliveries := func() { deliveriesOnce.Do(func() { close(deliveries) }) }
 	c.channelCloseHook = func(l *lane) error {
 		if l == first {
@@ -583,7 +595,9 @@ func TestConsumerStopResumesAfterReleaseClaimsBeforeDrain(t *testing.T) {
 		} else {
 			secondStarts.Add(1)
 			close(secondStarted)
-			closeDeliveries()
+			if closeStuck {
+				<-allowSecond
+			}
 		}
 		return nil
 	}
@@ -597,6 +611,7 @@ func TestConsumerStopResumesAfterReleaseClaimsBeforeDrain(t *testing.T) {
 		cancel()
 		allowDrain()
 		unblockFirst()
+		unblockSecond()
 		closeDeliveries()
 		joinTeardownFixture(t, c, &calls)
 		c.readers.Wait()
@@ -614,8 +629,21 @@ func TestConsumerStopResumesAfterReleaseClaimsBeforeDrain(t *testing.T) {
 	}
 	unblockFirst()
 	awaitTeardownSignal(t, secondStarted, stop, "Stop remaining close")
-	if err := teardownResult(t, stop); err != nil || firstStarts.Load() != 1 || secondStarts.Load() != 1 {
-		t.Fatalf("Stop takeover = %v starts=(%d,%d)", err, firstStarts.Load(), secondStarts.Load())
+	if !closeStuck {
+		<-second.closeDone
+	}
+	ctx.expire()
+	if err := teardownResult(t, stop); !errors.Is(err, driver.ErrDrainTimeout) {
+		t.Fatalf("Stop with a reader still running = %v, want %v", err, driver.ErrDrainTimeout)
+	}
+	assertTeardownState(t, c, false)
+	unblockSecond()
+	closeDeliveries()
+	if err := c.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop retry = %v", err)
+	}
+	if firstStarts.Load() != 1 || secondStarts.Load() != 1 {
+		t.Fatalf("lane closes = (%d,%d), want one each", firstStarts.Load(), secondStarts.Load())
 	}
 	assertTeardownState(t, c, true)
 }
