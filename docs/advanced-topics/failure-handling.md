@@ -76,20 +76,31 @@ When `Tiers` is not set, BrokerKit works out the [retry steps](/learn/glossary#r
 
 Except for the acknowledged-without-copy cases below, a retry or dead-letter copy is published before BrokerKit acks the original delivery. Until the broker confirms the copy, the original remains unsettled.
 
+![A failed message is retried in six steps. Attempt 1 is delivered and not acked. The handler returns an error. BrokerKit publishes a separate copy as attempt 2. The broker confirms the copy. Only then does BrokerKit ack attempt 1. Attempt 2 is delivered after its delay.](./images/retry-handoff.svg)
+
+If the process stops between steps 4 and 5, both messages exist and both can be delivered, so [handler effects must be idempotent](#make-effects-idempotent).
+
+The other outcomes follow the same rule: a copy, when there is one, is confirmed before the ack.
+
 ```mermaid
-flowchart TB
-    B[(broker)] --> H([handler])
-    H --> R[handler result]
-    R --> C{classify}
-    C -->|retryable| RP[retry publish]
-    C -->|terminal| DP[dead-letter publish]
-    C -->|drop| A[ack original]
-    RP -.-> B
-    DP -.-> B
-    RP --> S[ack original]
-    DP --> S
-    S -->|ack| B
-    A -->|ack| B
+sequenceDiagram
+    participant B as Broker
+    participant K as BrokerKit
+    participant H as Handler
+
+    B->>K: Deliver original
+    K->>H: Handle
+    H-->>K: Result
+    alt Retryable, attempts left
+        K->>B: Publish retry copy
+        B-->>K: Confirm copy
+    else Terminal or last attempt
+        K->>B: Publish dead-letter copy
+        B-->>K: Confirm copy
+    else Success or drop
+        Note over K: No copy
+    end
+    K->>B: Ack original
 ```
 
 Outside the deliberate-drop cases below, BrokerKit waits for the broker to confirm the copy before acking the original. If a retry or dead-letter copy cannot be published within the time allowed for handing it to the broker, BrokerKit stops the subscription, reports the runtime error through `WithErrorHandler`, releases the consumer without acknowledging the original, and records the failure for `Health`.

@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="520" height="520" viewBox="0 0 520 520" role="img" aria-labelledby="t d">
+  <title id="t">A failed message is copied and confirmed before it is acked</title>
+  <desc id="d">Attempt 1 fails and stays unacked. BrokerKit publishes attempt 2 as a separate copy, the broker confirms it, and only then is attempt 1 acked. Attempt 2 is delivered after its delay.</desc>
+  <!-- The still state, used without animation, is the moment just before the ack: both messages exist. -->
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: #e6e8ee; }
+    .head { font-size: 17px; font-weight: 700; }
+    .sub { font-size: 14px; fill: #aab1c2; }
+    .cap { font-size: 16px; }
+    .tok { font-size: 15px; font-weight: 700; fill: #10131a; }
+    .panel { fill: #1c212d; stroke: #3a4256; }
+    .slot { fill: #141823; stroke: #4a546c; stroke-dasharray: 5 4; }
+    .line { stroke-width: 3; fill: none; }
+    #orig, #held { transform: translate(402px, 134px); }
+    #copy { transform: translate(126px, 250px); }
+    #held { transform: translate(126px, 134px); }
+    #acked, #ackline { opacity: 0; }
+    @media (prefers-reduced-motion: no-preference) {
+      #stage, #orig, #copy, #held, #fail, #acked, #confirm, #ackline, .cap { animation: 14s linear infinite both; }
+      #stage { animation-name: stage; }
+      #orig { animation-name: orig; }
+      #fail { animation-name: fail; }
+      #held { animation-name: held; }
+      #copy { animation-name: copy; }
+      #confirm { animation-name: confirm; }
+      #ackline { animation-name: ackline; }
+      #acked { animation-name: acked; }
+      #c1 { animation-name: c1; } #c2 { animation-name: c2; } #c3 { animation-name: c3; }
+      #c4 { animation-name: c4; } #c5 { animation-name: c5; } #c6 { animation-name: c6; }
+    }
+    @keyframes stage { 0% { opacity: 0 } 2%, 98% { opacity: 1 } 100% { opacity: 0 } }
+    @keyframes orig {
+      0%, 4% { transform: translate(126px, 134px); opacity: 1 }
+      11%, 66% { transform: translate(402px, 134px); opacity: 1 }
+      70%, 100% { transform: translate(402px, 134px); opacity: 0 }
+    }
+    @keyframes fail { 0%, 15% { opacity: 0 } 17%, 100% { opacity: 1 } }
+    @keyframes held { 0%, 5% { opacity: 0 } 9%, 66% { opacity: 1 } 69%, 100% { opacity: 0 } }
+    @keyframes copy {
+      0%, 29% { transform: translate(402px, 250px); opacity: 0 }
+      32%, 35% { transform: translate(402px, 250px); opacity: 1 }
+      43%, 80% { transform: translate(126px, 250px); opacity: 1 }
+      90%, 100% { transform: translate(402px, 134px); opacity: 1 }
+    }
+    @keyframes confirm { 0%, 47% { opacity: 0 } 49%, 58% { opacity: 1 } 61%, 100% { opacity: 0 } }
+    @keyframes ackline { 0%, 61% { opacity: 0 } 63%, 72% { opacity: 1 } 75%, 100% { opacity: 0 } }
+    @keyframes acked { 0%, 69% { opacity: 0 } 72%, 100% { opacity: 1 } }
+    @keyframes c1 { 0%, 13% { opacity: 1 } 15%, 100% { opacity: .5 } }
+    @keyframes c2 { 0%, 14% { opacity: .5 } 16%, 27% { opacity: 1 } 29%, 100% { opacity: .5 } }
+    @keyframes c3 { 0%, 28% { opacity: .5 } 30%, 45% { opacity: 1 } 47%, 100% { opacity: .5 } }
+    @keyframes c4 { 0%, 46% { opacity: .5 } 48%, 59% { opacity: 1 } 61%, 100% { opacity: .5 } }
+    @keyframes c5 { 0%, 60% { opacity: .5 } 62%, 76% { opacity: 1 } 78%, 100% { opacity: .5 } }
+    @keyframes c6 { 0%, 77% { opacity: .5 } 79%, 100% { opacity: 1 } }
+  </style>
+  <rect x="1" y="1" width="518" height="518" rx="14" fill="#10131a" stroke="#3a4256"/>
+
+  <rect class="panel" x="16" y="16" width="220" height="282" rx="10"/>
+  <text class="head" x="32" y="44">Broker</text>
+  <text class="sub" x="32" y="84">Main destination</text>
+  <rect class="slot" x="32" y="96" width="188" height="76" rx="8"/>
+  <text class="sub" x="32" y="200">Retry destination</text>
+  <rect class="slot" x="32" y="212" width="188" height="76" rx="8"/>
+
+  <rect class="panel" x="300" y="16" width="204" height="282" rx="10"/>
+  <text class="head" x="316" y="44">Your service</text>
+  <text class="sub" x="316" y="84">Handler</text>
+  <rect class="slot" x="316" y="96" width="172" height="76" rx="8"/>
+  <text class="sub" x="316" y="200">BrokerKit</text>
+  <rect class="slot" x="316" y="212" width="172" height="76" rx="8"/>
+
+  <g id="stage">
+    <g id="held">
+      <rect x="-72" y="-21" width="144" height="42" rx="21" fill="none" stroke="#f5b84b" stroke-width="2" stroke-dasharray="6 4"/>
+      <text class="sub" text-anchor="middle" y="5" style="fill:#f5b84b">1: not acked</text>
+    </g>
+    <text id="acked" class="sub" text-anchor="middle" x="126" y="139" style="fill:#5fd39a">1: acked ✓</text>
+    <g id="orig">
+      <rect x="-62" y="-21" width="124" height="42" rx="21" fill="#f5b84b"/>
+      <rect id="fail" x="-62" y="-21" width="124" height="42" rx="21" fill="#ff8f85"/>
+      <text class="tok" text-anchor="middle" y="5">Attempt 1</text>
+    </g>
+    <g id="confirm">
+      <path class="line" stroke="#5fd39a" d="M238 250H292m-9 -7l9 7l-9 7"/>
+      <text class="sub" text-anchor="middle" x="267" y="236" style="fill:#5fd39a">confirm</text>
+    </g>
+    <g id="ackline">
+      <path class="line" stroke="#5fd39a" d="M298 134H244m9 -7l-9 7l9 7"/>
+      <text class="sub" text-anchor="middle" x="268" y="120" style="fill:#5fd39a">ack</text>
+    </g>
+    <g id="copy">
+      <rect x="-62" y="-21" width="124" height="42" rx="21" fill="#7db7ff"/>
+      <text class="tok" text-anchor="middle" y="5">Attempt 2</text>
+    </g>
+  </g>
+
+  <text id="c1" class="cap" x="28" y="336">1. Attempt 1 is delivered. It is not acked yet.</text>
+  <text id="c2" class="cap" x="28" y="368">2. The handler returns an error.</text>
+  <text id="c3" class="cap" x="28" y="400">3. BrokerKit publishes a copy as attempt 2.</text>
+  <text id="c4" class="cap" x="28" y="432">4. The broker confirms the copy.</text>
+  <text id="c5" class="cap" x="28" y="464">5. Only now does BrokerKit ack attempt 1.</text>
+  <text id="c6" class="cap" x="28" y="496">6. Attempt 2 is delivered after its delay.</text>
+</svg>

@@ -156,6 +156,11 @@ code. An interactive figure is allowed only when stepping adds understanding,
 and only over a trace taken from the Go code, never a second implementation in
 the docs.
 
+An animated SVG is allowed for a short order of events when moving objects show
+what a diagram cannot. It has no scripts or outside files, so GitHub shows it too.
+It stays still under `prefers-reduced-motion`, and its still state must make sense
+alone.
+
 ### Configuration examples
 
 Use VitePress `code-group` tabs for equivalent configuration across brokers.
