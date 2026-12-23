@@ -129,7 +129,7 @@ const stations = [
   { id: 'intake', label: 'intake', x: 161 },
   { id: 'channel', label: 'channel', x: 270 },
   { id: 'lanes', label: 'lanes', x: 379 },
-  { id: 'pool', label: 'pool', x: 488 },
+  { id: 'worker', label: 'worker', x: 488 },
   { id: 'handler', label: 'handler', x: 597 },
   { id: 'settle', label: 'finish', x: 706 },
 ]
@@ -138,11 +138,11 @@ const boxHalf = 42
 const boxHalfHeight = 22
 
 // The arcs back to the broker, from the map: a requeue from intake, a nack
-// with requeue from the pool, and the settle arc that carries the ack, the
+// with requeue from a worker, and the settle arc that carries the ack, the
 // successor publish, or the consumer release.
 const edges: { id: 'requeue' | 'nack' | 'settle'; from: string; depth: number }[] = [
   { id: 'requeue', from: 'intake', depth: 44 },
-  { id: 'nack', from: 'pool', depth: 94 },
+  { id: 'nack', from: 'worker', depth: 94 },
   { id: 'settle', from: 'settle', depth: 144 },
 ]
 
@@ -159,7 +159,7 @@ const scenarios: { id: string; label: string; outcome: string; steps: Step[] }[]
       { station: 'intake', caption: 'BrokerKit records the delivery in flight before it goes on the channel.' },
       { station: 'channel', caption: 'The dispatch channel holds as many messages as the subscription has workers.' },
       { station: 'lanes', caption: 'The scheduler places the delivery in a lane for its topic, priority and retry step.' },
-      { station: 'pool', caption: 'A free worker takes the delivery the scheduler picks. In ordered mode a key has one delivery at a time and later ones wait behind it; a stuck handler can outlive the delivery its worker tracks.' },
+      { station: 'worker', caption: 'A free worker takes the delivery the scheduler picks. In ordered mode a key has one delivery at a time and later ones wait behind it; a stuck handler can outlive the delivery its worker tracks.' },
       { station: 'handler', caption: 'The handler runs on its own goroutine with a context bounded by the handler timeout.' },
       { station: 'settle', caption: 'The handler returns nil, so BrokerKit acks the original and the broker is told it is finished.', edge: 'ack', tone: 'ok' },
     ],
