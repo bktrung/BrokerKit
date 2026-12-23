@@ -109,6 +109,7 @@ The process span is a new root linked to the inbound trace context, and the cont
 | `brokerkit.messaging.retries` | sum | none | A retry schedule is confirmed. |
 | `brokerkit.messaging.dead_letters` | sum | none | A dead-letter publication is confirmed. |
 | `brokerkit.messaging.poison_dropped` | sum | none | BrokerKit acknowledges a message with no retained copy (`ObserverPoisonRejected`). |
+
 | Attribute | Meaning | Instruments |
 | --- | --- | --- |
 | `messaging.system` | Driver system, `brokerkit.<driver>` when known | All instruments |
@@ -117,7 +118,7 @@ The process span is a new root linked to the inbound trace context, and the cont
 | `messaging.consumer.group.name` | Consumer group | `messaging.client.consumed.messages`, `messaging.client.operation.duration` for `settle` only, `messaging.process.duration`, `brokerkit.messaging.broker.wait.duration`, `brokerkit.messaging.backlog.messages`, `brokerkit.messaging.backlog.oldest.age`, `brokerkit.messaging.deadline.promotions`, `brokerkit.messaging.lane.wait.duration`, `brokerkit.messaging.retries`, `brokerkit.messaging.dead_letters`, and `brokerkit.messaging.poison_dropped`; omitted from sent messages |
 | `brokerkit.priority` | BrokerKit priority | All instruments |
 | `server.address`, `server.port` | Broker endpoint when known | All instruments |
-| `error.type` | Classified error | `messaging.process.duration` when classified, `brokerkit.messaging.retries`, `brokerkit.messaging.dead_letters`, and `brokerkit.messaging.poison_dropped` |
+| `error.type` | Classified error | `messaging.client.operation.duration` and `messaging.process.duration` when classified, `brokerkit.messaging.retries`, `brokerkit.messaging.dead_letters`, and `brokerkit.messaging.poison_dropped` |
 | `reason` | Dead-letter reason when known | `brokerkit.messaging.dead_letters` and `brokerkit.messaging.poison_dropped` |
 
 Attributes are omitted when empty or undefined for an event kind. The adapter does not emit a duration when its required timestamp source is unavailable. Primary publish calls omit `brokerkit.priority` when priorities are mixed or unresolved; a uniform priority is retained even across mixed topics. Mixed-topic publish calls omit the destination name, while a uniform topic is retained even across mixed priorities. Primary send spans set a known priority at Finish, not at the unresolved Start.

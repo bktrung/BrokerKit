@@ -58,7 +58,7 @@ sequenceDiagram
     K-->>B: committed
 ```
 
-Serialization must cover the whole commit-and-move, not just the local offset update. Releasing it before the broker call finishes would admit the out-of-order sequence above. Batching points from different partitions does not remove this requirement; the [commit batching owner](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/committer.go) preserves the confirmation boundary.
+Serialization must cover the whole commit-and-move, not just the local offset update. Releasing it before the broker call finishes would admit the out-of-order sequence above. Acks waiting to commit share one queue, and whichever caller sends next commits for all of them. Batching points from different partitions does not remove this requirement; the [commit batching owner](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/committer.go) preserves the confirmation boundary.
 
 A failed commit leaves the local offset where it was. An ambiguous error does not prove whether Kafka stored the request: later commits or a restart can produce duplicate work, and the outcome is not limited to repeating the same offset. Staying put favors replay over skipping work.
 

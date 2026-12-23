@@ -67,6 +67,8 @@ and [`drivers/kafka`](https://github.com/bktrung/brokerkit/tree/main/drivers/kaf
 
 The [fallback lane](/learn/glossary#lane) takes a delivery whose destination BrokerKit cannot map to a lane; it is the main lane of the subscription's first topic and priority. BrokerKit then holds the one delivery that did not fit, outside any lane, and stops reading new deliveries for the whole subscription until a worker frees a slot in that lane. It never holds more than one.
 
+Ordered delivery adds one more waiting place. A delivery whose key is already being handled waits in arrival order outside the lanes, so a hot key does not fill its lane. The prefetch budget bounds how many can wait.
+
 The delivery is kept, not requeued, but one full lane slows intake for the whole subscription.
 
 Choose `Concurrency` from safe handler parallelism, not a desired buffer size.

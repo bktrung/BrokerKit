@@ -54,6 +54,13 @@ Cancelling one call does not make another call's confirmations ambiguous:
 each has its own confirmation handles. Closing the shared channel on
 cancellation would disrupt unrelated callers.
 
+The deadline must also hold when the broker stops reading the connection. Under a
+memory alarm it can stop before it reports the block, and the socket write then
+hangs and ignores the caller's context. BrokerKit therefore runs the write apart
+from the caller, one write at a time per channel. The caller leaves at its
+deadline, and the write continues with its own copy of the message. That message
+can still arrive, so its outcome is unknown.
+
 Suppose call A publishes message X, then its context ends before confirmation.
 If cancellation released X's ID immediately, call B could reserve that ID
 and publish its own copy. A late return for A's X would then be assigned to B,

@@ -28,12 +28,12 @@ BrokerKit checks the size after each step and stops at the first one that fits.
 | 2 | Error text trimmed to a short floor | The start of an error usually names the failure, and the rest is often wrapping. |
 | 3 | Details from `brokerkit.WithDetails` | Useful for diagnosis, but the error text says more per byte. |
 | 4 | Unknown BrokerKit headers carried from the wire | Headers a newer BrokerKit wrote that this version does not read. |
-| 5 | `tracestate`, `dataschema`, `datacontenttype`, `subject`, then `traceparent`, one at a time | Descriptive fields. `traceparent` goes last because on its own it still links the trace. |
+| 5 | `tracestate`, `dataschema`, `subject`, then `traceparent`, one at a time | Descriptive fields. `traceparent` goes last because on its own it still links the trace. |
 | 6 | Error text trimmed with no floor, down to nothing if needed | The last optional content left. |
 
 Error text is always cut on a UTF-8 character boundary, so a trimmed message is still valid text.
 
-Required identity, routing, ordering, retry, and death metadata stays.
+Required identity, routing, ordering, retry, and death metadata stays, and so does `datacontenttype`.
 Shedding those fields would make a smaller copy mean something different from
 the original. If the required headers alone exceed the cap, encoding fails
 with `ErrEnvelopeTooLarge`. The wire boundary is
@@ -77,7 +77,7 @@ flowchart TB
 ## Limits and trade-offs
 
 - If shedding makes an application publish fit, publication can succeed without its extensions. The consumer cannot tell from the message that anything was removed. Keep business-required values in the payload, not optional headers.
-- Removing `datacontenttype` selects `codec.default`. `brokerkit.Typed` makes a returned decode error terminal, but cannot detect a fallback codec that accepts the bytes and produces the wrong value. Both typed and plain handlers can silently misdecode; keeping headers small protects the codec selection as well as diagnostics.
+- BrokerKit never sheds `datacontenttype`, because without it the consumer would fall back to `codec.default`. That codec could accept the bytes and produce a wrong value with no error.
 - The cap counts header bytes as BrokerKit sees them, not the broker's own encoding overhead.
 - A lower `codec.maxHeaderBytes` makes dead-letter copies reach the later steps sooner. Try a failure path with your largest real error before lowering it.
 

@@ -2,7 +2,7 @@
 
 *By trungbk.*
 
-An BrokerKit client keeps one connection to the broker, and every publish and every subscription's consumer runs on it. A publish is using connection 1 when that connection fails, while a subscription still holds a message it received on that same connection. BrokerKit must replace the connection without letting old work, a publish or a consumer started on connection 1, carry on as if it were on connection 2.
+A BrokerKit client keeps one connection to the broker, and every publish and every subscription's consumer runs on it. A publish is using connection 1 when that connection fails, while a subscription still holds a message it received on that same connection. BrokerKit must replace the connection without letting old work, a publish or a consumer started on connection 1, carry on as if it were on connection 2.
 
 ## Background
 
@@ -97,8 +97,8 @@ is in, including its failed state, since releasing the handles is the only thing
 that shrinks the count. It starts nothing once `Close` begins, because `Close`
 cancels the supervisor first and `Close` finishes the retirements itself.
 
-The ceiling is eight such entries, checked when a
-reconnect starts; failed discarded-producer closes between reconnects can briefly
+The ceiling is eight such entries, checked before each
+attempt to open a connection; failed discarded-producer closes between reconnects can briefly
 exceed it. A failure to close eight connections (or discarded
 producers, or some of each) refuses the next reconnect: the refusal opens no
 connection, the client moves to its failed connection state, and `Health` returns

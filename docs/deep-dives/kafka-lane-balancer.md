@@ -27,6 +27,8 @@ stateDiagram-v2
 
 Stopping new deliveries before waiting makes the wait finite: otherwise another record could replace each one that finishes. Ending the old trackers after the wait prevents late acks through that ownership. The final commit represents the finished prefix of delivered records, not a promise that every numeric offset existed.
 
+A consumer that is shutting down leaves the group once, and only after that final commit. Leaving earlier would end the group session the commit needs.
+
 A handler may outlive the wait. If another member owns the partition, the late ack is refused and the same record can be handled there while the old handler still runs. If a final commit returns an ambiguous error, the new owner resumes from whatever position Kafka actually stored, not necessarily the position the old member expected. Neither case makes handler effects exactly-once.
 
 ## Revoke is not lost ownership

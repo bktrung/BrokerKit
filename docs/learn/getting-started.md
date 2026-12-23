@@ -85,7 +85,7 @@ func connect(ctx context.Context, configPath string, selectedDriver driver.Drive
 ```
 
 `brokerkit.New` opens the driver before it returns, so a startup failure surfaces at the connection
-boundary. Keep `broker.driver` aligned with `selectedDriver.Name()`: BrokerKit logs a driver-identity
+boundary. Keep `broker.driver` aligned with `selectedDriver.Name()`: with `WithLogger` set, BrokerKit logs a driver-identity
 mismatch so a configuration split is visible. Add `brokerkit.WithPublishTopics(...)` when BrokerKit should set up
 the publisher's topology at startup; production topology is normally provisioned separately. Every
 driver setting is in [Drivers and capabilities](/drivers-and-capabilities).

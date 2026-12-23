@@ -575,6 +575,13 @@ make those tests meaningful:
 - `verify-self-contained` checks that repository documentation does not rely on
   unresolved design-record identifiers or paths. Its implementation and
   rationale are in the [Makefile](https://github.com/bktrung/brokerkit/blob/main/Makefile).
+- `check-doc-source-links` fails when a page under `docs/` cites a Go file by line
+  number, because those lines move.
+- `check-observer-events` fails when the generated
+  [observer event reference](/development/observer-events) no longer matches
+  [`observer.go`](https://github.com/bktrung/brokerkit/blob/main/observer.go).
+- `check-fixture` runs the tests that need no broker, then the API-diff,
+  source-link, and observer-event checks.
 - `vulncheck` runs the pinned `govulncheck` scanner against the root module and
   every `tools/*` module. Run it as a release and dependency-change gate with
   `make vulncheck`; it is network-dependent and is not part of `test-fast` or

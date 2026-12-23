@@ -43,8 +43,9 @@ each push to `main` and each pull request, through the same [Makefile](Makefile)
   promise a maximum wait.
 - **Poison-message safety, with explicit loss exceptions.** Decode failures and handler panics go through dead-letter containment rather than retrying forever or taking down the process. BrokerKit acknowledges without retaining a copy when a poison message has no dead-letter route, the broker refuses the dead-letter copy as too large, or its headers cannot be encoded.
 - **Ordered execution, where declared.** A subscription requesting per-key ordering serializes
-  equal-key handlers in scheduler dispatch order. Later messages can run before a delayed retry;
-  BrokerKit does not promise arrival order across priority lanes or global ordering across partitions or queues.
+  equal-key handlers in the order their messages arrive. Later messages can run before a delayed
+  retry; BrokerKit does not promise publish order across priorities or global ordering across
+  partitions or queues.
 - **Non-leaking abstraction.** No broker-specific concept is visible in the handler-facing API.
   Broker differences may appear in configuration; they never appear in business code.
 - **Capability declaration, no silent degradation.** BrokerKit declares its limits under the connected

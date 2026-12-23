@@ -1,6 +1,6 @@
 # Driver contract
 
-An BrokerKit driver implements the broker-facing interfaces in the `driver` package,
+A BrokerKit driver implements the broker-facing interfaces in the `driver` package,
 and this page is the guide for writing one. The
 interfaces and comments in [`driver/driver.go`](https://github.com/bktrung/brokerkit/blob/main/driver/driver.go),
 [`driver/message.go`](https://github.com/bktrung/brokerkit/blob/main/driver/message.go),
@@ -130,8 +130,8 @@ delivered in the order they were published.
 ### `InboundMessage`
 
 An inbound message must include the physical destination, body, headers, broker
-reference, and a valid `Settler`. `Key` is the message key; the core uses it
-to pick the worker in ordered mode. `ReceivedAt` is when the driver received
+reference, and a valid `Settler`. `Key` is the message key; in ordered mode
+the core handles deliveries with equal keys one at a time. `ReceivedAt` is when the driver received
 the delivery and must not be zero. `EnqueuedAt` is when the broker or producer
 enqueued the event, with `EnqueuedAtSource` saying which; both stay zero when
 unknown, and the conformance suite checks that they are set together. `DeliveryCount` is the previous broker
@@ -215,6 +215,12 @@ whether to repair the generation or reconnect the connection.
 failures that do not belong to one message. Fatal errors must be distinguishable
 from routine notifications and transient errors through `driver.Classify`.
 
+Report errors in the order they happened, and never block delivery or settlement
+on a full channel. If the buffer is bounded, drop routine reports first: losing a
+fatal error or a transient one leaves a dead consumer running silently. When a
+consumer ends, the core reads the errors still queued, so a fatal error behind a
+transient one still counts.
+
 Do not send an error on `Errors` and then close `Messages` before the core has a
 chance to observe the error and release or drain outstanding deliveries.
 
@@ -222,7 +228,10 @@ chance to observe the error and release or drain outstanding deliveries.
 
 `Pause` stops delivery without leaving the consumer group. `Resume` restarts
 delivery. An empty destination list applies the operation to all destinations
-owned by the consumer.
+owned by the consumer. If any named destination is not held, both return
+`ErrDestinationMissing` and change nothing.
+
+They belong to the optional `driver.Pauser` interface, not to `Consumer`.
 
 Pause must preserve both SDK admission ceilings in `ConsumerConfig`. Transport
 buffering is separate and must remain bounded during an outage or paused lane;
@@ -315,7 +324,9 @@ dead-letter names.
 `EnsureTopology` must be idempotent, must not delete, and must report created
 and existing objects in its `TopologyDiff`. When `Scope` is provided, it must
 report in-scope orphaned core-owned destinations. If scanning is unavailable,
-populate `OrphanScanError` rather than claiming the scan was clean.
+populate `OrphanScanError` rather than claiming the scan was clean. An empty
+`Scope` means no scan, and `OrphanScanError` says so. The core leaves `Scope`
+empty; the conformance suite sets it.
 
 Under `TopologyVerify`, a driver must verify arguments represented by the spec.
 If its primary broker API cannot expose those arguments, it must use an
@@ -338,9 +349,11 @@ deleted.
 ## Configuration passed to a driver
 
 `driver.Config` contains the portable connection inputs: endpoints, client and
-instance identity, reconnect/drain timing, TLS, SASL, and opaque
-`DriverOptions`. Credentials must not be logged. Driver-specific options may be
-interpreted only by that driver.
+instance identity, the connect and rebalance-drain time limits, TLS, SASL, a logger, and
+`DriverOptions`. Credentials must not be logged.
+
+Option keys start with the driver's name. The core checks the full key only for
+the built-in drivers, so a custom driver must reject unknown keys itself in `Open`.
 
 `ProducerConfig` carries `Effective`, the capability profile selected by the
 core.
@@ -380,7 +393,7 @@ the same observable result when a portable capability is forced off; a driver
 must therefore report an optimization only when it can actually provide it.
 
 The fields cover per-message settlement, equal-key ordering, fanout, native
-priority, delay, delivery count, broker DLQ, consumer scaling, physical message
+delay, delivery count, broker DLQ, consumer scaling, physical message
 and header limits, and lag queries.
 
 Capability reporting has three stages:
@@ -465,6 +478,16 @@ Every operation that can block accepts a context. A driver must:
   the provider allows the resource to remain usable; and
 - preserve the distinction between caller cancellation, drain timeout, and a
   broker failure.
+
+A broker client may ignore the context. RabbitMQ's socket write does, and a broker
+under a memory alarm stops reading, so the write can hang. The RabbitMQ driver
+runs that write apart from the caller, which leaves when its context ends:
+
+- `Publish` gives the write its own copy of the body, because the write can outlive
+  the call. The outcome is unknown, and the message can still arrive.
+- `Ack` and `Nack` keep the delivery settled after a timeout. Repeating the same
+  call waits for the same write; a different one gets `ErrAlreadySettled`. If the
+  write fails, the delivery can be settled again.
 
 `Open` must not return an unusable connection after its context expires.
 `Consumer.Stop`, `Drain`, and `Release` must honor their contexts while

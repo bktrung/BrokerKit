@@ -76,9 +76,9 @@ A client reports three independent facts:
 
 A timeout can leave one fact changed while another phase continues. For example, a producer may be closed while the lifecycle becomes `Aborted`. A reconnect error may be retained while the lifecycle remains `Ready`. Reading the facts independently prevents one derived state from hiding a still-running operation.
 
-`Subscribe` and `Runner.Run` require a ready client and a live connection. Application publishes are still allowed during `Draining` while the producer and connection stand, so accepted work can finish; new subscriptions are refused. BrokerKit's own [retry and dead-letter copies](/learn/glossary#successor-publish) are still allowed during a drain for the same reason.
+`Subscribe` and `Runner.Run` require a ready client. A runner started during a reconnect waits for the new connection, while a publish fails at once with `brokerkit: client is reconnecting`. When `Close` begins, new publishes and subscriptions are refused; a new publish gets `brokerkit: client is closed`. Publishes already started can finish, and BrokerKit's own [retry and dead-letter copies](/learn/glossary#successor-publish) are still allowed, so accepted work can finish.
 
-`Health` reports connection status before recorded runner failures. It reports a retained reconnect error after the connection is given up, which includes the retirement ceiling refusal (`brokerkit: N retired connections failed to close`), `brokerkit: client is closed` after close, `brokerkit: client is not connected` with no connection, `brokerkit: client is reconnecting` during a rebuild, and `brokerkit: client is closing` while shutdown is active with a connection still present.
+`Health` reports connection status before recorded runner failures. While the client is reconnecting, or after it gave up, the two are reported together. It reports a retained reconnect error after the connection is given up, which includes the retirement ceiling refusal (`brokerkit: N retired connections failed to close: retirement ceiling reached`), `brokerkit: client is closed` after close, `brokerkit: client is not connected` with no connection, `brokerkit: client is reconnecting` during a rebuild, and `brokerkit: client is closing` while shutdown is active with a connection still present.
 
 ## Close in ack-last order
 
@@ -167,7 +167,8 @@ Notification callbacks are not shutdown barriers either. Keep `OnDeadLetter`, `O
 ## Reconnection is not shutdown
 
 A transient consumer error first repairs the runner's consumer on the same connection, and the runner stays `Ready`. When the repair fails twice in a row, or the connection itself has to be replaced, the runner moves to `Reconnecting`. BrokerKit waits for in-flight publishes to finish, installs the replacement, and lets waiting runners open consumers on it. Keep the existing runner and do not create a duplicate subscription.
-Reconnect attempts use jittered exponential backoff and stop after `broker.maxReconnectAttempts` when that limit is set; the retained error then shows in `Health`.
+Reconnect attempts use jittered exponential backoff and stop after `broker.maxReconnectAttempts` when that limit is set, or at once on an error that retrying cannot fix, such as refused credentials. The retained error then shows in `Health`, and that client does not recover: create a new one.
+An error a custom driver leaves unclassified is repaired the same way as a transient one.
 
 Once `Client.Close` begins, shutdown wins over reconnect: new reconnect work is not started and the supervisor is canceled. Report a reconnect failure through the runtime or runner error path, then continue through the close path.
 

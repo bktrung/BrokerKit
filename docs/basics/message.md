@@ -84,7 +84,9 @@ The most common metadata options are:
 - `WithSubject` - records the business subject and supplies the default key
   when no key is provided;
 - `WithIdempotencyKey` - carries the stable application deduplication key;
-- `WithHeader` - adds a user-defined extension header (see the size note below);
+- `WithHeader` - adds a user-defined extension header (see the size note below); the
+  publish fails when the key is one BrokerKit or the broker reserves, such as one
+  starting with `brokerkit`, `ce_`, or `ce-`;
 - `WithCorrelationID` and `WithCausedBy` - connect events in one workflow; and
 - `WithExpiry` and `WithMaxAttempts` - constrain delivery lifetime and retry
   attempts.
@@ -234,7 +236,8 @@ BrokerKit does not store a `context.Context` inside `Event`. Instead:
   acknowledgement;
 - handlers receive a context that carries cancellation and deadlines for the
   current delivery; and
-- shutdown cancels handler work while the runner [drains](/learn/glossary#drain) in-flight deliveries.
+- a [drain](/learn/glossary#drain) lets running handlers finish and cancels their context only near
+  the end of its time limit.
 
 Pass the handler context to downstream calls:
 

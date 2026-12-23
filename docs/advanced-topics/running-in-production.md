@@ -51,7 +51,7 @@ func probe(check func(context.Context) error) http.HandlerFunc {
 }
 ```
 
-The two-second deadline is an example probe time limit, not an BrokerKit default.
+The two-second deadline is an example probe time limit, not a BrokerKit default.
 `Health` pings the broker, so a liveness probe wired to it restarts the process
 through a broker outage; point liveness at the process's own serving loop when a
 restart there would interrupt recovery and create a restart loop. Keep readiness
@@ -71,7 +71,7 @@ RabbitMQ production queues must use quorum type. BrokerKit's main and retry quor
 
 The broker's delivery limit is the retry policy's `MaxAttempts` plus 5, so about `MaxAttempts + 5` consecutive crash restarts can move a message no handler saw to that queue; stop the crash loop rather than raise the limit.
 
-On a quorum queue, a graceful `Close` returns deliveries that RabbitMQ handed out but no handler had started. BrokerKit returns each one with a requeue nack, which on RabbitMQ 4.3 advances only the broker's `x-acquired-count` and not the `x-delivery-count` the delivery limit is measured on, so it does not count against the broker's delivery limit above. It does not use an BrokerKit retry attempt.
+On a quorum queue, a graceful `Close` returns deliveries that RabbitMQ handed out but no handler had started. BrokerKit returns each one with a requeue nack, which on RabbitMQ 4.3 advances only the broker's `x-acquired-count` and not the `x-delivery-count` the delivery limit is measured on, so it does not count against the broker's delivery limit above. It does not use a BrokerKit retry attempt.
 
 RabbitMQ [parking queues](/learn/glossary#parking-queue) have no length cap. A parked retry leaves when its delay has passed, so a step's queue holds about its retry rate times its delay. A parking queue that keeps growing means handlers fail faster than retries drain; alert on its depth rather than expecting the broker to refuse new retries.
 

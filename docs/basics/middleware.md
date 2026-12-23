@@ -142,8 +142,8 @@ func withDependencyMetrics(next brokerkit.Handler) brokerkit.Handler {
 ```
 
 Do not replace the context with `context.Background()` and do not retain it for
-work that outlives the delivery. During [drain](/learn/glossary#drain), BrokerKit cancels handler work and waits
-for in-flight deliveries to be acked within the configured lifecycle time limits.
+work that outlives the delivery. During [drain](/learn/glossary#drain), BrokerKit lets running handlers finish within the configured
+lifecycle time limits and cancels their context only near the end.
 
 `Event` is the handler-facing view of a delivery. Middleware may inspect its
 accessors and call `Decode`, but it should not make the handler depend on a
@@ -195,7 +195,8 @@ is advisory: a callback that ignores its context keeps running.
 Keep dead-letter and discarded callbacks short. They are notification surfaces,
 not replacement handler pipelines. A callback that ignores its context keeps its
 goroutine and the event, body included, until it returns. BrokerKit logs the overrun
-but does not cap how many such goroutines pile up. Use the subscription's
+and counts it toward the limit that fails the subscription; see
+[Non-cooperative user code](/advanced-topics/failure-handling#non-cooperative-user-code). Use the subscription's
 `DeadLettered` and `Discarded`
 payloads to inspect the event and failure reason.
 

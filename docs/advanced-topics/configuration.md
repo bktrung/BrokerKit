@@ -16,8 +16,13 @@ flowchart LR
 ```
 
 - An empty `path` skips the file and uses defaults and environment variables.
-- Unknown keys are refused, so a typo fails at startup instead of being ignored.
-- A `Config` built in Go gets the same defaults and checks when `brokerkit.New` runs.
+- Unknown keys are refused at every level, including under `broker.tls` and
+  `broker.sasl`, so a typo fails at startup instead of being ignored. A key set
+  twice is refused too.
+- A `Config` built in Go gets the same checks when `brokerkit.New` runs, and the
+  same defaults except two. A zero `Topology.Policy` means `TopologyDeclare`, which
+  is refused in `prod`, and a zero `Broker.ConnectTimeout` sets no limit, so only
+  the context passed to `New` bounds the first connection. Set both yourself.
 - A subscription in the file is matched to `Client.Subscribe` by name. Non-zero
   fields on the Go `Subscription` override the file.
 
@@ -109,7 +114,7 @@ brokerkit:
 
 | Key | Default | Accepts | Notes |
 | --- | --- | --- | --- |
-| `broker.driver` | none, required | `kafka`, `rabbitmq`, `inmem` | `inmem` is refused in `prod`. |
+| `broker.driver` | none, required | `kafka`, `rabbitmq`, `inmem` | `inmem` is refused in `prod`. A `Config` built in Go may also name a [custom driver](/drivers-and-capabilities#driver-configuration). |
 | `broker.endpoints` | none | List of endpoints | Required for `kafka` (`host:port`) and `rabbitmq` (`amqp://` or `amqps://`). |
 | `broker.connectTimeout` | `30s` | Duration | Bounds each `Open`, including reconnects. |
 | `broker.maxReconnectAttempts` | `0` | Integer, 0 or more | `0` means no limit. See [reconnects](/deep-dives/reconnect-and-generations). |
@@ -146,7 +151,7 @@ refused. The driver pages hold the full rules.
 | Key | Default | Accepts | Notes |
 | --- | --- | --- | --- |
 | `topology.policy` | `verify` | `declare`, `verify`, `none` | Selects creation, verification, or no startup topology check. `declare` is refused in `prod`. |
-| `topology.priorities` | `[high, medium, low]` | `high`, `medium`, `low`, no duplicates | The priorities publisher entry points are declared for. |
+| `topology.priorities` | `[high, medium, low]` | `high`, `medium`, `low`, no duplicates | The priorities publisher entry points are declared for. A flat list of names; a list or mapping inside it is refused. |
 
 The `WithTopology` option overrides `topology.policy`. See [Topology and
 capabilities](/advanced-topics/topology-and-capabilities).
@@ -157,7 +162,7 @@ capabilities](/advanced-topics/topology-and-capabilities).
 | --- | --- | --- | --- |
 | `codec.default` | `json` | A registered codec name | Reads a message that carries no content type. Publishing uses the first `WithCodec` codec, or JSON. |
 | `codec.maxHeaderBytes` | `8192` | Positive integer | Capped at 8192 and at the driver's own limit. |
-| `codec.maxBodyBytes` | `1048576` (1 MiB) | Positive integer | |
+| `codec.maxBodyBytes` | `1048576` (1 MiB) | Positive integer | A larger publish fails. A larger delivery is dead-lettered with reason `decode`. |
 
 ## Lifecycle
 
@@ -183,7 +188,7 @@ use only letters, digits, `-` and `_`.
 | `mode` | `unordered` | `unordered`, `orderedByKey` | [Ordering guarantee](/advanced-topics/ordering-and-scheduling#choose-the-ordering-guarantee). In ordered mode, `concurrency` x `prefetch` is at most 2,097,152. |
 | `concurrency` | `16` | 1 to 1024 | Handlers running at once. On Kafka, also capped by the partitions the member holds. |
 | `prefetch` | `0` | Integer, 0 to 65535 | `0` or omission uses a positive broker fallback, otherwise automatic sizing. See [prefetch resolution](#prefetch-resolution). |
-| `priorities` | `[high, medium, low]` | `high`, `medium`, `low`, no duplicates | The priority lanes this subscription reads. |
+| `priorities` | `[high, medium, low]` | `high`, `medium`, `low`, no duplicates | The priority lanes this subscription reads. A flat list of names, as above. |
 | `handlerTimeout` | `30s` | Positive duration | Shorter than `lifecycle.drainTimeout`. |
 | `unmatchedPolicy` | `ignore` | `ignore`, `deadletter` | What happens to an event no handler matches. |
 

@@ -14,7 +14,7 @@ BrokerKit exposes three policies.
 | `brokerkit.TopologyVerify` | Check that required topology exists and report drift without creating it | Infrastructure is provisioned separately but startup verification is useful |
 | `brokerkit.TopologyNone` | Assume topology exists and skip publisher administration | The platform owns provisioning and checks |
 
-The effective policy follows a single precedence chain: an explicit `WithTopology` option wins, otherwise `topology.policy` applies. The default configuration sets `topology.policy: verify`, so without `WithTopology` the effective policy is `TopologyVerify`.
+The effective policy follows a single precedence chain: an explicit `WithTopology` option wins, otherwise `topology.policy` applies. `LoadConfig` defaults `topology.policy` to `verify`. A `Config` built in Go has no such default: its zero `Topology.Policy` is `TopologyDeclare`, so set the field. In `prod` the field itself must not be `TopologyDeclare`, even when `WithTopology` overrides it.
 
 ```mermaid
 flowchart TB
@@ -56,11 +56,11 @@ Use it when startup should fail before the first publish if publisher topology i
 
 ## Understand generated resources
 
-Application configuration names topics, priorities, retry policy, and subscriptions. BrokerKit builds the broker's queues and topics from those inputs. A typical subscription has a main destination, one retry destination per [retry step](/learn/glossary#retry-tier), a dead-letter destination, and, when supported, [the broker's own dead-letter queue](/learn/glossary#backstop). Publish entry points use either routing points with bindings or direct destinations according to the effective fan-out capability.
+Application configuration names topics, priorities, retry policy, and subscriptions. BrokerKit builds the broker's queues and topics from those inputs. For each topic and priority, a subscription has a main destination and one retry destination per [retry step](/learn/glossary#retry-tier). Each topic also has a dead-letter destination and, when supported, [the broker's own dead-letter queue](/learn/glossary#backstop). One more dead-letter destination per subscription takes messages whose topic cannot be read. Publish entry points use either routing points with bindings or direct destinations according to the effective fan-out capability.
 
 Do not build [broker queue or topic names](/learn/glossary#physical-destination) in application code. Use event types, `WithTopic`, `WithPublishTopics`, and `Subscription.Topics` so publish, consume, retry, and dead-letter families stay consistent.
 
-The driver's admin operations are non-destructive by default. `EnsureTopology` creates or verifies resources and reports drift and in-scope orphans; it does not delete destinations. A `Prune` operation is separate and must recheck that a destination and its auxiliary retry or dead-letter resources are empty and unused before deleting them. The recheck and the delete are not atomic on RabbitMQ quorum queues or Kafka topics, so run `Prune` only on destinations traffic has already left.
+The driver's admin operations are non-destructive by default. `EnsureTopology` creates or verifies resources and reports drift; it does not delete destinations. It looks for orphans only when the caller gives it a scope, which a BrokerKit client never does at startup. A `Prune` operation is separate and must recheck that a destination and its auxiliary retry or dead-letter resources are empty and unused before deleting them. The recheck and the delete are not atomic on RabbitMQ quorum queues or Kafka topics, so run `Prune` only on destinations traffic has already left.
 
 An incomplete orphan scan is not proof that cleanup is safe. When a driver cannot scan the requested scope, the diff must expose that limitation.
 

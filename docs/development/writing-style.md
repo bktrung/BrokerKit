@@ -139,7 +139,7 @@ structure. Use tables for comparisons and worked traces.
 ### Mermaid vocabulary
 
 The broker is a cylinder `B[(broker)]`; the application handler is a stadium
-`H([handler])`; an BrokerKit step is a plain rectangle; a decision is a diamond; a
+`H([handler])`; a BrokerKit step is a plain rectangle; a decision is a diamond; a
 dashed edge means the message goes back to the broker. Node labels at most three
 words. No `classDef` colors and no `style` lines: the site theme handles light
 and dark mode.

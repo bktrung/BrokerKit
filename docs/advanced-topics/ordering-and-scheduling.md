@@ -22,14 +22,15 @@ runner, err := client.Subscribe(ctx, brokerkit.Subscription{
 })
 ```
 
-Equal message keys serialize in scheduler dispatch order, not arrival order.
-A newer high-priority delivery can be selected before an older low-priority
-delivery with the same key. BrokerKit does not provide one global order across topics,
-priorities, keys, or consumer instances.
+Deliveries with the same key run one at a time, in the order they reach the
+subscription. That is not always the order they were published: each priority
+is a separate broker queue or topic, so a newer high-priority message can arrive
+before an older low-priority one with the same key. BrokerKit does not provide one
+global order across topics, priorities, keys, or consumer instances.
 
 A delayed retry can run after a later same-key message. Setting
 `RetryConfig{MaxAttempts: 1}` removes delayed retries, but does not create
-arrival ordering across lanes or prevent transport redelivery. Use
+publish ordering across priorities or prevent transport redelivery. Use
 application-owned sequence checks when the business rule requires those
 stronger guarantees.
 

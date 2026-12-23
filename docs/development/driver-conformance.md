@@ -304,8 +304,8 @@ go test ./driver/conformance
 ```
 
 Run the in-memory adapter's conformance tests directly. The pattern matches
-`TestConformance`, `TestConformanceDestinationDelay`, and
-`TestConformanceMinimalCapabilities`:
+`TestConformance`, `TestConformanceMinimalCapabilities`, and
+`TestConformanceBoundedTiming`:
 
 ```sh
 go test -race -count=1 -run '^TestConformance' ./drivers/inmem/...
@@ -321,12 +321,13 @@ make broker-smoke
 go test -race -count=1 -tags integration -run '^TestConformance$' ./drivers/rabbitmq/...
 ```
 
-The broader adapter command is [`make test-rabbitmq`](https://github.com/bktrung/brokerkit/blob/main/Makefile). Stop
+`make test-rabbitmq-conformance` does the same in one step, with verbose output and
+without the race detector. The broader adapter command is
+[`make test-rabbitmq`](https://github.com/bktrung/brokerkit/blob/main/Makefile). Stop
 the fixture with `make broker-down` when the broker is no longer needed.
 
-For Kafka, use the dedicated Make target. It starts Kafka, sets the explicit
-conformance gate, requires a reachable broker, and gives the live suite its
-long timeout:
+For Kafka, use the dedicated Make target. It starts Kafka, requires a
+reachable broker, and gives the live suite its long timeout:
 
 ```sh
 make test-kafka-conformance
@@ -339,8 +340,9 @@ dedicated `make test-kafka-conformance` target reruns only `TestConformance`
 with verbose output.
 
 When changing a port contract or adapter lifecycle, run the shared harness,
-the in-memory conformance, and the affected broker-backed suite. The repository
-CI definition shows the required Kafka conformance job in
+the in-memory conformance, and the affected broker-backed suite. In CI, Kafka
+conformance runs inside the `test-kafka` job, and RabbitMQ conformance has a job
+of its own. Both are defined in
 [`.github/workflows/ci.yml`](https://github.com/bktrung/brokerkit/blob/main/.github/workflows/ci.yml).
 
 ## Maintainer reading order

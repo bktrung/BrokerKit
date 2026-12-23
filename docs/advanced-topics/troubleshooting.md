@@ -25,7 +25,7 @@ flowchart TD
 brokerkit: lifecycle.drainTimeout must be positive
 ```
 
-**Why** `lifecycle.drainTimeout` is zero or negative, so the runner has no valid time limit for a controlled drain.
+**Why** `lifecycle.drainTimeout` is negative, so the runner has no valid time limit for a controlled drain. Zero is accepted and selects the 1m default.
 
 **Fix** Set a positive drain timeout, then size handler and broker timeouts around it. See [Run and drain a subscription](/advanced-topics/lifecycle-and-shutdown#run-and-drain-a-subscription).
 
@@ -33,6 +33,7 @@ brokerkit: lifecycle.drainTimeout must be positive
 
 ```text
 brokerkit: lifecycle.rebalanceDrainTimeout %s exceeds 0.6 x broker.kafka.sessionTimeout %s (broker.kafka.rebalanceTimeout=%s)
+brokerkit: lifecycle.rebalanceDrainTimeout %s exceeds 0.6 x broker.kafka.rebalanceTimeout %s (broker.kafka.sessionTimeout=%s)
 ```
 
 **Why** Kafka must be able to take the partitions away and drain before the coordinator removes the member; BrokerKit rejects a drain bound above 60% of the applicable broker timeout.
@@ -53,6 +54,7 @@ rabbitmq: plaintext connection to non-loopback host requires an amqps:// endpoin
 ### Production broker settings are rejected
 
 ```text
+brokerkit: topology.policy must not be declare in prod
 brokerkit: broker.rabbitmq.queueType must be quorum in prod
 brokerkit: broker.sasl.mechanism requires broker.tls.enabled in prod
 kafka: unsupported SASL mechanism %q
@@ -60,9 +62,9 @@ rabbitmq: unsupported SASL mechanism %q; supported mechanisms: PLAIN, AMQPLAIN, 
 brokerkit: broker.rabbitmq.consumerTimeout must be at least subscriptions.%s.handlerTimeout x 3
 ```
 
-**Why** The production configuration violates a broker-specific safety rule, uses SASL without TLS, selects an unsupported mechanism, or lets RabbitMQ cancel a long-running handler.
+**Why** The production configuration lets BrokerKit create topology, violates a broker-specific safety rule, uses SASL without TLS, selects an unsupported mechanism, or lets RabbitMQ cancel a long-running handler.
 
-**Fix** Use quorum queues, enable TLS before SASL, select a supported mechanism, and set `broker.rabbitmq.consumerTimeout` to at least three times every handler timeout. Recreate queues when their timeout argument is already fixed. See [Production safeguards](/advanced-topics/running-in-production#set-production-configuration).
+**Fix** Set `topology.policy` to `verify` or `none`, use quorum queues, enable TLS before SASL, select a supported mechanism, and set `broker.rabbitmq.consumerTimeout` to at least three times every handler timeout. Recreate queues when their timeout argument is already fixed. See [Production safeguards](/advanced-topics/running-in-production#set-production-configuration).
 
 ### RabbitMQ topology inspection cannot reach management
 
@@ -135,9 +137,10 @@ Kafka consumer holds fewer partitions than the subscription's slot budget; raisi
 ```text
 brokerkit stuck worker
 brokerkit worker exceeded stuck threshold
+brokerkit: subscription %s leftover goroutine budget exhausted (limit=%d)
 ```
 
-**Why** A handler remained active through the first stuck phase and then exceeded the cumulative abort threshold, four times `HandlerTimeout`, holding lane capacity while work stops progressing. BrokerKit then gives up on the delivery and requeues it, but Go cannot stop the handler, so it keeps running. The redelivered message can run beside it, repeating its side effects and, on an ordered subscription, overlapping work for the same key. Each such handler also holds its goroutine and the event until it returns.
+**Why** A handler remained active through the first stuck phase and then exceeded the cumulative abort threshold, four times `HandlerTimeout`, holding lane capacity while work stops progressing. BrokerKit then gives up on the delivery and requeues it, but Go cannot stop the handler, so it keeps running. The redelivered message can run beside it, repeating its side effects and, on an ordered subscription, overlapping work for the same key. Each such handler also holds its goroutine and the event until it returns. When as many of them are still running as the subscription's `Concurrency`, the subscription fails with the third message; see [Non-cooperative user code](/advanced-topics/failure-handling#non-cooperative-user-code).
 
 **Fix** Inspect the structured subscription and event fields, return promptly on context cancellation, and fix the blocking dependency before increasing the timeout. See [Handler latency near its timeout](/advanced-topics/alerts#handler-latency-near-its-timeout).
 
@@ -155,12 +158,22 @@ rabbitmq: broker cancelled the consumer for destination %q
 
 ```text
 re-establishing destination %q: ... NOT_FOUND - no queue %q in vhost '/'
-brokerkit: subscription %q failed: ... NOT_FOUND - no queue %q in vhost '/'
+brokerkit: subscription %s failed: ... NOT_FOUND - no queue %q in vhost '/'
 ```
 
 **Why** A lane's consumer was cancelled and its replacement could not attach, because the destination no longer exists or the connected user may not consume from it. BrokerKit ends that consumer generation and rebuilds the consumer, rather than leaving a subscription that reads healthy while one of its destinations silently delivers nothing. A destination that is back by the time the rebuilt consumer opens resumes every lane, including the subscription's other destinations, which pause while the consumer reopens; a destination that is still gone fails the subscription, which `Health` reports.
 
 **Fix** Recreate the destination, or restore the declaration that owns it, and start the subscription again. A destination that returns before the rebuild finishes needs no action, and with `Topology.Policy: TopologyDeclare` the rebuild re-declares it. See [RabbitMQ options](/drivers/rabbitmq#rabbitmq-options).
+
+### RabbitMQ blocks the connection
+
+```text
+rabbitmq: connection blocked by broker: %s
+```
+
+**Why** RabbitMQ stopped reading from publishing connections, usually because a memory or disk alarm is active. Publishes, acks, and nacks end at their deadlines, and `Health` reports this message.
+
+**Fix** Clear the broker alarm. Treat a publish that ended this way as having an unknown outcome, because the broker can still receive it later. See [When the broker stops reading](/drivers/rabbitmq#when-the-broker-stops-reading).
 
 ## Messages are redelivered or duplicated
 
@@ -178,11 +191,12 @@ brokerkit: client is reconnecting
 
 ```text
 brokerkit reconnect attempts exhausted
+brokerkit fatal reconnect failure
 ```
 
-**Why** The reconnect supervisor reached `broker.maxReconnectAttempts` without installing a working connection.
+**Why** The reconnect supervisor reached `broker.maxReconnectAttempts` without installing a working connection, or met an error that retrying cannot fix, such as refused credentials. The client keeps that error and does not try again.
 
-**Fix** Restore broker reachability and credentials, then restart or reconnect according to the deployment lifecycle. Inspect the retained health error before treating the process as healthy. See [Reconnection is not shutdown](/advanced-topics/lifecycle-and-shutdown#reconnection-is-not-shutdown).
+**Fix** Restore broker reachability and credentials, then restart the process or create a new client. Inspect the retained health error before treating the process as healthy. See [Reconnection is not shutdown](/advanced-topics/lifecycle-and-shutdown#reconnection-is-not-shutdown).
 
 ## Dead letters and drops
 ### The event codec is unavailable

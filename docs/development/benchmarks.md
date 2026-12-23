@@ -116,12 +116,15 @@ priority can back up while the others must keep flowing.
 
 ## Reproduce
 
+The program that produced these tables is not in this repository, so they cannot be re-run from a
+checkout. The repository's own benchmark is:
+
 ```sh
-make bench-slides
+make bench
 ```
 
-The target starts both brokers pinned to their cores and runs every cell above for BrokerKit and the raw
-client.
+It starts both brokers and measures BrokerKit's publish, consume, latency, and retry paths. It does
+not run the raw clients or pin cores, so do not compare its numbers with the tables above.
 
 ## Go further
 

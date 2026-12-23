@@ -26,6 +26,8 @@ The consumer's clock decides eligibility, but the record's timestamp supplies th
 
 A held head makes delay and backlog interact. Adding workers cannot let later offsets pass it; partition capacity must account for waiting records as well as active handlers. This is a sizing constraint, not evidence of a particular throughput or lateness distribution.
 
+Records already fetched behind a held head wait in the consumer's memory. BrokerKit limits them per partition by count and by bytes, and stops fetching that partition until there is room again. A partition can go past the limit by what one fetch returned.
+
 ## Go further
 
 - [Kafka driver](/drivers/kafka#kafka-retry-timing) - retry timing, timestamps, and clock requirements.

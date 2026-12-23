@@ -24,7 +24,7 @@ make otlp-boundary
 make test-fast
 ```
 
-CI runs the same gates and the broker-backed suites on every pull request; running them locally first keeps the review loop short. See [Testing strategy](docs/development/testing.md) for broker-backed runs and port variables.
+CI runs the same gates and the broker-backed suites on every pull request; running them locally first keeps the review loop short. CI also rejects a new `// TENTATIVE` comment in Go code that has no issue number or link on the same line. See [Testing strategy](docs/development/testing.md) for broker-backed runs and port variables.
 
 ## Public API changes
 

@@ -20,8 +20,8 @@ The provider-specific ownership is split across these files in
   serialization;
 - `topology.go` for exchanges, queues,
   bindings, and the broker's own dead-letter routes; and
-- `management.go` for inspection and
-  pruning.
+- `management.go` for the management HTTP API, and `admin.go` for inspection,
+  purging, and pruning.
 
 Use the RabbitMQ suite for queue, exchange, management, confirmation,
 reconnect, TLS, and broker-specific flow control. Use conformance when
@@ -46,6 +46,18 @@ The [publish-channel rationale](/deep-dives/rabbitmq-publish-pool) explains why
 returns need message IDs, why cancellation leaves a shared channel usable,
 and why recovery after a channel failure must account for ordering and
 duplicates.
+
+### When the broker stops reading
+
+RabbitMQ stops reading from publishing connections while a memory or disk alarm
+is active. A publish then returns at its context deadline instead of waiting for the
+broker to recover, so give every publish a deadline. The message being written at
+that moment can still reach the broker later, so the outcome is unknown, as with
+any publish that ends before its confirmation.
+
+An ack or nack also ends at its time limit, with a transient error, and the write
+goes on in the background. `Client.Health` reports
+`rabbitmq: connection blocked by broker` until the alarm clears.
 
 ### The management HTTP API is a deployment requirement
 
@@ -88,7 +100,7 @@ Each delayed destination, which in BrokerKit means each [retry step](/learn/glos
 has exactly one parking queue, named `<destination>.park`, for example
 `orders.retry.2.park`. Every message published to the destination is routed to
 that queue and carries the destination's delay, rounded up to whole
-milliseconds, as its expiration. When it expires, RabbitMQ dead-letters it
+milliseconds plus one, as its expiration. When it expires, RabbitMQ dead-letters it
 through the default exchange into the destination, where the consumer reads it.
 
 The queue carries no TTL of its own, and its name carries no delay, so changing
@@ -104,11 +116,12 @@ picks it up, or when a handler finishes. See
 [Parking retries on RabbitMQ](/deep-dives/rabbitmq-delay-ladder) for the
 illustrative queue sequence and failure trade-offs.
 
-The longest delay a message expiration holds is 2,147,483,647 ms, about 24.8
-days; the adapter refuses a longer one at topology time under every policy.
+The longest expiration a message can carry is 2,147,483,647 ms, about 24.8
+days; the adapter refuses a delay that does not fit at topology time under every
+policy.
 
-The name shape is reserved: a destination may not end in `.park`, because that
-shape belongs to parking queues.
+Names ending in `.park` belong to parking queues. BrokerKit does not check for a
+clash, so do not create other queues with that ending.
 
 The parking queue is declared for every destination with a delay, and which
 policy makes it exist is the same split as any other destination:
@@ -186,7 +199,8 @@ in place (RabbitMQ rejects redeclaration with `406 PRECONDITION_FAILED`). Under
 `TopologyVerify`, startup logs argument drift for `x-single-active-consumer` and
 falls back to `exclusive=true` until the queue is deleted and recreated; under
 `TopologyDeclare`, the driver checks the queue's arguments and likewise keeps
-`exclusive=true` when `x-single-active-consumer` is absent.
+`exclusive=true` when `x-single-active-consumer` is absent. `TopologyNone` checks
+nothing, so consumers there always use `exclusive=true`.
 
 ## RabbitMQ options
 
@@ -205,6 +219,10 @@ that differs from any configured endpoint fails `Open` before dialing, naming
 both vhosts. Leave it empty to use each endpoint's own vhost; AMQP routing never
 changes. The AMQP parser reads `amqp://host/orders` as `orders`, no path as `/`,
 and `amqp://host/%2Forders` as `/orders`; compare the decoded vhost name.
+
+`Open` checks every option above before it dials, so a bad value is a fatal error
+even while the broker is unreachable. A connection attempt that times out during
+the handshake is a transient error, not a credentials error.
 
 Extra broker credit carries a RabbitMQ-specific risk. On a quorum queue, losing
 the channel or connection with deliveries unacknowledged, a crash for example,

@@ -41,6 +41,7 @@ The deep dives explain mechanisms without naming internals. This is where each o
 | Kafka retry delays | [`drivers/kafka/deferral.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/deferral.go), [`drivers/kafka/consumer_poll.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/consumer_poll.go) |
 | RabbitMQ retry parking | [`drivers/rabbitmq/topology.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/topology.go), [`drivers/rabbitmq/producer.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/producer.go) |
 | RabbitMQ publish channels | [`drivers/rabbitmq/producer.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/producer.go), [`drivers/rabbitmq/publish_watcher.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/publish_watcher.go) |
+| RabbitMQ settlement and consumer errors | [`drivers/rabbitmq/settlement.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/settlement.go), [`drivers/rabbitmq/consumer_errors.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/consumer_errors.go), [`drivers/rabbitmq/consumer_lane.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/consumer_lane.go) |
 | Header size cap | [`envelope.go`](https://github.com/bktrung/brokerkit/blob/main/envelope.go), [`config.go`](https://github.com/bktrung/brokerkit/blob/main/config.go), [`successor.go`](https://github.com/bktrung/brokerkit/blob/main/successor.go) |
 
 ## Go further

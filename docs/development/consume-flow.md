@@ -24,7 +24,7 @@ flowchart TB
     end
     subgraph S4[Dispatch]
         direction LR
-        SCHED[Select dispatch<br/>lane] --> POOL[Dispatch pool] --> PROCESS[processDelivery]
+        SCHED[Select dispatch<br/>lane] --> POOL[Worker] --> PROCESS[processDelivery]
     end
     subgraph S5[Handle]
         direction LR
@@ -99,6 +99,9 @@ delivery without incrementing the attempt. Go cannot stop the application gorout
 worker can accept another delivery while that goroutine still runs. This can exceed
 configured handler concurrency and overlap equal-key effects even in ordered mode.
 
+When the number of abandoned handlers still running reaches `Subscription.Concurrency`, the
+subscription fails instead of piling up more.
+
 Cancellation must reach downstream work. Neither a worker slot nor an
 idempotency key can undo an effect still executing after its delivery was
 abandoned.
@@ -118,6 +121,7 @@ requeue a delivery by accident.
 | Retryable error at maximum attempts | Build DLQ successor | Ack after successor publication |
 | Terminal error or panic | Build DLQ successor | Ack after successor publication |
 | Decode, invalid codec, poison, or expired message | Build DLQ successor when possible | Ack after successor publication |
+| Dead-letter copy can never be published (cannot be encoded, too large, or poison with no dead-letter destination) | Report the drop | Ack without successor |
 | Successor publication cannot be confirmed | Stop settling the original | Release for broker redelivery |
 | Handler or settlement remains incomplete during shutdown | Preserve broker ownership where possible | Requeue, release, unknown, or abandoned outcome |
 
@@ -168,7 +172,14 @@ stateDiagram-v2
     Reconnecting --> Draining
     Draining --> Closed
     Draining --> Aborted
+    Aborted --> Draining: drain retried
+    Starting --> Failed
+    Ready --> Failed
+    Reconnecting --> Failed
+    Draining --> Failed
 ```
+
+Any state except `Closed` can also move to `Aborted`; the diagram shows the usual one.
 
 A drain stops intake, settles accepted work under `Lifecycle.DrainTimeout`, and then stops the
 consumer under `Lifecycle.CloseTimeout`. If the driver refuses to stop, the consumer is
@@ -191,6 +202,9 @@ The runner reads `Consumer.Errors` separately from messages:
 | Too large | Reported; the consumer keeps running. |
 | Transient or unclassified | The runner reopens its consumer on the same connection, up to two times without a handled delivery, then asks for a new connection. |
 | Fatal, not found, or permission | The subscription fails and client health records it. |
+
+When a generation ends, the runner also reads the errors still queued, so a fatal error behind
+a transient one still fails the subscription instead of starting another repair.
 
 During a connection replacement, unsettled deliveries go back to the broker and are not
 counted as application retries. A consumer opened on the old connection is never admitted

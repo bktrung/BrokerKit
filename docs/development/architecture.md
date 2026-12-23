@@ -90,7 +90,7 @@ sequenceDiagram
     participant D as Consumer
     participant R as Runner
     participant S as Scheduler
-    participant W as Pool
+    participant W as Worker
     participant H as Handler
     participant P as Producer
 
@@ -168,13 +168,17 @@ own the details.
 | `internal/dispatch/` | In-flight delivery accounting | [`internal/dispatch/registry.go`](https://github.com/bktrung/brokerkit/blob/main/internal/dispatch/registry.go) |
 | `internal/lifecycle/` | Runner lifecycle state machine and transition validation | [`internal/lifecycle/state.go`](https://github.com/bktrung/brokerkit/blob/main/internal/lifecycle/state.go) |
 | `internal/kafka/` | Standard-library-only Kafka timeout rules shared by core configuration validation and Kafka consumer admission | [`internal/kafka/drain.go`](https://github.com/bktrung/brokerkit/blob/main/internal/kafka/drain.go) |
+| `internal/util/` | Small helpers shared by the broker drivers, such as TLS setup and loopback checks | [`internal/util/`](https://github.com/bktrung/brokerkit/tree/main/internal/util) |
+| `internal/version/` | The SDK release recorded in the running binary, reported to brokers and telemetry | [`internal/version/version.go`](https://github.com/bktrung/brokerkit/blob/main/internal/version/version.go) |
+| `internal/bench/` | Benchmark harness that drives a client through the public API | [`internal/bench/bench.go`](https://github.com/bktrung/brokerkit/blob/main/internal/bench/bench.go) |
+| `internal/testhook/`, `internal/testlayout/` | Test support: clock injection for this module's tests, and the check that integration build tags match file names | [`internal/testhook/testhook.go`](https://github.com/bktrung/brokerkit/blob/main/internal/testhook/testhook.go), [`internal/testlayout/layout_test.go`](https://github.com/bktrung/brokerkit/blob/main/internal/testlayout/layout_test.go) |
 | `internal/wire/` | Wire header names shared by the envelope codec and the RabbitMQ property mapping | [`internal/wire/headers.go`](https://github.com/bktrung/brokerkit/blob/main/internal/wire/headers.go) |
 | `otelkit/` | Application-owned OpenTelemetry metrics, spans, and trace propagation adapter for `brokerkit.Observer` | [`otelkit/doc.go`](https://github.com/bktrung/brokerkit/blob/main/otelkit/doc.go), [`otelkit/observer.go`](https://github.com/bktrung/brokerkit/blob/main/otelkit/observer.go) |
 | `drivers/inmem/` | Deterministic in-memory broker, including topology, delivery, settlement, and fault behavior for tests | [`drivers/inmem/inmem.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/inmem/inmem.go) |
 | `drivers/rabbitmq/` | RabbitMQ transport, topology, management, settlement, reconnect, and broker-specific tests | [`drivers/rabbitmq/rabbitmq.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/rabbitmq.go) |
 | `drivers/kafka/` | Kafka transport, classic consumer groups, topology, offsets, rebalancing, and broker-specific tests | [`drivers/kafka/kafka.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/kafka.go) |
 | `testkit/` | Black-box handler-test client backed by the in-memory driver and a fake clock | [`testkit/testkit.go`](https://github.com/bktrung/brokerkit/blob/main/testkit/testkit.go) |
-| `tools/` | API-diff checks for public packages | [`tools/apidiff/normalize.go`](https://github.com/bktrung/brokerkit/blob/main/tools/apidiff/normalize.go) |
+| `tools/` | API-diff checks for public packages, the observer reference generator, and the test of `otelkit` against OTLP | [`tools/apidiff/normalize.go`](https://github.com/bktrung/brokerkit/blob/main/tools/apidiff/normalize.go), [`tools/observerevents/main.go`](https://github.com/bktrung/brokerkit/blob/main/tools/observerevents/main.go), [`tools/otlpboundary/`](https://github.com/bktrung/brokerkit/tree/main/tools/otlpboundary) |
 
 ## Ownership of the runtime
 
@@ -195,13 +199,13 @@ The public root package coordinates the runtime, but each concern has one
 primary owner:
 
 - **Client and lifecycle:** `client.go` owns the connected driver, shared
-  producer, runner registry, reconnect supervision, publish admission, and
-  client close phases. `reconnect.go` owns connection replacement and runner
+  producer, runner registry, and client close phases. `admission.go` decides
+  whether new publishes and consumers may start. `reconnect.go` owns connection replacement and runner
   re-entry. The shutdown semantics are explained in
   [Lifecycle and shutdown](/advanced-topics/lifecycle-and-shutdown).
 - **Publishing:** `publisher.go` builds outbound messages from application
   events, codec output, envelope headers, and logical routing options.
-  `client.go` owns producer admission and delegates durable publication to
+  `admission.go` lets the call in, and durable publication belongs to
   `driver.Producer`. See [Message](/basics/message) for the public
   envelope model and [Pub/sub](/basics/pubsub) for application-level use.
 - **Consuming:** `subscription.go` resolves and validates subscription policy;
@@ -246,7 +250,10 @@ These boundaries keep the SDK broker-agnostic and are enforced by the
   `internal/**` may import `drivers/**` or a broker client.
 - `driver/**` outside `driver/conformance/**` is a standard-library-only port.
 - A concrete driver may import the standard library, the shared `driver` port,
-  and its own broker client. It must not import another concrete driver.
+  its own broker client, and the few `internal/` helpers its `depguard` rule
+  lists. It must not import another concrete driver.
+- Only `otelkit` may import OpenTelemetry. The core, `cmd/`, and the examples
+  may not.
 - `driver/conformance/**` tests the port and must not import a concrete driver.
 - `testkit/` may use the SDK, `drivers/inmem`, the shared clock, and test
   support; it is not a second broker abstraction.

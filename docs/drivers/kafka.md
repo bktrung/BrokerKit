@@ -44,13 +44,13 @@ exactly-once.
 | `broker.kafka.rebalanceTimeout` | Window the coordinator allows a member to complete a rebalance before removing it from the group. | Positive Go duration, and at least as long as `lifecycle.rebalanceDrainTimeout` divided by 0.6. | `60s` | Open |
 | `broker.kafka.staticMembership` | Adds the configured instance ID to the join request, so a member that restarts inside its session timeout rejoins without a rebalance. It changes nothing when no instance ID is configured. A `Drain` gives up the static assignment: the consumer stops its own group loop and leaves the group by instance ID, so its partitions move to the other members at once. A crash or a kill without `Drain` keeps the assignment for the session timeout instead. | Boolean, in the spellings `1`, `t`, `T`, `TRUE`, `true`, `True` and their `0`, `f`, `F`, `FALSE`, `false`, `False` counterparts. Any other value fails `Open`. | `true` | Open, and per consumer |
 | `broker.kafka.balancer` | Group balancer protocol the consumer clients join with. | `cooperative-sticky`, `sticky`, or `range`. Any other value fails `Open`. | `cooperative-sticky` | Open |
-| `broker.kafka.maxExpectedInstances` | Partition floor: a destination with fewer partitions than this is refused, and a declaration that names no partition count gets this many instead. `0` leaves both decisions to the destination. | Non-negative integer. | `0`, no floor | Topology |
+| `broker.kafka.maxExpectedInstances` | Partition floor: a destination with fewer partitions than this is refused, and a declaration that names no partition count gets this many instead. `0` leaves both decisions to the destination. | Non-negative integer. Any other value fails `Open`. | `0`, no floor | Open, applied at topology |
 
 `broker.kafka.maxExpectedInstances` guards against a topic that was created with
 fewer partitions than the service can use. It applies to declaration and
 verification, not to `TopologyNone`, where the driver declares and checks
-nothing. Under `TopologyVerify` an existing topic below the floor is a startup
-failure. Under `TopologyDeclare` a request for fewer partitions than the floor
+nothing. An existing topic below the floor is a startup failure under both
+`TopologyVerify` and `TopologyDeclare`. Under `TopologyDeclare` a request for fewer partitions than the floor
 is refused before a topic is created. The floor applies to retry destinations
 as well as main and priority destinations; it is not a guarantee that each
 member receives enough partitions to fill its delivery budget.
@@ -138,13 +138,16 @@ for why offset order wins over timestamp order.
 
 Kafka fetch buffering is separate from the [SDK admission total and destination
 windows](/advanced-topics/configuration#prefetch-resolution); poll results are not
-evidence of admitted unsettled work. For buffer bounds, partition pauses, and
+evidence of admitted unsettled work. While its handlers are busy, each partition can
+hold records waiting for a slot: up to 100, or the destination's window when that
+is larger, or 4 MiB, whichever comes first, plus one fetch. For buffer bounds, partition pauses, and
 admission accounting, read
 [`drivers/kafka/consumer_poll.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/consumer_poll.go) and
 [`drivers/kafka/deferral.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/deferral.go).
 
 Memory planning must include client fetch buffers and driver read-ahead as well
-as work already delivered to BrokerKit. Large records and many held partition heads
+as work already delivered to BrokerKit. Count the per-partition limit above for every
+partition a member can own. Large records and many held partition heads
 are deployment sizing inputs, not a memory bound implied by prefetch.
 
 ## Topic policy and maintenance

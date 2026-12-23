@@ -224,7 +224,7 @@ See [Understand generated resources](/advanced-topics/topology-and-capabilities#
 
 A poison message has an attempt count more than 10 above the effective maximum, so BrokerKit gives it the death reason `poison`.
 
-An undecodable body is assigned death reason `decode`, not `poison`.
+A message BrokerKit cannot read is assigned death reason `decode`, not `poison`: its headers are invalid, its content type has no codec, or its body is over the size limit. A body the handler cannot decode gets `terminal` when the handler returns `Terminal`.
 
 See [Dead letters and discarded events](/advanced-topics/failure-handling#dead-letters-and-discarded-events).
 

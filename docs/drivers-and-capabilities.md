@@ -29,6 +29,11 @@ Kafka options in [Kafka options](/drivers/kafka#kafka-options), and the in-memor
 driver takes no driver keys. `broker.kafka.compression` is a Kafka option and is
 refused on a RabbitMQ deployment.
 
+A custom driver works only with a `Config` built in Go, because `LoadConfig` accepts
+the built-in driver names alone. Set `Broker.Driver` to the name the driver passed to
+`WithDriver` returns, and start each `Broker.DriverOptions` key with that name and a
+dot. BrokerKit checks only this prefix; the driver checks the rest when it opens.
+
 Options live under the driver's name, and every value in the configuration file
 is a string, whatever type the driver parses it as:
 
@@ -52,9 +57,8 @@ earlier by configuration and subscription validation; those checks are listed in
 
 In the option tables on the driver pages, the **Read at** column says when an
 option takes effect. *Open* means it is resolved once when the driver opens.
-*Per consumer* means it is resolved again for each consumer the driver creates.
-*Topology* means it is read when the driver declares or verifies destinations
-rather than at connection time.
+*Per consumer* means it is applied again to each consumer the driver creates.
+*Topology* means it is applied when the driver declares or verifies destinations.
 
 ### Environment overrides
 
@@ -154,7 +158,7 @@ The configuration file is read as written, with no variable expansion. Load secr
 
 ## Validation before the driver
 
-Three driver keys are also constrained before any driver parses them: when the
+Four driver keys are also constrained before any driver parses them: when the
 configuration loads, and for a subscription, also when it is created. Each
 refusal names the key.
 
@@ -166,13 +170,15 @@ refusal names the key.
   drain timeout must be at most 0.6 times the session timeout. The check reads
   this key on the `kafka` driver only and uses the 45s default when the key is
   absent.
+- `broker.kafka.rebalanceTimeout` bounds `lifecycle.rebalanceDrainTimeout` the
+  same way, with a 60s default.
 - `broker.rabbitmq.consumerTimeout` must be at least three times every
   subscription's `handlerTimeout`. The check reads this key on the `rabbitmq`
   driver only and uses the 90s default when the key is absent. The default
   `handlerTimeout` is 30s, which that default exactly meets, so a handler
   timeout above 30s with this key unset fails startup.
 
-For the two duration keys, a value that does not parse as a duration is refused
+For the three duration keys, a value that does not parse as a duration is refused
 by these checks too, before the driver would refuse it at `Open`. The accepted
 key list and its error are implemented in
 [`broker_config.go`](https://github.com/bktrung/brokerkit/blob/main/broker_config.go).
