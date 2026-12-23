@@ -215,10 +215,26 @@ For poison-message loss, see [exceptions and prevention](/advanced-topics/failur
 
 ## What BrokerKit does not do
 
-These are out of scope for v1. Plan for them in the application or the platform rather than
+These are out of scope. Plan for them in the application or the platform rather than
 expecting the SDK to cover them.
 
-<!--@include: ../../README.md#non-goals-->
+- Exactly-once *transport* (Kafka transactions), and exactly-once *effects*. At-least-once delivery
+  is the guarantee.
+- SDK-owned deduplication. BrokerKit supplies a stable idempotency key; the application owns effect
+  deduplication and the store that would have to remember a key.
+- Transactional publish bound to a database transaction, and an outbox to carry it. BrokerKit opens no
+  database, so the window between a local commit and a publish is named rather than closed, and it
+  is the application's to close.
+- Global ordering across partitions/queues. Per-key ordering only.
+- Cross-region replication and DR topology. Owned by the platform team.
+- Request/reply over messaging. Use gRPC.
+- Schema registry integration. BrokerKit uses JSON plus a versioned envelope; the codec port has hooks
+  for Avro/Protobuf, but no registry client ships with it.
+- NATS JetStream / Pulsar drivers. The port is designed to accommodate them; neither is present.
+- Per-message acknowledgement and delivery counts done by Kafka itself, and scaling independent of the
+  partition count. The adapter consumes with consumer groups, commits offsets, and uses BrokerKit's own
+  implementation of delay, delivery count, and dead-letter behavior.
+- Multiple broker versions per broker. The RabbitMQ adapter targets one stable broker family.
 
 ## Go further
 

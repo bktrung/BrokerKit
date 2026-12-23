@@ -1,5 +1,3 @@
-# Slide: [`slide/presentation.html`](slide/presentation.html) - project presentation deck.
-
 # BrokerKit - Event-Driven Messaging SDK
 
 BrokerKit is a Go SDK for publishing and consuming events without writing broker code.
@@ -15,12 +13,90 @@ guarantees, acknowledgement, retry delays, dead-letter routing, poison-message, 
 zero-loss shutdown, and observability. The message broker is a pluggable
 driver, swapped by configuration.
 
-This file states what must be true of BrokerKit: the guarantees it owes a service author, and the things it
-deliberately does not do. For the code tour, start with [`docs/`](docs/index.md).
+## Install
+
+```sh
+go get github.com/bktrung/brokerkit
+```
+
+BrokerKit requires Go 1.27 or newer. The drivers are tested against RabbitMQ 4.3.4 and Kafka 4.2.1.
+
+## Example
+
+This complete program publishes an event and handles it. It uses the in-memory driver, so it needs no
+broker:
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/bktrung/brokerkit"
+	"github.com/bktrung/brokerkit/drivers/inmem"
+)
+
+type OrderPlaced struct {
+	OrderID string `json:"orderId"`
+}
+
+func main() {
+	ctx := context.Background()
+	client, err := brokerkit.New(ctx, brokerkit.Config{
+		Env:      "dev",
+		Service:  "orders",
+		Broker:   brokerkit.BrokerConfig{Driver: "inmem"},
+		Topology: brokerkit.TopologyConfig{Policy: brokerkit.TopologyDeclare},
+	}, brokerkit.WithDriver(inmem.New()), brokerkit.WithPublishTopics("orders.placed"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close(ctx)
+
+	handled := make(chan struct{})
+	runner, err := client.Subscribe(ctx, brokerkit.Subscription{
+		Name:   "billing",
+		Topics: []string{"orders.placed"},
+		Handlers: map[string]brokerkit.Handler{
+			"orders.placed.v1": brokerkit.HandlerFunc(func(_ context.Context, event *brokerkit.Event) error {
+				var order OrderPlaced
+				if err := event.Decode(&order); err != nil {
+					return err
+				}
+				fmt.Println("billing order", order.OrderID)
+				close(handled)
+				return nil // nil acks; an error retries, then dead-letters
+			}),
+		},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	go func() {
+		if err := runner.Run(ctx); err != nil {
+			log.Fatal(err)
+		}
+	}()
+	if _, err := client.Publisher().Publish(ctx, "orders.placed.v1", OrderPlaced{OrderID: "42"}); err != nil {
+		log.Fatal(err)
+	}
+	<-handled
+	if err := runner.Drain(ctx); err != nil { // finish accepted work, then stop
+		log.Fatal(err)
+	}
+}
+```
+
+It prints `billing order 42`. To use RabbitMQ or Kafka, change the driver and the configuration; the
+handler stays the same. See [Getting started](docs/learn/getting-started.md), or run the
+[RabbitMQ quickstart](#quickstart-with-rabbitmq) below.
 
 ## Guarantees
 
-Each of these is testable. The GitHub Actions workflow in
+These are the guarantees BrokerKit owes a service author. Each of these is testable. The GitHub Actions workflow in
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs every gate and both broker-backed suites on
 each push to `main` and each pull request, through the same [Makefile](Makefile) targets you run locally.
 
@@ -66,41 +142,6 @@ ack, retry, dead-letter, backlog, and scheduler metrics. It is safe for
 concurrent calls and uses BrokerKit event timestamps. See the [observability
 guide](docs/advanced-topics/observability.md) for the adapter contract, metric
 attributes, enqueue-time sources, and broker settings.
-
-
-## Non-goals for v0.1
-
-<!-- #region non-goals -->
-- Exactly-once *transport* (Kafka transactions), and exactly-once *effects*. At-least-once delivery
-  is the guarantee.
-- SDK-owned deduplication. BrokerKit supplies a stable idempotency key; the application owns effect
-  deduplication and the store that would have to remember a key.
-- Transactional publish bound to a database transaction, and an outbox to carry it. BrokerKit opens no
-  database, so the window between a local commit and a publish is named rather than closed, and it
-  is the application's to close.
-- Global ordering across partitions/queues. Per-key ordering only.
-- Cross-region replication and DR topology. Owned by the platform team.
-- Request/reply over messaging. Use gRPC.
-- Schema registry integration. v0.1 uses JSON plus a versioned envelope; the codec port has hooks for
-  Avro/Protobuf, but no registry client ships in v0.1.
-- NATS JetStream / Pulsar drivers. The port is designed to accommodate them; neither is present.
-- Per-message acknowledgement and delivery counts done by Kafka itself, and scaling independent of the
-  partition count. The adapter consumes with consumer groups, commits offsets, and uses BrokerKit's own
-  implementation of delay, delivery count, and dead-letter behavior.
-- Multiple broker versions per broker. The RabbitMQ adapter targets one stable broker family.
-<!-- #endregion non-goals -->
-
-## Install
-
-```
-go get github.com/bktrung/brokerkit
-```
-
-```go
-import brokerkit "github.com/bktrung/brokerkit"
-```
-
-This module requires Go 1.27 or newer. The drivers are tested against RabbitMQ 4.3.4 and Kafka 4.2.1.
 
 ## Local documentation site
 
@@ -189,8 +230,11 @@ and the [Google Go Style Guide](https://google.github.io/styleguide/go/guide.htm
 Start with these local documents:
 
 - [`docs/index.md`](docs/index.md) - documentation home: guarantees at a glance and a path for service authors, runtime readers, and driver authors.
-- [`slide/presentation.html`](slide/presentation.html) - project presentation deck.
 - [`docs/learn/getting-started.md`](docs/learn/getting-started.md) - install and connect the SDK in a Go service.
 - [`docs/advanced-topics/running-in-production.md`](docs/advanced-topics/running-in-production.md) - production configuration, probes, shutdown, observability, and launch checklist.
 - [`docs/development/architecture.md`](docs/development/architecture.md) - current package boundaries and invariants.
-- This README - product guarantees, non-goals, installation, and quickstart.
+- This README - product guarantees, installation, and quickstart.
+
+## License
+
+BrokerKit is licensed under the [Apache License 2.0](LICENSE).
