@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bktrung/brokerkit/driver"
 )
@@ -20,6 +21,8 @@ const (
 	defectNone           defect = "none"
 	defectCommitsHighest defect = "commits the highest acknowledged position"
 	defectForgetsOnStop  defect = "stops without storing the last positions"
+	defectJoinsLate      defect = "stops without storing the last positions, and joins late"
+	defectSkipsRequeued  defect = "commits past a message that was handed back"
 	defectOverlaps       defect = "ignores ordering by partition"
 	defectBlocksKeys     defect = "holds every key behind a busy one"
 	defectRequeuesLast   defect = "requeues behind the next message"
@@ -32,6 +35,8 @@ func TestWindowChecksCatchBrokenDrivers(t *testing.T) {
 		defectNone:           "",
 		defectCommitsHighest: "an unfinished message returns after later ones were acknowledged",
 		defectForgetsOnStop:  "Stop stores acknowledgements made in any order",
+		defectJoinsLate:      "Stop stores acknowledgements made in any order",
+		defectSkipsRequeued:  "Stop leaves a message handed back to the next consumer",
 		defectOverlaps:       "partition ordering keeps one message outstanding",
 		defectBlocksKeys:     "a busy key does not hold back another key",
 		defectRequeuesLast:   "a requeued message returns before later ones with its key",
@@ -63,7 +68,7 @@ func TestWindowChecksHelper(t *testing.T) {
 	if broken == "" {
 		t.Skip("run by TestWindowChecksCatchBrokenDrivers")
 	}
-	useOnlyGroups(t, manifestEntry{name: "window", declared: 7, run: runWindow})
+	useOnlyGroups(t, manifestEntry{name: "window", declared: 8, run: runWindow})
 	Run(t, Suite{Driver: &logDriver{defect: broken, topics: map[string]*logTopic{}}, NewInspector: inspectLog})
 }
 
@@ -80,6 +85,7 @@ type logTopic struct {
 	stored   map[string]int // by group
 	consumer *logConsumer
 	done     int
+	opened   bool // a consumer has existed
 }
 
 func (*logDriver) Name() string { return "log" }
@@ -155,6 +161,16 @@ func (d *logDriver) Consumer(_ context.Context, cfg driver.ConsumerConfig) (driv
 		c.entries = append(c.entries, logAcked)
 	}
 	topic.consumer = c
+	if d.defect == defectJoinsLate && c.stored == 0 && topic.opened {
+		c.joining = true
+		time.AfterFunc(2*defaultStabilityWindow, func() {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			c.joining = false
+			c.pump()
+		})
+	}
+	topic.opened = true
 	c.pump()
 	return c, nil
 }
@@ -175,6 +191,8 @@ type logConsumer struct {
 	stored   int
 	last     int // the message requeued last, plus one
 	closed   bool
+	joining  bool // it gets nothing yet
+	draining bool
 	messages chan driver.InboundMessage
 	errs     chan error
 }
@@ -196,7 +214,7 @@ func (c *logConsumer) pump() {
 	ordering, broken := c.cfg.Ordering, c.driver.defect
 	busy := map[string]bool{}
 	for i, entry := range c.entries {
-		if c.closed || c.outstanding() >= c.cfg.Prefetch {
+		if c.closed || c.joining || c.draining || c.outstanding() >= c.cfg.Prefetch {
 			return
 		}
 		key := string(c.topic.records[i].Key)
@@ -224,7 +242,13 @@ func (c *logConsumer) pump() {
 
 func (c *logConsumer) Messages() <-chan driver.InboundMessage { return c.messages }
 func (c *logConsumer) Errors() <-chan error                   { return c.errs }
-func (c *logConsumer) Drain(context.Context) error            { return nil }
+func (c *logConsumer) Drain(context.Context) error {
+	c.driver.mu.Lock()
+	defer c.driver.mu.Unlock()
+	c.draining = true
+	return nil
+}
+
 func (c *logConsumer) Lag(context.Context) (map[string]int64, error) {
 	return nil, driver.ErrUnsupported
 }
@@ -238,7 +262,7 @@ func (c *logConsumer) Stop(context.Context) error {
 	if c.outstanding() > 0 {
 		return driver.ErrResourcesOutstanding
 	}
-	if c.driver.defect == defectForgetsOnStop {
+	if c.driver.defect == defectForgetsOnStop || c.driver.defect == defectJoinsLate {
 		c.stored = 0
 	}
 	c.close()
@@ -301,6 +325,12 @@ func (s *logSettler) settle(entry logEntry) error {
 		c.last = s.position + 1
 	case c.driver.defect == defectCommitsHighest:
 		c.stored = max(c.stored, s.position+1)
+		c.topic.done++
+	case c.driver.defect == defectSkipsRequeued:
+		c.stored = 1 + max(slices.Index(c.entries, logDelivered)-1, -1)
+		if c.outstanding() == 0 {
+			c.stored = len(c.entries)
+		}
 		c.topic.done++
 	default:
 		c.stored = slices.IndexFunc(append(slices.Clone(c.entries), logWaiting), func(e logEntry) bool { return e != logAcked })

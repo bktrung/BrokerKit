@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/bktrung/brokerkit/driver"
 )
 
 type scenario struct {
@@ -45,9 +47,10 @@ func runScenario(t *testing.T, s scenario) *ledger {
 	var cleanup sync.WaitGroup
 	joins, crashes := 0, 0
 	for ; joins < s.churn; joins++ {
-		// Every member gets records of its own round, or a fast driver would be done before the
-		// group ever rebalances.
-		b.fill(s.corpus, joins+1, true)
+		// Every round has records of its own, written while its member joins and leaves. A fast
+		// driver would otherwise be done before the group ever rebalances.
+		var publishing sync.WaitGroup
+		publishing.Go(func() { b.fill(s.corpus, joins+1, true) })
 		m := join(t, b, fmt.Sprintf("c%d", joins+1), s.member)
 		time.Sleep(time.Duration(3500+random.Intn(1500)) * time.Millisecond)
 		if joins%2 == 0 {
@@ -57,6 +60,7 @@ func runScenario(t *testing.T, s scenario) *ledger {
 			m.stop()
 			members = append(members, m)
 		}
+		publishing.Wait()
 	}
 	for l.remaining() > 0 && time.Since(start) < s.bound {
 		time.Sleep(20 * time.Millisecond)
@@ -91,26 +95,33 @@ func runScenario(t *testing.T, s scenario) *ledger {
 
 func TestStress(t *testing.T) {
 	base := scenario{
-		scope: scopePartition, partitions: 8, topics: []string{"orders"},
-		corpus: corpus{records: 700, perTxn: 100, keys: 1000, hotShare: 0.05, seed: 1},
+		scope: scopeRecord, partitions: 8, topics: []string{"orders"},
+		corpus: corpus{records: 2000, perTxn: 25, keys: 1000, hotShare: 0.05, seed: 1, pace: 100 * time.Millisecond},
 		faults: faultPlan{commitDelay: 2 * time.Millisecond, failOneIn: 60},
-		member: memberConfig{workers: 32, prefetch: 64, load: rough()},
+		member: memberConfig{ordering: driver.OrderingNone, workers: 32, prefetch: 64, load: rough()},
 		churn:  6, bound: 80 * time.Second,
 	}
+	byKey := func(s *scenario) { s.scope, s.member.ordering = scopeKey, driver.OrderingKey }
+	twoTopics := func(s *scenario) {
+		s.topics = []string{"orders", "orders.retry"}
+		s.corpus.records = 1000
+		s.member.delays = map[string]time.Duration{"orders.retry": 3 * time.Second}
+	}
 	for name, change := range map[string]func(*scenario){
-		"one topic":         func(*scenario) {},
+		"no order":     func(*scenario) {},
+		"order by key": byKey,
+		"order by partition": func(s *scenario) {
+			s.scope, s.member.ordering = scopePartition, driver.OrderingPartition
+			s.corpus.records = 700
+		},
+		"narrow window":     func(s *scenario) { s.member.span = 50 },
 		"static membership": func(s *scenario) { s.member.static = true },
-		"compacted log": func(s *scenario) {
-			s.compact = true
-			s.corpus.hotShare = 0
-			s.corpus.records = 1000
-			s.corpus.keys = 700
+		"compacted log by key": func(s *scenario) {
+			byKey(s)
+			s.compact, s.corpus.hotShare, s.corpus.keys, s.member.span = true, 0, 700, 50
 		},
-		"two topics and a delay": func(s *scenario) {
-			s.topics = []string{"orders", "orders.retry"}
-			s.corpus.records = 350
-			s.member.delays = map[string]time.Duration{"orders.retry": 3 * time.Second}
-		},
+		"two topics and a delay":        twoTopics,
+		"two topics and a delay by key": func(s *scenario) { byKey(s); twoTopics(s) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -123,24 +134,32 @@ func TestStress(t *testing.T) {
 	}
 }
 
-// TestLedgerCatchesBrokenMembers proves the checks in TestStress can fail.
+// TestLedgerCatchesBrokenMembers proves the checks in TestStress can fail, and that they pass for a
+// member that breaks nothing.
 func TestLedgerCatchesBrokenMembers(t *testing.T) {
-	for broken, rule := range map[fault]string{
-		faultAckEarly: ruleCommitPastWork,
-		faultDrop:     ruleLost,
-		faultOverlap:  ruleOverlap,
-		faultNeverAck: ruleLost,
+	for name, c := range map[string]struct {
+		fault    fault
+		ordering driver.Ordering
+		scope    scope
+		rule     string
+	}{
+		"no fault":               {faultNone, driver.OrderingPartition, scopePartition, ""},
+		string(faultAckEarly):    {faultAckEarly, driver.OrderingPartition, scopePartition, ruleCommitPastWork},
+		string(faultDrop):        {faultDrop, driver.OrderingPartition, scopePartition, ruleLost},
+		string(faultOverlap):     {faultOverlap, driver.OrderingPartition, scopePartition, ruleOverlap},
+		"overlap within one key": {faultOverlap, driver.OrderingKey, scopeKey, ruleOverlap},
+		string(faultNeverAck):    {faultNeverAck, driver.OrderingPartition, scopePartition, ruleLost},
 	} {
-		t.Run(string(broken), func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			l := runScenario(t, scenario{
-				scope: scopePartition, partitions: 4, topics: []string{"orders"},
+			report := runScenario(t, scenario{
+				scope: c.scope, partitions: 4, topics: []string{"orders"},
 				corpus: corpus{records: 800, perTxn: 50, keys: 100, seed: 1},
-				member: memberConfig{workers: 8, prefetch: 16, load: load{base: 5 * time.Millisecond}, fault: broken},
+				member: memberConfig{ordering: c.ordering, workers: 8, prefetch: 16, load: load{base: 5 * time.Millisecond}, fault: c.fault},
 				bound:  8 * time.Second,
-			})
-			if !strings.Contains(l.report(), rule) {
-				t.Errorf("violations = %q, want %q", l.report(), rule)
+			}).report()
+			if (c.rule == "") != (report == "") || !strings.Contains(report, c.rule) {
+				t.Errorf("violations = %q, want %q", report, c.rule)
 			}
 		})
 	}

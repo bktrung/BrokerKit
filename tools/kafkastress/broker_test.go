@@ -58,6 +58,7 @@ type corpus struct {
 	keys     int
 	hotShare float64
 	seed     int64
+	pace     time.Duration // pause between the transactions of the second half of a round
 }
 
 // fill writes the corpus in transactions. Every transaction leaves a marker in the log, so the
@@ -74,6 +75,9 @@ func (b *broker) fill(c corpus, round int, tell bool) {
 	ctx := context.Background()
 	body := make([]byte, 100)
 	for written := 0; written < c.records; written += c.perTxn {
+		if tell && written >= c.records/2 {
+			time.Sleep(c.pace)
+		}
 		if err := client.BeginTransaction(); err != nil {
 			b.t.Fatal(err)
 		}
@@ -239,6 +243,15 @@ func (b *broker) fromDead(r kmsg.Request) bool {
 	return slices.ContainsFunc(ids, func(id string) bool {
 		return slices.ContainsFunc(b.dead, func(prefix string) bool { return strings.HasPrefix(id, prefix) })
 	})
+}
+
+// checkSpan flags a record that started too far above the stored position. It counts records and not
+// offsets, because a crash repeats nothing in a gap.
+func (b *broker) checkSpan(p partition, offset int64, span int) {
+	if span == 0 {
+		return
+	}
+	b.ledger.judgeSpan(p, offset, b.committed()(p), span)
 }
 
 func (b *broker) committed() func(partition) int64 {

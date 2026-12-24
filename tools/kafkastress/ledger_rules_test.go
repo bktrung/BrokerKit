@@ -69,7 +69,12 @@ func TestLedgerRules(t *testing.T) {
 			l.begin(a, p, 1, "other")
 		}},
 		"record that is not in the log": {scopeRecord, ruleUnknown, func(l *ledger) { l.begin(a, p, 2, "k") }},
-		"early delivery":                {scopeRecord, ruleEarly, func(l *ledger) { l.flagEarly(p, 0, time.Second) }},
+		"start too far above the stored position": {scopeRecord, ruleSpan, func(l *ledger) {
+			l.judgeSpan(p, 1, 0, 2)
+			l.judgeSpan(p, 3, 1, 2)
+			l.judgeSpan(p, 3, -1, 2)
+		}},
+		"early delivery": {scopeRecord, ruleEarly, func(l *ledger) { l.flagEarly(p, 0, time.Second) }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

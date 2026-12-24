@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math/rand"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -55,6 +56,8 @@ const (
 )
 
 type memberConfig struct {
+	ordering driver.Ordering
+	span     int // 0 keeps the default of the driver
 	workers  int
 	prefetch int
 	load     load
@@ -76,29 +79,38 @@ type member struct {
 	done    chan struct{} // closed when the member has stopped
 	mu      sync.Mutex
 	current driver.Consumer
-	workers sync.WaitGroup
+	keys    sync.Map // one handler at a time per key, as the core runs them
 	reopens atomic.Int64
 	stopErr error
 	kept    atomic.Bool
 }
 
-func join(t *testing.T, b *broker, name string, cfg memberConfig) *member {
+func connect(t *testing.T, b *broker, name string, cfg memberConfig) driver.Conn {
 	t.Helper()
-	m := &member{t: t, name: name, broker: b, cfg: cfg, quit: make(chan struct{}), done: make(chan struct{})}
+	options := map[string]string{
+		"kafka.sessionTimeout":   sessionTimeout.String(),
+		"kafka.rebalanceTimeout": "8s",
+		"kafka.staticMembership": strconv.FormatBool(cfg.static),
+	}
+	if cfg.span > 0 {
+		options["kafka.maxUncommittedSpan"] = strconv.Itoa(cfg.span)
+	}
 	conn, err := kafka.Driver{}.Open(context.Background(), driver.Config{
 		Endpoints: b.ListenAddrs(), ClientID: name, InstanceID: name,
 		RebalanceDrainTimeout: drainBound, ConnectTimeout: 5 * time.Second,
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		DriverOptions: map[string]string{
-			"kafka.sessionTimeout":   sessionTimeout.String(),
-			"kafka.rebalanceTimeout": "8s",
-			"kafka.staticMembership": strconv.FormatBool(cfg.static),
-		},
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DriverOptions: options,
 	})
 	if err != nil {
 		t.Fatalf("%s: open: %v", name, err)
 	}
-	m.conn = conn
+	return conn
+}
+
+func join(t *testing.T, b *broker, name string, cfg memberConfig) *member {
+	t.Helper()
+	m := &member{t: t, name: name, broker: b, cfg: cfg, quit: make(chan struct{}), done: make(chan struct{})}
+	m.conn = connect(t, b, name, cfg)
 	consumer, err := m.open()
 	if err != nil {
 		t.Fatalf("%s: consumer: %v", name, err)
@@ -110,6 +122,7 @@ func join(t *testing.T, b *broker, name string, cfg memberConfig) *member {
 func (m *member) open() (driver.Consumer, error) {
 	consumer, err := m.conn.Consumer(context.Background(), driver.ConsumerConfig{
 		Group: group, Destinations: m.broker.topics, Prefetch: m.cfg.prefetch, Delays: m.cfg.delays,
+		Ordering: m.cfg.ordering,
 	})
 	if err == nil {
 		m.mu.Lock()
@@ -154,6 +167,9 @@ func (m *member) run(consumer driver.Consumer) {
 // watchErrors returns true when an error ended the consumer and false when the member stopped.
 func (m *member) watchErrors(consumer driver.Consumer) bool {
 	for err := range consumer.Errors() {
+		if strings.Contains(err.Error(), "went back") {
+			m.t.Errorf("%s: %v", m.name, err) // the fake broker never truncates
+		}
 		if kind, _ := driver.Classify(err); kind == driver.KindNotification || m.stopping() {
 			continue
 		}
@@ -184,6 +200,15 @@ func (m *member) work(consumer driver.Consumer) {
 func (m *member) handle(message driver.InboundMessage, random *rand.Rand) {
 	p := partition{message.Destination, message.Ref.Partition}
 	offset, key := message.Ref.Offset, string(message.Key)
+	if m.cfg.ordering == driver.OrderingKey {
+		lock, _ := m.keys.LoadOrStore(keyID(p.topic, key), &sync.Mutex{})
+		lock.(*sync.Mutex).Lock()
+		defer lock.(*sync.Mutex).Unlock()
+	}
+	if message.Settle.(driver.Starter).Start() != nil {
+		return
+	}
+	m.broker.checkSpan(p, offset, m.cfg.span)
 	if delay := m.cfg.delays[message.Destination]; delay > 0 {
 		if early := time.Until(message.EnqueuedAt.Add(delay)); early > 0 {
 			m.broker.ledger.flagEarly(p, offset, early)
@@ -228,12 +253,12 @@ func final(err error) bool {
 	return err == nil || kind == driver.KindFatal
 }
 
-// ack settles the way the core does: a few rounds of ack, each followed by a requeue.
+// ack repeats a failed ack a few times. The record is handled, so it never goes back.
 func (m *member) ack(message driver.InboundMessage) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for range 3 {
-		if final(message.Settle.Ack(ctx)) || final(message.Settle.Nack(ctx, driver.NackOptions{Requeue: true})) {
+		if final(message.Settle.Ack(ctx)) {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)

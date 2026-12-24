@@ -46,7 +46,10 @@ func TestKafkaBacklogReportsLagHeadAndPreservesGroup(t *testing.T) {
 	waitForKafkaConsumerState(t, sub, "backlog consumer assignment", func() bool {
 		sub.mu.Lock()
 		defer sub.mu.Unlock()
-		return len(sub.owned) == 2
+		// The driver stores the first offset of an assignment by itself. Wait for that, so that a
+		// change after it can only come from Backlog. The empty topic never gets a stored offset.
+		o := sub.owned[partitionKey{destination: dest, partition: 0}]
+		return len(sub.owned) == 2 && o != nil && o.stored
 	})
 	reader := val.(driver.BacklogReader)
 

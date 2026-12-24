@@ -12,6 +12,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 
 	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/clock"
@@ -22,89 +23,75 @@ type partitionKey struct {
 	partition   int32
 }
 
-// consumer delivers at most one unsettled record per partition; settlers holds it. unsettled
-// counts the admission slots in use per destination and admitted is their sum. A requeued record
-// keeps the slot of the delivery it repeats, and requeued counts those records, so whatever
-// drops one must release its slot.
+// consumer hands out records of the partitions it owns, within the ordering and the budgets.
 //
-// pending holds records franz-go has already handed over and will not offer again. Every event
-// that can make a refused head admissible must hand it off or wake the poll loop.
+// A delivery holds one slot from its hand-out until it is settled or lost. unsettled counts slots per
+// destination and admitted is their sum. A requeue gives the slot back, and the record takes a new one
+// when it is handed out again. Every event that can make a record admissible ends in an admission call:
+// a fetch, a settlement, a stored position, the end of a hold, and a resume by the user.
 type consumer struct {
-	conn             *conn
-	client           *kgo.Client
-	cfg              driver.ConsumerConfig
-	group            string
-	instanceID       string
-	staticMembership bool
-	synthesizedGroup bool
-	destinations     []string
-	budgets          map[string]int
-	messages         chan driver.InboundMessage
-	errors           chan error
-	errorsMu         sync.Mutex
-	errorsClosed     bool
-	pollCtx          context.Context
-	cancelPoll       context.CancelFunc
-	pollDone         chan struct{}
-	stopDone         chan struct{}
-	userPaused       map[string]bool
+	conn                  *conn
+	client                *kgo.Client
+	cfg                   driver.ConsumerConfig
+	group                 string
+	instanceID            string
+	staticMembership      bool
+	synthesizedGroup      bool
+	destinations          []string
+	budgets               map[string]int
+	rules                 windowRules
+	messages              chan driver.InboundMessage
+	errors                chan error
+	errorsMu              sync.Mutex
+	errorsClosed          bool
+	pollCtx               context.Context
+	cancelPoll            context.CancelFunc
+	pollDone              chan struct{}
+	stopDone              chan struct{}
+	settlerCh             chan struct{}
+	rebalanceDrainTimeout time.Duration
+	clock                 clock.Clock
+	commitFn              commitSender
+	committer             offsetCommitter
+	stopRecommit          context.CancelFunc
+	backlogMu             sync.Mutex
+	backlogProbeToken     chan struct{}
+	backlogClient         *kgo.Client
+	backlogPartitions     map[string][]int32
+
+	mu               sync.Mutex // guards the fields below, and every ownership
+	owned            map[partitionKey]*ownership
+	order            []partitionKey       // the keys of owned, sorted
+	cursor           int                  // the last partition of order that got a turn
+	leftover         map[partitionKey]int // started deliveries whose ownership is closed
 	unsettled        map[string]int
 	admitted         int
-	// partitionPauses is the only source of partition fetch pauses. Read-ahead and head-hold
-	// share one set so that releasing one reason cannot reopen a partition still held for the
-	// other.
-	partitionPauses         map[partitionKey]partitionPauseSet
-	pending                 map[partitionKey][]*kgo.Record
-	heldUntil               map[partitionKey]time.Time
-	flushKeys               []partitionKey
-	lastAdmitted            partitionKey
-	settlers                map[partitionKey]*settler // the one unsettled delivery each partition may have
-	trackers                map[partitionKey]*ackTracker
-	owned                   map[partitionKey]bool
-	warned                  map[string]bool
-	requeued                map[partitionKey]int
-	settlerCh               chan struct{}
-	rebalanceDrainTimeout   time.Duration
-	clock                   clock.Clock
-	headTimer               clock.Timer
-	headTimerSet            bool
-	headTimerDue            time.Time
-	headTimerChanged        chan struct{}
-	committer               offsetCommitter
-	commitFn                commitSender
-	beforeRequeueCompletion func() // test seam; must not wait on c.mu while held
-	backlogMu               sync.Mutex
-	backlogProbeToken       chan struct{}
-	backlogClient           *kgo.Client
-	backlogPartitions       map[string][]int32
-	// Lock order: assignmentMu -> deliveryMu -> c.mu.
-	//
-	// assignmentMu keeps Release and the rebalance callbacks from interleaving partition by
-	// partition. deliveryMu covers admission through the send on messages, so teardown cannot
-	// close the channel under a sender.
-	assignmentMu      sync.Mutex
-	deliveryMu        sync.Mutex
-	mu                sync.Mutex
-	draining          bool
-	stopped           bool
-	pollCancel        context.CancelFunc
-	pollWakePending   bool
-	leaveRequested    atomic.Bool
-	leaveCtx          context.Context // never cancelled: the leave outlives the poll loop and its callers
-	leaveFn           func(context.Context) error
-	leaveStatic       func(ctx context.Context, group, instanceID string) error
-	leaveDynamic      func(ctx context.Context) error
-	leaveErr          error // written before leaveDone closes
-	leaveDone         chan struct{}
-	forwarderStopC    chan struct{}
-	forwarderStopOnce sync.Once
+	refused          bool // a budget refused a record since the last full admission pass
+	userPaused       map[string]bool
+	warned           map[string]bool
+	mustReport       []error // errors nothing repeats, waiting for room in errors
+	headTimer        clock.Timer
+	headTimerSet     bool
+	headTimerDue     time.Time
+	headTimerChanged chan struct{}
+	draining         bool
+	stopped          bool
+	callbacks        int   // revoke and lost callbacks in progress
+	stopErr          error // finished work that a drain could not store
+
+	leaveRequested atomic.Bool
+	leaveCtx       context.Context // never cancelled: the leave outlives the poll loop and its callers
+	leaveFn        func(context.Context) error
+	leaveStatic    func(ctx context.Context, group, instanceID string) error
+	leaveDynamic   func(ctx context.Context) error
+	leaveErr       error // written before leaveDone closes
+	leaveDone      chan struct{}
 }
 
 var (
 	errExclusiveConsumer = errors.New("exclusive consumer conflict")
 
 	_ driver.Consumer = (*consumer)(nil)
-	_ driver.Settler  = (*settler)(nil)
 )
 
 func newConsumer(ctx context.Context, connection *conn, cfg driver.ConsumerConfig) (*consumer, error) {
@@ -146,6 +133,7 @@ func newConsumer(ctx context.Context, connection *conn, cfg driver.ConsumerConfi
 	}
 
 	pollCtx, cancelPoll := context.WithCancel(context.Background())
+	recommitCtx, stopRecommit := context.WithCancel(context.Background())
 	c := &consumer{
 		conn:                  connection,
 		cfg:                   cfg,
@@ -163,25 +151,22 @@ func newConsumer(ctx context.Context, connection *conn, cfg driver.ConsumerConfi
 		stopDone:              make(chan struct{}),
 		leaveCtx:              context.Background(),
 		leaveDone:             make(chan struct{}),
-		forwarderStopC:        make(chan struct{}),
 		userPaused:            make(map[string]bool, len(cfg.Destinations)),
 		unsettled:             make(map[string]int, len(cfg.Destinations)),
-		partitionPauses:       make(map[partitionKey]partitionPauseSet),
-		pending:               make(map[partitionKey][]*kgo.Record),
-		heldUntil:             make(map[partitionKey]time.Time),
-		settlers:              make(map[partitionKey]*settler),
-		trackers:              make(map[partitionKey]*ackTracker),
-		owned:                 make(map[partitionKey]bool),
+		owned:                 make(map[partitionKey]*ownership),
+		leftover:              make(map[partitionKey]int),
+		committer:             offsetCommitter{turn: make(chan struct{}, 1)},
+		stopRecommit:          stopRecommit,
 		warned:                make(map[string]bool),
 		settlerCh:             make(chan struct{}, 1),
 		rebalanceDrainTimeout: drainTimeout,
-		requeued:              make(map[partitionKey]int),
 		clock:                 clock.NewReal(),
 		headTimerChanged:      make(chan struct{}, 1),
 		backlogProbeToken:     make(chan struct{}, 1),
 	}
 	c.leaveFn = c.leaveGroup
 	c.commitFn = c.sendCommits
+	c.rules = windowRules{ordering: cfg.Ordering, span: parsedOpts.maxUncommittedSpan, now: c.currentTime, due: c.dueTime}
 	for index, destination := range cfg.Destinations {
 		c.budgets[destination] = cfg.DestinationPrefetch(index)
 	}
@@ -190,6 +175,7 @@ func newConsumer(ctx context.Context, connection *conn, cfg driver.ConsumerConfi
 	client, err := kgo.NewClient(opts...)
 	if err != nil {
 		cancelPoll()
+		stopRecommit()
 		return nil, classify("consumer", driver.KindFatal, err)
 	}
 	// kgo.NewClient already started the group goroutines, and onPartitionsAssigned reads
@@ -201,26 +187,24 @@ func newConsumer(ctx context.Context, connection *conn, cfg driver.ConsumerConfi
 	defer func() {
 		if !reserved {
 			cancelPoll()
+			stopRecommit()
 			client.Close()
 		}
 	}()
 	c.leaveStatic = func(ctx context.Context, group, instanceID string) error {
-		// Stop this member's group loop first, then remove the member by instance ID.
-		// LeaveGroupContext is the only call that stops the loop without closing the client, and
-		// for a static member it normally sends no LeaveGroup request, so the admin call does
-		// the removal. In the other order the loop can re-join with the same instance ID and
-		// hold the partitions while nothing polls them.
+		// Stop this member's group loop first, then remove the member. LeaveGroupContext is the
+		// only call that stops the loop without closing the client, and for a static member it
+		// normally sends no LeaveGroup request. In the other order the loop can re-join with the
+		// same instance ID and hold the partitions while nothing polls them.
 		//
-		// If the stop fails, do not send the admin leave anyway, for the same reason. The broker
+		// If the stop fails, do not send the leave anyway, for the same reason. The broker
 		// then expires the member on its session timeout, and the caller sees the error.
 		if err := client.LeaveGroupContext(ctx); err != nil {
 			return err
 		}
-		responses, err := kadm.NewClient(connection.client).LeaveGroup(ctx, kadm.LeaveGroup(group).InstanceIDs(instanceID))
-		if err != nil {
-			return err
-		}
-		return responses.Error()
+		// Read the member ID only now: a join that finished meanwhile would have changed it.
+		memberID, _ := client.GroupMetadata()
+		return leaveStaticMember(ctx, connection.client, group, instanceID, memberID)
 	}
 	c.leaveDynamic = func(ctx context.Context) error {
 		return c.client.LeaveGroupContext(ctx)
@@ -233,6 +217,7 @@ func newConsumer(ctx context.Context, connection *conn, cfg driver.ConsumerConfi
 	}
 	reserved = true
 	go c.headHoldLoop()
+	go c.recommitLoop(recommitCtx) //nolint:contextcheck // ends with the leave, not with the caller
 	//nolint:contextcheck // consumer-owned cancellation context
 	go c.poll(pollCtx)
 	return c, nil
@@ -278,11 +263,13 @@ func (c *consumer) setUserPaused(destinations []string, paused bool) error {
 		} else {
 			delete(c.userPaused, destination)
 			c.client.ResumeFetchTopics(destination)
-			c.wakePollLocked()
 		}
 	}
 	if !paused {
-		c.wakePollLocked()
+		c.admitAllLocked()
+		for _, o := range c.owned {
+			c.syncPauseLocked(o)
+		}
 	}
 	return nil
 }
@@ -386,20 +373,58 @@ func (c *conn) removeConsumer(csm *consumer) {
 	c.mu.Unlock()
 }
 
-func (c *consumer) sendError(err error) {
+// leaveStaticMember removes one member. It names the member ID as well as the instance ID: with the
+// instance ID alone the broker removes whoever holds it now, which may be a new instance that has
+// already taken over.
+func leaveStaticMember(ctx context.Context, client *kgo.Client, group, instanceID, memberID string) error {
+	if memberID == "" {
+		return nil // it never joined
+	}
+	request := kmsg.NewPtrLeaveGroupRequest()
+	request.Group = group
+	member := kmsg.NewLeaveGroupRequestMember()
+	member.MemberID, member.InstanceID = memberID, &instanceID
+	request.Members = append(request.Members, member)
+	response, err := request.RequestWith(ctx, client)
+	if err != nil {
+		return err
+	}
+	err = kerr.ErrorForCode(response.ErrorCode)
+	for _, left := range response.Members {
+		err = errors.Join(err, kerr.ErrorForCode(left.ErrorCode))
+	}
+	if errors.Is(err, kerr.FencedInstanceID) {
+		return nil // another client has taken over the instance ID
+	}
+	return err
+}
+
+// reportLocked sends an error that nothing repeats. If the buffer is full, recommitLoop offers it
+// again.
+func (c *consumer) reportLocked(err error) {
+	c.mustReport = append(c.mustReport, err)
+	c.offerReportsLocked()
+}
+
+func (c *consumer) offerReportsLocked() {
+	c.mustReport = slices.DeleteFunc(c.mustReport, c.sendError)
+}
+
+// sendError reports whether err was accepted. It is also true when nobody can receive it any more.
+func (c *consumer) sendError(err error) bool {
 	if err == nil {
-		return
+		return true
 	}
 	kind, classified := driver.Classify(err)
 	c.errorsMu.Lock()
 	defer c.errorsMu.Unlock()
 	if c.errorsClosed {
-		return
+		return true
 	}
 	if classified && (kind == driver.KindFatal || kind == driver.KindNotFound || kind == driver.KindTooLarge || kind == driver.KindPermission) {
 		select {
 		case c.errors <- err:
-			return
+			return true
 		default:
 		}
 		// Evict the oldest error to make room, unless it is fatal and the new one is not: the
@@ -415,6 +440,8 @@ func (c *consumer) sendError(err error) {
 	}
 	select {
 	case c.errors <- err:
+		return true
 	default:
+		return false
 	}
 }

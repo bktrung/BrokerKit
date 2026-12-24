@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,85 +14,35 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
-// claimPollWake registers cancel as the interrupt for the poll about to start, or reports that a
-// wake is already pending. A wake can land after flushPending and before this call. Without the
-// pending flag it would be lost, and the loop would block on a broker that has nothing left to
-// send while it still holds the records the wake was for.
-func (c *consumer) claimPollWake(cancel context.CancelFunc) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.pollWakePending {
-		c.pollWakePending = false
-		return true
-	}
-	c.pollCancel = cancel
-	return false
-}
-
-// releasePollWake forgets the interrupt. A wake that races this call cancels a poll that has
-// already returned, which is harmless.
-func (c *consumer) releasePollWake() {
-	c.mu.Lock()
-	c.pollCancel = nil
-	c.mu.Unlock()
-}
-
-// wakePollLocked makes the loop run another admission pass. It never blocks: a wake that finds
-// no poll in flight is kept for the next one.
-func (c *consumer) wakePollLocked() {
-	c.pollWakePending = true
-	if c.pollCancel != nil {
-		c.pollCancel()
-	}
-}
-
 func (c *consumer) poll(ctx context.Context) {
 	defer close(c.pollDone)
+	// A cancelled poll can still block rebalances.
 	defer c.client.AllowRebalance()
 	for {
-		if !c.flushPending() {
-			return
-		}
-		c.syncReadAheadPauses()
-
-		fetchCtx, cancelFetch := context.WithCancel(ctx)
-		if c.claimPollWake(cancelFetch) {
-			cancelFetch()
-			continue
-		}
-		fetches := c.client.PollRecords(fetchCtx, 0)
-		woken := fetchCtx.Err() != nil && ctx.Err() == nil
-		cancelFetch()
-		c.releasePollWake()
+		fetches := c.client.PollRecords(ctx, 0)
 		if ctx.Err() != nil || fetches.IsClientClosed() {
-			c.client.AllowRebalance()
 			return
 		}
-		if !c.handleFetches(fetches, woken) {
+		if !c.handleFetches(fetches) {
 			return
 		}
 	}
 }
 
-func (c *consumer) handleFetches(fetches kgo.Fetches, bounded bool) bool {
-	c.mu.Lock()
-	if c.pending == nil {
-		c.pending = make(map[partitionKey][]*kgo.Record)
-	}
-	// Append under c.mu so owed offsets are visible before any ackTracker initializes.
-	fetches.EachRecord(func(record *kgo.Record) {
-		key := partitionKey{destination: record.Topic, partition: record.Partition}
-		c.pending[key] = append(c.pending[key], record)
-	})
-	c.mu.Unlock()
+// handleFetches stores what a poll returned and hands out what the rules allow. It returns false when
+// a fetch error ends the poll loop.
+func (c *consumer) handleFetches(fetches kgo.Fetches) bool {
 	defer c.client.AllowRebalance()
-
+	c.storeRecords(fetches)
 	for _, fetchErr := range fetches.Errors() {
-		if bounded && (errors.Is(fetchErr.Err, context.DeadlineExceeded) || errors.Is(fetchErr.Err, context.Canceled)) {
-			continue
-		}
+		var truncated *kgo.ErrDataLoss
 		kind := kafkaErrorKind(fetchErr.Err)
-		if kind != driver.KindTransient {
+		switch {
+		case errors.As(fetchErr.Err, &truncated):
+			// A consumer that starts below a truncation point gets this too. Reported as transient,
+			// it would make the core replace that consumer again and again.
+			kind = driver.KindNotification
+		case kind != driver.KindTransient:
 			kind = driver.KindFatal
 		}
 		c.sendError(classify("consumer", kind, fmt.Errorf("kafka fetch %s[%d]: %w", fetchErr.Topic, fetchErr.Partition, fetchErr.Err)))
@@ -104,38 +53,34 @@ func (c *consumer) handleFetches(fetches kgo.Fetches, bounded bool) bool {
 	return true
 }
 
-// flushPending offers every queued partition head once, in key order starting after
-// lastAdmitted. Map order would share a contended slot only on average; this order gives every
-// waiting partition a turn before any gets a second one. One pass is enough: a delivered
-// partition admits nothing more until it settles, and settlement hands off or wakes the loop.
-func (c *consumer) flushPending() bool {
+func (c *consumer) storeRecords(fetches kgo.Fetches) {
 	c.mu.Lock()
-	keys := c.flushKeys[:0]
-	for key := range c.pending {
-		keys = append(keys, key)
-	}
-	last := c.lastAdmitted
-	c.mu.Unlock()
-	c.flushKeys = keys
-	slices.SortFunc(keys, comparePartitionKeys)
-	start, found := slices.BinarySearchFunc(keys, last, comparePartitionKeys)
-	if found {
-		start++
-	}
-	for i := range keys {
-		if c.deliverNext(keys[(start+i)%len(keys)]) == headStopped {
-			return false
+	defer c.mu.Unlock()
+	touched := make(map[*ownership]struct{})
+	fetches.EachRecord(func(record *kgo.Record) {
+		key := partitionKey{destination: record.Topic, partition: record.Partition}
+		o := c.owned[key]
+		if o == nil {
+			return // the next owner fetches it again
 		}
-	}
-	return true
-}
-
-// deliverNext delivers key's head, dropping records its cursor already passed.
-func (c *consumer) deliverNext(key partitionKey) headOutcome {
-	for {
-		if outcome := c.deliverHead(key); outcome != headSkipped {
-			return outcome
+		if o.fetched(record) {
+			touched[o] = struct{}{}
+			return
 		}
+		// The log was truncated or recreated. Going on in place could skip records: the client
+		// resumes at the truncation point, which can lie above some that nobody finished. A new
+		// consumer starts at the stored position instead, so give the partition up and ask the core
+		// for one.
+		last := o.last
+		c.abandonLocked(o)
+		delete(touched, o)
+		c.reportLocked(classify("consumer", driver.KindTransient, fmt.Errorf(
+			"kafka offsets of %s[%d] went back from %d to %d; the log was truncated or recreated",
+			record.Topic, record.Partition, last, record.Offset)))
+	})
+	c.admitAllLocked()
+	for o := range touched {
+		c.syncPauseLocked(o)
 	}
 }
 
@@ -146,137 +91,70 @@ func comparePartitionKeys(a, b partitionKey) int {
 	return cmp.Compare(a.partition, b.partition)
 }
 
-func (c *consumer) isRecordStaleLocked(record *kgo.Record) bool {
-	return !c.owned[partitionKey{destination: record.Topic, partition: record.Partition}]
-}
-
-// releaseSlotsLocked returns admission slots. It reports whether that freed a slot other
-// partitions may be waiting for, because the total or the destination's budget was full. In that
-// case it has already woken the poll loop, since any partition may be the one that was refused.
-func (c *consumer) releaseSlotsLocked(destination string, slots int) (contended bool) {
-	charged := c.unsettled[destination]
-	slots = min(slots, charged)
-	budget := c.budgets[destination]
-	if slots > 0 {
-		c.unsettled[destination] = charged - slots
-		wasFull := c.cfg.Prefetch > 0 && c.admitted >= c.cfg.Prefetch
-		c.admitted -= slots
-		contended = (wasFull && c.admitted < c.cfg.Prefetch) || (budget > 0 && charged >= budget && charged-slots < budget)
-		if contended {
-			c.wakePollLocked()
+// admitAllLocked hands out records until nothing more is allowed. Each partition gets one record per
+// turn, starting after the last one served, so a busy partition cannot take every slot.
+func (c *consumer) admitAllLocked() {
+	c.refused = false
+	for idle := 0; idle < len(c.order); {
+		if c.cfg.Prefetch > 0 && c.admitted >= c.cfg.Prefetch {
+			c.refused = true
+			return
+		}
+		c.cursor = (c.cursor + 1) % len(c.order)
+		if c.admitOneLocked(c.owned[c.order[c.cursor]]) {
+			idle = 0
+		} else {
+			idle++
 		}
 	}
-	return contended
 }
 
-type headOutcome uint8
-
-const (
-	headHeld headOutcome = iota
-	// headSkipped: the offset was already committed, so the record left the queue without a
-	// delivery or a slot.
-	headSkipped
-	headDelivered
-	headStopped
-)
-
-// deliverHead is the one admission step. The poll loop and settling callers (handOff) both run
-// it.
-//
-// Admission, the queue pop and the charge share one critical section, which keeps partition
-// order. If the pop came first: the poll loop pops record 1 and unlocks; a settling caller pops
-// record 2, sees no delivery outstanding, takes deliveryMu first and delivers record 2 before
-// record 1. Here the second caller finds record 1 still queued, or already charged.
-//
-// The send happens under deliveryMu so teardown cannot close the channel under it. Every message
-// in the channel holds a slot and the channel is sized to the admission budget, so the send does
-// not wait for a reader.
-func (c *consumer) deliverHead(key partitionKey) headOutcome {
-	c.deliveryMu.Lock()
-	defer c.deliveryMu.Unlock()
-	c.mu.Lock()
-	if c.stopped || c.draining {
-		c.mu.Unlock()
-		return headStopped
-	}
-	records := c.pending[key]
-	if len(records) == 0 {
-		delete(c.pending, key)
-		c.mu.Unlock()
-		return headHeld
-	}
-	record := records[0]
-	if c.isRecordStaleLocked(record) {
-		// All records in this queue are of one partition, so a stale head makes the whole queue
-		// stale. The partition's next owner fetches them again.
-		delete(c.pending, key)
-		c.clearHeadHoldLocked(key)
-		c.mu.Unlock()
-		return headHeld
-	}
-	if !c.admissionLocked(record) {
-		c.mu.Unlock()
-		return headHeld
-	}
-	if len(records) == 1 {
-		delete(c.pending, key)
-	} else {
-		// Do not let the backing array retain the delivered record and its fetch data.
-		records[0] = nil
-		c.pending[key] = records[1:]
-	}
-	tracker := c.trackerForLocked(record)
-	reused := c.requeued[key] > 0
-	if !reused && tracker.CommitPoint() > record.Offset {
-		c.mu.Unlock()
-		return headSkipped
-	}
-	if reused {
-		c.requeued[key]--
-		if c.requeued[key] == 0 {
-			delete(c.requeued, key)
-		}
-	}
-	// Retain the fetched record for requeue; inboundMessage deep-copies for the caller.
-	s := &settler{owner: c, record: record, tracker: tracker, key: key}
-	c.settlers[key] = s
-	if !reused {
-		c.unsettled[record.Topic]++
-		c.admitted++
-		c.lastAdmitted = key
-	}
-	message := inboundMessage(record, s, c.currentTime())
-	c.mu.Unlock()
-	select {
-	case <-c.forwarderStopC:
-		// This message never reached a caller, so nothing else can release its slot, including
-		// one kept from a requeue.
-		c.abortSettler(s)
-		return headStopped
-	case c.messages <- message:
-		return headDelivered
-	}
-}
-
-// handOff emits key's next record from the goroutine that just settled the partition, which is
-// the event that made it admissible. Waking the poll loop instead would cost a cancelled fetch
-// wait and a full pass per settlement.
-//
-// Callers skip handOff when releaseSlotsLocked reported contention. Otherwise a busy partition
-// can starve the rest: A holds the last slot and has a backlog, and B's head was refused for
-// want of it. A's Ack frees the slot and wakes the loop, but the settling goroutine admits A's
-// next record before the loop returns from its poll, so B is refused again for as long as A has
-// records. The loop visits partitions in turn, so it decides who gets a contended slot.
-//
-// The read-ahead pause is reconciled here too, because the loop may stay parked in its poll
-// while handoffs drain the queue of a paused partition.
-func (c *consumer) handOff(key partitionKey) {
-	if c.deliverNext(key) == headStopped {
+// admitAfterLocked runs after an event on one partition: a settlement, or a stored position. One
+// event can unblock many records, for example when the commit point moves past a slow one. If a
+// budget has refused a record since the last full pass, another partition may be waiting for the slot
+// that just became free, so every partition gets its turn.
+func (c *consumer) admitAfterLocked(key partitionKey) {
+	if c.refused {
+		c.admitAllLocked()
 		return
 	}
-	c.mu.Lock()
-	c.syncReadAheadPauseLocked(key)
-	c.mu.Unlock()
+	// This is the partition's current ownership, not the one of a late settlement.
+	if o := c.owned[key]; o != nil {
+		for c.admitOneLocked(o) {
+		}
+	}
+}
+
+// admitOneLocked hands out the partition's next record, if its rules and the budgets allow one. The
+// send never blocks: every message in the channel holds a slot, and the channel has room for all
+// slots.
+func (c *consumer) admitOneLocked(o *ownership) bool {
+	topic := o.key.destination
+	if c.draining || c.stopped || c.userPaused[topic] {
+		return false
+	}
+	held := o.heldUntil
+	e := o.next(c.leftover[o.key])
+	if !o.heldUntil.Equal(held) {
+		c.syncHeadTimerLocked()
+	}
+	admitted := false
+	switch {
+	case e == nil:
+	case (c.cfg.Prefetch > 0 && c.admitted >= c.cfg.Prefetch) || c.unsettled[topic] >= max(c.budgets[topic], 1):
+		c.refused = true
+	default:
+		s := &settler{owner: c, own: o, entry: e}
+		// Keep the fetched record for a requeue. inboundMessage copies it for the caller.
+		message := inboundMessage(e.record, s, c.currentTime())
+		o.admit(e, s)
+		c.unsettled[topic]++
+		c.admitted++
+		c.messages <- message
+		admitted = true
+	}
+	c.syncPauseLocked(o)
+	return admitted
 }
 
 func formatKafkaRef(topic string, partition int32, offset int64) string {

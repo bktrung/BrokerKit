@@ -217,7 +217,7 @@ func TestMaintenanceLessDriverSkipsMaintenanceChecksLoudly(t *testing.T) {
 }
 
 func TestInspectorAndManifestValidation(t *testing.T) {
-	if err := validateInspectorDelta(BrokerView{}, BrokerView{}, BrokerView{}, BrokerView{}, 2); err == nil {
+	if err := validateInspectorDelta(BrokerView{}, BrokerView{}, BrokerView{}, BrokerView{}, BrokerView{}, 2); err == nil {
 		t.Fatal("zero inspector passed self-check")
 	}
 	if err := validateInspectorFactory(nil, errors.New("admin unavailable")); err == nil || !strings.Contains(err.Error(), "admin unavailable") {

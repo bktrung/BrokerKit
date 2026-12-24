@@ -113,6 +113,7 @@ const (
 	ruleLost           = "record never handled"
 	ruleShortCommit    = "committed offset does not cover the finished records"
 	ruleUnknown        = "delivery of a record that is not in the log"
+	ruleSpan           = "record started too far above the stored position"
 	ruleEarly          = "delayed record delivered before it was due"
 )
 
@@ -249,6 +250,16 @@ func (l *ledger) judgeCommit(req *kmsg.OffsetCommitRequest, p partition, offset 
 		if name, ok := owner(p); !ok {
 			l.flagLocked(ruleStaleOwner, "%s commit %d by %q, owned by %q", p, offset, req.MemberID, name)
 		}
+	}
+}
+
+func (l *ledger) judgeSpan(p partition, offset, stored int64, span int) {
+	l.awaitKnown(p, offset)
+	defer l.mu.Unlock()
+	log := l.logs[p]
+	first, _ := slices.BinarySearch(log.offsets, stored)
+	if ahead := log.index[offset] - first; ahead >= span {
+		l.flagLocked(ruleSpan, "%s offset %d is %d records above the stored position %d", p, offset, ahead, stored)
 	}
 }
 

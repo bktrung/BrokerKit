@@ -52,9 +52,21 @@ func kafkaRequeueActive(ctx context.Context, conn *conn, kind conformance.FaultK
 			item.mu.Unlock()
 			continue
 		}
-		settlers := make([]*settler, 0, len(item.settlers))
-		for _, settler := range item.settlers {
-			settlers = append(settlers, settler)
+		// A delivery nobody has received keeps its slot: requeuing it would hand the record out
+		// again while its first message is still in the channel, which then could overflow.
+		unread := make(map[*settler]bool, len(item.messages))
+		for range len(item.messages) {
+			message := <-item.messages
+			unread[message.Settle.(*settler)] = true
+			item.messages <- message
+		}
+		var settlers []*settler
+		for _, o := range item.owned {
+			for _, e := range o.entries {
+				if e.delivery != nil && !unread[e.delivery] {
+					settlers = append(settlers, e.delivery)
+				}
+			}
 		}
 		item.mu.Unlock()
 		for _, settler := range settlers {

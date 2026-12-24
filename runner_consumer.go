@@ -98,7 +98,7 @@ func openRunnerConsumerWith(r *Runner, waitCtx, genCtx context.Context, prefetch
 		Prefetch:       prefetch,
 		PerDestination: perDestination,
 		Delays:         destinationDelays(topology),
-		Ordering:       driverOrdering(r.subscription.Mode),
+		Ordering:       driverOrdering(r.subscription.Mode, effective),
 		Effective:      &effective,
 		StartAt:        driver.StartEarliest,
 	})
@@ -111,7 +111,13 @@ func openRunnerConsumerWith(r *Runner, waitCtx, genCtx context.Context, prefetch
 	return consumer, epoch, nil
 }
 
-func driverOrdering(mode Mode) driver.Ordering {
+// driverOrdering asks a partitioned broker for order by partition whatever the mode is. The Kafka
+// driver can hand out many records of a partition at once, but delivery stays as it was until the core
+// handles a failed ack without asking for the message again.
+func driverOrdering(mode Mode, capabilities driver.Capabilities) driver.Ordering {
+	if capabilities.ConsumerScaling == driver.ScalingPartitionBound && capabilities.OrderedByPartition {
+		return driver.OrderingPartition
+	}
 	switch mode {
 	case OrderedByKey:
 		return driver.OrderingKey

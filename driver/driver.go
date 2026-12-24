@@ -306,7 +306,8 @@ const (
 	OrderingKey
 	// OrderingPartition asks for the messages of a broker partition in the order
 	// the broker stores them, with one outstanding at a time across the whole
-	// group. A destination without partitions counts as one.
+	// group, except while a handler outlives an orderly handover. A destination
+	// without partitions counts as one.
 	OrderingPartition
 )
 

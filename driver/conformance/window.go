@@ -37,13 +37,7 @@ func runWindow(group *groupContext) {
 				return false, "returned " + returned
 			}
 		})
-		for {
-			message, ok := receiveWithin(group, next, group.stabilityWindow)
-			if !ok {
-				break
-			}
-			ackMessage(t, group, message)
-		}
+		drainRepeats(t, group, next)
 		group.record(BehaviorEvent{ID: "window-gap", Outcome: "returned", FinalDestination: dest})
 	})
 
@@ -60,8 +54,33 @@ func runWindow(group *groupContext) {
 			t.Fatalf("Stop() = %v", err)
 		}
 		next := windowConsumer(t, group, dest, driver.OrderingNone, 3)
-		assertNoDelivery(t, group, next, "delivery of a message acknowledged before Stop")
+		// A quiet wait would also pass while the consumer is still joining its group. The next
+		// message shows that it has joined.
+		publishEach(t, group, producer, dest, "d")
+		ackMessage(t, group, receiveBody(t, group, next, "d"))
 		group.record(BehaviorEvent{ID: "window-stop", Outcome: "stored", FinalDestination: dest})
+	})
+
+	group.Check("Stop leaves a message handed back to the next consumer", func(t *testing.T) {
+		dest := group.dest("window.stop-requeued")
+		producer := newWindowProducer(t, group, dest)
+		requireWindow(t, group, driver.OrderingNone, 3)
+		consumer := windowConsumer(t, group, dest, driver.OrderingNone, 3)
+		publishEach(t, group, producer, dest, "a", "b", "c")
+		messages := receiveMessages(t, group, consumer, 3)
+		if err := consumer.Drain(group.ctx); err != nil {
+			t.Fatalf("Drain() = %v", err)
+		}
+		mustNack(t, group, messages[0], driver.NackOptions{Requeue: true})
+		ackMessage(t, group, messages[2])
+		ackMessage(t, group, messages[1])
+		if err := consumer.Stop(group.ctx); err != nil {
+			t.Fatalf("Stop() = %v", err)
+		}
+		next := windowConsumer(t, group, dest, driver.OrderingNone, 3)
+		ackMessage(t, group, receiveBody(t, group, next, string(messages[0].Body)))
+		drainRepeats(t, group, next)
+		group.record(BehaviorEvent{ID: "window-stop-requeued", Outcome: "returned", FinalDestination: dest})
 	})
 
 	group.Check("partition ordering keeps one message outstanding", func(t *testing.T) {
@@ -110,6 +129,9 @@ func runWindow(group *groupContext) {
 		// A driver may hand out a key's messages together and leave running them one by one to the
 		// caller. Only one that holds the successor back decides what comes next.
 		if early, ok := receiveWithin(group, consumer, group.stabilityWindow); ok {
+			if string(early.Body) != "two" {
+				t.Fatalf("second delivery = %q, want %q", early.Body, "two")
+			}
 			mustNack(t, group, first, driver.NackOptions{Requeue: true})
 			ackMessage(t, group, receiveBody(t, group, consumer, "one"))
 			ackMessage(t, group, early)
@@ -168,11 +190,23 @@ func runWindow(group *groupContext) {
 	})
 }
 
+// drainRepeats acknowledges the messages that came back because their positions could not be stored.
+func drainRepeats(t *testing.T, group *groupContext, consumer driver.Consumer) {
+	t.Helper()
+	for {
+		message, ok := receiveWithin(group, consumer, group.stabilityWindow)
+		if !ok {
+			return
+		}
+		ackMessage(t, group, message)
+	}
+}
+
 // requireWindow skips a check that needs count messages of one partition outstanding when the
 // driver never delivers that many.
 func requireWindow(t *testing.T, group *groupContext, ordering driver.Ordering, count int) {
 	t.Helper()
-	if deliveryCeiling(group.factoryCapabilities, ordering, 1, count) < count {
+	if deliveryCeiling(ordering, 1, count) < count {
 		group.Skip(t, group.currentCheck, "the driver keeps one message outstanding per partition")
 	}
 }

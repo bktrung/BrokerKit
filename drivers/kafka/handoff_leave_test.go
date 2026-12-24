@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kerr"
-	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/clock"
@@ -24,7 +23,7 @@ func TestTeardownAfterAFailedLeave(t *testing.T) {
 		{name: "Stop", teardown: (*consumer).Stop},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := newLeaveTestConsumer(t, newLeaveTestConnection("leave-failed"), "leave-failed", 1)
+			c := newTestWindow(t, driver.ConsumerConfig{Destinations: []string{"leave-failed"}, Prefetch: 1}).consumer
 			c.leaveFn = func(context.Context) error { return kerr.CoordinatorNotAvailable }
 
 			if err := tc.teardown(c, context.Background()); !errors.Is(err, kerr.CoordinatorNotAvailable) {
@@ -81,7 +80,7 @@ func TestReleaseTreatsUnknownMemberAsLeft(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := newLeaveTestConsumer(t, newLeaveTestConnection("leave-unknown-member"), "leave-unknown-member", 1)
+			c := newTestWindow(t, driver.ConsumerConfig{Destinations: []string{"leave-unknown-member"}, Prefetch: 1}).consumer
 			c.leaveFn = c.leaveGroup
 			tc.install(c)
 
@@ -114,7 +113,7 @@ func TestTeardownKeepsConsumerWhenCallerContextEndsFirst(t *testing.T) {
 		{name: "Stop_in_drain", teardown: (*consumer).Stop},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := newLeaveTestConsumer(t, newLeaveTestConnection("leave-ctx"), "leave-ctx", 1)
+			c := newTestWindow(t, driver.ConsumerConfig{Destinations: []string{"leave-ctx"}, Prefetch: 1}).consumer
 			release := make(chan struct{})
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -143,7 +142,7 @@ func TestTeardownKeepsConsumerWhenCallerContextEndsFirst(t *testing.T) {
 		})
 	}
 	t.Run("Stop_after_canceled_Drain", func(t *testing.T) {
-		c := newLeaveTestConsumer(t, newLeaveTestConnection("stop-ctx"), "stop-ctx", 1)
+		c := newTestWindow(t, driver.ConsumerConfig{Destinations: []string{"stop-ctx"}, Prefetch: 1}).consumer
 		release := make(chan struct{})
 		drainCtx, cancelDrain := context.WithCancel(context.Background())
 		defer cancelDrain()
@@ -186,7 +185,7 @@ func TestTeardownKeepsConsumerWhenCallerContextEndsFirst(t *testing.T) {
 }
 
 func TestWaitForLeavePrefersAFinishedOutcome(t *testing.T) {
-	c := newLeaveTestConsumer(t, newLeaveTestConnection("leave-tie"), "leave-tie", 1)
+	c := newTestWindow(t, driver.ConsumerConfig{Destinations: []string{"leave-tie"}, Prefetch: 1}).consumer
 	wantErr := errors.New("leave failed")
 	c.leaveRequested.Store(true)
 	c.leaveErr = wantErr
@@ -202,7 +201,7 @@ func TestWaitForLeavePrefersAFinishedOutcome(t *testing.T) {
 }
 
 func TestStopAfterDrainTearsDownAfterAFailedLeave(t *testing.T) {
-	c := newLeaveTestConsumer(t, newLeaveTestConnection("stop-after-drain"), "stop-after-drain", 1)
+	c := newTestWindow(t, driver.ConsumerConfig{Destinations: []string{"stop-after-drain"}, Prefetch: 1}).consumer
 	c.leaveFn = func(context.Context) error { return kerr.CoordinatorNotAvailable }
 	if err := c.Drain(context.Background()); !errors.Is(err, kerr.CoordinatorNotAvailable) || !leaveTestConsumerRegistered(c) {
 		t.Fatalf("Drain = %v registered=%t", err, leaveTestConsumerRegistered(c))
@@ -210,56 +209,6 @@ func TestStopAfterDrainTearsDownAfterAFailedLeave(t *testing.T) {
 	if err := c.Stop(context.Background()); !errors.Is(err, kerr.CoordinatorNotAvailable) || leaveTestConsumerRegistered(c) {
 		t.Fatalf("Stop = %v registered=%t", err, leaveTestConsumerRegistered(c))
 	}
-}
-
-func newLeaveTestConnection(string) *conn {
-	return &conn{consumers: make(map[*consumer]struct{})}
-}
-
-// newLeaveTestConsumer builds a consumer with no poll loop, so pollDone starts closed. Its
-// client never dials.
-func newLeaveTestConsumer(t *testing.T, connection *conn, destination string, budget int) *consumer {
-	t.Helper()
-	client, err := kgo.NewClient(kgo.SeedBrokers("localhost:1"), noDialKafkaOption())
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
-	t.Cleanup(client.Close)
-	pollDone := make(chan struct{})
-	close(pollDone)
-	c := &consumer{
-		conn:            connection,
-		client:          client,
-		cfg:             driver.ConsumerConfig{Destinations: []string{destination}, Prefetch: budget},
-		group:           "leave-test-group",
-		destinations:    []string{destination},
-		budgets:         map[string]int{destination: budget},
-		messages:        make(chan driver.InboundMessage, max(budget, 1)),
-		errors:          make(chan error, 1),
-		pollDone:        pollDone,
-		stopDone:        make(chan struct{}),
-		userPaused:      make(map[string]bool),
-		unsettled:       make(map[string]int),
-		settlers:        make(map[partitionKey]*settler),
-		trackers:        make(map[partitionKey]*ackTracker),
-		owned:           make(map[partitionKey]bool),
-		requeued:        make(map[partitionKey]int),
-		partitionPauses: make(map[partitionKey]partitionPauseSet),
-		pending:         make(map[partitionKey][]*kgo.Record),
-		heldUntil:       make(map[partitionKey]time.Time),
-		settlerCh:       make(chan struct{}, 1), commitFn: commitNothing,
-		clock:      clock.NewReal(),
-		cancelPoll: func() {},
-		leaveCtx:   context.Background(),
-		leaveDone:  make(chan struct{}),
-
-		forwarderStopC: make(chan struct{}),
-		leaveFn:        func(context.Context) error { return nil },
-	}
-	connection.mu.Lock()
-	connection.consumers[c] = struct{}{}
-	connection.mu.Unlock()
-	return c
 }
 
 func leaveTestConsumerRegistered(c *consumer) bool {

@@ -24,7 +24,7 @@ func TestConformance(t *testing.T) {
 	// RebalanceDrainTimeout must cover a retried leave. A leave right after an assignment can
 	// cancel the session while its offset fetch is in flight. The client then closes that
 	// connection and sends the leave again after its first retry backoff, about 250ms.
-	conformance.Run(t, conformance.Suite{
+	report := conformance.Run(t, conformance.Suite{
 		Driver: delayRecordingDriver{},
 		Config: driver.Config{
 			Endpoints:             []string{kafkaEndpoint},
@@ -45,6 +45,15 @@ func TestConformance(t *testing.T) {
 			return newDeadlineFixture(raw)
 		},
 	})
+	// The window checks skip themselves for a driver that never holds several records of a
+	// partition. This one does, so a skip means that they stopped testing it.
+	for _, profile := range report.Profiles {
+		for _, group := range profile.Groups {
+			if group.Name == "window" && len(group.Skipped) > 0 {
+				t.Errorf("%s profile skipped window checks: %+v", profile.Profile, group.Skipped)
+			}
+		}
+	}
 }
 
 type delayDeclaration struct {
@@ -173,6 +182,7 @@ func kafkaInspector(raw driver.Conn) (conformance.Inspect, error) {
 		var (
 			sharedGroup string
 			unsettled   int64
+			finished    int64 // settled behind an earlier record, so the stored position has not passed them
 		)
 		matches := 0
 		for _, consumer := range active {
@@ -187,6 +197,16 @@ func kafkaInspector(raw driver.Conn) (conformance.Inspect, error) {
 				}
 				matches++
 				unsettled += int64(consumer.unsettled[destination])
+				for key, o := range consumer.owned {
+					if key.destination != destination {
+						continue
+					}
+					for _, e := range o.entries {
+						if e.state == entrySettled {
+							finished++
+						}
+					}
+				}
 			}
 			consumer.mu.Unlock()
 		}
@@ -247,6 +267,7 @@ func kafkaInspector(raw driver.Conn) (conformance.Inspect, error) {
 		// subtract the not-yet-due records counted as Auxiliary, so Ready is the
 		// count a caller can still ask for.
 		ready -= unsettled
+		ready -= finished
 		ready -= auxiliary
 		if ready < 0 {
 			ready = 0

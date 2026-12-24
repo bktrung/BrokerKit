@@ -62,7 +62,11 @@ func openTestConsumer(t *testing.T, ctx context.Context, c *conn, cfg driver.Con
 	return sub
 }
 
-func closeKafkaConsumer(value driver.Consumer) { value.(*consumer).client.Close() }
+func closeKafkaConsumer(value driver.Consumer) {
+	c := value.(*consumer)
+	c.stopRecommit()
+	c.client.Close()
+}
 
 func ackOrFatal(t *testing.T, ctx context.Context, msg driver.InboundMessage) {
 	t.Helper()
@@ -128,8 +132,8 @@ func waitForDeferredPause(t *testing.T, value driver.Consumer, dest string) {
 	waitForKafkaConsumerState(t, c, "head hold pause", func() bool {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		_, paused := c.partitionPauses[key][partitionPauseHeadHold]
-		return paused
+		o := c.owned[key]
+		return o != nil && !o.heldUntil.IsZero() && o.paused
 	})
 }
 
@@ -304,6 +308,7 @@ func TestConsumerRequeueIsDeliveredAheadOfTheQueuedRecords(t *testing.T) {
 	p := openTestProducer(t, ctx, c, c.Capabilities())
 	sub := openTestConsumer(t, ctx, c, driver.ConsumerConfig{
 		Group: group, Destinations: []string{topic}, Prefetch: 2, Delays: map[string]time.Duration{topic: delay},
+		Ordering: driver.OrderingPartition,
 	})
 	firstDue := clock.NewReal().Now().Add(delay)
 	publishKafkaMessage(t, p, ctx, topic, "first")
@@ -655,8 +660,8 @@ func TestConsumerPrefetchBound(t *testing.T) {
 	}
 }
 
-// A partition carries one unsettled delivery at a time, so a share of three needs three
-// partitions. The second destination must drain completely while the first still holds its one
+// With order by partition, a partition carries one unsettled delivery at a time, so a share of three
+// needs three partitions. The second destination must drain completely while the first still holds its one
 // slot, which shows that neither share borrows from the other.
 func TestConsumerPerDestinationShareRefillsOnSettlement(t *testing.T) {
 	const (
@@ -672,6 +677,7 @@ func TestConsumerPerDestinationShareRefillsOnSettlement(t *testing.T) {
 	createKafkaTopic(t, admin, ctx, second, secondParts)
 	sub := openTestConsumer(t, ctx, c, driver.ConsumerConfig{
 		Group: group, Destinations: []string{first, second}, Prefetch: 4, PerDestination: map[string]int{first: 1, second: secondParts},
+		Ordering: driver.OrderingPartition,
 	})
 	pub := newManualPartitionClient(t, c)
 	for dest, spec := range map[string][2]int32{first: {1, firstRecords}, second: {secondParts, secondRecords}} {
@@ -778,34 +784,22 @@ func TestConsumerReleaseLifecycleAndFencing(t *testing.T) {
 	})
 }
 
-func TestConsumerDrainSaturatedEmitDoesNotDeliverAfterDrain(t *testing.T) {
+// Drain leaves the delivery nobody has read yet, and hands out nothing after it.
+func TestConsumerDrainKeepsTheUnreadDeliveryAndAddsNone(t *testing.T) {
 	ctx, c, _, topic, group := setupConsumerTopic(t, "drain-saturated", 1)
-	p := openTestProducer(t, ctx, c, c.Capabilities())
+	publishKafkaCount(t, openTestProducer(t, ctx, c, c.Capabilities()), ctx, topic, 2)
 	sub := openTestConsumer(t, ctx, c, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 1})
 	cc := sub.(*consumer)
-	// Fill the channel so the next delivery blocks in its send. Drain must stop that send, not
-	// wait for a reader or let the record out later.
-	cc.messages <- driver.InboundMessage{Destination: topic, Body: []byte("prefilled")}
-	publishKafkaMessage(t, p, ctx, topic, "parked-record")
-	waitForKafkaConsumerState(t, cc, "sender parked mid-send", func() bool {
-		cc.mu.Lock()
-		defer cc.mu.Unlock()
-		return len(cc.settlers) == 1 && len(cc.messages) == cap(cc.messages)
-	})
+	waitForKafkaConsumerState(t, cc, "a full message channel", func() bool { return len(cc.messages) == cap(cc.messages) })
 	dCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	drainErr := sub.Drain(dCtx)
-	select {
-	case msg, ok := <-cc.messages:
-		if !ok || string(msg.Body) != "prefilled" {
-			t.Fatalf("got %v (ok=%t), want prefilled", msg, ok)
-		}
-	default:
-		t.Fatal("missing prefilled message")
+	if err := sub.Drain(dCtx); err != nil {
+		t.Fatalf("Drain: %v", err)
 	}
+	ackOrFatal(t, ctx, receiveKafkaMessage(t, sub))
 	expectNoKafkaMessage(t, sub, 100*time.Millisecond)
-	if drainErr != nil {
-		t.Fatalf("Drain: %v", drainErr)
+	if err := sub.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
 	}
 }
 
@@ -829,7 +823,7 @@ func TestConsumerRealRebalanceOwnershipTransfer(t *testing.T) {
 			client: connection.client, clientOpts: connection.clientOpts,
 			driverOptions: map[string]string{"kafka.staticMembership": "false"}, rebalanceDrainTimeout: 200 * time.Millisecond,
 			caps: connection.caps, info: connection.info, consumers: make(map[*consumer]struct{}),
-		}, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 10, Effective: new(connection.Capabilities())})
+		}, driver.ConsumerConfig{Group: group, Destinations: []string{topic}, Prefetch: 10, Ordering: driver.OrderingPartition, Effective: new(connection.Capabilities())})
 		if err != nil {
 			t.Fatalf("newConsumer: %v", err)
 		}
@@ -898,7 +892,9 @@ func TestConsumerRealRebalanceNoGoroutineOrTimerLeak(t *testing.T) {
 			t.Fatalf("Consumer C2: %v", err)
 		}
 		waitOwned(c2, "C2 join")
-		closeKafkaConsumer(c2)
+		if err := c2.Release(ctx); err != nil {
+			t.Fatalf("Release C2: %v", err)
+		}
 		time.Sleep(100 * time.Millisecond)
 		counts[i] = runtime.NumGoroutine()
 	}

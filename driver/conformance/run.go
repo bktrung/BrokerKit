@@ -40,16 +40,15 @@ func realTimer(duration time.Duration) *time.Timer {
 
 // deliveryCeiling returns how many of want deliveries a driver may hold unsettled
 // at once when a check's traffic reaches the given number of partitions. Ordering by
-// partition allows one per partition. ScalingPartitionBound says one consumer holds
-// one delivery per partition whatever the ordering, and only OrderedByKey lets a key
-// count stand for a partition count, so a driver that lacks either keeps want.
+// partition allows one per partition. The other orderings allow want, as long as the
+// check's records do not share a key under ordering by key.
 //
 // Checks derive their count here because the port does not expose a partition count.
 // Asking for more than the placement allows would fail on the placement, not on the
 // behavior under test. Some callers compare the result with the inspector for
 // equality, so partitions must be exact and at least one.
-func deliveryCeiling(capabilities driver.Capabilities, ordering driver.Ordering, partitions, want int) int {
-	if ordering == driver.OrderingPartition || capabilities.OrderedByKey && capabilities.ConsumerScaling == driver.ScalingPartitionBound {
+func deliveryCeiling(ordering driver.Ordering, partitions, want int) int {
+	if ordering == driver.OrderingPartition {
 		return min(want, partitions)
 	}
 	return want
@@ -229,17 +228,13 @@ func runProfile(
 	if err != nil {
 		t.Fatalf("inspect baseline: %v", err)
 	}
-	// A partition-bound driver decides this destination's partition count, and one
-	// partition cannot admit a second record before the first settles. Such a driver is
-	// asked for one record. That loses coverage: only two records show that Ready and
-	// Unsettled are sums.
-	n := 2
-	if factoryCapabilities.ConsumerScaling == driver.ScalingPartitionBound {
-		n = 1
-	}
+	// Two records show that Ready and Unsettled are sums. They share a key, so that on a
+	// partitioned broker the second is finished behind the first.
+	const n = 2
 	for i := range n {
 		if err := producer.Publish(ctx, driver.OutboundMessage{
 			Destination: destination,
+			Key:         []byte("probe"),
 			Body:        []byte{byte(i)},
 		}); err != nil {
 			t.Fatalf("publish inspector probe %d: %v", i, err)
@@ -276,17 +271,23 @@ func runProfile(
 	if err != nil {
 		t.Fatalf("inspect after receive: %v", err)
 	}
-	for i := range messages {
-		if err := messages[i].Settle.Ack(ctx); err != nil {
-			t.Fatalf("settle inspector probe %d: %v", i, err)
-		}
+	if err := messages[1].Settle.Ack(ctx); err != nil {
+		t.Fatalf("settle the second inspector probe: %v", err)
+	}
+	messages = messages[:1]
+	afterSecond, err := inspect(ctx, destination)
+	if err != nil {
+		t.Fatalf("inspect after the second record settled: %v", err)
+	}
+	if err := messages[0].Settle.Ack(ctx); err != nil {
+		t.Fatalf("settle the first inspector probe: %v", err)
 	}
 	messages = messages[:0]
 	afterSettle, err := inspect(ctx, destination)
 	if err != nil {
 		t.Fatalf("inspect after settle: %v", err)
 	}
-	if validationErr := validateInspectorDelta(before, afterPublish, afterReceive, afterSettle, n); validationErr != nil {
+	if validationErr := validateInspectorDelta(before, afterPublish, afterReceive, afterSecond, afterSettle, n); validationErr != nil {
 		t.Fatalf("Inspect self-check: %v", validationErr)
 	}
 

@@ -63,9 +63,11 @@ profile name. The run remembers every destination name it hands to a check and
 deletes those destinations when the profile ends, whether it passed or failed.
 
 The runner performs a broker-state self-check before the behavior groups: it
-publishes two messages, or one when the driver declares
-`ScalingPartitionBound` (Kafka), receives them, settles them, and asks the
-inspector to confirm the expected ready and unsettled deltas. This catches an
+publishes two messages with the same key, receives them, settles the second and
+then the first, and asks the inspector to confirm the expected ready and
+unsettled deltas after each step. On Kafka the second message is finished while
+the stored position still points at the first, and the inspector must not report
+it as ready. This catches an
 inspector that reports plausible values but does not describe the same state
 transitions as the driver.
 

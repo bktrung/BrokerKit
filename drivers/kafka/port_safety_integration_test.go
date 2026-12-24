@@ -204,6 +204,7 @@ func (f *portFixture) consumerCfg(prefetch int) driver.ConsumerConfig {
 	return driver.ConsumerConfig{
 		Group: f.group, Destinations: []string{f.topic}, Prefetch: prefetch,
 		StartAt: driver.StartEarliest, Effective: new(f.conn.Capabilities()),
+		Ordering: driver.OrderingPartition,
 	}
 }
 
@@ -682,6 +683,9 @@ func TestPortHeldDeliveryDoesNotHoldRevoke(t *testing.T) {
 	held := make([]driver.InboundMessage, len(seqs))
 	for i := range seqs {
 		held[i] = holder.awaitMsg(t, clk, "holder delivery")
+		if err := held[i].Settle.(driver.Starter).Start(); err != nil { // a revoke waits only for a started one
+			t.Fatalf("Start: %v", err)
+		}
 		ledger.received(string(held[i].Body))
 	}
 	if got := kafkaDistinctPartitions(held); got != f.partitions {

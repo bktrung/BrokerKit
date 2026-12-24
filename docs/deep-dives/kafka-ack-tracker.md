@@ -12,7 +12,7 @@ One delivery at a time per partition makes that rule simple, at the cost of lett
 
 ## The committed offset
 
-Ownership matters as much as offset order. A delivery from the current assignment can commit past offsets Kafka skipped. An old delivery cannot commit at all once its ownership has ended, even if this consumer gets the partition back. Otherwise a late ack could pass a different record that the new assignment has not finished. The [offset tracker](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/acktracker.go) and the [consumer's ownership boundary](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/settler.go) are the executable owners.
+Ownership matters as much as offset order. A delivery from the current assignment can commit past offsets Kafka skipped. An old delivery cannot commit at all once its ownership has ended, even if this consumer gets the partition back. Otherwise a late ack could pass a different record that the new assignment has not finished. The [offset tracker](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/ownership.go) and the [consumer's ownership boundary](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/settler.go) are the executable owners.
 
 The figure traces why a stale ack is refused. The refused acks in it come from a delivery whose ownership has ended; a delivery of the current ownership never sends them.
 

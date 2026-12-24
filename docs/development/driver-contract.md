@@ -396,8 +396,9 @@ core.
   time, which RabbitMQ does with a single active consumer. Messages without a key
   count as one key, and a second consumer of the same group and destination on one
   connection is refused. Partition ordering keeps one message outstanding per
-  partition, across the whole group. A driver refuses an ordering its
-  capabilities do not offer with a fatal error that wraps `ErrUnsupported`;
+  partition, across the whole group, except while a handler outlives an orderly
+  handover. A driver refuses an ordering its capabilities do not offer with a
+  fatal error that wraps `ErrUnsupported`;
 - start position for a new group only; and
 - the same effective capability profile.
 

@@ -105,6 +105,7 @@ func newWireKafkaClient(
 	versions *kversion.Versions,
 	flexible func(key uint16, version int16) bool,
 	handle func(key uint16, version int16, payload []byte) ([]byte, bool),
+	extra ...kgo.Opt,
 ) *kgo.Client {
 	t.Helper()
 	var (
@@ -113,7 +114,7 @@ func newWireKafkaClient(
 		closed  bool
 		workers sync.WaitGroup
 	)
-	client, err := kgo.NewClient(
+	client, err := kgo.NewClient(append(extra,
 		kgo.SeedBrokers(seed),
 		kgo.MaxVersions(versions),
 		kgo.RequestRetries(0),
@@ -177,7 +178,7 @@ func newWireKafkaClient(
 			})
 			return front, nil
 		}),
-	)
+	)...)
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}

@@ -134,6 +134,7 @@ refused. The driver pages hold the full rules.
 | `broker.kafka.batchLinger` | `10ms` | same |
 | `broker.kafka.fetchMaxBytes` | `52428800` | same |
 | `broker.kafka.fetchMaxWait` | `50ms` | same |
+| `broker.kafka.maxUncommittedSpan` | `2000` | same |
 | `broker.kafka.sessionTimeout` | `45s` | same |
 | `broker.kafka.rebalanceTimeout` | `60s` | same |
 | `broker.kafka.staticMembership` | `true` | same |

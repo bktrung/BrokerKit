@@ -20,7 +20,7 @@ func runOrdering(group *groupContext) {
 		producer := openProducer(t, group, dest)
 		consumer := orderingConsumer(t, group, dest, 3, driver.OrderingNone)
 		publishKeyed(t, group, producer, dest, "k", "one", "two", "three")
-		outstanding := deliveryCeiling(group.factoryCapabilities, driver.OrderingNone, 1, 3)
+		outstanding := deliveryCeiling(driver.OrderingNone, 1, 3)
 		waitForSaturation(t, group, dest, outstanding, 3-outstanding)
 		assertOrderedBodies(t, group, consumer, outstanding, "one", "two", "three")
 		addOrderingEvent(group, "ordering-initial", "one,two,three", dest)
@@ -32,7 +32,7 @@ func runOrdering(group *groupContext) {
 		consumer := orderingConsumer(t, group, dest, 3, driver.OrderingNone)
 		bodies := []string{"one", "two", "three", "four", "five", "six"}
 		publishKeyed(t, group, producer, dest, "k", bodies...)
-		outstanding := deliveryCeiling(group.factoryCapabilities, driver.OrderingNone, 1, 3)
+		outstanding := deliveryCeiling(driver.OrderingNone, 1, 3)
 		waitForSaturation(t, group, dest, outstanding, len(bodies)-outstanding)
 		first := receiveMessages(t, group, consumer, outstanding)
 		// Settle the newest delivery first and the rest in receipt order, so the window
@@ -51,7 +51,7 @@ func runOrdering(group *groupContext) {
 		consumer := orderingConsumer(t, group, dest, 4, driver.OrderingNone)
 		publishKeyed(t, group, producer, dest, "a", "a1", "a2")
 		publishKeyed(t, group, producer, dest, "b", "b1", "b2")
-		outstanding := deliveryCeiling(group.factoryCapabilities, driver.OrderingNone, 2, 4)
+		outstanding := deliveryCeiling(driver.OrderingNone, 2, 4)
 		messages := receiveMessagesWithin(t, group, consumer, 4, outstanding)
 		sequences := map[string][]string{}
 		for _, message := range messages {
@@ -113,8 +113,8 @@ func runOrdering(group *groupContext) {
 		ordering := strongestKeyOrdering(group)
 		consumer := orderingConsumer(t, group, dest, 2, ordering)
 		publishKeyed(t, group, producer, dest, "k", "one", "two")
-		outstanding := deliveryCeiling(group.factoryCapabilities, ordering, 1, 2)
-		assertOrderedBodies(t, group, consumer, outstanding, "one", "two")
+		// The records share a key, and a driver may hold back a busy key.
+		assertOrderedBodies(t, group, consumer, 1, "one", "two")
 		addOrderingEvent(group, "ordering-exclusive", "usable", dest)
 	})
 

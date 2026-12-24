@@ -63,6 +63,7 @@ type parsedOptions struct {
 	batchLinger          time.Duration
 	fetchMaxBytes        int32
 	fetchMaxWait         time.Duration
+	maxUncommittedSpan   int64
 	sessionTimeout       time.Duration
 	rebalanceTimeout     time.Duration
 	maxExpectedInstances int32
@@ -70,14 +71,15 @@ type parsedOptions struct {
 
 func defaultParsedOptions() parsedOptions {
 	return parsedOptions{
-		staticMembership: true,
-		balancer:         kgo.CooperativeStickyBalancer(),
-		compression:      []kgo.CompressionCodec{kgo.SnappyCompression(), kgo.NoCompression()},
-		batchLinger:      defaultKafkaBatchLinger,
-		fetchMaxBytes:    defaultKafkaFetchMaxBytes,
-		fetchMaxWait:     defaultKafkaFetchMaxWait,
-		sessionTimeout:   defaultKafkaSessionTimeout,
-		rebalanceTimeout: defaultKafkaRebalanceTimeout,
+		staticMembership:   true,
+		balancer:           kgo.CooperativeStickyBalancer(),
+		compression:        []kgo.CompressionCodec{kgo.SnappyCompression(), kgo.NoCompression()},
+		batchLinger:        defaultKafkaBatchLinger,
+		fetchMaxBytes:      defaultKafkaFetchMaxBytes,
+		fetchMaxWait:       defaultKafkaFetchMaxWait,
+		maxUncommittedSpan: defaultKafkaMaxUncommittedSpan,
+		sessionTimeout:     defaultKafkaSessionTimeout,
+		rebalanceTimeout:   defaultKafkaRebalanceTimeout,
 	}
 }
 
@@ -106,6 +108,10 @@ func parseOptions(options map[string]string) (parsedOptions, error) {
 	if err != nil {
 		return parsedOptions{}, err
 	}
+	maxUncommittedSpan, err := resolveMaxUncommittedSpan(options)
+	if err != nil {
+		return parsedOptions{}, err
+	}
 	sessionTimeout, err := resolveSessionTimeout(options)
 	if err != nil {
 		return parsedOptions{}, err
@@ -126,6 +132,7 @@ func parseOptions(options map[string]string) (parsedOptions, error) {
 		batchLinger:          batchLinger,
 		fetchMaxBytes:        fetchMaxBytes,
 		fetchMaxWait:         fetchMaxWait,
+		maxUncommittedSpan:   maxUncommittedSpan,
 		sessionTimeout:       sessionTimeout,
 		rebalanceTimeout:     rebalanceTimeout,
 		maxExpectedInstances: maxExpectedInstances,
