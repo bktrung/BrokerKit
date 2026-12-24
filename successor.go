@@ -122,7 +122,11 @@ func successorDropDescription(reason DeathReason, err error) string {
 	return fmt.Sprintf("%s (death reason %s)", shape, reason)
 }
 
-func reportPoisonDrop(r *Runner, ctx context.Context, message driver.InboundMessage, report poisonDropReport) {
+func reportPoisonDrop(r *Runner, ctx context.Context, message driver.InboundMessage, report poisonDropReport, confirmed bool) {
+	if !confirmed {
+		report.description += "; the acknowledgement is not confirmed"
+		report.logMessage += "; the acknowledgement is not confirmed"
+	}
 	if r.observed() {
 		event := successorPoint(r, ObserverPoisonRejected, message, report.envelope, report.topic)
 		event.ErrorClass = deathReasonClass(report.reason)

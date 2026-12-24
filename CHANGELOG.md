@@ -23,6 +23,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **Breaking:** `driver.ConsumerConfig.Ordering` replaces `Exclusive`. This affects only custom drivers
   and code that opens a driver consumer directly: use `driver.OrderingKey` where `Exclusive` was true.
+- When the ack of a handled message fails, only the ack is repeated. The message is no longer requeued, so
+  its handler does not run again because of a failed ack alone. A custom driver may refuse a `Nack` after a
+  failed `Ack` with `driver.ErrAlreadySettled`.
+- A dropped message is reported even when none of the ack attempts succeeded, and the drop report says so.
+  `OnDiscarded` and the error handler can therefore see the same message again if the broker redelivers it.
 
 ## [0.4.0] - 2026-12-23
 

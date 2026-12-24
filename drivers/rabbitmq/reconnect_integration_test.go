@@ -556,7 +556,8 @@ func TestRabbitMQCoreRebuildsAfterLaneChannelClosure(t *testing.T) {
 // post-connection-drop settlement contract: unlike the
 // synthetic FaultConnectionDrop injector (which triggers ErrAlreadySettled /
 // KindFatal), calling Ack or Nack on a delivery after the underlying TCP socket
-// drops returns a classified KindTransient error.
+// drops returns a classified KindTransient error, and the broker delivers the
+// message again.
 func TestRabbitMQPostRealDropSettlementIsTransient(t *testing.T) {
 	requireBroker(t)
 	for _, settle := range []struct {
@@ -622,6 +623,25 @@ func TestRabbitMQPostRealDropSettlementIsTransient(t *testing.T) {
 			_ = cs.Release(context.Background())
 			_ = p.Close(context.Background())
 			_ = c.Close(context.Background())
+
+			// The broker takes the message back by itself, so nobody has to ask for it again.
+			again, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{defaultEndpoint}, ClientID: queue + "-again"})
+			if err != nil {
+				t.Fatalf("Open after the drop: %v", err)
+			}
+			defer func() { _ = again.Close(context.Background()) }()
+			next, err := again.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{queue}, Prefetch: 1})
+			if err != nil {
+				t.Fatalf("Consumer after the drop: %v", err)
+			}
+			redelivered := mustReceiveMsg(t, ctx, next)
+			if string(redelivered.Body) != "drop-me" {
+				t.Fatalf("redelivered %q, want the message whose %s failed", redelivered.Body, settle.name)
+			}
+			if err := redelivered.Settle.Ack(ctx); err != nil {
+				t.Fatalf("Ack after the drop: %v", err)
+			}
+			_ = next.Stop(ctx)
 		})
 	}
 }

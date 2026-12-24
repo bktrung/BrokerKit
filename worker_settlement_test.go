@@ -3,6 +3,7 @@ package brokerkit
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -110,7 +111,7 @@ func (s *ackRetrySettler) Nack(context.Context, driver.NackOptions) error {
 type discardAckSettler struct {
 	scriptedNackSettler
 	failAcks int
-	options  driver.NackOptions
+	ackErr   error // what a failing ack returns; a transient error when nil
 }
 
 func (s *discardAckSettler) Ack(context.Context) error {
@@ -125,17 +126,13 @@ func (s *discardAckSettler) Ack(context.Context) error {
 	defer s.mu.Unlock()
 	if call <= s.failAcks {
 		s.outstanding = true
+		if s.ackErr != nil {
+			return s.ackErr
+		}
 		return &driver.Error{Driver: "test", Op: "ack", K: driver.KindTransient, Err: errors.New("transient ack")}
 	}
 	s.outstanding = false
 	return nil
-}
-
-func (s *discardAckSettler) Nack(ctx context.Context, opt driver.NackOptions) error {
-	s.mu.Lock()
-	s.options = opt
-	s.mu.Unlock()
-	return s.scriptedNackSettler.Nack(ctx, opt)
 }
 
 func newSettlementOrderingRunner(t *testing.T) (*Client, *Runner, *dispatchConsumer) {
@@ -386,31 +383,60 @@ func TestCleanupSettlementAccounting(t *testing.T) {
 }
 
 func TestDiscardCallbackSettlementOrdering(t *testing.T) {
+	lost := &driver.Error{Driver: "test", Op: "ack", K: driver.KindFatal, Err: driver.ErrDeliveryLost}
+	already := &driver.Error{Driver: "test", Op: "ack", K: driver.KindFatal, Err: driver.ErrAlreadySettled}
 	for _, tc := range []struct {
-		name      string
-		failNacks int
-		wantAcks  int
-		wantNacks int
+		name        string
+		ackErr      error // nil fails every attempt with a transient error
+		wantAcks    int
+		wantReports int
+		unconfirmed bool
 	}{
-		{"requeue succeeds", 0, 2, 1},
-		{"budget exhausted", settlementRetryAttempts, 1 + settlementRetryAttempts, settlementRetryAttempts},
+		{"ack keeps failing", nil, 1 + settlementRetryAttempts, 1, true},
+		{"already settled", already, 1, 1, false},
+		{"delivery lost", lost, 1, 0, false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		settler := func() *discardAckSettler {
+			return &discardAckSettler{failAcks: 1 + settlementRetryAttempts, ackErr: tc.ackErr}
+		}
+		check := func(t *testing.T, r *Runner, s *discardAckSettler, reports int) {
+			t.Helper()
+			nacks, acks, _ := s.state()
+			require.Equal(t, tc.wantAcks, acks)
+			require.Zero(t, nacks)
+			require.Zero(t, r.inflight.Len())
+			require.Equal(t, tc.wantReports, reports)
+			require.False(t, r.handled.Load())
+		}
+		t.Run("discard, "+tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				_, r, _ := newSettlementOrderingRunner(t)
 				r.subscription.Handlers = map[string]Handler{"orders.created.v1": HandlerFunc(func(context.Context, *Event) error { return Drop(errors.New("drop")) })}
 				callbacks := 0
 				r.subscription.OnDiscarded = func(context.Context, Discarded) { callbacks++ }
-				s := &discardAckSettler{failFirst: tc.failNacks, outstanding: true, failAcks: 1 + settlementRetryAttempts}
+				s := settler()
 				processDelivery(r, t.Context(), acceptDelivery(r, retryBridgeMessage(t, settleEnv("dr"), s)))
 				synctest.Wait()
-				nacks, acks, out := s.state()
-				require.Equal(t, tc.wantAcks, acks)
-				require.Equal(t, tc.wantNacks, nacks)
-				require.True(t, s.options.Requeue)
-				require.Equal(t, tc.failNacks > 0, out)
-				require.Zero(t, r.inflight.Len())
-				require.Zero(t, callbacks)
+				check(t, r, s, callbacks)
+			})
+		})
+		t.Run("poison drop, "+tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, r, _ := newSettlementOrderingRunner(t)
+				var reports []error
+				client.options.errorHandler = func(_ context.Context, _ *Event, err error) { reports = append(reports, err) }
+				s := settler()
+				message := retryBridgeMessage(t, settleEnv("pd"), s)
+				acceptDelivery(r, message)
+				state := &deliveryState{poisonDrop: &poisonDropReport{envelope: settleEnv("pd"), headline: "message dropped", description: "too large", cause: errors.New("too large")}}
+				require.False(t, ackDelivery(r, t.Context(), message, state))
+				retryDeliverySettlement(r, t.Context(), message, state)
+				r.inflight.Done()
+				synctest.Wait()
+				check(t, r, s, len(reports))
+				if tc.wantReports > 0 {
+					require.Equal(t, tc.unconfirmed, strings.Contains(reports[0].Error(), "not confirmed"))
+				}
 			})
 		})
 	}

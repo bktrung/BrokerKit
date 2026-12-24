@@ -56,8 +56,10 @@ type Subscription struct {
 	// own one-second deadline passes. After failure is latched no new callback
 	// is admitted; Drain and Close never wait for it.
 	OnDeadLetter func(context.Context, DeadLettered)
-	// OnDiscarded runs asynchronously only after acknowledging a discarded
-	// delivery succeeds. Its context has a one-second deadline and inherits
+	// OnDiscarded runs asynchronously after the attempts to acknowledge a
+	// discarded delivery. When none of them succeeded, the acknowledgement is
+	// not confirmed, and the same message can be delivered and reported again.
+	// Its context has a one-second deadline and inherits
 	// parent cancellation. A callback still running when that deadline passes
 	// counts toward the shared HandlerTimeout leftover threshold until it
 	// returns, except on a runner that is already draining or has stopped. A
@@ -84,8 +86,10 @@ type DeadLettered struct {
 
 // Discarded carries the message data passed to OnDiscarded when a message is
 // acknowledged without applying its effect or retaining a copy. The callback
-// is scheduled at most once per delivery, only after an inline or deferred Ack
-// returns success. A requeue fallback or unsettled delivery never schedules it.
+// is scheduled once per delivery, after the attempts to acknowledge it, even if
+// none of them was confirmed: the message can then be delivered and reported
+// again. A delivery that moved to another consumer is not reported here, because
+// its new owner reports it.
 type Discarded struct {
 	Envelope Envelope
 	// Body is an independent copy of the message payload, safe to read after

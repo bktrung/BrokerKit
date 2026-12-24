@@ -76,8 +76,10 @@ type BrokerRef struct {
 // not be settled more than once, and implementations must support concurrent
 // use.
 //
-// A failed call leaves the delivery unsettled, and the caller may try again. An
-// error that wraps [ErrDeliveryLost] or [ErrAlreadySettled] is final instead.
+// After a failed call the caller may only repeat the same call. After a failed Ack
+// in particular the message is handled, and the driver may still store that by
+// itself, so it may refuse a Nack with [ErrAlreadySettled]. An error that wraps
+// [ErrDeliveryLost] or [ErrAlreadySettled] is final: no further call helps.
 type Settler interface {
 	// Ack marks the message as successfully handled. A nil error means this
 	// consumer will not deliver the message again while it keeps the partition or

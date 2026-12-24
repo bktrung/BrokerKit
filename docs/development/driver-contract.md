@@ -162,8 +162,10 @@ For Kafka's partition cursor and commit ordering, see [the Kafka ack tracker](/d
 - `NackOptions.Requeue` requests redelivery. Under an ordering, the message comes
   back before any later one it is ordered with that has not been handed out yet.
 
-A failed call leaves the delivery unsettled, and the core may repeat it. An error
-that wraps `ErrDeliveryLost` or `ErrAlreadySettled` is final.
+After a failed call, the core only repeats the same call. After a failed `Ack` in
+particular, the message is handled and the driver may still store that by itself,
+so it may refuse a `Nack` with `ErrAlreadySettled`. An error that wraps
+`ErrDeliveryLost` or `ErrAlreadySettled` is final.
 
 A driver that can lose a delivery after handing it over, for example when a
 partition moves, also implements `Starter` on the settler. `Start` claims the
