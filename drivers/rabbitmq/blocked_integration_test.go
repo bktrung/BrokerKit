@@ -329,20 +329,32 @@ func TestPublishDeadlineBoundsPublishIntoUnreportedBlock(t *testing.T) {
 func TestSettlementEndsAtDeadlineWhileTheSocketIsStuck(t *testing.T) {
 	container := requireAlarmContainer(t)
 	const dest = "rabbitmq-driver-blocked-settle"
+	const deliveries = 4
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	openBlockedDestination(t, dest)
 	c := openIntegrationConn(t, ctx, nil)
 	producer := openBlockedProducer(t, c, ctx)
-	if err := producer.Publish(ctx, blockedMessage(dest, "settle-1")); err != nil {
-		t.Fatal(err)
+	for i := range deliveries {
+		if err := producer.Publish(ctx, blockedMessage(dest, fmt.Sprintf("settle-%d", i))); err != nil {
+			t.Fatal(err)
+		}
 	}
-	cs, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{dest}, Prefetch: 1})
+	cs, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{dest}, Prefetch: deliveries})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = cs.Release(context.Background()) }()
-	message := mustReceiveMsg(t, ctx, cs)
+	// Registered before the alarm is raised, so it runs after the alarm is lifted: the blocked broker
+	// never answers the channel close.
+	t.Cleanup(func() {
+		releaseCtx, cancelRelease := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancelRelease()
+		_ = cs.Release(releaseCtx)
+	})
+	var messages []driver.InboundMessage
+	for range deliveries {
+		messages = append(messages, mustReceiveMsg(t, ctx, cs))
+	}
 
 	restore := raiseMemoryAlarm(t, container)
 	guard := time.AfterFunc(alarmGuardDelay, restore)
@@ -368,12 +380,26 @@ func TestSettlementEndsAtDeadlineWhileTheSocketIsStuck(t *testing.T) {
 	case <-time.After(3 * time.Second):
 	}
 
-	settleCtx, cancelSettle := context.WithTimeout(ctx, unreportedDeadline)
-	defer cancelSettle()
-	start := time.Now()
-	err = message.Settle.Ack(settleCtx)
-	if elapsed := time.Since(start); elapsed > unreportedBound || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Ack elapsed=%s err=%v, want it to end at its deadline", elapsed, err)
+	// Only an ack that reaches its deadline proves that the socket is stuck: the path to the broker can
+	// take some more bytes after a quiet period, and an ack written then succeeds.
+	unacked := deliveries
+	for stuck := false; !stuck; {
+		if unacked == 0 {
+			t.Fatal("every ack was written under the alarm")
+		}
+		settleCtx, cancelSettle := context.WithTimeout(ctx, unreportedDeadline)
+		start := time.Now()
+		err := messages[deliveries-unacked].Settle.Ack(settleCtx)
+		elapsed := time.Since(start)
+		cancelSettle()
+		stuck = errors.Is(err, context.DeadlineExceeded)
+		if elapsed > unreportedBound || (err != nil && !stuck) {
+			t.Fatalf("Ack elapsed=%s err=%v, want it to end at its deadline", elapsed, err)
+		}
+		if !stuck {
+			t.Logf("Ack elapsed=%s was still written", elapsed)
+		}
+		unacked--
 	}
 	restore()
 	<-filled
@@ -381,6 +407,6 @@ func TestSettlementEndsAtDeadlineWhileTheSocketIsStuck(t *testing.T) {
 		rc := cs.(*consumer)
 		rc.mu.Lock()
 		defer rc.mu.Unlock()
-		return len(rc.settlers) == 0
+		return len(rc.settlers) == unacked
 	})
 }
