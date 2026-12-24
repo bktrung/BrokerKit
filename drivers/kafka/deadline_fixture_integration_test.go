@@ -387,6 +387,13 @@ type deadlineSettler struct {
 	once  sync.Once
 }
 
+func (s *deadlineSettler) Start() error {
+	if starter, ok := s.inner.(driver.Starter); ok {
+		return starter.Start()
+	}
+	return nil
+}
+
 func (s *deadlineSettler) Ack(ctx context.Context) error {
 	err := s.inner.Ack(ctx)
 	if err == nil {

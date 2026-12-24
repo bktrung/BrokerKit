@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"sync"
@@ -443,6 +444,9 @@ func (c *conn) newConsumer(ctx context.Context, cfg driver.ConsumerConfig, ackDe
 	}
 	if len(cfg.Destinations) == 0 {
 		return nil, classify("consumer", driver.KindFatal, errors.New("no destinations"))
+	}
+	if (cfg.Ordering == driver.OrderingKey && !c.caps.OrderedByKey) || (cfg.Ordering == driver.OrderingPartition && !c.caps.OrderedByPartition) {
+		return nil, classify("consumer", driver.KindFatal, fmt.Errorf("%w: ordering %d", driver.ErrUnsupported, cfg.Ordering))
 	}
 	destinations := dedupStrings(cfg.Destinations)
 	cfg.Destinations = append([]string(nil), destinations...)

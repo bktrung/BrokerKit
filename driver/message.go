@@ -80,18 +80,21 @@ type BrokerRef struct {
 // error that wraps [ErrDeliveryLost] or [ErrAlreadySettled] is final instead.
 type Settler interface {
 	// Ack marks the message as successfully handled. A nil error means this
-	// consumer will not deliver the message again.
+	// consumer will not deliver the message again while it keeps the partition or
+	// queue the message came from.
 	//
 	// It does not always mean the broker has stored the acknowledgement. A broker
 	// that stores one position per partition cannot record a message while an
 	// earlier one is unfinished, and Ack then returns without waiting for it. A
-	// crash before that point delivers the message again. Consumer.Stop returns an
-	// error if a position it could store was not stored.
+	// crash or a rebalance before that point delivers the message again, possibly
+	// to this same consumer. Consumer.Stop returns an error if a position it could
+	// store was not stored.
 	Ack(ctx context.Context) error
 
 	// Nack asks the broker to redeliver the message or to discard/dead-letter it
-	// according to broker policy. A requeued message keeps its place ahead of
-	// messages this consumer has not delivered yet.
+	// according to broker policy. Under [OrderingKey] and [OrderingPartition], a
+	// requeued message comes back before any later message it is ordered with that
+	// has not been handed out yet.
 	Nack(ctx context.Context, opt NackOptions) error
 }
 
@@ -102,11 +105,14 @@ type Starter interface {
 	// Start claims the delivery. The core calls it once, before it does any work
 	// for the message. It fails only with an error that wraps [ErrDeliveryLost],
 	// when the message already belongs to the broker or to another consumer: the
-	// caller must not handle it, and need not settle it.
+	// caller must not handle it, and does not settle it. A lost delivery must
+	// therefore not keep its prefetch slot once Start has failed, and must not
+	// make Consumer.Stop refuse.
 	//
-	// Start decides atomically between the caller and the loss. A driver gives a
-	// started delivery time to finish before it lets the message go, and does not
-	// wait for one that was never started.
+	// Start decides atomically between the caller and the loss. When a driver hands
+	// a partition over in an orderly way, it gives a started delivery time to
+	// finish first, and does not wait for one that was never started. A lost
+	// connection or a Release leaves no such time.
 	Start() error
 }
 

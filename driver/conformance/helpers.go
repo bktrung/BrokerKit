@@ -289,6 +289,18 @@ func receiveMessage(t *testing.T, group *groupContext, consumer driver.Consumer)
 	return received
 }
 
+// receiveWithin returns a delivery that arrives within window, if any does.
+func receiveWithin(group *groupContext, consumer driver.Consumer, window time.Duration) (driver.InboundMessage, bool) {
+	ctx, cancel := context.WithTimeout(group.ctx, window)
+	defer cancel()
+	select {
+	case message, ok := <-consumer.Messages():
+		return message, ok
+	case <-ctx.Done():
+		return driver.InboundMessage{}, false
+	}
+}
+
 // waitFor retries condition until it holds or the deadline passes, and reports
 // the last observed value on failure.
 func waitFor(t *testing.T, group *groupContext, what string, condition func() (bool, string)) {

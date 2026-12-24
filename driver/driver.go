@@ -107,7 +107,8 @@ type Consumer interface {
 	Drain(ctx context.Context) error
 
 	// Stop performs final settlement and then closes Messages. It refuses while
-	// any delivered message is still unsettled. A nil error means the broker has
+	// any delivered message is still unsettled, except one this consumer has lost;
+	// see [Starter]. A nil error means the broker has
 	// stored every acknowledgement it can represent. A broker that keeps one
 	// position per partition cannot store an acknowledgement that follows a
 	// message nobody handled, and delivers that message and the ones after it
@@ -296,11 +297,16 @@ const (
 	// destination's messages outstanding, up to the prefetch limits.
 	OrderingNone Ordering = iota
 	// OrderingKey asks for messages with the same key and destination to be
-	// delivered in publish order, all to one consumer of the group at a time.
-	// Several may be outstanding at once, so the caller still runs them one by one.
+	// delivered in publish order. At any time, one consumer of the group receives
+	// a given key; a driver may give it the whole destination. Several messages of
+	// a key may be outstanding at once, so the caller still runs them one by one.
+	// Messages without a key count as one key. A driver refuses a second consumer
+	// of the same group and destination on one connection when either asks for
+	// this order.
 	OrderingKey
-	// OrderingPartition asks for one outstanding message per broker partition. A
-	// destination without partitions counts as one.
+	// OrderingPartition asks for the messages of a broker partition in the order
+	// the broker stores them, with one outstanding at a time across the whole
+	// group. A destination without partitions counts as one.
 	OrderingPartition
 )
 

@@ -39,17 +39,17 @@ func realTimer(duration time.Duration) *time.Timer {
 }
 
 // deliveryCeiling returns how many of want deliveries a driver may hold unsettled
-// at once when a check's traffic reaches the given number of partitions. Only
-// ScalingPartitionBound says one consumer holds one delivery per partition, and only
-// OrderedByKey lets a key count stand for a partition count, so a driver that lacks
-// either declaration keeps want.
+// at once when a check's traffic reaches the given number of partitions. Ordering by
+// partition allows one per partition. ScalingPartitionBound says one consumer holds
+// one delivery per partition whatever the ordering, and only OrderedByKey lets a key
+// count stand for a partition count, so a driver that lacks either keeps want.
 //
 // Checks derive their count here because the port does not expose a partition count.
 // Asking for more than the placement allows would fail on the placement, not on the
 // behavior under test. Some callers compare the result with the inspector for
 // equality, so partitions must be exact and at least one.
-func deliveryCeiling(capabilities driver.Capabilities, partitions, want int) int {
-	if capabilities.OrderedByKey && capabilities.ConsumerScaling == driver.ScalingPartitionBound {
+func deliveryCeiling(capabilities driver.Capabilities, ordering driver.Ordering, partitions, want int) int {
+	if ordering == driver.OrderingPartition || capabilities.OrderedByKey && capabilities.ConsumerScaling == driver.ScalingPartitionBound {
 		return min(want, partitions)
 	}
 	return want

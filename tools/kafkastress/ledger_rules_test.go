@@ -68,9 +68,11 @@ func TestLedgerRules(t *testing.T) {
 			l.begin(a, p, 0, "k")
 			l.begin(a, p, 1, "other")
 		}},
-		"early delivery": {scopeRecord, ruleEarly, func(l *ledger) { l.flagEarly(p, 0, time.Second) }},
+		"record that is not in the log": {scopeRecord, ruleUnknown, func(l *ledger) { l.begin(a, p, 2, "k") }},
+		"early delivery":                {scopeRecord, ruleEarly, func(l *ledger) { l.flagEarly(p, 0, time.Second) }},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			l := newLedger(c.scope, drainBound)
 			for _, offset := range []int64{0, 1, 3} {
 				l.expect(p, offset, "k")

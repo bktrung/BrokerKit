@@ -213,7 +213,7 @@ func assertEveryCapabilityHasEvidence(t *testing.T, report conformance.Report) {
 	for _, profile := range []conformance.Profile{conformance.ProfileFull, conformance.ProfileStrictPortability} {
 		require.ElementsMatch(t, []string{
 			"PerMessageAck", "PerMessageAck/independent",
-			"OrderedByKey", "OrderedByKey/receipt",
+			"OrderedByKey", "OrderedByKey/receipt", "OrderedByPartition",
 			"Fanout", "Fanout/delivery",
 			"NativeDelay", "NativeDelay/delivery",
 			"NativeDeliveryCount", "NativeDeliveryCount/redelivery",

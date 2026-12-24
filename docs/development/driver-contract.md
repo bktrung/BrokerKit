@@ -152,14 +152,15 @@ portable error.
 For Kafka's partition cursor and commit ordering, see [the Kafka ack tracker](/deep-dives/kafka-ack-tracker).
 
 - `Ack` marks the original delivery successfully handled. A nil error means this
-  consumer will not deliver it again. It does not always mean the broker has
-  stored that: a broker that keeps one position per partition cannot record a
-  message while an earlier one is unfinished, and a crash before then delivers the
-  message again. `Stop` returns an error if a position it could store was not
+  consumer will not deliver it again while it keeps the partition or queue. It
+  does not always mean the broker has stored that: a broker that keeps one position
+  per partition cannot record a message while an earlier one is unfinished, and a
+  crash or a rebalance before then delivers the message again. `Stop` returns an error if a position it could store was not
   stored.
 - `Nack` asks the broker to redeliver or apply broker failure policy according
   to `NackOptions`.
-- `NackOptions.Requeue` requests redelivery.
+- `NackOptions.Requeue` requests redelivery. Under an ordering, the message comes
+  back before any later one it is ordered with that has not been handed out yet.
 
 A failed call leaves the delivery unsettled, and the core may repeat it. An error
 that wraps `ErrDeliveryLost` or `ErrAlreadySettled` is final.
@@ -168,9 +169,11 @@ A driver that can lose a delivery after handing it over, for example when a
 partition moves, also implements `Starter` on the settler. `Start` claims the
 delivery before any work is done for it. It fails with an error that wraps
 `ErrDeliveryLost` when the message already belongs to someone else, and the
-caller then drops the message without settling it. `Start` and the loss must
-exclude each other: a started delivery gets time to finish before the driver lets
-it go, and one that was never started is not waited for.
+caller then drops the message without settling it. A lost delivery must therefore
+not keep its prefetch slot once `Start` has failed, and must not make `Stop`
+refuse. `Start` and the loss must exclude each other: in an orderly handover, a
+started delivery gets time to finish before the driver lets it go, and one that
+was never started is not waited for.
 
 The core uses these operations only after it has classified the message. A
 driver must not convert an ack into a requeue or a requeue nack into a durable
@@ -390,8 +393,10 @@ core.
   `ConsumerConfig.DestinationPrefetch` for each destination's window;
 - the ordering this consumer needs: none, by key, or by partition. Key ordering
   delivers a key's messages in publish order to one consumer of the group at a
-  time, which RabbitMQ does with a single active consumer. Partition ordering
-  keeps one message outstanding per partition. A driver refuses an ordering its
+  time, which RabbitMQ does with a single active consumer. Messages without a key
+  count as one key, and a second consumer of the same group and destination on one
+  connection is refused. Partition ordering keeps one message outstanding per
+  partition, across the whole group. A driver refuses an ordering its
   capabilities do not offer with a fatal error that wraps `ErrUnsupported`;
 - start position for a new group only; and
 - the same effective capability profile.

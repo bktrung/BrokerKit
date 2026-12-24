@@ -20,7 +20,7 @@ func runOrdering(group *groupContext) {
 		producer := openProducer(t, group, dest)
 		consumer := orderingConsumer(t, group, dest, 3, driver.OrderingNone)
 		publishKeyed(t, group, producer, dest, "k", "one", "two", "three")
-		outstanding := deliveryCeiling(group.factoryCapabilities, 1, 3)
+		outstanding := deliveryCeiling(group.factoryCapabilities, driver.OrderingNone, 1, 3)
 		waitForSaturation(t, group, dest, outstanding, 3-outstanding)
 		assertOrderedBodies(t, group, consumer, outstanding, "one", "two", "three")
 		addOrderingEvent(group, "ordering-initial", "one,two,three", dest)
@@ -32,7 +32,7 @@ func runOrdering(group *groupContext) {
 		consumer := orderingConsumer(t, group, dest, 3, driver.OrderingNone)
 		bodies := []string{"one", "two", "three", "four", "five", "six"}
 		publishKeyed(t, group, producer, dest, "k", bodies...)
-		outstanding := deliveryCeiling(group.factoryCapabilities, 1, 3)
+		outstanding := deliveryCeiling(group.factoryCapabilities, driver.OrderingNone, 1, 3)
 		waitForSaturation(t, group, dest, outstanding, len(bodies)-outstanding)
 		first := receiveMessages(t, group, consumer, outstanding)
 		// Settle the newest delivery first and the rest in receipt order, so the window
@@ -51,7 +51,7 @@ func runOrdering(group *groupContext) {
 		consumer := orderingConsumer(t, group, dest, 4, driver.OrderingNone)
 		publishKeyed(t, group, producer, dest, "a", "a1", "a2")
 		publishKeyed(t, group, producer, dest, "b", "b1", "b2")
-		outstanding := deliveryCeiling(group.factoryCapabilities, 2, 4)
+		outstanding := deliveryCeiling(group.factoryCapabilities, driver.OrderingNone, 2, 4)
 		messages := receiveMessagesWithin(t, group, consumer, 4, outstanding)
 		sequences := map[string][]string{}
 		for _, message := range messages {
@@ -110,9 +110,10 @@ func runOrdering(group *groupContext) {
 	group.Check("exclusive ordering request creates a usable consumer", func(t *testing.T) {
 		dest := group.dest("ordering.exclusive")
 		producer := openProducer(t, group, dest)
-		consumer := orderingConsumer(t, group, dest, 2, driver.OrderingKey)
+		ordering := strongestKeyOrdering(group)
+		consumer := orderingConsumer(t, group, dest, 2, ordering)
 		publishKeyed(t, group, producer, dest, "k", "one", "two")
-		outstanding := deliveryCeiling(group.factoryCapabilities, 1, 2)
+		outstanding := deliveryCeiling(group.factoryCapabilities, ordering, 1, 2)
 		assertOrderedBodies(t, group, consumer, outstanding, "one", "two")
 		addOrderingEvent(group, "ordering-exclusive", "usable", dest)
 	})
@@ -120,11 +121,19 @@ func runOrdering(group *groupContext) {
 	group.Check("zero-value producer configuration preserves ordered receipt", func(t *testing.T) {
 		dest := group.dest("ordering.zero")
 		producer := newProducer(t, group, dest, driver.ProducerConfig{})
-		consumer := orderingConsumer(t, group, dest, 1, driver.OrderingKey)
+		consumer := orderingConsumer(t, group, dest, 1, strongestKeyOrdering(group))
 		publishKeyed(t, group, producer, dest, "k", "one", "two")
 		assertOrderedBodies(t, group, consumer, 1, "one", "two")
 		addOrderingEvent(group, "ordering-zero", "one,two", dest)
 	})
+}
+
+// strongestKeyOrdering asks for ordering by key only from a driver that offers it.
+func strongestKeyOrdering(group *groupContext) driver.Ordering {
+	if group.effective.OrderedByKey {
+		return driver.OrderingKey
+	}
+	return driver.OrderingNone
 }
 
 func orderingConsumer(t *testing.T, group *groupContext, destination string, prefetch int, ordering driver.Ordering) driver.Consumer {

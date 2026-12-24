@@ -228,6 +228,9 @@ func (s *settler) settle(ctx context.Context, opt driver.NackOptions, nack bool)
 	defer s.conn.mu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.lost {
+		return classify("settle", driver.KindFatal, driver.ErrDeliveryLost)
+	}
 	if s.settled {
 		return classify("settle", driver.KindFatal, driver.ErrAlreadySettled)
 	}

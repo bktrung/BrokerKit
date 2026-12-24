@@ -259,6 +259,25 @@ func TestStartFailsAfterTheDeliveryIsTakenBack(t *testing.T) {
 	closeTest(t, ctx, c, p)
 }
 
+// Nobody settles a lost delivery, so it must not hold its slot or keep Stop from finishing.
+func TestLostDeliveryFreesItsSlot(t *testing.T) {
+	clk := clock.NewFake(time.Unix(0, 0))
+	ctx, c, p := openTest(t, clk, driver.DestinationSpec{Name: "orders"})
+	raw := c.(*conn)
+	cs, err := raw.newConsumer(ctx, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 1, Effective: testCapsPtr()}, time.Second)
+	require.NoError(t, err)
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("one")})
+	lost := <-cs.Messages()
+	clk.Advance(2 * time.Second)
+	again := <-cs.Messages()
+	require.Equal(t, "one", string(again.Body))
+	require.ErrorIs(t, lost.Settle.(driver.Starter).Start(), driver.ErrDeliveryLost)
+	require.ErrorIs(t, lost.Settle.Ack(ctx), driver.ErrDeliveryLost)
+	require.NoError(t, again.Settle.(driver.Starter).Start())
+	require.NoError(t, again.Settle.Ack(ctx))
+	closeTest(t, ctx, c, p, cs)
+}
+
 func TestExclusiveConsumerScopedToGroup(t *testing.T) {
 	ctx, impl, p := openConn(t, clock.NewFake(time.Unix(0, 0)), driver.DestinationSpec{Name: "orders"})
 	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Key: []byte("k1"), Body: []byte("fanout")})
