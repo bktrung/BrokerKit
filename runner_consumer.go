@@ -103,7 +103,7 @@ func openRunnerConsumerWith(r *Runner, waitCtx, genCtx context.Context, prefetch
 		Prefetch:       prefetch,
 		PerDestination: perDestination,
 		Delays:         destinationDelays(topology),
-		Exclusive:      r.subscription.Mode == OrderedByKey,
+		Ordering:       driverOrdering(r.subscription.Mode),
 		Effective:      &effective,
 		StartAt:        driver.StartEarliest,
 	})
@@ -114,6 +114,13 @@ func openRunnerConsumerWith(r *Runner, waitCtx, genCtx context.Context, prefetch
 		return nil, 0, errors.New("brokerkit: driver returned a nil consumer")
 	}
 	return consumer, epoch, nil
+}
+
+func driverOrdering(mode Mode) driver.Ordering {
+	if mode == OrderedByKey {
+		return driver.OrderingKey
+	}
+	return driver.OrderingNone
 }
 
 func isFatalConsumerError(err error) bool {

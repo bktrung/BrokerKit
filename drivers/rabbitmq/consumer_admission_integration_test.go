@@ -196,14 +196,14 @@ func TestConsumerConstructionDoesNotHoldConnectionLock(t *testing.T) {
 
 func TestConcurrentNonexclusiveAndExclusiveConsumersRemainSymmetric(t *testing.T) {
 	t.Run("exclusive existing and nonexclusive new", func(t *testing.T) {
-		runConsumerConflictTest(t, true, false, "exclusive consumer refused: destination %q already has a consumer")
+		runConsumerConflictTest(t, driver.OrderingKey, driver.OrderingNone, "exclusive consumer refused: destination %q already has a consumer")
 	})
 	t.Run("nonexclusive existing and exclusive new", func(t *testing.T) {
-		runConsumerConflictTest(t, false, true, "exclusive consumer refused: destination %q already has an exclusive consumer")
+		runConsumerConflictTest(t, driver.OrderingNone, driver.OrderingKey, "exclusive consumer refused: destination %q already has an exclusive consumer")
 	})
 }
 
-func runConsumerConflictTest(t *testing.T, firstExcl, secondExcl bool, want string) {
+func runConsumerConflictTest(t *testing.T, firstOrdering, secondOrdering driver.Ordering, want string) {
 	t.Helper()
 	queue := consumerAdmissionQueue(t)
 	c := openConsumerAdmissionConn(t, queue)
@@ -223,13 +223,13 @@ func runConsumerConflictTest(t *testing.T, firstExcl, secondExcl bool, want stri
 	t.Cleanup(func() { unblock(); stopIfPresent(firstDone); stopIfPresent(secondDone) })
 
 	go func() {
-		cs, err := c.Consumer(context.Background(), driver.ConsumerConfig{Destinations: []string{queue}, Exclusive: firstExcl})
+		cs, err := c.Consumer(context.Background(), driver.ConsumerConfig{Destinations: []string{queue}, Ordering: firstOrdering})
 		firstDone <- consumerResult{cs, err}
 	}()
 	waitForConsumerSignal(t, ready, "first conflicting consumer")
 	_ = (<-firstBuilt).lanes[0].channel.Close()
 	go func() {
-		cs, err := c.Consumer(context.Background(), driver.ConsumerConfig{Destinations: []string{queue}, Exclusive: secondExcl})
+		cs, err := c.Consumer(context.Background(), driver.ConsumerConfig{Destinations: []string{queue}, Ordering: secondOrdering})
 		secondDone <- consumerResult{cs, err}
 	}()
 	second := waitConsumerResult(t, secondDone, "second conflicting consumer")

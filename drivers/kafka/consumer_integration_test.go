@@ -478,11 +478,11 @@ func TestConsumerExclusiveAdmissionAndRelease(t *testing.T) {
 	cleanupKafkaTopics(t, admin, t1, t2)
 	createKafkaTopic(t, admin, ctx, t1, 1)
 	createKafkaTopic(t, admin, ctx, t2, 1)
-	newSub := func(t *testing.T, dests []string, excl bool) driver.Consumer {
+	newSub := func(t *testing.T, dests []string, ordering driver.Ordering) driver.Consumer {
 		t.Helper()
-		v, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: dests, Prefetch: len(dests), Exclusive: excl, Effective: new(c.Capabilities())})
+		v, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: dests, Prefetch: len(dests), Ordering: ordering, Effective: new(c.Capabilities())})
 		if err != nil {
-			t.Fatalf("Consumer(%v, excl=%t): %v", dests, excl, err)
+			t.Fatalf("Consumer(%v, ordering=%d): %v", dests, ordering, err)
 		}
 		t.Cleanup(func() { _ = v.Stop(ctx) })
 		return v
@@ -491,19 +491,19 @@ func TestConsumerExclusiveAdmissionAndRelease(t *testing.T) {
 		for _, tc := range []struct {
 			name    string
 			a, b    []string
-			aEx, bX bool
+			aEx, bX driver.Ordering
 			refuse  bool
 		}{
-			{name: "excl-excl", a: []string{t1}, b: []string{t1}, aEx: true, bX: true, refuse: true},
-			{name: "excl-nonexcl", a: []string{t1}, b: []string{t1}, aEx: true, refuse: true},
-			{name: "nonexcl-excl", a: []string{t1}, b: []string{t1}, bX: true, refuse: true},
-			{name: "multi-overlap", a: []string{t1, t2}, b: []string{t2}, aEx: true, refuse: true},
+			{name: "excl-excl", a: []string{t1}, b: []string{t1}, aEx: driver.OrderingKey, bX: driver.OrderingKey, refuse: true},
+			{name: "excl-nonexcl", a: []string{t1}, b: []string{t1}, aEx: driver.OrderingKey, refuse: true},
+			{name: "nonexcl-excl", a: []string{t1}, b: []string{t1}, bX: driver.OrderingKey, refuse: true},
+			{name: "multi-overlap", a: []string{t1, t2}, b: []string{t2}, aEx: driver.OrderingKey, refuse: true},
 			{name: "nonexcl-share", a: []string{t1}, b: []string{t1}},
-			{name: "excl-disjoint", a: []string{t1}, b: []string{t2}, aEx: true, bX: true},
+			{name: "excl-disjoint", a: []string{t1}, b: []string{t2}, aEx: driver.OrderingKey, bX: driver.OrderingKey},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				newSub(t, tc.a, tc.aEx)
-				v, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: tc.b, Prefetch: len(tc.b), Exclusive: tc.bX, Effective: new(c.Capabilities())})
+				v, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: tc.b, Prefetch: len(tc.b), Ordering: tc.bX, Effective: new(c.Capabilities())})
 				if tc.refuse {
 					assertExclusiveRefused(t, err)
 					return
@@ -518,42 +518,42 @@ func TestConsumerExclusiveAdmissionAndRelease(t *testing.T) {
 	t.Run("distinct named groups allowed on same topic", func(t *testing.T) {
 		g1 := kafkaTestTopic(t, "excl-g1")
 		g2 := kafkaTestTopic(t, "excl-g2")
-		v1, err := c.Consumer(ctx, driver.ConsumerConfig{Group: g1, Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: new(c.Capabilities())})
+		v1, err := c.Consumer(ctx, driver.ConsumerConfig{Group: g1, Destinations: []string{t1}, Prefetch: 1, Ordering: driver.OrderingKey, Effective: new(c.Capabilities())})
 		if err != nil {
 			t.Fatalf("Consumer(g1): %v", err)
 		}
 		t.Cleanup(func() { _ = v1.Stop(ctx) })
-		v2, err := c.Consumer(ctx, driver.ConsumerConfig{Group: g2, Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: new(c.Capabilities())})
+		v2, err := c.Consumer(ctx, driver.ConsumerConfig{Group: g2, Destinations: []string{t1}, Prefetch: 1, Ordering: driver.OrderingKey, Effective: new(c.Capabilities())})
 		if err != nil {
 			t.Fatalf("Consumer(g2): %v", err)
 		}
 		t.Cleanup(func() { _ = v2.Stop(ctx) })
-		if _, err := c.Consumer(ctx, driver.ConsumerConfig{Group: g1, Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: new(c.Capabilities())}); err == nil {
-			t.Fatal("same named group with Exclusive=true should be refused")
+		if _, err := c.Consumer(ctx, driver.ConsumerConfig{Group: g1, Destinations: []string{t1}, Prefetch: 1, Ordering: driver.OrderingKey, Effective: new(c.Capabilities())}); err == nil {
+			t.Fatal("a second key-ordered consumer of the same group should be refused")
 		} else {
 			assertExclusiveRefused(t, err)
 		}
 	})
 	t.Run("separate connections independent", func(t *testing.T) {
-		newSub(t, []string{t1}, true)
+		newSub(t, []string{t1}, driver.OrderingKey)
 		opened, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{kafkaEndpoint}, ClientID: "bk-excl-2"})
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
 		c2 := opened.(*conn)
 		t.Cleanup(func() { _ = c2.Close(ctx) })
-		v, err := c2.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: new(c2.Capabilities())})
+		v, err := c2.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{t1}, Prefetch: 1, Ordering: driver.OrderingKey, Effective: new(c2.Capabilities())})
 		if err != nil {
 			t.Fatalf("Consumer 2: %v", err)
 		}
 		t.Cleanup(func() { _ = v.Stop(ctx) })
 	})
 	t.Run("release frees claim", func(t *testing.T) {
-		first := newSub(t, []string{t1}, true)
+		first := newSub(t, []string{t1}, driver.OrderingKey)
 		if err := first.Release(ctx); err != nil {
 			t.Fatalf("Release: %v", err)
 		}
-		newSub(t, []string{t1}, true)
+		newSub(t, []string{t1}, driver.OrderingKey)
 	})
 	t.Run("concurrent admits one", func(t *testing.T) {
 		const n = 8
@@ -565,7 +565,7 @@ func TestConsumerExclusiveAdmissionAndRelease(t *testing.T) {
 		var wg sync.WaitGroup
 		for range n {
 			wg.Go(func() {
-				v, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{t1}, Prefetch: 1, Exclusive: true, Effective: new(c.Capabilities())})
+				v, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{t1}, Prefetch: 1, Ordering: driver.OrderingKey, Effective: new(c.Capabilities())})
 				ch <- res{v: v, err: err}
 			})
 		}

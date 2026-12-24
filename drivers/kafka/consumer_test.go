@@ -832,31 +832,31 @@ func TestConsumerCommitOffsetSkipsRevokedWaiterAfterOffsetSem(t *testing.T) {
 
 func TestReserveConsumerExclusiveScopedByGroup(t *testing.T) {
 	cn := &conn{consumers: make(map[*consumer]struct{})}
-	add := func(group string, dest string, excl bool) error {
+	add := func(group string, dest string, ordering driver.Ordering) error {
 		return cn.reserveConsumer(&consumer{
-			cfg:          driver.ConsumerConfig{Group: group, Destinations: []string{dest}, Exclusive: excl},
+			cfg:          driver.ConsumerConfig{Group: group, Destinations: []string{dest}, Ordering: ordering},
 			destinations: []string{dest},
 		})
 	}
-	if err := add("g1", "orders", true); err != nil {
+	if err := add("g1", "orders", driver.OrderingKey); err != nil {
 		t.Fatalf("first named group failed: %v", err)
 	}
-	if err := add("g2", "orders", true); err != nil {
+	if err := add("g2", "orders", driver.OrderingKey); err != nil {
 		t.Fatalf("distinct named group should be allowed: %v", err)
 	}
-	if err := add("g3", "orders", false); err != nil {
+	if err := add("g3", "orders", driver.OrderingNone); err != nil {
 		t.Fatalf("distinct non-exclusive named group should be allowed: %v", err)
 	}
-	if err := add("g1", "orders", true); !errors.Is(err, errExclusiveConsumer) {
+	if err := add("g1", "orders", driver.OrderingKey); !errors.Is(err, errExclusiveConsumer) {
 		t.Fatalf("same named group = %v, want errExclusiveConsumer", err)
 	}
-	if err := add("", "orders", true); !errors.Is(err, errExclusiveConsumer) {
+	if err := add("", "orders", driver.OrderingKey); !errors.Is(err, errExclusiveConsumer) {
 		t.Fatalf("anonymous exclusive group = %v, want errExclusiveConsumer", err)
 	}
-	if err := add("", "events", true); err != nil {
+	if err := add("", "events", driver.OrderingKey); err != nil {
 		t.Fatalf("anonymous on disjoint topic failed: %v", err)
 	}
-	if err := add("g4", "events", true); !errors.Is(err, errExclusiveConsumer) {
+	if err := add("g4", "events", driver.OrderingKey); !errors.Is(err, errExclusiveConsumer) {
 		t.Fatalf("named colliding with anonymous exclusive = %v, want errExclusiveConsumer", err)
 	}
 }

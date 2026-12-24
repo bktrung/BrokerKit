@@ -151,10 +151,26 @@ portable error.
 
 For Kafka's partition cursor and commit ordering, see [the Kafka ack tracker](/deep-dives/kafka-ack-tracker).
 
-- `Ack` marks the original delivery successfully handled.
+- `Ack` marks the original delivery successfully handled. A nil error means this
+  consumer will not deliver it again. It does not always mean the broker has
+  stored that: a broker that keeps one position per partition cannot record a
+  message while an earlier one is unfinished, and a crash before then delivers the
+  message again. `Stop` returns an error if a position it could store was not
+  stored.
 - `Nack` asks the broker to redeliver or apply broker failure policy according
   to `NackOptions`.
 - `NackOptions.Requeue` requests redelivery.
+
+A failed call leaves the delivery unsettled, and the core may repeat it. An error
+that wraps `ErrDeliveryLost` or `ErrAlreadySettled` is final.
+
+A driver that can lose a delivery after handing it over, for example when a
+partition moves, also implements `Starter` on the settler. `Start` claims the
+delivery before any work is done for it. It fails with an error that wraps
+`ErrDeliveryLost` when the message already belongs to someone else, and the
+caller then drops the message without settling it. `Start` and the loss must
+exclude each other: a started delivery gets time to finish before the driver lets
+it go, and one that was never started is not waited for.
 
 The core uses these operations only after it has classified the message. A
 driver must not convert an ack into a requeue or a requeue nack into a durable
@@ -257,8 +273,11 @@ settle or explicitly return it.
 ### Stop
 
 `Stop` is final consumer shutdown after outstanding deliveries have been
-settled. It must flush committed positions or equivalent broker progress before
-returning. If the context expires first, return
+settled. A nil error means the broker has stored every acknowledgement it can
+represent. A broker that keeps one position per partition cannot store an
+acknowledgement that follows a message nobody handled, and delivers that message
+and the ones after it again. The driver must flush positions or equivalent broker
+progress before it returns nil. If the context expires first, return
 [`ErrDrainTimeout`](https://github.com/bktrung/brokerkit/blob/main/driver/errors.go), preserving the distinction from a
 caller's ordinary resource or protocol failure.
 
@@ -369,7 +388,11 @@ core.
   Neither ceiling may be exceeded by SDK-admitted unsettled deliveries; these
   windows are not static shares of the total. Use
   `ConsumerConfig.DestinationPrefetch` for each destination's window;
-- exclusive mode;
+- the ordering this consumer needs: none, by key, or by partition. Key ordering
+  delivers a key's messages in publish order to one consumer of the group at a
+  time, which RabbitMQ does with a single active consumer. Partition ordering
+  keeps one message outstanding per partition. A driver refuses an ordering its
+  capabilities do not offer with a fatal error that wraps `ErrUnsupported`;
 - start position for a new group only; and
 - the same effective capability profile.
 
@@ -392,8 +415,8 @@ physical constraints. It does not redefine BrokerKit semantics. The core must pr
 the same observable result when a portable capability is forced off; a driver
 must therefore report an optimization only when it can actually provide it.
 
-The fields cover per-message settlement, equal-key ordering, fanout, native
-delay, delivery count, broker DLQ, consumer scaling, physical message
+The fields cover per-message settlement, ordering by key and by partition,
+fanout, native delay, delivery count, broker DLQ, consumer scaling, physical message
 and header limits, and lag queries.
 
 Capability reporting has three stages:
@@ -410,7 +433,7 @@ Capability reporting has three stages:
 portable fallbacks. It preserves facts that are not optional optimizations:
 
 - fanout shape;
-- equal-key ordering semantics;
+- key and partition ordering;
 - consumer scaling constraints; and
 - physical message/header limits.
 
@@ -434,6 +457,7 @@ Use the shared sentinels for portable conditions, including:
 
 - `ErrUnsupported` for an unavailable optional operation;
 - `ErrAlreadySettled` for a repeated per-delivery settlement;
+- `ErrDeliveryLost` for a delivery the broker took back or gave to another consumer;
 - `ErrDrainTimeout` when consumer finalization exceeds its context;
 - `ErrResourcesOutstanding` when close order is unsafe; and
 - `ErrDestinationMissing` when a physical destination is absent.

@@ -11,6 +11,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - BrokerKit is licensed under the Apache License 2.0. Earlier versions were published without a license
   file.
+- Drivers can report ordering by partition through `driver.Capabilities.OrderedByPartition`, and can
+  implement `driver.Starter` to say that a delivery was lost before its handler started. The error is
+  `driver.ErrDeliveryLost`.
+
+### Changed
+
+- **Breaking:** `driver.ConsumerConfig.Ordering` replaces `Exclusive`. This affects only custom drivers
+  and code that opens a driver consumer directly: use `driver.OrderingKey` where `Exclusive` was true.
 
 ## [0.4.0] - 2026-12-23
 

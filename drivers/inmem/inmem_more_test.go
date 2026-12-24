@@ -216,9 +216,9 @@ func TestKeyAffinityAcrossTwoConsumers(t *testing.T) {
 
 func TestExclusiveConsumerRejectsSecondAttachment(t *testing.T) {
 	ctx, c, p := openTest(t, clock.NewFake(time.Unix(0, 0)), driver.DestinationSpec{Name: "orders"})
-	for _, secondExclusive := range []bool{true, false} {
-		cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Exclusive: true, Effective: testCapsPtr()})
-		_, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{"orders"}, Exclusive: secondExclusive, Effective: testCapsPtr()})
+	for _, second := range []driver.Ordering{driver.OrderingKey, driver.OrderingNone} {
+		cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Ordering: driver.OrderingKey, Effective: testCapsPtr()})
+		_, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{"orders"}, Ordering: second, Effective: testCapsPtr()})
 		require.Error(t, err)
 		kind, classified := driver.Classify(err)
 		require.True(t, classified)
@@ -228,22 +228,53 @@ func TestExclusiveConsumerRejectsSecondAttachment(t *testing.T) {
 	closeTest(t, ctx, c, p)
 }
 
+func TestPartitionOrderingKeepsOneMessageOutstandingPerGroup(t *testing.T) {
+	ctx, c, p := openTest(t, clock.NewFake(time.Unix(0, 0)), driver.DestinationSpec{Name: "orders"})
+	cfg := driver.ConsumerConfig{Group: "g", Destinations: []string{"orders"}, Ordering: driver.OrderingPartition, Prefetch: 4, Effective: testCapsPtr()}
+	csA, csB := mustConsumer(t, ctx, c, cfg), mustConsumer(t, ctx, c, cfg)
+	for _, key := range []string{"a", "b", "c"} {
+		mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Key: []byte(key), Body: []byte(key)})
+	}
+	for _, want := range []string{"a", "b", "c"} {
+		require.Equal(t, 1, len(csA.Messages())+len(csB.Messages()), "outstanding before %q is acknowledged", want)
+		var message driver.InboundMessage
+		select {
+		case message = <-csA.Messages():
+		case message = <-csB.Messages():
+		}
+		require.Equal(t, want, string(message.Body))
+		require.NoError(t, message.Settle.Ack(ctx))
+	}
+	closeTest(t, ctx, c, p, csA, csB)
+}
+
+func TestStartFailsAfterTheDeliveryIsTakenBack(t *testing.T) {
+	ctx, c, p := openTest(t, clock.NewFake(time.Unix(0, 0)), driver.DestinationSpec{Name: "orders"})
+	cs := mustConsumer(t, ctx, c, driver.ConsumerConfig{Destinations: []string{"orders"}, Prefetch: 2, Effective: testCapsPtr()})
+	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Body: []byte("one")})
+	message := <-cs.Messages()
+	require.NoError(t, message.Settle.(driver.Starter).Start())
+	require.NoError(t, cs.Release(ctx))
+	require.ErrorIs(t, message.Settle.(driver.Starter).Start(), driver.ErrDeliveryLost)
+	closeTest(t, ctx, c, p)
+}
+
 func TestExclusiveConsumerScopedToGroup(t *testing.T) {
 	ctx, impl, p := openConn(t, clock.NewFake(time.Unix(0, 0)), driver.DestinationSpec{Name: "orders"})
 	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: "orders", Key: []byte("k1"), Body: []byte("fanout")})
 
-	g1 := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "g1", Destinations: []string{"orders"}, Exclusive: true, Prefetch: 1, StartAt: driver.StartEarliest, Effective: testCapsPtr()})
-	g2 := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "g2", Destinations: []string{"orders"}, Exclusive: true, Prefetch: 1, StartAt: driver.StartEarliest, Effective: testCapsPtr()})
-	g3 := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "g3", Destinations: []string{"orders"}, Exclusive: false, Prefetch: 1, StartAt: driver.StartEarliest, Effective: testCapsPtr()})
+	g1 := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "g1", Destinations: []string{"orders"}, Ordering: driver.OrderingKey, Prefetch: 1, StartAt: driver.StartEarliest, Effective: testCapsPtr()})
+	g2 := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "g2", Destinations: []string{"orders"}, Ordering: driver.OrderingKey, Prefetch: 1, StartAt: driver.StartEarliest, Effective: testCapsPtr()})
+	g3 := mustConsumer(t, ctx, impl, driver.ConsumerConfig{Group: "g3", Destinations: []string{"orders"}, Ordering: driver.OrderingNone, Prefetch: 1, StartAt: driver.StartEarliest, Effective: testCapsPtr()})
 
-	// Same-group second consumer must still be rejected when either is Exclusive.
-	_, err := impl.Consumer(ctx, driver.ConsumerConfig{Group: "g1", Destinations: []string{"orders"}, Exclusive: false, Prefetch: 1, Effective: testCapsPtr()})
+	// Same-group second consumer must still be rejected when either orders by key.
+	_, err := impl.Consumer(ctx, driver.ConsumerConfig{Group: "g1", Destinations: []string{"orders"}, Ordering: driver.OrderingNone, Prefetch: 1, Effective: testCapsPtr()})
 	require.Error(t, err)
 	kind, classified := driver.Classify(err)
 	require.True(t, classified)
 	require.Equal(t, driver.KindFatal, kind)
 
-	_, err = impl.Consumer(ctx, driver.ConsumerConfig{Group: "g3", Destinations: []string{"orders"}, Exclusive: true, Prefetch: 1, Effective: testCapsPtr()})
+	_, err = impl.Consumer(ctx, driver.ConsumerConfig{Group: "g3", Destinations: []string{"orders"}, Ordering: driver.OrderingKey, Prefetch: 1, Effective: testCapsPtr()})
 	require.Error(t, err)
 	kind, classified = driver.Classify(err)
 	require.True(t, classified)

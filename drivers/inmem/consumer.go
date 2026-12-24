@@ -193,10 +193,24 @@ type settler struct {
 	consumer    *consumer
 	message     *queuedMessage
 	settled     bool
+	lost        bool // the message went back to its queue without the caller settling it
 	deliveredAt time.Time
 }
 
-var _ driver.Settler = (*settler)(nil)
+var (
+	_ driver.Settler = (*settler)(nil)
+	_ driver.Starter = (*settler)(nil)
+)
+
+// Start reports whether the delivery still belongs to this consumer.
+func (s *settler) Start() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lost {
+		return classify("start", driver.KindFatal, driver.ErrDeliveryLost)
+	}
+	return nil
+}
 
 // Ack acknowledges the delivery and releases its outstanding slot.
 func (s *settler) Ack(ctx context.Context) error { return s.settle(ctx, driver.NackOptions{}, false) }

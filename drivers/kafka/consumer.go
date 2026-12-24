@@ -364,7 +364,7 @@ func (c *conn) reserveConsumer(csm *consumer) error {
 	// The conflict check and the insert share one critical section. Otherwise two constructors
 	// could both read the registry before either adds its exclusive claim.
 	for active := range c.consumers {
-		if !csm.cfg.Exclusive && !active.cfg.Exclusive {
+		if csm.cfg.Ordering != driver.OrderingKey && active.cfg.Ordering != driver.OrderingKey {
 			continue
 		}
 		if csm.cfg.Group != "" && active.cfg.Group != "" && csm.cfg.Group != active.cfg.Group {

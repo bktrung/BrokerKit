@@ -65,10 +65,11 @@ func TestCapabilityDeclarationAndBrokerLimits(t *testing.T) {
 
 	strict := connected.Strict()
 	wantStrict := driver.Capabilities{
-		OrderedByKey:    true,
-		Fanout:          driver.FanoutAtConsume,
-		ConsumerScaling: driver.ScalingPartitionBound,
-		MaxMessageBytes: maxMessageBytes,
+		OrderedByKey:       true,
+		OrderedByPartition: true,
+		Fanout:             driver.FanoutAtConsume,
+		ConsumerScaling:    driver.ScalingPartitionBound,
+		MaxMessageBytes:    maxMessageBytes,
 	}
 	if !reflect.DeepEqual(strict, wantStrict) {
 		t.Fatalf("Strict() = %#v, want %#v", strict, wantStrict)

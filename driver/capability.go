@@ -7,6 +7,7 @@ package driver
 type Capabilities struct {
 	PerMessageAck       bool       // PerMessageAck reports whether individual deliveries can be settled.
 	OrderedByKey        bool       // OrderedByKey reports whether messages with the same key retain publish order.
+	OrderedByPartition  bool       // OrderedByPartition reports whether the driver can keep one message outstanding per partition.
 	Fanout              FanoutMode // Fanout describes when a published message is copied for each subscription.
 	NativeDelay         bool       // NativeDelay reports whether the broker supports delayed delivery.
 	NativeDeliveryCount bool       // NativeDeliveryCount reports whether the broker supplies redelivery counts.
@@ -47,16 +48,17 @@ func (s Scaling) String() string {
 }
 
 // Strict returns c with native optimizations disabled while retaining fanout,
-// key ordering, consumer scaling, and physical message and header limits.
+// ordering, consumer scaling, and physical message and header limits.
 //
-// The returned value preserves Fanout, OrderedByKey, ConsumerScaling,
-// MaxMessageBytes, and MaxHeaderBytes from c. Every other field is zero.
+// The returned value preserves Fanout, OrderedByKey, OrderedByPartition,
+// ConsumerScaling, MaxMessageBytes, and MaxHeaderBytes from c. Every other field is zero.
 func (c Capabilities) Strict() Capabilities {
 	return Capabilities{
-		Fanout:          c.Fanout,
-		ConsumerScaling: c.ConsumerScaling,
-		OrderedByKey:    c.OrderedByKey,
-		MaxMessageBytes: c.MaxMessageBytes,
-		MaxHeaderBytes:  c.MaxHeaderBytes,
+		Fanout:             c.Fanout,
+		ConsumerScaling:    c.ConsumerScaling,
+		OrderedByKey:       c.OrderedByKey,
+		OrderedByPartition: c.OrderedByPartition,
+		MaxMessageBytes:    c.MaxMessageBytes,
+		MaxHeaderBytes:     c.MaxHeaderBytes,
 	}
 }

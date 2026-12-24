@@ -75,13 +75,39 @@ type BrokerRef struct {
 // Settler provides operations to finish one broker delivery. A delivery must
 // not be settled more than once, and implementations must support concurrent
 // use.
+//
+// A failed call leaves the delivery unsettled, and the caller may try again. An
+// error that wraps [ErrDeliveryLost] or [ErrAlreadySettled] is final instead.
 type Settler interface {
-	// Ack marks the message as successfully handled.
+	// Ack marks the message as successfully handled. A nil error means this
+	// consumer will not deliver the message again.
+	//
+	// It does not always mean the broker has stored the acknowledgement. A broker
+	// that stores one position per partition cannot record a message while an
+	// earlier one is unfinished, and Ack then returns without waiting for it. A
+	// crash before that point delivers the message again. Consumer.Stop returns an
+	// error if a position it could store was not stored.
 	Ack(ctx context.Context) error
 
 	// Nack asks the broker to redeliver the message or to discard/dead-letter it
-	// according to broker policy.
+	// according to broker policy. A requeued message keeps its place ahead of
+	// messages this consumer has not delivered yet.
 	Nack(ctx context.Context, opt NackOptions) error
+}
+
+// Starter is an optional Settler interface for a driver that can lose a
+// delivery after handing it over, for example when a partition moves to another
+// consumer.
+type Starter interface {
+	// Start claims the delivery. The core calls it once, before it does any work
+	// for the message. An error that wraps [ErrDeliveryLost] means the message now
+	// belongs to the broker or to another consumer: the caller must not handle
+	// it, and need not settle it.
+	//
+	// Start decides atomically between the caller and the loss. A driver gives a
+	// started delivery time to finish before it lets the message go, and does not
+	// wait for one that was never started.
+	Start() error
 }
 
 // NackOptions controls what the broker should do after Nack.

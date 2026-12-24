@@ -63,7 +63,7 @@ func runLiveOrderingScenario(t *testing.T) {
 		Destinations:   []string{liveOrderingQueue},
 		Prefetch:       1,
 		PerDestination: map[string]int{liveOrderingQueue: 1},
-		Exclusive:      true,
+		Ordering:       driver.OrderingKey,
 	}
 	first, err := broker.Consumer(ctx, consumerConfig)
 	if err != nil {

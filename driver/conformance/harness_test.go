@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
@@ -308,10 +309,10 @@ func TestIsRevokedSettlementError(t *testing.T) {
 		want bool
 	}{
 		{"nil", nil, false},
-		{"unclassified", errors.New("partition assignment revoked"), false},
-		{"transient", &driver.Error{Driver: "test", Op: "ack", K: driver.KindTransient, Err: errors.New("partition assignment revoked")}, false},
+		{"unclassified", driver.ErrDeliveryLost, false},
+		{"transient", &driver.Error{Driver: "test", Op: "ack", K: driver.KindTransient, Err: driver.ErrDeliveryLost}, false},
 		{"fatal unrelated", &driver.Error{Driver: "test", Op: "ack", K: driver.KindFatal, Err: errors.New("broker unavailable")}, false},
-		{"fatal revoked", &driver.Error{Driver: "test", Op: "ack", K: driver.KindFatal, Err: errors.New("PARTITION ASSIGNMENT REVOKED")}, true},
+		{"fatal revoked", &driver.Error{Driver: "test", Op: "ack", K: driver.KindFatal, Err: fmt.Errorf("partition moved: %w", driver.ErrDeliveryLost)}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := isRevokedSettlementError(tc.err); got != tc.want {

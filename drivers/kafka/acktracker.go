@@ -2,12 +2,15 @@ package kafka
 
 import (
 	"errors"
+	"fmt"
 	"sync"
+
+	"github.com/bktrung/brokerkit/driver"
 )
 
 var (
 	// ErrRevoked reports that a settlement targeted a dropped partition assignment.
-	ErrRevoked = errors.New("kafka: partition assignment revoked")
+	ErrRevoked = fmt.Errorf("kafka: partition assignment revoked: %w", driver.ErrDeliveryLost)
 
 	errAckTrackerAlreadySettled = errors.New("kafka: offset already acknowledged")
 )

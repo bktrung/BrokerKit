@@ -196,7 +196,7 @@ func runCapability(group *groupContext) {
 	group.Check("competing exclusive consumer is refused", func(t *testing.T) {
 		name := group.dest("capability.exclusive")
 		warmTopology(t, group, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: name}}, Effective: group.effective})
-		first, err := group.conn.Consumer(group.ctx, driver.ConsumerConfig{Destinations: []string{name}, Prefetch: 1, Exclusive: true, Effective: &group.effective})
+		first, err := group.conn.Consumer(group.ctx, driver.ConsumerConfig{Destinations: []string{name}, Prefetch: 1, Ordering: driver.OrderingKey, Effective: &group.effective})
 		if err != nil {
 			t.Fatalf("first exclusive consumer: %v", err)
 		}
@@ -208,7 +208,7 @@ func runCapability(group *groupContext) {
 				t.Errorf("purge exclusive destination: %v", err)
 			}
 		})
-		_, err = group.conn.Consumer(group.ctx, driver.ConsumerConfig{Destinations: []string{name}, Prefetch: 1, Exclusive: true, Effective: &group.effective})
+		_, err = group.conn.Consumer(group.ctx, driver.ConsumerConfig{Destinations: []string{name}, Prefetch: 1, Ordering: driver.OrderingKey, Effective: &group.effective})
 		assertClassification(t, "competing exclusive consumer", err, driver.KindFatal)
 		if !strings.Contains(strings.ToLower(err.Error()), "exclusive") {
 			t.Fatalf("competing exclusive consumer error=%v, want exclusive in message", err)

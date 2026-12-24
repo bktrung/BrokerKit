@@ -776,12 +776,12 @@ func openRunnerConsumerForTest(runner *Runner, ctx context.Context) (driver.Cons
 	return consumer, err
 }
 
-func TestOpenRunnerConsumerPropagatesOrderingAsExclusive(t *testing.T) {
+func TestOpenRunnerConsumerPropagatesOrdering(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		mode Mode
-		want bool
-	}{{"ordered", OrderedByKey, true}, {"unordered", Unordered, false}} {
+		want driver.Ordering
+	}{{"ordered", OrderedByKey, driver.OrderingKey}, {"unordered", Unordered, driver.OrderingNone}} {
 		t.Run(tc.name, func(t *testing.T) {
 			conn := &stubConn{caps: driver.Capabilities{OrderedByKey: true}}
 			client, err := New(context.Background(), testClientConfig(t), WithDriver(&stubDriver{name: "ordering-recording", caps: conn.caps, conn: conn}), WithTopology(TopologyNone))
@@ -794,7 +794,7 @@ func TestOpenRunnerConsumerPropagatesOrderingAsExclusive(t *testing.T) {
 			require.NoError(t, consumer.Stop(context.Background()))
 			cfgs := conn.consumers()
 			require.Len(t, cfgs, 1)
-			require.Equal(t, tc.want, cfgs[0].Exclusive)
+			require.Equal(t, tc.want, cfgs[0].Ordering)
 		})
 	}
 }

@@ -11,6 +11,7 @@ func TestStrict_ZeroesEveryNegotiableCapability(t *testing.T) {
 	got := (Capabilities{
 		PerMessageAck:       true,
 		OrderedByKey:        true,
+		OrderedByPartition:  true,
 		Fanout:              FanoutAtPublish,
 		NativeDelay:         true,
 		NativeDeliveryCount: true,
@@ -25,11 +26,12 @@ func TestStrict_ZeroesEveryNegotiableCapability(t *testing.T) {
 	// Constraints survive the strict profile; capabilities do not. A field added
 	// here must be a fact about the broker that holds under either profile.
 	kept := map[string]bool{
-		"Fanout":          true,
-		"ConsumerScaling": true,
-		"OrderedByKey":    true,
-		"MaxMessageBytes": true,
-		"MaxHeaderBytes":  true,
+		"Fanout":             true,
+		"ConsumerScaling":    true,
+		"OrderedByKey":       true,
+		"OrderedByPartition": true,
+		"MaxMessageBytes":    true,
+		"MaxHeaderBytes":     true,
 	}
 	typeOfCapabilities := value.Type()
 	for i := range value.NumField() {
@@ -58,11 +60,14 @@ func TestStrict_PreservesConsumerScaling(t *testing.T) {
 	}
 }
 
-func TestStrict_PreservesOrderedByKey(t *testing.T) {
+func TestStrict_PreservesOrdering(t *testing.T) {
 	t.Parallel()
 
-	if got := (Capabilities{OrderedByKey: true}).Strict(); !got.OrderedByKey {
-		t.Error("Strict() removed OrderedByKey")
+	if got := (Capabilities{OrderedByKey: true}).Strict(); !got.OrderedByKey || got.OrderedByPartition {
+		t.Errorf("Strict() of key ordering = %+v", got)
+	}
+	if got := (Capabilities{OrderedByPartition: true}).Strict(); !got.OrderedByPartition || got.OrderedByKey {
+		t.Errorf("Strict() of partition ordering = %+v", got)
 	}
 }
 

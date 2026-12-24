@@ -396,7 +396,7 @@ func TestIsExclusiveUseRefusalAndConsumeExclusive(t *testing.T) {
 
 	c := &consumer{
 		conn: &conn{singleActive: map[string]struct{}{"sac-q": {}}},
-		cfg:  driver.ConsumerConfig{Exclusive: true},
+		cfg:  driver.ConsumerConfig{Ordering: driver.OrderingKey},
 	}
 	if c.consumeExclusive("sac-q") {
 		t.Fatal("SAC destination should consume with exclusive=false")
@@ -464,5 +464,13 @@ func TestConsumerCapabilitiesFallBackToTheConnection(t *testing.T) {
 	}
 	if _, err := c.readLag(context.Background(), "lag"); !errors.Is(err, driver.ErrUnsupported) {
 		t.Fatalf("readLag error = %v, want ErrUnsupported", err)
+	}
+}
+
+func TestConsumerAdmissionRefusesPartitionOrdering(t *testing.T) {
+	c := &conn{amqp: &amqp.Connection{}}
+	err := c.consumerAdmissionLocked(driver.ConsumerConfig{Destinations: []string{"orders"}, Ordering: driver.OrderingPartition})
+	if !errors.Is(err, driver.ErrUnsupported) {
+		t.Fatalf("consumerAdmissionLocked() = %v, want ErrUnsupported", err)
 	}
 }

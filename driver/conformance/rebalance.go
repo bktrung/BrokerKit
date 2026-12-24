@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -468,7 +469,7 @@ func isRevokedSettlementError(err error) bool {
 		return false
 	}
 	kind, classified := driver.Classify(err)
-	return classified && kind == driver.KindFatal && strings.Contains(strings.ToLower(err.Error()), "partition assignment revoked")
+	return classified && kind == driver.KindFatal && errors.Is(err, driver.ErrDeliveryLost)
 }
 
 func receiveFromEither(t *testing.T, group *groupContext, what string, first, second driver.Consumer) (driver.InboundMessage, driver.Consumer, driver.Consumer) {

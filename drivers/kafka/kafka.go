@@ -204,6 +204,7 @@ func (Driver) Capabilities() driver.Capabilities {
 	return driver.Capabilities{
 		PerMessageAck:       false,
 		OrderedByKey:        true,
+		OrderedByPartition:  true,
 		NativeDeliveryCount: false,
 		NativeDLQ:           false,
 		ConsumerScaling:     driver.ScalingPartitionBound,
