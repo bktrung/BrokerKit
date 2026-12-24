@@ -39,7 +39,7 @@ KAFKA_PORT ?= 19092
 KAFKA_PROJECT ?= docker
 KAFKA_COMPOSE := KAFKA_PORT=$(KAFKA_PORT) $(CONTAINER_CLI) compose --project-name "$(KAFKA_PROJECT)" -f docker/docker-compose.yml
 
-.PHONY: build format format-check test-fast coverage-split test lint vulncheck otlp-boundary verify-agnostic verify-self-contained check-fixture check-doc-source-links check-observer-events check-api-diff record-api-diff-baseline
+.PHONY: build format format-check test-fast coverage-split test lint vulncheck otlp-boundary kafka-stress verify-agnostic verify-self-contained check-fixture check-doc-source-links check-observer-events check-api-diff record-api-diff-baseline
 
 ## build: compile all packages with reproducible build flags.
 build:
@@ -80,6 +80,11 @@ test:
 ## otlp-boundary: run the OTLP metric export boundary test in its isolated tool module.
 otlp-boundary:
 	cd tools/otlpboundary && go test -count=1 -v ./...
+
+## kafka-stress: run the Kafka driver against an in-process fake broker while members join, leave
+## and crash. Set BROKERKIT_RATE=1 to measure throughput as well, on an idle machine.
+kafka-stress:
+	cd tools/kafkastress && go test -race -count=1 -v ./...
 
 ## vulncheck: scan the root and tools modules for known vulnerabilities.
 vulncheck:

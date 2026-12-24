@@ -246,6 +246,21 @@ delegate to both, as
 shows. A hand-rolled observer that only stores calls is reimplementing the
 recorder's locking and copying.
 
+## Kafka stress test
+
+Run `make kafka-stress` when a change touches the Kafka consumer, its commits, or how the core
+settles a delivery. It needs no broker and takes about a minute.
+
+[`tools/kafkastress`](https://github.com/bktrung/brokerkit/tree/main/tools/kafkastress) runs the driver
+through its port against an in-process fake broker while members join, leave, and crash, handlers hang,
+and commits fail. A ledger kept apart from the driver records what handlers finished, and judges every
+offset commit as the broker receives it. The run fails on a lost record, a commit past unfinished work,
+a commit by a member that does not own the partition, broken ordering, or a stored offset that never
+catches up. A second test runs members that misuse the port, to prove that the ledger notices.
+
+`BROKERKIT_RATE=1 make kafka-stress` also measures throughput through the public API. Use an idle
+machine, and compare only with runs from the same one.
+
 ## OTLP metric export boundary tests
 
 Use the OTLP boundary test when a change crosses from observer events, through

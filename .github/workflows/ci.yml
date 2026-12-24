@@ -38,6 +38,7 @@ jobs:
           - make check-observer-events
           - make check-api-diff
           - make otlp-boundary
+          - make kafka-stress
           - make test-fast
           - make test
     steps:
