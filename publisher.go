@@ -247,7 +247,7 @@ func (c *Client) publishAdmitted(ctx, observeCtx context.Context, epoch uint64, 
 	if shared.buildErr != nil {
 		clear(results)
 		warnUnclassifiedWithContext(c.options.logger, observeCtx, shared.buildErr)
-		requestReconnectOnTransient(ctx, c, shared.buildErr, epoch)
+		requestReconnectIfDownAsync(ctx, c, shared.buildErr, epoch)
 		return fields, fmt.Errorf("brokerkit: create publisher: %w", shared.buildErr)
 	}
 	err := shared.producer.Publish(ctx, outbound...)
@@ -255,7 +255,7 @@ func (c *Client) publishAdmitted(ctx, observeCtx context.Context, epoch uint64, 
 		return fields, nil
 	}
 	warnPublishError(c.options.logger, observeCtx, err)
-	requestReconnectOnTransient(ctx, c, err, epoch)
+	requestReconnectIfDownAsync(ctx, c, err, epoch)
 	if partial, ok := errors.AsType[*driver.PublishError](err); ok && len(partial.Failed) > 0 {
 		if failedIndexesInRange(partial.Failed, len(results)) {
 			for index, cause := range partial.Failed {

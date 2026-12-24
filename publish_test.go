@@ -8,7 +8,9 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -242,13 +244,14 @@ func TestPublishBatchFailureSemantics(t *testing.T) {
 		}
 		quiescePublishClient(t, client)
 	})
-	t.Run("transient_cause_reconnects", func(t *testing.T) {
+	t.Run("transient_cause_reconnects_when_the_ping_fails", func(t *testing.T) {
 		var logs logSink
 		producer := &recordingProducer{publishErr: &driver.PublishError{Failed: map[int]error{
 			0: &driver.Error{Driver: "test", Op: "publish", K: driver.KindTransient, Err: errors.New("broker reset")},
 			1: errors.New("untranslated"),
 		}}}
-		client := newPublishClient(t, producer, WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
+		conn := &publishConn{producer: producer, info: driver.BrokerInfo{Kind: "test", Version: "1"}, pingErr: errors.New("no answer")}
+		client := newPublishClientWithConn(t, conn, WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
 		_, err := client.Publisher().PublishBatch(context.Background(), msgs)
 		require.NoError(t, err)
 		quiescePublishClient(t, client)
@@ -267,19 +270,21 @@ func TestSinglePublishFailureClassification(t *testing.T) {
 		name      string
 		pubErr    error
 		prodErr   error
+		pingErr   error
 		withLog   bool
 		wantErr   error
 		reconnect bool
 	}{
 		{name: "nil_cause_reported_as_failed", pubErr: &driver.PublishError{Failed: map[int]error{0: nil}}, withLog: true},
-		{name: "transient_reconnects", pubErr: transient, withLog: true, wantErr: transient, reconnect: true},
-		{name: "fatal_no_reconnect", pubErr: fatal, withLog: true, wantErr: fatal},
-		{name: "producer_transient_reconnects", prodErr: prodTransient, withLog: true, wantErr: prodTransient, reconnect: true},
+		{name: "transient_and_ping_fail", pubErr: transient, pingErr: errors.New("no answer"), withLog: true, wantErr: transient, reconnect: true},
+		{name: "transient_but_ping_answers", pubErr: transient, withLog: true, wantErr: transient},
+		{name: "fatal_no_reconnect", pubErr: fatal, pingErr: errors.New("no answer"), withLog: true, wantErr: fatal},
+		{name: "producer_transient_and_ping_fail", prodErr: prodTransient, pingErr: errors.New("no answer"), withLog: true, wantErr: prodTransient, reconnect: true},
 		{name: "producer_unclassified_without_logger", prodErr: prodUnclassified, wantErr: prodUnclassified},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs logSink
-			conn := &publishConn{producer: &recordingProducer{publishErr: tc.pubErr}, producerErr: tc.prodErr, info: driver.BrokerInfo{Kind: "test", Version: "1"}}
+			conn := &publishConn{producer: &recordingProducer{publishErr: tc.pubErr}, producerErr: tc.prodErr, pingErr: tc.pingErr, info: driver.BrokerInfo{Kind: "test", Version: "1"}}
 			var opts []Option
 			if tc.withLog {
 				opts = append(opts, WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
@@ -294,6 +299,62 @@ func TestSinglePublishFailureClassification(t *testing.T) {
 			if tc.withLog {
 				require.Equal(t, tc.reconnect, reconnectRequested(client, logs.String()))
 			}
+		})
+	}
+}
+
+// A publish returns at its deadline, however long the ping that follows takes. Publishes that fail
+// meanwhile start no ping of their own.
+func TestTimedOutPublishDoesNotWaitForThePing(t *testing.T) {
+	for _, answers := range []bool{true, false} {
+		t.Run(fmt.Sprintf("answers=%t", answers), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var logs logSink
+				var pings atomic.Int32
+				conn := &stubConn{
+					onProducer: func(context.Context, driver.ProducerConfig) (driver.Producer, error) {
+						return &stubProducer{onPublish: func(ctx context.Context, _ ...driver.OutboundMessage) error {
+							<-ctx.Done()
+							return &driver.Error{Driver: "inmem", Op: "publish", K: driver.KindTransient, Err: ctx.Err()}
+						}}, nil
+					},
+					onPing: func(ctx context.Context) error {
+						pings.Add(1)
+						select {
+						case <-time.After(3 * time.Second):
+							if answers {
+								return nil
+							}
+							return errors.New("no answer")
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					},
+				}
+				d := &stubDriver{name: "inmem", conn: conn}
+				client, err := New(context.Background(), testClientConfig(t), WithDriver(d), WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
+				require.NoError(t, err)
+				for range 3 {
+					ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+					start := time.Now()
+					_, err := client.Publisher().Publish(ctx, "orders.created", "payload")
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.Equal(t, 200*time.Millisecond, time.Since(start))
+					cancel()
+				}
+				time.Sleep(3 * time.Second)
+				require.EqualValues(t, 1, pings.Load())
+				if answers { // the next failure asks again
+					ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+					_, err := client.Publisher().Publish(ctx, "orders.created", "payload")
+					cancel()
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					time.Sleep(3 * time.Second)
+					require.EqualValues(t, 2, pings.Load())
+				}
+				quiescePublishClient(t, client)
+				require.Equal(t, !answers, reconnectRequested(client, logs.String()))
+			})
 		})
 	}
 }
@@ -367,6 +428,9 @@ func newPublishClientWithConn(t *testing.T, conn *publishConn, opts ...Option) *
 // after Close alone would race.
 func quiescePublishClient(t *testing.T, client *Client) {
 	t.Helper()
+	for client.pinging.Load() { // a failed publish may still find out whether to reconnect
+		time.Sleep(time.Millisecond)
+	}
 	require.NoError(t, client.Close(context.Background()))
 	<-client.supervisorDone
 }

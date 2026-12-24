@@ -96,6 +96,9 @@ func (p *producer) Publish(ctx context.Context, msgs ...driver.OutboundMessage) 
 
 	results := p.produce(ctx, records)
 	brokerFailed, err := failedPublishIndexes(records, results)
+	if p.conn != nil {
+		p.conn.publishFailed.Store(len(brokerFailed) > 0)
+	}
 	if err != nil {
 		return classify("publish", driver.KindFatal, err)
 	}

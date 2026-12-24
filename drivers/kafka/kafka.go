@@ -180,6 +180,7 @@ type conn struct {
 	closeOnce             sync.Once
 	publishFault          atomic.Int32
 	closeFault            atomic.Bool
+	publishFailed         atomic.Bool // the last publish had a record the client could not write
 	closing               bool
 	closed                bool
 	// maintenanceGate serializes destructive metadata sequences. It is on the conn because Admin
@@ -675,13 +676,21 @@ func (c *conn) log() *slog.Logger {
 	return c.logger
 }
 
-// Ping checks whether the Kafka cluster is reachable.
+// Ping checks whether the Kafka cluster is reachable, and after a failed publish also whether the client
+// can still publish. The client keeps a fatal answer to its producer ID request for good, so every later
+// publish fails while the cluster stays reachable. Only a new client helps then. Ping does not ask for a
+// producer ID without a failed publish, because a client that only consumes needs none.
 func (c *conn) Ping(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return classify("ping", driver.KindTransient, err)
 	}
 	if err := c.client.Ping(ctx); err != nil {
 		return classify("ping", kafkaErrorKind(err), err)
+	}
+	if c.publishFailed.Load() {
+		if _, _, err := c.client.ProducerID(ctx); err != nil && !kerr.IsRetriable(err) && !isContextError(err) {
+			return classify("ping", kafkaErrorKind(err), fmt.Errorf("kafka: the client can no longer publish: %w", err))
+		}
 	}
 	return nil
 }

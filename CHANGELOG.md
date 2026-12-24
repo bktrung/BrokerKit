@@ -27,8 +27,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   returns that error. The subscription starts no new message and tries again until the copy is published.
   `Client.Ready` fails meanwhile and gives the cause; `Client.Health` stays nil. Alert on `Ready`, and see
   "When a copy cannot be published" in the failure handling guide.
-- A failed retry or dead-letter copy makes the client reconnect only if the connection does not answer a ping
-  either.
+- A failed publish makes the client reconnect only if the connection does not answer a ping either. A short
+  deadline on a slow broker therefore no longer replaces the consumers.
 - On Kafka, `Publish` returns when its context ends even if the record may already be written. Publishing
   the message again can then create a duplicate. Messages that other callers send to the same partition at that
   moment can be written twice too.

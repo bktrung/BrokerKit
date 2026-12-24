@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bktrung/brokerkit/codec"
@@ -94,6 +95,7 @@ type Client struct {
 	reconnectErr      error
 	reconnectRequests chan reconnectRequest
 	reconnectRandom   func() float64
+	pinging           atomic.Bool // a failed publish has a ping in progress
 	supervisorCtx     context.Context
 	supervisorCancel  context.CancelFunc
 	supervisorDone    chan struct{}
@@ -958,27 +960,42 @@ func publishMessages(c *Client, ctx context.Context, messages ...driver.Outbound
 	return err
 }
 
-// requestReconnectIfDown is requestReconnectOnTransient for a retry or dead-letter
-// copy: it reconnects only if the connection does not answer a ping either. A
-// reconnect replaces the consumer, so finished messages behind the one that waits
-// for its copy are delivered again. That must not repeat for as long as only the
-// copy's destination is broken.
+// requestReconnectIfDown triggers a reconnect when a publish failed as if the connection at epoch were
+// broken and the connection does not answer a ping either. A reconnect replaces every consumer, so
+// finished messages can be delivered again. A slow broker, a short deadline or one broken destination is
+// no reason for that.
 func requestReconnectIfDown(ctx context.Context, c *Client, err error, epoch uint64) {
-	if !impliesBrokenConnection(ctx, err) {
+	if impliesBrokenConnection(ctx, err) {
+		c.reconnectUnlessPingAnswers(context.WithoutCancel(ctx), err, epoch)
+	}
+}
+
+// requestReconnectIfDownAsync does the same without making the caller wait for the ping: an application's
+// publish has to return at its deadline. One ping at a time answers for every publish that failed
+// meanwhile.
+func requestReconnectIfDownAsync(ctx context.Context, c *Client, err error, epoch uint64) {
+	if c == nil || !impliesBrokenConnection(ctx, err) || !c.pinging.CompareAndSwap(false, true) {
 		return
 	}
+	go func() {
+		defer c.pinging.Store(false)
+		c.reconnectUnlessPingAnswers(c.supervisorCtx, err, epoch)
+	}()
+}
+
+// reconnectUnlessPingAnswers must not get the context of the failed publish: that may have ended, and a
+// ping on it would fail on a healthy connection.
+func (c *Client) reconnectUnlessPingAnswers(ctx context.Context, cause error, epoch uint64) {
 	c.mu.Lock()
 	conn, current := c.current.conn, c.current.epoch
 	c.mu.Unlock()
 	if conn == nil || current != epoch {
 		return
 	}
-	// The failed publish may have used up its context, and a ping on that would fail
-	// on a healthy connection.
-	if runWithClockTimeout(context.WithoutCancel(ctx), c.options.clock, c.config.Lifecycle.CloseTimeout, "ping", conn.Ping) == nil {
+	if runWithClockTimeout(ctx, c.options.clock, c.config.Lifecycle.CloseTimeout, "ping", conn.Ping) == nil {
 		return
 	}
-	_ = c.requestReconnect(err, epoch)
+	_ = c.requestReconnect(cause, epoch)
 }
 
 func closeDiscardedProducer(c *Client, producer driver.Producer, epoch uint64, ctx context.Context) {
@@ -1008,8 +1025,7 @@ func closeDiscardedProducer(c *Client, producer driver.Producer, epoch uint64, c
 	}
 }
 
-// requestReconnectOnTransient triggers a reconnect when err signals an
-// unhealthy connection at epoch.
+// impliesBrokenConnection reports whether a failed publish is a reason to doubt the connection.
 //
 // A PublishError counts only when a failed message carries a cause the driver
 // itself classified transient. PublishError.Kind cannot decide this: it counts an
@@ -1021,12 +1037,6 @@ func closeDiscardedProducer(c *Client, producer driver.Producer, epoch uint64, c
 // canceled call still counts, because the connection may have been broken before
 // the caller gave up. So does an expired deadline the driver classified transient:
 // a broker that stopped confirming is what runs a publish out of time.
-func requestReconnectOnTransient(ctx context.Context, c *Client, err error, epoch uint64) {
-	if c != nil && impliesBrokenConnection(ctx, err) {
-		_ = c.requestReconnect(err, epoch)
-	}
-}
-
 func impliesBrokenConnection(ctx context.Context, err error) bool {
 	if err == nil || (errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled)) {
 		return false

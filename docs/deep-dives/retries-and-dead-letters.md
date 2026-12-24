@@ -79,8 +79,8 @@ subscription drains, reconnects, or replaces its consumer. BrokerKit then hands
 the original back to the broker. If the subscription is already ending when a
 copy is first needed, BrokerKit tries for up to 5 seconds before it does the same.
 
-A failed copy does not make the client reconnect while the connection still
-answers a ping. A reconnect replaces the consumer, and that would repeat finished
+A failed publish, a copy or your own, does not make the client reconnect while the
+connection still answers a ping. A reconnect replaces the consumer, and that would repeat finished
 messages for as long as only one destination is broken.
 
 An intrinsically bad copy follows a different path. If the copy cannot be encoded, or the broker rejects it as too large, trying again cannot make that same copy acceptable. BrokerKit moves into dead-letter handling instead of waiting.

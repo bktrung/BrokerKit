@@ -1600,25 +1600,19 @@ func TestPublishDuringReconnectAndStaleEpoch(t *testing.T) {
 		waitReconnectCondition(t, func() bool { return recorded.sleepCount() == 1 })
 	})
 	// A cancellation says nothing about the connection, so an application shutting down must not
-	// start a reconnect. An expired deadline does count, because a broker that stopped confirming
+	// make the client doubt it. An expired deadline does count, because a broker that stopped confirming
 	// causes it. A transport error counts even when the caller has also cancelled.
 	t.Run("caller cancellation vs transport failure", func(t *testing.T) {
-		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 4)}
-		client := newReconnectTestClient(t, d, &recordingClock{Fake: clock.NewFake(time.Unix(500, 0))}, 0)
-		transient := &driver.Error{Driver: d.Name(), Op: "publish", K: driver.KindTransient, Err: context.Canceled}
+		transient := func(cause error) error {
+			return &driver.Error{Driver: "test", Op: "publish", K: driver.KindTransient, Err: cause}
+		}
 		canceled, cancel := context.WithCancel(context.Background())
 		cancel()
-		requestReconnectOnTransient(canceled, client, transient, 1)
-		require.False(t, client.isReconnecting())
+		require.False(t, impliesBrokenConnection(canceled, transient(context.Canceled)))
 		expired, cancelExp := context.WithDeadline(context.Background(), time.Unix(0, 0))
 		defer cancelExp()
-		requestReconnectOnTransient(expired, client, transient, 1)
-		require.True(t, client.isReconnecting())
-
-		client2 := newReconnectTestClient(t, &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 4)}, &recordingClock{Fake: clock.NewFake(time.Unix(505, 0))}, 0)
-		transport := &driver.Error{Driver: d.Name(), Op: "publish", K: driver.KindTransient, Err: errors.New("connection reset by peer")}
-		requestReconnectOnTransient(canceled, client2, transport, 1)
-		require.True(t, client2.isReconnecting())
+		require.True(t, impliesBrokenConnection(expired, transient(context.DeadlineExceeded)))
+		require.True(t, impliesBrokenConnection(canceled, transient(errors.New("connection reset by peer"))))
 	})
 }
 
