@@ -14,6 +14,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Drivers can report ordering by partition through `driver.Capabilities.OrderedByPartition`, and can
   implement `driver.Starter` to say that a delivery was lost before its handler started. The error is
   `driver.ErrDeliveryLost`.
+- `OrderedByPartition` (`mode: orderedByPartition`) handles one delivery at a time from each partition.
+  RabbitMQ has no partitions, so `Subscribe` refuses the mode there.
+- A delivery that moved to another consumer before its handler started is skipped, and the new
+  `delivery_lost` observer event reports it.
 
 ### Changed
 

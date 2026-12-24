@@ -360,32 +360,7 @@ func enqueueDelivery(r *Runner, ctx context.Context, dispatch chan<- delivery, m
 	r.inflight.Add()
 	item := delivery{message: message}
 	if r.observed() {
-		var messageID, correlationID string
-		for _, header := range message.Headers {
-			switch header.Key {
-			case wire.ID:
-				messageID = string(header.Value)
-			case wire.CorrelationID:
-				correlationID = string(header.Value)
-			}
-		}
-		enqueuedAt, enqueuedAtSource := observerEnqueueFields(message)
-		lane := r.currentPlan().byDestination[message.Destination]
-		r.client.observeRecord(PointEvent{
-			Kind:             ObserverDeliveryReceived,
-			At:               r.client.options.clock.Now(),
-			Topic:            lane.topic,
-			Subscription:     r.subscription.Name,
-			ConsumerGroup:    r.subscription.Name,
-			Priority:         lane.priority,
-			Destination:      message.Destination,
-			MessageID:        messageID,
-			CorrelationID:    correlationID,
-			DeliveryCount:    message.DeliveryCount,
-			EnqueuedAt:       enqueuedAt,
-			EnqueuedAtSource: enqueuedAtSource,
-		})
-
+		observeDelivery(r, ObserverDeliveryReceived, message)
 	}
 	select {
 	case dispatch <- item:
@@ -402,6 +377,34 @@ func enqueueDelivery(r *Runner, ctx context.Context, dispatch chan<- delivery, m
 		r.inflight.Done()
 		return false
 	}
+}
+
+func observeDelivery(r *Runner, kind ObserverKind, message driver.InboundMessage) {
+	var messageID, correlationID string
+	for _, header := range message.Headers {
+		switch header.Key {
+		case wire.ID:
+			messageID = string(header.Value)
+		case wire.CorrelationID:
+			correlationID = string(header.Value)
+		}
+	}
+	enqueuedAt, enqueuedAtSource := observerEnqueueFields(message)
+	lane := r.currentPlan().byDestination[message.Destination]
+	r.client.observeRecord(PointEvent{
+		Kind:             kind,
+		At:               r.client.options.clock.Now(),
+		Topic:            lane.topic,
+		Subscription:     r.subscription.Name,
+		ConsumerGroup:    r.subscription.Name,
+		Priority:         lane.priority,
+		Destination:      message.Destination,
+		MessageID:        messageID,
+		CorrelationID:    correlationID,
+		DeliveryCount:    message.DeliveryCount,
+		EnqueuedAt:       enqueuedAt,
+		EnqueuedAtSource: enqueuedAtSource,
+	})
 }
 
 func observerEnqueueFields(message driver.InboundMessage) (time.Time, EnqueuedAtSource) {

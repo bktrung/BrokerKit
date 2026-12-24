@@ -308,6 +308,14 @@ type observerBenchmarkSettler struct {
 	settled chan<- struct{}
 }
 
+// Start passes the claim on, because the core finds it by type assertion.
+func (s observerBenchmarkSettler) Start() error {
+	if starter, ok := s.Settler.(driver.Starter); ok {
+		return starter.Start()
+	}
+	return nil
+}
+
 func (s observerBenchmarkSettler) Ack(ctx context.Context) error {
 	err := s.Settler.Ack(ctx)
 	if err == nil {

@@ -34,7 +34,13 @@ publish ordering across priorities or prevent transport redelivery. Use
 application-owned sequence checks when the business rule requires those
 stronger guarantees.
 
-The connected driver must advertise [`ordered_by_key`](/drivers-and-capabilities#capability-report). BrokerKit rejects an ordered subscription when the capability is unavailable. Check `client.Limits()` during startup when deployment portability matters.
+Use `brokerkit.OrderedByPartition` when the partition itself is the unit of order, for
+example when another system chose the partition for each record. Each partition runs one
+delivery at a time, so one slow handler holds back every key in its partition. RabbitMQ
+queues have no partitions, and BrokerKit rejects the mode there. The in-memory driver treats
+each destination as one partition.
+
+The connected driver must advertise [`ordered_by_key` or `ordered_by_partition`](/drivers-and-capabilities#capability-report). BrokerKit rejects an ordered subscription when the capability is unavailable. Check `client.Limits()` during startup when deployment portability matters.
 
 ## Publish a stable key
 

@@ -375,6 +375,14 @@ type recordingSettler struct {
 	key         string
 }
 
+// Start passes the claim on, because the core finds it by type assertion.
+func (s *recordingSettler) Start() error {
+	if starter, ok := s.inner.(driver.Starter); ok {
+		return starter.Start()
+	}
+	return nil
+}
+
 func (s *recordingSettler) Ack(ctx context.Context) error {
 	err := s.inner.Ack(ctx)
 	if h := s.calls.begin(eventSettled); h != nil {

@@ -185,7 +185,7 @@ use only letters, digits, `-` and `_`.
 | Key | Default | Accepts | Notes |
 | --- | --- | --- | --- |
 | `topics` | none, required | Non-empty topic names | Two entries naming the same topic are refused. |
-| `mode` | `unordered` | `unordered`, `orderedByKey` | [Ordering guarantee](/advanced-topics/ordering-and-scheduling#choose-the-ordering-guarantee). In ordered mode, `concurrency` x `prefetch` is at most 2,097,152. |
+| `mode` | `unordered` | `unordered`, `orderedByKey`, `orderedByPartition` | [Ordering guarantee](/advanced-topics/ordering-and-scheduling#choose-the-ordering-guarantee). With `orderedByKey`, `concurrency` x `prefetch` is at most 2,097,152. |
 | `concurrency` | `16` | 1 to 1024 | Handlers running at once. On Kafka, also capped by the partitions the member holds. |
 | `prefetch` | `0` | Integer, 0 to 65535 | `0` or omission uses a positive broker fallback, otherwise automatic sizing. See [prefetch resolution](#prefetch-resolution). |
 | `priorities` | `[high, medium, low]` | `high`, `medium`, `low`, no duplicates | The priority lanes this subscription reads. A flat list of names, as above. |

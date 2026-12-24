@@ -22,6 +22,7 @@ func TestObserverNoOpValuesAcceptEveryEvent(t *testing.T) {
 	kinds := []brokerkit.ObserverKind{
 		brokerkit.ObserverPublish, brokerkit.ObserverMessageBuilt, brokerkit.ObserverProcess,
 		brokerkit.ObserverSettle, brokerkit.ObserverDrain, brokerkit.ObserverDeliveryReceived,
+		brokerkit.ObserverDeliveryLost,
 		brokerkit.ObserverRetryScheduled, brokerkit.ObserverDeadLetterDecided,
 		brokerkit.ObserverDeadLetterPublished, brokerkit.ObserverDeadLetterFailed,
 		brokerkit.ObserverPoisonRejected, brokerkit.ObserverBacklogSampled,

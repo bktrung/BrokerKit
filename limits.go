@@ -41,20 +41,21 @@ const (
 type capabilityName string
 
 const (
-	capabilityPerMessageAck    capabilityName = "per_message_ack"
-	capabilityOrderedByKey     capabilityName = "ordered_by_key"
-	capabilityPriorityFairness capabilityName = "priority_fairness"
-	capabilityNativeDelay      capabilityName = "native_delay"
-	capabilityDeliveryCount    capabilityName = "delivery_count"
-	capabilityDLQBackstop      capabilityName = "dlq_backstop"
-	capabilityLagMetrics       capabilityName = "lag_metrics"
-	capabilityConsumerScaling  capabilityName = "consumer_scaling"
+	capabilityPerMessageAck      capabilityName = "per_message_ack"
+	capabilityOrderedByKey       capabilityName = "ordered_by_key"
+	capabilityOrderedByPartition capabilityName = "ordered_by_partition"
+	capabilityPriorityFairness   capabilityName = "priority_fairness"
+	capabilityNativeDelay        capabilityName = "native_delay"
+	capabilityDeliveryCount      capabilityName = "delivery_count"
+	capabilityDLQBackstop        capabilityName = "dlq_backstop"
+	capabilityLagMetrics         capabilityName = "lag_metrics"
+	capabilityConsumerScaling    capabilityName = "consumer_scaling"
 )
 
 // capabilityRequired reports whether a capability the connected driver reports
 // as unavailable is one the loaded configuration asks for, which is the case
-// that logs a warning rather than an information line. Ordered delivery is the
-// one: Subscribe refuses an ordered subscription on a driver without it.
+// that logs a warning rather than an information line. The ordered modes are the
+// ones: Subscribe refuses an ordered subscription on a driver without its order.
 //
 // The reported feature is a string because FeatureStatus.Feature is the public
 // name a caller reads, so the comparison converts the declared name here, in
@@ -65,15 +66,27 @@ const (
 // is never subscribed is. That is deliberate: the report describes what this
 // client's configuration asked of the driver.
 func capabilityRequired(c *Client, feature string) bool {
-	if c == nil || feature != string(capabilityOrderedByKey) {
+	if c == nil {
 		return false
 	}
 	for _, subscription := range c.config.Subscriptions {
-		if subscription.Mode == OrderedByKey {
+		if name, required := modeCapability(subscription.Mode); required && feature == string(name) {
 			return true
 		}
 	}
 	return false
+}
+
+// modeCapability returns the capability a mode needs, if any.
+func modeCapability(mode Mode) (capabilityName, bool) {
+	switch mode {
+	case OrderedByKey:
+		return capabilityOrderedByKey, true
+	case OrderedByPartition:
+		return capabilityOrderedByPartition, true
+	default:
+		return "", false
+	}
 }
 
 func featureModeString(mode FeatureMode) string {
@@ -142,6 +155,7 @@ func limitsFor(driverName string, info driver.BrokerInfo, caps driver.Capabiliti
 	return Limits{Driver: driverName, Broker: info.Display(), Features: []FeatureStatus{
 		perMessageAck,
 		orderedByKey,
+		feature(capabilityOrderedByPartition, caps.OrderedByPartition, FeatureUnavailable),
 		priorityFairness,
 		nativeDelay,
 		deliveryCount,

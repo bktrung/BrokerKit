@@ -100,9 +100,9 @@ type Settler interface {
 // consumer.
 type Starter interface {
 	// Start claims the delivery. The core calls it once, before it does any work
-	// for the message. An error that wraps [ErrDeliveryLost] means the message now
-	// belongs to the broker or to another consumer: the caller must not handle
-	// it, and need not settle it.
+	// for the message. It fails only with an error that wraps [ErrDeliveryLost],
+	// when the message already belongs to the broker or to another consumer: the
+	// caller must not handle it, and need not settle it.
 	//
 	// Start decides atomically between the caller and the loss. A driver gives a
 	// started delivery time to finish before it lets the message go, and does not

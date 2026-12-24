@@ -142,7 +142,8 @@ broker API:
   `ObserverMessageBuilt` surrounds building each outbound message inside it.
 - **Consuming.** `ObserverDeliveryReceived` marks a delivery let in to
   dispatch, `ObserverProcess` surrounds the handler, and `ObserverSettle`
-  surrounds the ack or nack.
+  surrounds the ack or nack. `ObserverDeliveryLost` marks a received delivery that
+  moved to another consumer before its handler started, so neither of those follows.
 - **Failing.** `ObserverRetryScheduled` fires when a [retry copy](/learn/glossary#successor-publish) is
   confirmed. The dead-letter kinds separate the decision from the publish result,
   so you can tell "we decided to dead-letter" from "the dead-letter publish

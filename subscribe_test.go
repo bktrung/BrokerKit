@@ -12,36 +12,50 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
-func TestSubscribeOrderedByKeyCapability(t *testing.T) {
+func TestSubscribeOrderedModeNeedsItsCapability(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name     string
-		native   bool
+		mode     Mode
+		caps     driver.Capabilities
+		feature  string
 		wantMode FeatureMode
-		wantErr  string
 	}{
-		{name: "unavailable", native: false, wantMode: FeatureUnavailable, wantErr: "ordered_by_key"},
-		{name: "native", native: true, wantMode: FeatureNative},
+		{"key unavailable", OrderedByKey, driver.Capabilities{OrderedByPartition: true}, "ordered_by_key", FeatureUnavailable},
+		{"key native", OrderedByKey, driver.Capabilities{OrderedByKey: true}, "ordered_by_key", FeatureNative},
+		{"partition unavailable", OrderedByPartition, driver.Capabilities{OrderedByKey: true}, "ordered_by_partition", FeatureUnavailable},
+		{"partition native", OrderedByPartition, driver.Capabilities{OrderedByPartition: true}, "ordered_by_partition", FeatureNative},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			conn := &testConn{caps: driver.Capabilities{OrderedByKey: tc.native}, info: testBrokerInfo()}
+			conn := &testConn{caps: tc.caps, info: testBrokerInfo()}
 			client, err := New(context.Background(), testClientConfig(t), WithDriver(&testDriver{conn: conn}))
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = client.Close(context.Background()) })
-			require.Equal(t, tc.wantMode, featureStatus(client.Limits(), "ordered_by_key").Mode)
+			require.Equal(t, tc.wantMode, featureStatus(client.Limits(), tc.feature).Mode)
 			runner, err := client.Subscribe(context.Background(), Subscription{
-				Name: "orders", Topics: []string{"orders.created"}, Mode: OrderedByKey, Concurrency: 2,
+				Name: "orders", Topics: []string{"orders.created"}, Mode: tc.mode, Concurrency: 2,
 			})
-			if tc.wantErr != "" {
+			if tc.wantMode == FeatureUnavailable {
 				require.Nil(t, runner)
-				require.ErrorContains(t, err, tc.wantErr)
+				require.ErrorContains(t, err, tc.feature)
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, OrderedByKey, runner.subscription.Mode)
+			require.Equal(t, tc.mode, runner.subscription.Mode)
 			require.Equal(t, 2, runner.subscription.Concurrency)
 		})
+	}
+}
+
+func TestOrderedByPartitionIsConfigurable(t *testing.T) {
+	cfg, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders.created]\n      mode: orderedByPartition\n"))
+	require.NoError(t, err)
+	require.Equal(t, OrderedByPartition, cfg.Subscriptions["orders"].Mode)
+	for _, value := range []string{"orderedByPartition", "ordered_by_partition"} {
+		mode, err := parseMode(value)
+		require.NoError(t, err)
+		require.Equal(t, OrderedByPartition, mode)
 	}
 }
 

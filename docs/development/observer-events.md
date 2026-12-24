@@ -13,6 +13,7 @@ This page is generated from BrokerKit's observer event vocabulary in [`observer.
 | `ObserverSettle` | `settle` | paired | ObserverSettle is a paired kind around one acknowledgement or negative acknowledgement. |
 | `ObserverDrain` | `drain` | paired | ObserverDrain is a paired kind around one Runner.Drain call. |
 | `ObserverDeliveryReceived` | `delivery_received` | point | ObserverDeliveryReceived is a point kind emitted once for each delivery admitted to dispatch. |
+| `ObserverDeliveryLost` | `delivery_lost` | point | ObserverDeliveryLost is a point kind emitted when a received delivery moved to another consumer before its handler started. BrokerKit neither handles nor settles it here, so no process or settle event follows. |
 | `ObserverRetryScheduled` | `retry_scheduled` | point | ObserverRetryScheduled is a point kind emitted when a retry successor is confirmed. |
 | `ObserverDeadLetterDecided` | `dead_letter_decided` | point | ObserverDeadLetterDecided is a point kind emitted when a dead-letter decision is made, before the copy is confirmed. |
 | `ObserverDeadLetterPublished` | `dead_letter_published` | point | ObserverDeadLetterPublished is a point kind emitted when a dead-letter copy is confirmed. |
@@ -129,19 +130,19 @@ This page is generated from BrokerKit's observer event vocabulary in [`observer.
 | --- | --- | --- |
 | `Kind` | `ObserverKind` | Kind identifies the point. Set for every point kind. |
 | `At` | `time.Time` | At is the client clock time. Set for every point kind. |
-| `Topic` | `string` | Topic is the logical topic. Set for delivery received when its destination is known to the consumer generation; set for retry scheduled, dead-letter decided, dead-letter published, dead-letter failed, poison rejected, backlog sampled and deadline promoted; zero for unknown destinations, connection lost, connection restored and driver selected. |
-| `Subscription` | `string` | Subscription names the subscription. Set for delivery received, retry scheduled, dead-letter kinds, poison rejected, backlog sampled and deadline promoted; zero otherwise. |
-| `ConsumerGroup` | `string` | ConsumerGroup names the consumer group. Set for delivery received where a group applies; zero otherwise. |
+| `Topic` | `string` | Topic is the logical topic. Set for delivery received or lost when its destination is known to the consumer generation; set for retry scheduled, dead-letter decided, dead-letter published, dead-letter failed, poison rejected, backlog sampled and deadline promoted; zero for unknown destinations, connection lost, connection restored and driver selected. |
+| `Subscription` | `string` | Subscription names the subscription. Set for delivery received or lost, retry scheduled, dead-letter kinds, poison rejected, backlog sampled and deadline promoted; zero otherwise. |
+| `ConsumerGroup` | `string` | ConsumerGroup names the consumer group. Set for delivery received or lost where a group applies; zero otherwise. |
 | `EventType` | `string` | EventType is the event type. Set for retry scheduled, dead-letter kinds and poison rejected; zero otherwise. |
-| `Priority` | `Priority` | Priority is the delivery lane. Set for delivery received when its destination maps to one priority; set for retry scheduled, dead-letter kinds, poison rejected, backlog sampled and deadline promoted; the zero value, PriorityMedium, for unknown destinations, connection lost, connection restored and driver selected. |
+| `Priority` | `Priority` | Priority is the delivery lane. Set for delivery received or lost when its destination maps to one priority; set for retry scheduled, dead-letter kinds, poison rejected, backlog sampled and deadline promoted; the zero value, PriorityMedium, for unknown destinations, connection lost, connection restored and driver selected. |
 | `Attempt` | `int` | Attempt is the one-based attempt. Set for retry scheduled, dead-letter kinds and poison rejected; zero otherwise. |
-| `Destination` | `string` | Destination is the physical destination. Set for delivery received, retry scheduled, dead-letter kinds and poison rejected; zero otherwise. |
-| `MessageID` | `string` | MessageID is the envelope ID. Set for delivery received, retry scheduled, dead-letter kinds and poison rejected; zero otherwise. |
-| `CorrelationID` | `string` | CorrelationID is the workflow correlation ID. Set for delivery received, retry scheduled, dead-letter kinds and poison rejected; zero otherwise. |
+| `Destination` | `string` | Destination is the physical destination. Set for delivery received or lost, retry scheduled, dead-letter kinds and poison rejected; zero otherwise. |
+| `MessageID` | `string` | MessageID is the envelope ID. Set for delivery received or lost, retry scheduled, dead-letter kinds and poison rejected; zero otherwise. |
+| `CorrelationID` | `string` | CorrelationID is the workflow correlation ID. Set for delivery received or lost, retry scheduled, dead-letter kinds and poison rejected; zero otherwise. |
 | `ErrorClass` | `ErrorClass` | ErrorClass classifies the failure. Set for retry scheduled, dead-letter failed, poison rejected and connection lost; empty otherwise. |
-| `DeliveryCount` | `int` | DeliveryCount counts broker deliveries. Set for delivery received, retry scheduled, dead-letter kinds and poison rejected; zero otherwise. |
-| `EnqueuedAt` | `time.Time` | EnqueuedAt is the broker enqueue time. Set for delivery received, retry scheduled, dead-letter kinds and poison rejected when known; zero otherwise. |
-| `EnqueuedAtSource` | `EnqueuedAtSource` | EnqueuedAtSource names the EnqueuedAt source. Set for delivery received, retry scheduled, dead-letter kinds and poison rejected when EnqueuedAt is known; for backlog sampled, it names the head source when HeadAgeKnown. Unknown is reported otherwise. |
+| `DeliveryCount` | `int` | DeliveryCount counts broker deliveries. Set for delivery received or lost, retry scheduled, dead-letter kinds and poison rejected; zero otherwise. |
+| `EnqueuedAt` | `time.Time` | EnqueuedAt is the broker enqueue time. Set for delivery received or lost, retry scheduled, dead-letter kinds and poison rejected when known; zero otherwise. |
+| `EnqueuedAtSource` | `EnqueuedAtSource` | EnqueuedAtSource names the EnqueuedAt source. Set for delivery received or lost, retry scheduled, dead-letter kinds and poison rejected when EnqueuedAt is known; for backlog sampled, it names the head source when HeadAgeKnown. Unknown is reported otherwise. |
 | `NextAttempt` | `int` | NextAttempt is the scheduled attempt. Set for retry scheduled; zero otherwise. |
 | `MaxAttempts` | `int` | MaxAttempts caps the retry ladder. Set for retry scheduled; zero otherwise. |
 | `Backoff` | `time.Duration` | Backoff delays the next attempt. Set for retry scheduled; zero otherwise. |

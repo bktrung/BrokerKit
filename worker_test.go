@@ -94,6 +94,52 @@ func TestUnknownLaneRoutesToTheFallbackLane(t *testing.T) {
 	require.Contains(t, output.String(), "lane=orders.created.medium.main")
 }
 
+// lostSettler belongs to a delivery that moved to another consumer.
+type lostSettler struct{ dispatchSettler }
+
+func (*lostSettler) Start() error { return driver.ErrDeliveryLost }
+
+func TestLostDeliveryFreesItsWorkerLaneAndKey(t *testing.T) {
+	observer := &stubObserver{}
+	_, runner, _ := newSettlementOrderingRunner(t)
+	runner.client.observer = observer
+	runner.subscription.Mode, runner.subscription.Concurrency = OrderedByKey, 1
+	runner.subscription.Fairness.PrefetchFactor = 1
+	var handled []string
+	runner.subscription.Handlers = map[string]Handler{"orders.created.v1": HandlerFunc(func(_ context.Context, event *Event) error {
+		handled = append(handled, event.ID())
+		return nil
+	})}
+
+	// More lost deliveries than the lane or the pipeline holds, all with the key of the last one.
+	const lost = 20
+	lostSettlers := make([]lostSettler, lost)
+	kept := &dispatchSettler{}
+	deliveries := make(chan delivery, lost+1)
+	for i := range lostSettlers {
+		message := retryBridgeMessage(t, settleEnv("lost"), &lostSettlers[i])
+		message.Key = []byte("k")
+		deliveries <- acceptDelivery(runner, message)
+	}
+	message := retryBridgeMessage(t, settleEnv("kept"), kept)
+	message.Key = []byte("k")
+	deliveries <- acceptDelivery(runner, message)
+	close(deliveries)
+
+	done := make(chan error, 1)
+	go func() { done <- runDispatchPipeline(runner, context.Background(), deliveries, 1) }()
+	require.NoError(t, waitCh(t, done, 5*time.Second, "runDispatchPipeline"))
+	require.Equal(t, []string{"kept"}, handled)
+	require.True(t, kept.acked)
+	for i := range lostSettlers {
+		require.False(t, lostSettlers[i].acked, "a lost delivery must not be settled")
+	}
+	require.Zero(t, runner.inflight.Len())
+	points := observer.pointsOf(ObserverDeliveryLost)
+	require.Len(t, points, lost)
+	require.Equal(t, "lost", points[0].MessageID)
+}
+
 func TestLaneFullStillAppliesBackpressure(t *testing.T) {
 	runner := &Runner{
 		client: &Client{options: clientOptions{clock: clock.NewFake(time.Unix(0, 0))}},
@@ -781,9 +827,13 @@ func TestOpenRunnerConsumerPropagatesOrdering(t *testing.T) {
 		name string
 		mode Mode
 		want driver.Ordering
-	}{{"ordered", OrderedByKey, driver.OrderingKey}, {"unordered", Unordered, driver.OrderingNone}} {
+	}{
+		{"ordered by key", OrderedByKey, driver.OrderingKey},
+		{"ordered by partition", OrderedByPartition, driver.OrderingPartition},
+		{"unordered", Unordered, driver.OrderingNone},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			conn := &stubConn{caps: driver.Capabilities{OrderedByKey: true}}
+			conn := &stubConn{caps: driver.Capabilities{OrderedByKey: true, OrderedByPartition: true}}
 			client, err := New(context.Background(), testClientConfig(t), WithDriver(&stubDriver{name: "ordering-recording", caps: conn.caps, conn: conn}), WithTopology(TopologyNone))
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = client.Close(context.Background()) })

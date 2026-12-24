@@ -490,13 +490,14 @@ func vectorFieldDiff(a, b conformance.BehaviorVector) []string {
 }
 
 var capabilityGetters = map[string]func(driver.Capabilities) string{
-	"per_message_ack":  func(c driver.Capabilities) string { return strconv.FormatBool(c.PerMessageAck) },
-	"ordered_by_key":   func(c driver.Capabilities) string { return strconv.FormatBool(c.OrderedByKey) },
-	"native_delay":     func(c driver.Capabilities) string { return strconv.FormatBool(c.NativeDelay) },
-	"delivery_count":   func(c driver.Capabilities) string { return strconv.FormatBool(c.NativeDeliveryCount) },
-	"dlq_backstop":     func(c driver.Capabilities) string { return strconv.FormatBool(c.NativeDLQ) },
-	"lag_metrics":      func(c driver.Capabilities) string { return strconv.FormatBool(c.LagQueryable) },
-	"consumer_scaling": func(c driver.Capabilities) string { return c.ConsumerScaling.String() },
+	"per_message_ack":      func(c driver.Capabilities) string { return strconv.FormatBool(c.PerMessageAck) },
+	"ordered_by_key":       func(c driver.Capabilities) string { return strconv.FormatBool(c.OrderedByKey) },
+	"ordered_by_partition": func(c driver.Capabilities) string { return strconv.FormatBool(c.OrderedByPartition) },
+	"native_delay":         func(c driver.Capabilities) string { return strconv.FormatBool(c.NativeDelay) },
+	"delivery_count":       func(c driver.Capabilities) string { return strconv.FormatBool(c.NativeDeliveryCount) },
+	"dlq_backstop":         func(c driver.Capabilities) string { return strconv.FormatBool(c.NativeDLQ) },
+	"lag_metrics":          func(c driver.Capabilities) string { return strconv.FormatBool(c.LagQueryable) },
+	"consumer_scaling":     func(c driver.Capabilities) string { return c.ConsumerScaling.String() },
 }
 
 func assertLimitsDeclared(t *testing.T, first, second flipRun) {

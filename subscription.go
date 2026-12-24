@@ -425,8 +425,8 @@ func (c *Client) Subscribe(ctx context.Context, sub Subscription) (*Runner, erro
 	c.mu.Lock()
 	effectiveCapabilities := c.effective
 	c.mu.Unlock()
-	if resolved.Mode == OrderedByKey && !effectiveCapabilities.OrderedByKey {
-		return nil, fmt.Errorf("brokerkit: subscription %s requests ordered_by_key, but feature is unavailable", sub.Name)
+	if err := requireMode(sub.Name, resolved.Mode, effectiveCapabilities); err != nil {
+		return nil, err
 	}
 	effective := sub
 	effective.Topics = append([]string(nil), resolved.Topics...)
@@ -601,11 +601,21 @@ func validateSubscription(cfg Config, driverName, name string, sub SubscriptionC
 }
 
 func validateSubscriptionModeAndPolicy(name string, mode Mode, policy UnmatchedPolicy) error {
-	if mode != Unordered && mode != OrderedByKey {
+	if mode < Unordered || mode > OrderedByPartition {
 		return fmt.Errorf("brokerkit: subscriptions.%s.mode is unsupported", name)
 	}
 	if policy != Ignore && policy != DeadLetter {
 		return fmt.Errorf("brokerkit: subscriptions.%s.unmatchedPolicy is unsupported", name)
+	}
+	return nil
+}
+
+// requireMode refuses an ordered mode the connected driver cannot provide.
+func requireMode(name string, mode Mode, capabilities driver.Capabilities) error {
+	feature, required := modeCapability(mode)
+	available := (mode == OrderedByKey && capabilities.OrderedByKey) || (mode == OrderedByPartition && capabilities.OrderedByPartition)
+	if required && !available {
+		return fmt.Errorf("brokerkit: subscription %s requests %s, but feature is unavailable", name, feature)
 	}
 	return nil
 }
