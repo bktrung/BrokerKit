@@ -539,7 +539,11 @@ func assertLimitsDeclared(t *testing.T, first, second flipRun) {
 			continue
 		}
 		va, vb := getter(first.spec.caps), getter(second.spec.caps)
-		if va == vb {
+		switch {
+		case va != vb:
+		case f.Mode == other.mode: // the same support, explained in each driver's own words
+			t.Logf("feature %s is %s on both drivers, with different details", f.Feature, f.Mode)
+		default:
 			t.Errorf("feature %s differs (%s/%s vs %s/%s) but declared value matches (%s)", f.Feature, f.Mode, f.Detail, other.mode, other.detail, va)
 		}
 	}
