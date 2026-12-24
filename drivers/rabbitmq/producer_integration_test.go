@@ -299,7 +299,7 @@ func TestProducerBatchLocalEncodingFailureDoesNotStall(t *testing.T) {
 	deliveries := mustConsumeAMQP(t, ch, queue, "producer-batch-encode")
 	msgs := []driver.OutboundMessage{
 		{Destination: queue, Headers: []driver.Header{{Key: "id", Value: []byte("encode-0")}}, Body: []byte("encoded-first")},
-		{Destination: queue, Headers: []driver.Header{{Key: "id", Value: []byte("encode-1")}, {Key: "time", Value: []byte("not-a-timestamp")}}},
+		{Destination: queue, Headers: []driver.Header{{Key: "id", Value: []byte("encode-1")}, {Key: strings.Repeat("k", 256)}}},
 		{Destination: queue, Headers: []driver.Header{{Key: "id", Value: []byte("encode-2")}}, Body: []byte("encoded-third")},
 	}
 	done := make(chan error, 1)
@@ -322,8 +322,8 @@ func TestProducerBatchLocalEncodingFailureDoesNotStall(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Publish stalled waiting for unencoded message confirmation")
 	}
-	if kind, ok := driver.Classify(pubErr.Failed[1]); !ok || kind != driver.KindFatal {
-		t.Fatalf("failed[1] = %v, want fatal", pubErr.Failed[1])
+	if kind, ok := driver.Classify(pubErr.Failed[1]); !ok || kind != driver.KindTooLarge {
+		t.Fatalf("failed[1] = %v, want too large", pubErr.Failed[1])
 	}
 }
 

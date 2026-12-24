@@ -15,7 +15,6 @@ import (
 )
 
 type producer struct {
-	client     *kgo.Client
 	conn       *conn
 	cfg        driver.ProducerConfig
 	clock      clock.Clock
@@ -94,10 +93,15 @@ func (p *producer) Publish(ctx context.Context, msgs ...driver.OutboundMessage) 
 		return &driver.PublishError{Failed: failed}
 	}
 
-	results := p.produce(ctx, records)
+	client := p.conn.publishing.acquire(ctx)
+	defer client.users.Done()
+	if err := ctx.Err(); err != nil {
+		return classify("publish", driver.KindTransient, err)
+	}
+	results := produce(ctx, client.Client, records)
 	brokerFailed, err := failedPublishIndexes(records, results)
-	if p.conn != nil {
-		p.conn.publishFailed.Store(len(brokerFailed) > 0)
+	if len(brokerFailed) > 0 {
+		client.failed.Store(true)
 	}
 	if err != nil {
 		return classify("publish", driver.KindFatal, err)
@@ -115,11 +119,11 @@ func (p *producer) Publish(ctx context.Context, msgs ...driver.OutboundMessage) 
 // can cancel the whole request and fail every record buffered for that partition, also those of other
 // publishes. A record that failed with a context error while ctx is live is such a neighbour: send it
 // again. The broker may have stored it already, so it can be written twice.
-func (p *producer) produce(ctx context.Context, records []*kgo.Record) kgo.ProduceResults {
+func produce(ctx context.Context, client *kgo.Client, records []*kgo.Record) kgo.ProduceResults {
 	var finished kgo.ProduceResults
 	for {
 		var again []*kgo.Record
-		for _, result := range p.client.ProduceSync(ctx, records...) {
+		for _, result := range client.ProduceSync(ctx, records...) {
 			if isContextError(result.Err) && ctx.Err() == nil {
 				again = append(again, result.Record)
 				continue

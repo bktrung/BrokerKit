@@ -28,11 +28,15 @@ const (
 	defectRequeuesLast   defect = "requeues behind the next message"
 	defectStartsLost     defect = "starts a delivery it gave back"
 	defectAcceptsAll     defect = "accepts an ordering it does not offer"
+
+	// onePerPartition is no defect: a driver may do so if it declares it.
+	onePerPartition defect = "hands out one message at a time"
 )
 
 func TestWindowChecksCatchBrokenDrivers(t *testing.T) {
 	for broken, check := range map[defect]string{
 		defectNone:           "",
+		onePerPartition:      "",
 		defectCommitsHighest: "an unfinished message returns after later ones were acknowledged",
 		defectForgetsOnStop:  "Stop stores acknowledgements made in any order",
 		defectJoinsLate:      "Stop stores acknowledgements made in any order",
@@ -53,6 +57,13 @@ func TestWindowChecksCatchBrokenDrivers(t *testing.T) {
 				if err != nil {
 					t.Fatalf("the correct driver failed:\n%s", output)
 				}
+				want := 0
+				if broken == onePerPartition {
+					want = 4 // the checks that need several messages, and no others
+				}
+				if skipped := strings.Count(string(output), "--- SKIP: TestWindowChecksHelper/full/"); skipped != want {
+					t.Fatalf("%d checks were skipped, want %d:\n%s", skipped, want, output)
+				}
 				return
 			}
 			want := "--- FAIL: TestWindowChecksHelper/full/window/" + strings.ReplaceAll(check, " ", "_")
@@ -69,7 +80,10 @@ func TestWindowChecksHelper(t *testing.T) {
 		t.Skip("run by TestWindowChecksCatchBrokenDrivers")
 	}
 	useOnlyGroups(t, manifestEntry{name: "window", declared: 8, run: runWindow})
-	Run(t, Suite{Driver: &logDriver{defect: broken, topics: map[string]*logTopic{}}, NewInspector: inspectLog})
+	Run(t, Suite{
+		Driver: &logDriver{defect: broken, topics: map[string]*logTopic{}}, NewInspector: inspectLog,
+		OnePerPartition: broken == onePerPartition,
+	})
 }
 
 // logDriver is a broker of one-partition logs that stores one position per group, like Kafka.
@@ -212,6 +226,9 @@ func (c *logConsumer) pump() {
 		c.entries = append(c.entries, logWaiting)
 	}
 	ordering, broken := c.cfg.Ordering, c.driver.defect
+	if broken == onePerPartition {
+		ordering = driver.OrderingPartition
+	}
 	busy := map[string]bool{}
 	for i, entry := range c.entries {
 		if c.closed || c.joining || c.draining || c.outstanding() >= c.cfg.Prefetch {

@@ -296,6 +296,18 @@ func TestAmqpPublishingShortStringAndHeaderKeyLimits(t *testing.T) {
 	})
 }
 
+// Another producer can send a time this SDK cannot read. The dead-letter copy of such a message carries
+// the value on as text.
+func TestAmqpPublishingKeepsAnUnreadableTime(t *testing.T) {
+	inbound := amqpHeaders(amqp.Delivery{Headers: amqp.Table{"cloudEvents:time": time.Unix(1700000000, 0)}})
+	for _, value := range []string{string(inbound[0].Value), "yesterday", ""} {
+		pub, err := amqpPublishing(driver.OutboundMessage{Headers: []driver.Header{{Key: wire.Time, Value: []byte(value)}}})
+		if err != nil || pub.Headers["cloudEvents:time"] != value || !pub.Timestamp.IsZero() {
+			t.Errorf("time %q: err=%v header=%v timestamp=%v", value, err, pub.Headers["cloudEvents:time"], pub.Timestamp)
+		}
+	}
+}
+
 func TestPublishSegmentBatchAllocationGrowth(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

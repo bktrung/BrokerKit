@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -91,36 +93,86 @@ func comparePartitionKeys(a, b partitionKey) int {
 	return cmp.Compare(a.partition, b.partition)
 }
 
-// admitAllLocked hands out records until nothing more is allowed. Each partition gets one record per
-// turn, starting after the last one served, so a busy partition cannot take every slot.
+// admitAllLocked hands out records until nothing more is allowed. Topics take turns, and so do the
+// partitions of each topic, both starting after the last one served. A busy topic or partition
+// therefore cannot take every slot.
 func (c *consumer) admitAllLocked() {
 	c.refused = false
-	for idle := 0; idle < len(c.order); {
-		if c.cfg.Prefetch > 0 && c.admitted >= c.cfg.Prefetch {
+	clear(c.refusedTopics)
+	exhausted := make(map[string]bool, len(c.destinations)) // handing out records never makes more allowed
+	for idle := 0; idle < len(c.destinations); {
+		if c.totalFullLocked() {
 			c.refused = true
 			return
 		}
-		c.cursor = (c.cursor + 1) % len(c.order)
-		if c.admitOneLocked(c.owned[c.order[c.cursor]]) {
+		c.cursor = (c.cursor + 1) % len(c.destinations)
+		topic := c.destinations[c.cursor]
+		if !exhausted[topic] && c.admitNextLocked(topic) {
 			idle = 0
-		} else {
-			idle++
+			continue
+		}
+		exhausted[topic] = true
+		idle++
+	}
+}
+
+// admitTopicLocked hands out records of one topic until nothing more is allowed.
+func (c *consumer) admitTopicLocked(topic string) {
+	delete(c.refusedTopics, topic)
+	for !c.totalFullLocked() {
+		if !c.admitNextLocked(topic) {
+			return
 		}
 	}
+	c.refused = true
+}
+
+// admitNextLocked hands out one record of the topic, from the next partition that has one.
+func (c *consumer) admitNextLocked(topic string) bool {
+	if c.topicFullLocked(topic) {
+		c.refusedTopics[topic] = true
+		return false
+	}
+	first, _ := slices.BinarySearchFunc(c.order, partitionKey{destination: topic, partition: math.MinInt32}, comparePartitionKeys)
+	partitions := c.order[first:]
+	if end := slices.IndexFunc(partitions, func(key partitionKey) bool { return key.destination != topic }); end >= 0 {
+		partitions = partitions[:end]
+	}
+	for range partitions {
+		cursor := (c.topicCursor[topic] + 1) % len(partitions)
+		c.topicCursor[topic] = cursor
+		if c.admitOneLocked(c.owned[partitions[cursor]]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *consumer) totalFullLocked() bool {
+	return c.cfg.Prefetch > 0 && c.admitted >= c.cfg.Prefetch
+}
+
+func (c *consumer) topicFullLocked(topic string) bool {
+	return c.unsettled[topic] >= max(c.budgets[topic], 1)
 }
 
 // admitAfterLocked runs after an event on one partition: a settlement, or a stored position. One
 // event can unblock many records, for example when the commit point moves past a slow one. If a
-// budget has refused a record since the last full pass, another partition may be waiting for the slot
-// that just became free, so every partition gets its turn.
+// budget has refused a record since the last pass over its partitions, another of them may be waiting
+// for the slot that just became free, so each gets its turn. Only those can: a consumer can own
+// hundreds of partitions, most of them of retry topics, and looking at all of them for every
+// settlement would hold the lock for too long.
 func (c *consumer) admitAfterLocked(key partitionKey) {
-	if c.refused {
+	switch {
+	case c.refused:
 		c.admitAllLocked()
-		return
-	}
-	// This is the partition's current ownership, not the one of a late settlement.
-	if o := c.owned[key]; o != nil {
-		for c.admitOneLocked(o) {
+	case c.refusedTopics[key.destination]:
+		c.admitTopicLocked(key.destination)
+	default:
+		// This is the partition's current ownership, not the one of a late settlement.
+		if o := c.owned[key]; o != nil {
+			for c.admitOneLocked(o) {
+			}
 		}
 	}
 }
@@ -141,8 +193,10 @@ func (c *consumer) admitOneLocked(o *ownership) bool {
 	admitted := false
 	switch {
 	case e == nil:
-	case (c.cfg.Prefetch > 0 && c.admitted >= c.cfg.Prefetch) || c.unsettled[topic] >= max(c.budgets[topic], 1):
+	case c.totalFullLocked():
 		c.refused = true
+	case c.topicFullLocked(topic):
+		c.refusedTopics[topic] = true
 	default:
 		s := &settler{owner: c, own: o, entry: e}
 		// Keep the fetched record for a requeue. inboundMessage copies it for the caller.

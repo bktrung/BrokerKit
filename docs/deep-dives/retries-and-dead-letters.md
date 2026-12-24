@@ -110,7 +110,7 @@ map rather than a second destination or reason inventory here.
 ## Limits and trade-offs
 
 - The retry delay is the chosen step's delay, not a promise of exact delivery time. Broker and driver delay behavior still controls when the copy returns.
-- A copy that temporarily fails to publish gives the original back to the broker; an original whose copy can never be published is deliberately acked after a visible drop.
+- A copy that fails to publish for now pauses the subscription until it is published. The original goes back to the broker only if the subscription drains, reconnects, or replaces its consumer first. An original whose copy can never be published is deliberately acked after a visible drop.
 - The dead-letter destination is derived from the consuming family, so a topic override is not silently confused with the event type.
 
 ## Go further

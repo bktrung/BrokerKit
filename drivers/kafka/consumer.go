@@ -62,11 +62,13 @@ type consumer struct {
 	mu               sync.Mutex // guards the fields below, and every ownership
 	owned            map[partitionKey]*ownership
 	order            []partitionKey       // the keys of owned, sorted
-	cursor           int                  // the last partition of order that got a turn
+	cursor           int                  // the last of destinations that got a turn
 	leftover         map[partitionKey]int // started deliveries whose ownership is closed
 	unsettled        map[string]int
 	admitted         int
-	refused          bool // a budget refused a record since the last full admission pass
+	refused          bool            // the total budget may have refused a record since the last full admission pass
+	refusedTopics    map[string]bool // the same for a topic's budget
+	topicCursor      map[string]int  // the last partition of each topic that got a turn
 	userPaused       map[string]bool
 	warned           map[string]bool
 	mustReport       []error // errors nothing repeats, waiting for room in errors
@@ -153,6 +155,8 @@ func newConsumer(ctx context.Context, connection *conn, cfg driver.ConsumerConfi
 		leaveDone:             make(chan struct{}),
 		userPaused:            make(map[string]bool, len(cfg.Destinations)),
 		unsettled:             make(map[string]int, len(cfg.Destinations)),
+		refusedTopics:         make(map[string]bool, len(cfg.Destinations)),
+		topicCursor:           make(map[string]int, len(cfg.Destinations)),
 		owned:                 make(map[partitionKey]*ownership),
 		leftover:              make(map[partitionKey]int),
 		committer:             offsetCommitter{turn: make(chan struct{}, 1)},

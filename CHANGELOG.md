@@ -23,13 +23,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **Breaking:** `driver.ConsumerConfig.Ordering` replaces `Exclusive`. This affects only custom drivers
   and code that opens a driver consumer directly: use `driver.OrderingKey` where `Exclusive` was true.
-- A retry or dead-letter copy that cannot be published no longer ends the subscription, and `Run` no longer
-  returns that error. The subscription starts no new message and tries again until the copy is published.
+- **Breaking:** on Kafka, one consumer now handles many records of a partition at once. Before, every mode
+  handled one record per partition at a time. What to check when you upgrade:
+  - `Unordered`, the default, no longer keeps partition order. If you relied on it, set
+    `mode: orderedByPartition`. `OrderedByKey` keeps order per key and runs different keys of a partition
+    in parallel.
+  - Handlers run in parallel within a partition. Protect state that they share, and expect more load on the
+    systems they call.
+  - A crash can repeat up to `broker.kafka.maxUncommittedSpan` offsets per partition, 2000 by default.
+  - A clean stop, a rebalance or a consumer repair can repeat finished records that sit behind an unfinished
+    one. With `OrderedByKey` and a busy key, this can happen at every deploy.
+  - Slow records of one partition can now occupy every worker. `orderedByPartition` limits each partition to
+    one.
+- When a Kafka partition's first unfinished record stands in front of others for 30 seconds, the driver
+  reports the partition once, through `WithErrorHandler` or an info log. On topics without `LogAppendTime`, this is the
+  only signal that a partition does not move.
+- **Breaking:** a retry or dead-letter copy that cannot be published pauses the subscription. It no longer ends
+  the subscription, and `Run` no longer returns that error. The subscription starts no new message and tries again until the copy is published.
   `Client.Ready` fails meanwhile and gives the cause; `Client.Health` stays nil. Alert on `Ready`, and see
   "When a copy cannot be published" in the failure handling guide.
 - A failed publish makes the client reconnect only if the connection does not answer a ping either. A short
   deadline on a slow broker therefore no longer replaces the consumers.
-- On Kafka, `Publish` returns when its context ends even if the record may already be written. Publishing
+- **Breaking:** on Kafka, `Publish` returns when its context ends even if the record may already be written. Publishing
   the message again can then create a duplicate. Messages that other callers send to the same partition at that
   moment can be written twice too.
 - When the ack of a handled message fails, only the ack is repeated. The message is no longer requeued, so

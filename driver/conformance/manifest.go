@@ -54,6 +54,7 @@ type groupContext struct {
 	checkFilter         func(string) bool
 	destinations        map[string]struct{} // every name dest returned under this profile
 	stabilityWindow     time.Duration
+	onePerPartition     bool
 }
 
 func (g *groupContext) capability(capability, declared, status, evidence string) {

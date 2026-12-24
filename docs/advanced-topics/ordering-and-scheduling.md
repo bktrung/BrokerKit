@@ -34,6 +34,11 @@ publish ordering across priorities or prevent transport redelivery. Use
 application-owned sequence checks when the business rule requires those
 stronger guarantees.
 
+On Kafka, one consumer handles many records of a partition at once in both of these modes. Kafka
+stores only one position per partition, so finished records behind an unfinished one can be
+delivered again after a crash, a stop, or a rebalance. Handlers must be safe to repeat and safe to
+run in parallel. Slow records of one partition can also occupy every worker.
+
 Use `brokerkit.OrderedByPartition` when the partition itself is the unit of order, for
 example when another system chose the partition for each record. Each partition runs one
 delivery at a time, so one slow handler holds back every key in its partition. RabbitMQ
@@ -114,7 +119,7 @@ flowchart TB
 
 `Concurrency` is the number of handler workers. `Prefetch` is the SDK-admitted unsettled limit, not a transport-buffer or broker-credit limit. Choose automatic sizing unless the application needs a smaller total backlog budget; see [prefetch resolution](/advanced-topics/configuration#prefetch-resolution) for precedence and validation.
 
-On a driver whose [parallelism is limited by partition count](/learn/glossary#partition-bound-scaling), BrokerKit lets in one delivery per partition owned by a consumer. Its effective parallelism is the smaller of `Concurrency` and the assigned partition count. Raising `Prefetch` or priority weights above that count does not raise the ceiling. See [Kafka driver](/drivers/kafka#kafka-parallelism-and-partitions) for the warning and the `broker.kafka.maxExpectedInstances` setting.
+With `OrderedByPartition`, BrokerKit lets in one delivery per partition owned by a consumer. Its effective parallelism is the smaller of `Concurrency` and the assigned partition count. Raising `Prefetch` or priority weights above that count does not raise the ceiling. The other modes have no such ceiling, but on a driver whose [scaling is bound to partitions](/learn/glossary#partition-bound-scaling), a consumer without a partition stays idle. See [Kafka driver](/drivers/kafka#kafka-parallelism-and-partitions) for the warning and the `broker.kafka.maxExpectedInstances` setting.
 The same total admission contract applies to every driver. Destination lane windows remain independent ceilings; a larger total does not let a hot lane borrow unused capacity from another lane.
 
 Use `Concurrency` that matches safe handler parallelism and downstream capacity. Set `Prefetch` high enough to keep those workers supplied, but not so high that a slow dependency creates an unnecessarily large in-flight backlog. Tune one setting at a time while watching handler latency, dependency saturation, redelivery, and drain time. [Why lane capacity stays small](/deep-dives/scheduler#why-lane-capacity-stays-small) explains what a deeper buffer costs.

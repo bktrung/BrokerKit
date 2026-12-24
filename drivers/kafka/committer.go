@@ -1,10 +1,12 @@
 package kafka
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/bktrung/brokerkit/driver"
@@ -12,6 +14,7 @@ import (
 
 const (
 	recommitInterval  = 500 * time.Millisecond
+	stuckAfter        = 30 * time.Second
 	finalCommitRetry  = 20 * time.Millisecond
 	commitOutageNone  = 0
 	commitOutageRetry = 1 // reported as a notification, because the driver keeps retrying
@@ -289,8 +292,9 @@ func (c *consumer) finalRetryDelay(revoked []*ownership) time.Duration {
 }
 
 // recommitLoop sends commit points that no settlement will send again: after a failed commit on a
-// partition that has gone quiet, and for the first offset of a new assignment. It keeps running
-// during a drain, while handlers still do, and ends when the leave starts.
+// partition that has gone quiet, and for the first offset of a new assignment. It also reports
+// partitions that do not move. It keeps running during a drain, while handlers still do, and ends when
+// the leave starts.
 func (c *consumer) recommitLoop(ctx context.Context) {
 	ticker := c.clock.Ticker(recommitInterval)
 	defer ticker.Stop()
@@ -302,6 +306,7 @@ func (c *consumer) recommitLoop(ctx context.Context) {
 		}
 		c.mu.Lock()
 		c.offerReportsLocked()
+		c.reportStuckLocked()
 		waiting := false
 		for _, o := range c.owned {
 			waiting = waiting || o.unconfirmed()
@@ -316,6 +321,46 @@ func (c *consumer) recommitLoop(ctx context.Context) {
 		case c.committer.turn <- struct{}{}:
 			c.round(ctx)
 			<-c.committer.turn
+		}
+	}
+}
+
+// reportStuckLocked reports the partitions whose commit point has stood still in front of other records for
+// stuckAfter, whatever the reason: a hung handler, a busy key, or no free worker. One error lists all of
+// them, because one slow dependency can block every partition and the error buffer is small. A partition
+// is reported again only after its commit point moved.
+func (c *consumer) reportStuckLocked() {
+	now := c.currentTime()
+	var stuck []*ownership
+	for key, o := range c.owned {
+		if _, watch := o.blocked(); !watch || c.userPaused[key.destination] {
+			o.stuckSince = time.Time{}
+			continue
+		}
+		if o.stuckSince.IsZero() {
+			o.stuckSince = now
+		}
+		if !o.stuckReported && now.Sub(o.stuckSince) >= stuckAfter {
+			stuck = append(stuck, o)
+		}
+	}
+	if len(stuck) == 0 {
+		return
+	}
+	slices.SortFunc(stuck, func(a, b *ownership) int {
+		return cmp.Or(cmp.Compare(a.key.destination, b.key.destination), cmp.Compare(a.key.partition, b.key.partition))
+	})
+	details := make([]string, len(stuck))
+	for i, o := range stuck {
+		behind, _ := o.blocked()
+		details[i] = fmt.Sprintf("%s/%d at offset %d for %s with %d later records fetched",
+			o.key.destination, o.key.partition, o.entries[0].offset, now.Sub(o.stuckSince).Round(time.Second), behind)
+	}
+	err := fmt.Errorf("kafka: partitions do not move past an unfinished record: %s", strings.Join(details, "; "))
+	// The next check builds a fresh report if the buffer has no room for this one.
+	if c.sendError(classify("consumer.progress", driver.KindNotification, err)) {
+		for _, o := range stuck {
+			o.stuckReported = true
 		}
 	}
 }

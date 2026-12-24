@@ -743,12 +743,11 @@ func amqpPublishing(message driver.OutboundMessage) (amqp.Publishing, error) {
 			publishing.MessageId = value
 			headers["cloudEvents:id"] = value
 		case wire.Time:
-			parsed, err := time.Parse(time.RFC3339Nano, value)
-			if err != nil {
-				return amqp.Publishing{}, classify("publish", driver.KindFatal,
-					fmt.Errorf("invalid time header: %w", err))
+			// A dead-letter copy of a message that could not be decoded keeps the headers it came
+			// with. Refusing it for its time would stop the subscription for good.
+			if parsed, err := time.Parse(time.RFC3339Nano, value); err == nil {
+				publishing.Timestamp = parsed
 			}
-			publishing.Timestamp = parsed
 			headers["cloudEvents:time"] = value
 		case wire.Type:
 			publishing.Type = value

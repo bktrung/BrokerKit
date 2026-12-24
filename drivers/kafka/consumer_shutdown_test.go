@@ -223,3 +223,47 @@ func TestLeaveWaitsForTheRevokeOfAnUnreadDelivery(t *testing.T) {
 		require.NoError(t, w.stopLikeTheCore())
 	})
 }
+
+// Nothing is outstanding here, so only the running callback can hold the leave back.
+func TestLeaveWaitsForARunningRevokeCallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 10})
+		w.assign(0)
+		w.fetch(testPartition(0), 0)
+		w.log.respond(failCommits)
+		require.Error(t, ack(w.started()[0]))
+		release := make(chan struct{})
+		w.log.respond(func(context.Context, int, commitPoints) commitErrors { <-release; return nil })
+		revoked := inBackground(func() error { w.revoke(0); return nil })
+		requireBlocked(t, revoked)
+		drained := inBackground(func() error { return w.Drain(context.Background()) })
+		synctest.Wait()
+		require.False(t, w.leaveRequested.Load(), "left while the final commit was on its way")
+		close(release)
+		<-revoked
+		require.NoError(t, <-drained)
+		<-w.leaveDone
+		require.NoError(t, w.stopLikeTheCore())
+	})
+}
+
+func TestRetryLoopStopsWhenTheLeaveStarts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 10})
+		w.runRecommitLoop()
+		w.assign(0)
+		w.fetch(testPartition(0), 0)
+		w.log.respond(failCommits)
+		require.Error(t, ack(w.started()[0]))
+		release := make(chan struct{})
+		w.leaveFn = func(context.Context) error { <-release; return nil }
+		drained := inBackground(func() error { return w.Drain(context.Background()) })
+		synctest.Wait()
+		require.True(t, w.leaveRequested.Load())
+		before := w.log.requests()
+		time.Sleep(10 * recommitInterval)
+		require.Equal(t, before, w.log.requests(), "the leave stores the last positions itself")
+		close(release)
+		require.NoError(t, <-drained)
+	})
+}

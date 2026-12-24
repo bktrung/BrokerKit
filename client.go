@@ -964,16 +964,10 @@ func publishMessages(c *Client, ctx context.Context, messages ...driver.Outbound
 // broken and the connection does not answer a ping either. A reconnect replaces every consumer, so
 // finished messages can be delivered again. A slow broker, a short deadline or one broken destination is
 // no reason for that.
+//
+// The caller does not wait for the ping: an application's publish has to return at its deadline, and a
+// copy must not hold up a drain. One ping at a time answers for every publish that failed meanwhile.
 func requestReconnectIfDown(ctx context.Context, c *Client, err error, epoch uint64) {
-	if impliesBrokenConnection(ctx, err) {
-		c.reconnectUnlessPingAnswers(context.WithoutCancel(ctx), err, epoch)
-	}
-}
-
-// requestReconnectIfDownAsync does the same without making the caller wait for the ping: an application's
-// publish has to return at its deadline. One ping at a time answers for every publish that failed
-// meanwhile.
-func requestReconnectIfDownAsync(ctx context.Context, c *Client, err error, epoch uint64) {
 	if c == nil || !impliesBrokenConnection(ctx, err) || !c.pinging.CompareAndSwap(false, true) {
 		return
 	}

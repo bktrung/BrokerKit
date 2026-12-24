@@ -21,7 +21,7 @@ func validateInspectorDelta(before, afterPublish, afterReceive, afterSecond, aft
 	if afterReceive.Ready != before.Ready || afterReceive.Unsettled-before.Unsettled != int64(n) {
 		return fmt.Errorf("receive delta: before=%+v after_receive=%+v", before, afterReceive)
 	}
-	if afterSecond.Ready != before.Ready || afterSecond.Unsettled-before.Unsettled != int64(n)-1 {
+	if afterSecond.Ready != before.Ready || afterSecond.Unsettled-before.Unsettled != 1 {
 		return fmt.Errorf("out-of-order settle delta: before=%+v after_second=%+v", before, afterSecond)
 	}
 	if afterSettle != before {

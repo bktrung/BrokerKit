@@ -282,7 +282,9 @@ When a new adapter is ready to implement the port, use this sequence:
    the shared failure contract. Register a deadline fixture only when the
    provider needs adapter-specific clock or acknowledgement-deadline control.
    Set `Suite.StabilityWindow` below its 250 ms default only for a driver that
-   dispatches without a network round trip.
+   dispatches without a network round trip. Set `Suite.OnePerPartition` only for
+   a driver that never has more than one message of a partition outstanding: it
+   skips the checks that need several.
 5. Make provider cleanup safe for failed groups. The harness releases a consumer
    that refuses to stop and deletes destinations through `driver.Maintenance`
    when the driver implements it, but the adapter must still tolerate the cleanup

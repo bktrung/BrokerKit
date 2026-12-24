@@ -83,10 +83,11 @@ type LifecycleConfig struct {
 type Mode int
 
 const (
-	// Unordered is the default delivery mode.
+	// Unordered is the default delivery mode. Deliveries run in parallel, also
+	// those from one Kafka partition, so handlers must protect shared state.
 	Unordered Mode = iota
 	// OrderedByKey requests per-key delivery order: deliveries that share a key
-	// are handled one at a time. The guarantee ends at a retry: a delivery that
+	// are handled one at a time, and different keys run in parallel. The guarantee ends at a retry: a delivery that
 	// fails is acknowledged as soon as its retry copy is stored, which releases
 	// the key, so a later delivery with that key is handled before the retry
 	// comes back.

@@ -833,7 +833,7 @@ func TestOpenRunnerConsumerPropagatesOrdering(t *testing.T) {
 		{"unordered", Unordered, driver.OrderingNone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			conn := &stubConn{caps: driver.Capabilities{OrderedByKey: true, OrderedByPartition: true, ConsumerScaling: driver.ScalingFree}}
+			conn := &stubConn{caps: driver.Capabilities{OrderedByKey: true, OrderedByPartition: true, ConsumerScaling: driver.ScalingPartitionBound}}
 			client, err := New(context.Background(), testClientConfig(t), WithDriver(&stubDriver{name: "ordering-recording", caps: conn.caps, conn: conn}), WithTopology(TopologyNone))
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = client.Close(context.Background()) })
@@ -845,28 +845,6 @@ func TestOpenRunnerConsumerPropagatesOrdering(t *testing.T) {
 			cfgs := conn.consumers()
 			require.Len(t, cfgs, 1)
 			require.Equal(t, tc.want, cfgs[0].Ordering)
-		})
-	}
-}
-
-func TestDriverOrdering(t *testing.T) {
-	kafka := driver.Capabilities{OrderedByKey: true, OrderedByPartition: true, ConsumerScaling: driver.ScalingPartitionBound}
-	rabbit := driver.Capabilities{OrderedByKey: true, ConsumerScaling: driver.ScalingFree}
-	for _, tc := range []struct {
-		name         string
-		mode         Mode
-		capabilities driver.Capabilities
-		want         driver.Ordering
-	}{
-		{"partitioned unordered", Unordered, kafka, driver.OrderingPartition},
-		{"partitioned by key", OrderedByKey, kafka, driver.OrderingPartition},
-		{"partitioned by partition", OrderedByPartition, kafka, driver.OrderingPartition},
-		{"queue unordered", Unordered, rabbit, driver.OrderingNone},
-		{"queue by key", OrderedByKey, rabbit, driver.OrderingKey},
-		{"queue by partition", OrderedByPartition, rabbit, driver.OrderingPartition},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, driverOrdering(tc.mode, tc.capabilities))
 		})
 	}
 }

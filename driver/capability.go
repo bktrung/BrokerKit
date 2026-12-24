@@ -32,7 +32,9 @@ const (
 type Scaling int
 
 const (
-	// ScalingPartitionBound limits consumers by broker partitions.
+	// ScalingPartitionBound limits how many consumers of a group get work to the
+	// number of partitions. It does not limit how many records of a partition one
+	// consumer handles at once: ConsumerConfig.Ordering decides that.
 	ScalingPartitionBound Scaling = iota
 	// ScalingFree allows consumers to scale independently of partitions.
 	ScalingFree

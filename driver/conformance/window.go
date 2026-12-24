@@ -203,10 +203,10 @@ func drainRepeats(t *testing.T, group *groupContext, consumer driver.Consumer) {
 }
 
 // requireWindow skips a check that needs count messages of one partition outstanding when the
-// driver never delivers that many.
+// driver declares that it never delivers that many.
 func requireWindow(t *testing.T, group *groupContext, ordering driver.Ordering, count int) {
 	t.Helper()
-	if deliveryCeiling(ordering, 1, count) < count {
+	if group.deliveryCeiling(ordering, 1, count) < count {
 		group.Skip(t, group.currentCheck, "the driver keeps one message outstanding per partition")
 	}
 }

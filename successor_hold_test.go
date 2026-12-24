@@ -416,3 +416,69 @@ func TestHoldEndsWhenPublishingPanics(t *testing.T) {
 		require.Zero(t, runner.holds.count)
 	})
 }
+
+// Only a poison message may be dropped because its dead-letter destination is missing, and only a copy
+// that is too large counts as never publishable. Any other refusal has to wait, or a message is lost.
+func TestCopyThatMayStillBePublishedIsNotDropped(t *testing.T) {
+	for name, refusal := range map[string]error{
+		"missing destination": &driver.Error{Driver: "inmem", Op: "publish", K: driver.KindNotFound, Err: driver.ErrDestinationMissing},
+		"fatal refusal":       refusedAs(driver.KindFatal),
+		"permission":          refusedAs(driver.KindPermission),
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newHoldFixture(t, func(context.Context, string) error { return refusal })
+				held := f.deliver("terminal")
+				time.Sleep(10 * time.Minute)
+				f.requireHolding(refusal.Error())
+				require.Zero(t, held.acks())
+				require.Empty(t, f.observer.pointsOf(ObserverPoisonRejected))
+				f.setAnswer(func(context.Context, string) error { return nil })
+				time.Sleep(holdMaxWait)
+				f.requireRunning()
+				require.Equal(t, 1, held.acks())
+			})
+		})
+	}
+}
+
+func TestHoldWaitsLongerAfterEveryAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var attempts []time.Time
+		f := newHoldFixture(t, func(context.Context, string) error {
+			attempts = append(attempts, time.Now())
+			return refusedAs(driver.KindTransient)
+		})
+		f.deliver("terminal")
+		time.Sleep(3 * time.Minute)
+		synctest.Wait()
+		var waits []float64
+		for i := range attempts[1:] {
+			if wait := attempts[i+1].Sub(attempts[i]); wait >= holdFirstWait { // shorter waits are between the attempts of one round
+				waits = append(waits, wait.Seconds())
+			}
+		}
+		require.Equal(t, []float64{1, 2, 4, 8, 16, 30, 30, 30, 30}, waits)
+	})
+}
+
+// The ping after a failed copy decides about the connection. A drain has no reason to wait for it.
+func TestDrainDoesNotWaitForThePing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newHoldFixture(t, refuse)
+		pinging := false
+		f.conn.onPing = func(ctx context.Context) error {
+			pinging = true
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		held := f.deliver("terminal")
+		time.Sleep(300 * time.Millisecond) // the first round has failed
+		synctest.Wait()
+		require.True(t, pinging)
+		start := time.Now()
+		require.NoError(t, f.runner.Drain(context.Background()))
+		require.Less(t, time.Since(start), time.Second)
+		requireRequeuedOnce(t, held)
+	})
+}

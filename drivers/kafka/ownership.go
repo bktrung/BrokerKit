@@ -69,6 +69,9 @@ type ownership struct {
 	closed       bool                // settlements fail with ErrRevoked
 	answered     bool                // closed, and its waiters have their final answer
 	waiters      []*commitWaiter
+
+	stuckSince    time.Time // when a check first found records behind the current commit point
+	stuckReported bool      // reported for the current commit point
 }
 
 func newOwnership(key partitionKey, rules *windowRules) *ownership {
@@ -209,6 +212,26 @@ func (o *ownership) settle(e *entry) {
 		n++
 	}
 	o.entries = o.entries[n:]
+	if n > 0 {
+		o.stuckSince, o.stuckReported = time.Time{}, false
+	}
+}
+
+// blocked returns how many records were fetched behind the first unfinished one, and whether that is a
+// reason to watch the partition. Finished ones count too: they are repeated after a crash for as long as
+// the commit point stands still. A first record that is not due yet blocks nothing.
+func (o *ownership) blocked() (behind int, watch bool) {
+	if o.revoking || o.closed || len(o.entries) == 0 {
+		return 0, false
+	}
+	head := o.entries[0]
+	behind = len(o.entries) - 1
+	if head.state == entryWaiting {
+		if due, deferred := o.rules.due(head.record); deferred && due.After(o.rules.now()) {
+			return behind, false
+		}
+	}
+	return behind, behind > 0 || o.paused
 }
 
 // requeue puts a record back ahead of every waiting one. Its key stays busy, so no later record of
@@ -229,7 +252,7 @@ func (o *ownership) close() {
 // pause can make franz-go discard data it has already fetched, so a paused partition stays paused
 // until half of what it may hold is gone.
 func (o *ownership) wantPause(limit int) bool {
-	if o.heldUntil.After(o.rules.now()) {
+	if !o.heldUntil.IsZero() && o.heldUntil.After(o.rules.now()) {
 		return true
 	}
 	if o.paused {

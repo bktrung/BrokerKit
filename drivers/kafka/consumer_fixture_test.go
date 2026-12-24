@@ -101,7 +101,7 @@ func newTestWindow(t *testing.T, cfg driver.ConsumerConfig) *testWindow {
 		clock: clock.NewReal(), commitFn: log.send,
 		committer: offsetCommitter{turn: make(chan struct{}, 1)}, stopRecommit: func() {},
 		owned: make(map[partitionKey]*ownership), leftover: make(map[partitionKey]int),
-		unsettled: make(map[string]int), userPaused: make(map[string]bool), warned: make(map[string]bool),
+		unsettled: make(map[string]int), refusedTopics: make(map[string]bool), topicCursor: make(map[string]int), userPaused: make(map[string]bool), warned: make(map[string]bool),
 		headTimerChanged: make(chan struct{}, 1), leaveCtx: context.Background(), leaveDone: make(chan struct{}),
 	}
 	c.rules = windowRules{ordering: cfg.Ordering, span: defaultKafkaMaxUncommittedSpan, now: c.currentTime, due: c.dueTime}

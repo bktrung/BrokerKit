@@ -100,6 +100,11 @@ type Suite struct {
 	// happen, such as a redelivery. It must outlast the driver's next dispatch.
 	// Zero means 250 ms, which suits a networked broker.
 	StabilityWindow time.Duration
+	// OnePerPartition declares that the driver never has more than one message of
+	// a broker partition outstanding, whatever ordering the consumer asks for.
+	// Checks that need several then skip or expect fewer. A driver that hands out
+	// many at once must leave it false, or its handling of them goes unchecked.
+	OnePerPartition bool
 }
 
 // BehaviorEvent is one observable event in a behavior vector.

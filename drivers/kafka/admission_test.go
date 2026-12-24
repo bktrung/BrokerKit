@@ -123,6 +123,44 @@ func TestSlotSharingFairness(t *testing.T) {
 	}
 }
 
+// Two topics that both have a backlog keep the total budget used up, so every settlement picks among
+// all partitions.
+func TestBacklogsOfTwoTopicsShareEveryPartition(t *testing.T) {
+	const settlements, share = 1600, 100
+	partitions := []int32{0, 1, 2, 3, 4, 5, 6, 7}
+	for _, ordering := range []driver.Ordering{driver.OrderingNone, driver.OrderingPartition} {
+		for _, budget := range []int{1, 4} {
+			t.Run(fmt.Sprintf("ordering %d/budget %d", ordering, budget), func(t *testing.T) {
+				topics := []string{testTopic, "other"}
+				w := newTestWindow(t, driver.ConsumerConfig{
+					Prefetch: 2 * budget, Destinations: topics, Ordering: ordering,
+					PerDestination: map[string]int{testTopic: budget, "other": budget},
+				})
+				w.onPartitionsAssigned(context.Background(), nil, map[string][]int32{testTopic: partitions, "other": partitions})
+				for _, topic := range topics {
+					for _, partition := range partitions {
+						w.fetch(partitionKey{destination: topic, partition: partition}, offsetRange(0, 1000)...)
+					}
+				}
+				served := make(map[partitionKey]int)
+				var held []driver.InboundMessage
+				for range settlements {
+					held = append(held, w.started()...)
+					require.NotEmpty(t, held)
+					served[partitionKey{destination: held[0].Destination, partition: held[0].Ref.Partition}]++
+					require.NoError(t, ack(held[0]))
+					held = held[1:]
+				}
+				for _, topic := range topics {
+					for _, partition := range partitions {
+						require.InDelta(t, share, served[partitionKey{destination: topic, partition: partition}], share/10, "%s/%d", topic, partition)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestAggregateAdmission(t *testing.T) {
 	other := partitionKey{destination: "other"}
 	open := func(t *testing.T, prefetch int) *testWindow {

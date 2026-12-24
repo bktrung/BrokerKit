@@ -181,6 +181,37 @@ func TestFinalCommit(t *testing.T) {
 		require.NoError(t, <-second, "a waiter on another partition does not see the cancellation")
 		require.Empty(t, w.reported())
 	})
+	timed(t, "goes ahead of every waiting ack", func(t *testing.T) {
+		const partitions = 8
+		w := newTestWindow(t, driver.ConsumerConfig{Prefetch: partitions})
+		all := make([]int32, partitions)
+		for i := range all {
+			all[i] = int32(i)
+		}
+		w.assign(all...)
+		for _, partition := range all {
+			w.fetch(testPartition(partition), 0)
+		}
+		// Only the final commit carries the revoked partition alone. Everything else hangs.
+		w.log.respond(func(ctx context.Context, request int, points commitPoints) commitErrors {
+			if _, revoked := points[testPartition(0)]; revoked && len(points) == 1 {
+				return nil
+			}
+			return hangCommits(ctx, request, points)
+		})
+		ackCtx, stopAcks := context.WithCancel(context.Background())
+		var acks []<-chan error
+		for _, message := range w.started() {
+			acks = append(acks, inBackground(func() error { return message.Settle.Ack(ackCtx) }))
+		}
+		synctest.Wait()
+		within(t, 0, func() { w.revoke(0) })
+		stopAcks()
+		for _, result := range acks {
+			<-result
+		}
+		require.Contains(t, w.log.rounds, commitPoints{testPartition(0): {1, 7}})
+	})
 	timed(t, "covers a waiter of the cancelled round", func(t *testing.T) {
 		w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 10})
 		w.assign(0, 1)

@@ -157,6 +157,19 @@ func TestOwnershipSpan(t *testing.T) {
 	require.Equal(t, []int64{13, 14}, o.take())
 }
 
+// The records of a busy key are passed over, but the search must not end before the span does.
+func TestOwnershipSpanBehindABusyKey(t *testing.T) {
+	o := newTestOwnership(driver.OrderingKey, 10)
+	for offset := range int64(12) {
+		key := "busy"
+		if offset >= 8 {
+			key = fmt.Sprint("key-", offset)
+		}
+		require.True(t, o.fetched(&kgo.Record{Offset: offset, Key: []byte(key)}))
+	}
+	require.Equal(t, []int64{0, 8, 9}, o.take())
+}
+
 func TestOwnershipSpanWhileCommitsFail(t *testing.T) {
 	o := newTestOwnership(driver.OrderingNone, 3)
 	handled := 0

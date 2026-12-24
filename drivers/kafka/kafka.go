@@ -158,10 +158,12 @@ func (o parsedOptions) consumerOpts() []kgo.Opt {
 	}
 }
 
-// conn owns the client used for connection, producer, and metadata operations.
+// conn owns the client used for connection and metadata operations, and the one used for publishing.
+// They are the same client until the publishing one has to be replaced.
 // Consumer instances clone clientOpts so each can own its consumer group.
 type conn struct {
 	client                *kgo.Client
+	publishing            *publishing
 	clientOpts            []kgo.Opt
 	opts                  parsedOptions
 	driverOptions         map[string]string
@@ -180,7 +182,6 @@ type conn struct {
 	closeOnce             sync.Once
 	publishFault          atomic.Int32
 	closeFault            atomic.Bool
-	publishFailed         atomic.Bool // the last publish had a record the client could not write
 	closing               bool
 	closed                bool
 	// maintenanceGate serializes destructive metadata sequences. It is on the conn because Admin
@@ -357,7 +358,10 @@ func (Driver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) 
 	}
 	keepClient = true
 	return &conn{
-		client:                client,
+		client: client,
+		publishing: newPublishing(client, func() (*kgo.Client, error) {
+			return kgo.NewClient(append(append([]kgo.Opt(nil), opts...), parsedOpts.producerOpts()...)...)
+		}),
 		clientOpts:            append([]kgo.Opt(nil), opts...),
 		opts:                  parsedOpts,
 		instanceID:            cfg.InstanceID,
@@ -618,7 +622,7 @@ func (c *conn) Producer(ctx context.Context, cfg driver.ProducerConfig) (driver.
 	if c.closing || c.closed {
 		return nil, classify("producer", driver.KindTransient, errConnClosing)
 	}
-	p := &producer{client: c.client, conn: c, cfg: cfg, clock: clock.NewReal()}
+	p := &producer{conn: c, cfg: cfg, clock: clock.NewReal()}
 	if c.producers == nil {
 		c.producers = make(map[*producer]struct{})
 	}
@@ -676,21 +680,13 @@ func (c *conn) log() *slog.Logger {
 	return c.logger
 }
 
-// Ping checks whether the Kafka cluster is reachable, and after a failed publish also whether the client
-// can still publish. The client keeps a fatal answer to its producer ID request for good, so every later
-// publish fails while the cluster stays reachable. Only a new client helps then. Ping does not ask for a
-// producer ID without a failed publish, because a client that only consumes needs none.
+// Ping checks whether the Kafka cluster is reachable. It says nothing about the right to publish.
 func (c *conn) Ping(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return classify("ping", driver.KindTransient, err)
 	}
 	if err := c.client.Ping(ctx); err != nil {
 		return classify("ping", kafkaErrorKind(err), err)
-	}
-	if c.publishFailed.Load() {
-		if _, _, err := c.client.ProducerID(ctx); err != nil && !kerr.IsRetriable(err) && !isContextError(err) {
-			return classify("ping", kafkaErrorKind(err), fmt.Errorf("kafka: the client can no longer publish: %w", err))
-		}
 	}
 	return nil
 }
@@ -728,7 +724,12 @@ func (c *conn) Close(ctx context.Context) error {
 		return classify("close", driver.KindTransient, errors.New("injected close failure"))
 	}
 
-	c.closeOnce.Do(c.client.Close)
+	c.closeOnce.Do(func() {
+		if c.publishing != nil {
+			c.publishing.close()
+		}
+		c.client.Close()
+	})
 	c.mu.Lock()
 	c.closed = true
 	c.mu.Unlock()
