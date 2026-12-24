@@ -53,7 +53,7 @@ func newBroker(t *testing.T, l *ledger, partitions int32, compact bool, topics .
 }
 
 type corpus struct {
-	records  int // per topic
+	records  int // per topic and round
 	perTxn   int
 	keys     int
 	hotShare float64
@@ -61,10 +61,11 @@ type corpus struct {
 }
 
 // fill writes the corpus in transactions. Every transaction leaves a marker in the log, so the
-// offsets a consumer sees have gaps.
-func (b *broker) fill(c corpus) {
+// offsets a consumer sees have gaps. Once members run, tell must be set: the ledger then learns of
+// each record from its producer. Before that, learn reads the log back, after any compaction.
+func (b *broker) fill(c corpus, round int, tell bool) {
 	b.t.Helper()
-	random := rand.New(rand.NewSource(c.seed))
+	random := rand.New(rand.NewSource(c.seed + int64(round)))
 	client, err := kgo.NewClient(kgo.SeedBrokers(b.ListenAddrs()...), kgo.TransactionalID("stress-producer"), kgo.ProducerLinger(0))
 	if err != nil {
 		b.t.Fatal(err)
@@ -82,9 +83,11 @@ func (b *broker) fill(c corpus) {
 				if random.Float64() < c.hotShare {
 					key = hotKey
 				}
-				client.Produce(ctx, &kgo.Record{Topic: topic, Key: []byte(key), Value: body}, func(_ *kgo.Record, err error) {
+				client.Produce(ctx, &kgo.Record{Topic: topic, Key: []byte(key), Value: body}, func(r *kgo.Record, err error) {
 					if err != nil {
 						b.t.Errorf("produce: %v", err)
+					} else if tell {
+						b.ledger.expect(partition{r.Topic, r.Partition}, r.Offset, string(r.Key))
 					}
 				})
 			}

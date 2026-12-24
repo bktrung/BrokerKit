@@ -15,7 +15,7 @@ import (
 type scope int
 
 const (
-	scopeNone scope = iota
+	scopeRecord scope = iota // no order, but one record still never runs twice at once
 	scopeKey
 	scopePartition
 )
@@ -39,6 +39,7 @@ type partitionLog struct {
 	index    map[int64]int
 	finished []int // completed handler runs per record
 	prefix   int   // records before this index are all finished
+	judged   int64 // highest offset a member has asked the broker to commit
 }
 
 type handlerRun struct {
@@ -73,11 +74,23 @@ func newLedger(s scope, drainBound time.Duration) *ledger {
 
 func keyID(topic, key string) string { return topic + "\x00" + key }
 
-func (l *ledger) expect(p partition, offset int64, key string) {
+func (l *ledger) logLocked(p partition) *partitionLog {
 	log := l.logs[p]
 	if log == nil {
 		log = &partitionLog{index: map[int64]int{}}
 		l.logs[p] = log
+	}
+	return log
+}
+
+// expect adds a record that a consumer must see. Members may already be running, so a commit can
+// have passed the record before the ledger knew of it.
+func (l *ledger) expect(p partition, offset int64, key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	log := l.logLocked(p)
+	if offset < log.judged {
+		l.flagLocked(ruleCommitPastWork, "%s commit %d, but offset %d was not handled yet", p, log.judged, offset)
 	}
 	log.index[offset] = len(log.offsets)
 	l.keys[keyID(p.topic, key)] = append(l.keys[keyID(p.topic, key)], position{p, len(log.offsets)})
@@ -103,26 +116,46 @@ const (
 	ruleEarly          = "delayed record delivered before it was due"
 )
 
+// awaitKnown waits for a record the producer has written but not yet reported. It returns with
+// l.mu held.
+func (l *ledger) awaitKnown(p partition, offset int64) {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		l.mu.Lock()
+		if _, known := l.logLocked(p).index[offset]; known || time.Now().After(deadline) {
+			return
+		}
+		l.mu.Unlock()
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // begin records a handler start. The caller passes the returned run to end.
 func (l *ledger) begin(m *member, p partition, offset int64, key string) *handlerRun {
-	l.mu.Lock()
+	l.awaitKnown(p, offset)
 	defer l.mu.Unlock()
 	now := time.Now()
 	run := &handlerRun{member: m, started: now}
-	if l.scope == scopeNone {
+	if _, known := l.logs[p].index[offset]; !known {
+		l.flagLocked(ruleUnknown, "%s offset %d", p, offset)
 		return run
 	}
-	id := l.scopeID(p, key)
+	id := l.scopeID(p, offset, key)
 	for _, other := range l.running[id] {
 		// A handler may outlive its member's crash, its core's patience, or the revoke wait. Only
 		// the last of these depends on time: a revoke must give a handler the whole drain bound.
-		if other.abandoned || other.member.dead.Load() || (other.member != m && now.Sub(other.started) >= l.drainBound) {
+		// Without an order, the partition may even come back to the same member meanwhile.
+		outlived := now.Sub(other.started) >= l.drainBound && (other.member != m || l.scope == scopeRecord)
+		if other.abandoned || other.member.dead.Load() || outlived {
 			l.overruns++
 			continue
 		}
 		l.flagLocked(ruleOverlap, "%s offset %d key %q in %s while %s has run one for %s", p, offset, key, m.name, other.member.name, now.Sub(other.started))
 	}
 	l.running[id] = append(l.running[id], run)
+	if l.scope == scopeRecord {
+		return run
+	}
 
 	kid := keyID(p.topic, key)
 	list := l.keys[kid]
@@ -137,11 +170,15 @@ func (l *ledger) begin(m *member, p partition, offset int64, key string) *handle
 	return run
 }
 
-func (l *ledger) scopeID(p partition, key string) string {
-	if l.scope == scopePartition {
+func (l *ledger) scopeID(p partition, offset int64, key string) string {
+	switch l.scope {
+	case scopePartition:
 		return p.String()
+	case scopeKey:
+		return keyID(p.topic, key)
+	default:
+		return fmt.Sprintf("%s/%d", p, offset)
 	}
-	return keyID(p.topic, key)
 }
 
 // abandon marks a run whose record went back to the driver while its handler still runs.
@@ -155,20 +192,15 @@ func (l *ledger) abandon(run *handlerRun) {
 func (l *ledger) end(run *handlerRun, p partition, offset int64, key string, ok bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	id := l.scopeID(p, key)
+	id := l.scopeID(p, offset, key)
 	l.running[id] = slices.DeleteFunc(l.running[id], func(r *handlerRun) bool { return r == run })
 	if !ok || run.member.dead.Load() {
 		return
 	}
-	log := l.logs[p]
-	if log == nil {
-		l.flagLocked(ruleUnknown, "%s offset %d", p, offset)
-		return
-	}
+	log := l.logLocked(p)
 	i, known := log.index[offset]
 	if !known {
-		l.flagLocked(ruleUnknown, "%s offset %d", p, offset)
-		return
+		return // begin flagged it
 	}
 	l.handled++
 	if key == hotKey {
@@ -207,10 +239,8 @@ func (l *ledger) judgeCommit(req *kmsg.OffsetCommitRequest, p partition, offset 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.commits++
-	log := l.logs[p]
-	if log == nil {
-		return
-	}
+	log := l.logLocked(p)
+	log.judged = max(log.judged, offset)
 	log.advance()
 	if log.prefix < len(log.offsets) && log.offsets[log.prefix] < offset {
 		l.flagLocked(ruleCommitPastWork, "%s commit %d by %q, but offset %d never finished", p, offset, req.MemberID, log.offsets[log.prefix])
@@ -223,6 +253,12 @@ func (l *ledger) judgeCommit(req *kmsg.OffsetCommitRequest, p partition, offset 
 }
 
 func (l *ledger) total() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.totalLocked()
+}
+
+func (l *ledger) totalLocked() int {
 	n := 0
 	for _, log := range l.logs {
 		n += len(log.offsets)
@@ -233,7 +269,7 @@ func (l *ledger) total() int {
 func (l *ledger) remaining() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.total() - l.unique
+	return l.totalLocked() - l.unique
 }
 
 // shortCommits returns the partitions whose stored offset does not cover their finished prefix.

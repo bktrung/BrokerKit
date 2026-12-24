@@ -17,7 +17,7 @@ type scenario struct {
 	corpus     corpus
 	faults     faultPlan
 	member     memberConfig
-	churn      bool
+	churn      int // members that join and leave again, each after another round of records
 	bound      time.Duration
 }
 
@@ -32,7 +32,7 @@ func runScenario(t *testing.T, s scenario) *ledger {
 	t.Helper()
 	l := newLedger(s.scope, drainBound)
 	b := newBroker(t, l, s.partitions, s.compact, s.topics...)
-	b.fill(s.corpus)
+	b.fill(s.corpus, 0, false)
 	if s.compact {
 		b.Compact()
 	}
@@ -44,23 +44,22 @@ func runScenario(t *testing.T, s scenario) *ledger {
 	random := rand.New(rand.NewSource(s.corpus.seed))
 	var cleanup sync.WaitGroup
 	joins, crashes := 0, 0
-	for l.remaining() > 0 && time.Since(start) < s.bound {
-		if !s.churn {
-			time.Sleep(20 * time.Millisecond)
-			continue
-		}
-		joins++
-		m := join(t, b, fmt.Sprintf("c%d", joins), s.member)
-		for until := time.Now().Add(time.Duration(3500+random.Intn(1500)) * time.Millisecond); time.Now().Before(until) && l.remaining() > 0; {
-			time.Sleep(20 * time.Millisecond)
-		}
-		if random.Intn(2) == 0 {
+	for ; joins < s.churn; joins++ {
+		// Every member gets records of its own round, or a fast driver would be done before the
+		// group ever rebalances.
+		b.fill(s.corpus, joins+1, true)
+		m := join(t, b, fmt.Sprintf("c%d", joins+1), s.member)
+		time.Sleep(time.Duration(3500+random.Intn(1500)) * time.Millisecond)
+		if joins%2 == 0 {
 			crashes++
 			m.crash(&cleanup)
 		} else {
 			m.stop()
 			members = append(members, m)
 		}
+	}
+	for l.remaining() > 0 && time.Since(start) < s.bound {
+		time.Sleep(20 * time.Millisecond)
 	}
 	elapsed := time.Since(start)
 	if n := l.remaining(); n > 0 && s.member.fault == faultNone {
@@ -93,10 +92,10 @@ func runScenario(t *testing.T, s scenario) *ledger {
 func TestStress(t *testing.T) {
 	base := scenario{
 		scope: scopePartition, partitions: 8, topics: []string{"orders"},
-		corpus: corpus{records: 5000, perTxn: 100, keys: 1000, hotShare: 0.05, seed: 1},
+		corpus: corpus{records: 700, perTxn: 100, keys: 1000, hotShare: 0.05, seed: 1},
 		faults: faultPlan{commitDelay: 2 * time.Millisecond, failOneIn: 60},
 		member: memberConfig{workers: 32, prefetch: 64, load: rough()},
-		churn:  true, bound: 80 * time.Second,
+		churn:  6, bound: 80 * time.Second,
 	}
 	for name, change := range map[string]func(*scenario){
 		"one topic":         func(*scenario) {},
@@ -104,12 +103,12 @@ func TestStress(t *testing.T) {
 		"compacted log": func(s *scenario) {
 			s.compact = true
 			s.corpus.hotShare = 0
-			s.corpus.records = 8000
-			s.corpus.keys = 5000
+			s.corpus.records = 1000
+			s.corpus.keys = 700
 		},
 		"two topics and a delay": func(s *scenario) {
 			s.topics = []string{"orders", "orders.retry"}
-			s.corpus.records = 2500
+			s.corpus.records = 350
 			s.member.delays = map[string]time.Duration{"orders.retry": 3 * time.Second}
 		},
 	} {
