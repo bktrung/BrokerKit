@@ -17,7 +17,7 @@ This page is generated from BrokerKit's observer event vocabulary in [`observer.
 | `ObserverRetryScheduled` | `retry_scheduled` | point | ObserverRetryScheduled is a point kind emitted when a retry successor is confirmed. |
 | `ObserverDeadLetterDecided` | `dead_letter_decided` | point | ObserverDeadLetterDecided is a point kind emitted when a dead-letter decision is made, before the copy is confirmed. |
 | `ObserverDeadLetterPublished` | `dead_letter_published` | point | ObserverDeadLetterPublished is a point kind emitted when a dead-letter copy is confirmed. |
-| `ObserverDeadLetterFailed` | `dead_letter_failed` | point | ObserverDeadLetterFailed is a point kind emitted when publishing a dead-letter copy fails. |
+| `ObserverDeadLetterFailed` | `dead_letter_failed` | point | ObserverDeadLetterFailed is a point kind emitted once for a dead-letter copy that is not published at first. The subscription then keeps trying, so ObserverDeadLetterPublished can follow, or the message is dropped. |
 | `ObserverPoisonRejected` | `poison_rejected` | point | ObserverPoisonRejected is a point kind emitted after a dead-letter publish fails and the delivery is dropped because its reason is poison with no dead-letter route, or because the copy cannot be published due to broker size limits or an encoding error. A confirmed copy emits ObserverDeadLetterPublished. |
 | `ObserverBacklogSampled` | `backlog_sampled` | point | ObserverBacklogSampled is a point kind emitted once for each sampled destination. |
 | `ObserverConnectionLost` | `connection_lost` | point | ObserverConnectionLost is a point kind emitted when BrokerKit observes a lost connection. |

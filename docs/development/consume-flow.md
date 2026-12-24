@@ -157,8 +157,10 @@ stops between the two, the source can be redelivered
 while the confirmed copy also exists. This deliberately prefers duplicates to
 loss; handler effects must be idempotent.
 
-If the copy cannot be confirmed within its budget, the runner releases the consumer and
-stops, leaving the source to the broker.
+If the copy cannot be published, the worker keeps the source and tries again, and the
+dispatch loop starts nothing new until it succeeds. A drain, a reconnect or a consumer
+repair ends the wait: the worker then nacks the source with requeue. See
+[`successor_hold.go`](https://github.com/bktrung/brokerkit/blob/main/successor_hold.go).
 
 ## Drain and shutdown
 

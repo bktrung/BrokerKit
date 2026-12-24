@@ -292,7 +292,9 @@ func TestDispatchRetryCapsAndDetails(t *testing.T) {
 		client.producerHandle = &retryBridgeFailingProducer{}
 		runner.subscription.Retry.MaxAttempts = 2
 		env := rbEnv("eh-cap", 1, 100)
-		require.False(t, retryAndSettle(runner, context.Background(), retryBridgeMessage(t, env, &stubDelivery{}), env, errors.New("tmp"), &deliveryState{}))
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		require.False(t, retryAndSettle(runner, ctx, retryBridgeMessage(t, env, &stubDelivery{}), env, errors.New("tmp"), &deliveryState{}))
 		rec.waitForCall(t, time.Second)
 		rec.mu.Lock()
 		defer rec.mu.Unlock()
@@ -407,12 +409,11 @@ func (*retryBridgeFailingProducer) Publish(context.Context, ...driver.OutboundMe
 }
 func (*retryBridgeFailingProducer) Close(context.Context) error { return nil }
 
-// TestFailedSuccessorHandoffAndRelease pins that the original stays unsettled, neither acked nor
-// nacked, until its successor is durable. The consumer is released instead, so the broker
-// redelivers the original.
-func TestFailedSuccessorHandoffAndRelease(t *testing.T) {
+// TestSuccessorPublishFailures pins that the original is never acked before its successor is
+// durable. When its subscription ends first, the original goes back to the broker.
+func TestSuccessorPublishFailures(t *testing.T) {
 	for _, kind := range []string{"retry", "dead-letter"} {
-		t.Run(kind+" leaves original unsettled", func(t *testing.T) {
+		t.Run(kind+" requeues the original", func(t *testing.T) {
 			client, runner := newRetryBridgeRunner(t, &dispatchProducer{}, "orders.created")
 			defer func() { _ = client.Close(context.Background()) }()
 			client.producerHandle = &retryBridgeFailingProducer{}
@@ -421,58 +422,39 @@ func TestFailedSuccessorHandoffAndRelease(t *testing.T) {
 			s := &stubDelivery{}
 			env := rbEnv("hf", 1, 0)
 			msg := retryBridgeMessage(t, env, s)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
 			var ok bool
 			if kind == "retry" {
-				ok = retryAndSettle(runner, context.Background(), msg, env, errors.New("tmp"), &deliveryState{})
+				ok = retryAndSettle(runner, ctx, msg, env, errors.New("tmp"), &deliveryState{})
 			} else {
-				ok = deadLetterAndSettle(runner, context.Background(), msg, env, ReasonTerminal, errors.New("term"), &deliveryState{})
+				ok = deadLetterAndSettle(runner, ctx, msg, env, ReasonTerminal, errors.New("term"), &deliveryState{})
 			}
 			require.False(t, ok)
-			require.Zero(t, s.acks())
-			require.Empty(t, s.nacks())
-			require.True(t, consumer.stopped)
+			requireRequeuedOnce(t, s)
+			require.False(t, consumer.stopped)
 		})
 	}
-	t.Run("runner releases delivery after budget exhausted", func(t *testing.T) {
-		consumer := newDispatchConsumer()
-		consumer.releasedMessages = make(chan driver.InboundMessage, 1)
-		client, err := New(context.Background(), testClientConfig(t), WithDriver(&dispatchDriver{conn: &dispatchConn{producer: &dispatchProducer{}, consumer: consumer, admin: &dispatchAdmin{}}}))
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = client.Close(context.Background()) })
-		env := rbEnv("rel-hf", 1, 0)
-		msg := retryBridgeMessage(t, env, &stubDelivery{})
-		consumer.open, consumer.outstanding = 1, []driver.InboundMessage{msg}
-		consumer.messages <- msg
-		runner, err := client.Subscribe(context.Background(), Subscription{
-			Name: "orders", Topics: []string{"orders.created"}, Priorities: []Priority{PriorityHigh},
-			Retry: RetryConfig{MaxAttempts: 3, Tiers: []time.Duration{time.Second}}, HandlerTimeout: time.Second,
-			Handlers: map[string]Handler{"orders.created.v1": HandlerFunc(func(context.Context, *Event) error { return errors.New("tmp") })},
-		})
-		require.NoError(t, err)
-		client.producerHandle = &retryBridgeFailingProducer{}
-		done := make(chan error, 1)
-		go func() { done <- runner.Run(context.Background()) }()
-		released := waitCh(t, consumer.releasedMessages, time.Second, "released message")
-		got, err := DecodeHeaders(inboundHeaders(released.Headers))
-		require.NoError(t, err)
-		require.Equal(t, env.ID, got.ID)
-		require.Error(t, waitCh(t, done, time.Second, "Run"))
-		require.True(t, consumer.stopped)
-	})
-	// A transient failure on a successor publish says as much about the connection as one on a
-	// caller's publish.
-	t.Run("retry republish transient failures request reconnect", func(t *testing.T) {
-		for _, producerErr := range []bool{true, false} {
-			name := "publish failure"
-			if producerErr {
-				name = "producer creation failure"
-			}
-			t.Run(name, func(t *testing.T) {
+	// A failed copy says something about its destination first. The connection is replaced only when
+	// it does not answer a ping either.
+	t.Run("retry republish transient failures and the connection", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			producerErr   bool
+			pingErr       error
+			wantReconnect bool
+		}{
+			{"producer creation failure, ping fails", true, errors.New("no answer"), true},
+			{"publish failure, ping fails", false, errors.New("no answer"), true},
+			{"producer creation failure, ping succeeds", true, nil, false},
+			{"publish failure, ping succeeds", false, nil, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
 				var logs logSink
 				cause := &driver.Error{Driver: "test", Op: "op", K: driver.KindTransient, Err: errors.New("broken")}
 				prod := &recordingProducer{}
-				conn := &publishConn{producer: prod, info: driver.BrokerInfo{Kind: "test", Version: "1"}}
-				if producerErr {
+				conn := &publishConn{producer: prod, info: driver.BrokerInfo{Kind: "test", Version: "1"}, pingErr: tc.pingErr}
+				if tc.producerErr {
 					conn.producerErr = cause
 				} else {
 					prod.publishErr = cause
@@ -480,9 +462,11 @@ func TestFailedSuccessorHandoffAndRelease(t *testing.T) {
 				client := newPublishClientWithConn(t, conn, WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
 				runner := &Runner{client: client, subscription: Subscription{Name: "orders", Topics: []string{"orders.created"}, Priorities: []Priority{PriorityHigh}, Retry: RetryConfig{MaxAttempts: 3, Tiers: []time.Duration{time.Second}}, HandlerTimeout: time.Second}}
 				env := rbEnv("repub", 1, 0)
-				require.False(t, retryAndSettle(runner, context.Background(), retryBridgeMessage(t, env, &stubDelivery{}), env, errors.New("tmp"), &deliveryState{}))
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				require.False(t, retryAndSettle(runner, ctx, retryBridgeMessage(t, env, &stubDelivery{}), env, errors.New("tmp"), &deliveryState{}))
 				quiescePublishClient(t, client)
-				require.True(t, reconnectRequested(client, logs.String()), logs.String())
+				require.Equal(t, tc.wantReconnect, reconnectRequested(client, logs.String()), logs.String())
 			})
 		}
 	})

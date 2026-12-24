@@ -13,8 +13,6 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/bktrung/brokerkit/driver"
 )
 
 type logSink struct {
@@ -166,40 +164,34 @@ func TestLoggerRouting(t *testing.T) {
 			})
 		}
 	})
-	t.Run("successor_handoff_routing", func(t *testing.T) {
-		for _, tc := range []struct {
-			name, wantDef string
-			releaseErr    error
-			withHandler   bool
-		}{
-			{"release_logs", "consumer released", nil, false},
-			{"release_failure_logs", "failed to release consumer", driver.ErrUnsupported, false},
-			{"error_handler_suppresses_default", "", nil, true},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
+	t.Run("successor_hold_routing", func(t *testing.T) {
+		for _, withHandler := range []bool{false, true} {
+			name := "without_error_handler"
+			if withHandler {
+				name = "with_error_handler"
+			}
+			t.Run(name, func(t *testing.T) {
 				def := captureProcessDefault(t)
 				var rec *errorHandlerRecorder
 				var h func(context.Context, *Event, error)
-				if tc.withHandler {
+				if withHandler {
 					rec = newErrorHandlerRecorder()
 					h = rec.handle
 				}
 				c, r := newLoggerHandoffRunner(t, nil, h)
 				t.Cleanup(func() { _ = c.Close(context.Background()) })
-				consumer := newStubConsumer()
-				if tc.releaseErr != nil {
-					consumer.onRelease = func(context.Context) error { return tc.releaseErr }
-				}
-				r.consumer = consumer
-				failSuccessorHandoff(r, context.Background(), "retry", nil, errors.New("temporary"))
-				if rec != nil {
+				hold := &successorHold{runner: r, spec: &successorPublishSpec{op: "retry", event: func() *Event { return nil }}}
+				hold.begin(context.Background(), errors.New("temporary"))
+				hold.begin(context.Background(), errors.New("still temporary"))
+				if withHandler {
 					rec.waitForCall(t, time.Second)
-				}
-				if tc.wantDef != "" {
-					require.Contains(t, def.String(), tc.wantDef)
-				} else {
 					require.Empty(t, def.String())
+				} else {
+					require.Equal(t, 1, strings.Count(def.String(), "the subscription waits and tries again"))
 				}
+				hold.resolved = true
+				hold.end()
+				require.Equal(t, 1, strings.Count(def.String(), "brokerkit subscription continues"))
 			})
 		}
 	})

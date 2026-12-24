@@ -135,7 +135,9 @@ func TestErrorHandlerReceivesSuccessorHandoffFailure(t *testing.T) {
 				SpecVersion: "1.0", ID: "handoff-failure", Source: "/test/orders",
 				Type: "orders.created.v1", DataContentType: "application/protobuf", Priority: PriorityHigh, Attempt: 1,
 			}
-			require.False(t, retryAndSettle(runner, context.Background(), retryBridgeMessage(t, envelope, &stubDelivery{}), envelope, errors.New("temporary"), &deliveryState{}))
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			require.False(t, retryAndSettle(runner, ctx, retryBridgeMessage(t, envelope, &stubDelivery{}), envelope, errors.New("temporary"), &deliveryState{}))
 			recorder.waitForCall(t, time.Second)
 			require.Equal(t, 1, recorder.count())
 			recorder.mu.Lock()
@@ -271,25 +273,25 @@ func TestErrorHandlerSlotFreesAfterHandlerReturns(t *testing.T) {
 	})
 }
 
-// TestFailedReleaseAfterAHandoffFailureEndsTheGeneration covers a consumer that refuses its
-// release. A released consumer closes its stream and so ends the generation. This one stays open
-// and still holds the delivery, so the generation must be cancelled and the client must keep the
-// consumer to release it later.
-func TestFailedReleaseAfterAHandoffFailureEndsTheGeneration(t *testing.T) {
+// A copy that cannot be published is no reason to give up the consumer: the other messages it holds
+// would be handled again.
+func TestHeldCopyKeepsTheConsumerAndItsGeneration(t *testing.T) {
 	t.Parallel()
-	client, runner := newErrorHandlerRunner(t, nil, newDispatchConsumer(), func(context.Context, *Event, error) {})
+	consumer := newDispatchConsumer()
+	client, runner := newErrorHandlerRunner(t, nil, consumer, func(context.Context, *Event, error) {})
 	defer func() { _ = client.Close(context.Background()) }()
 	client.producerHandle = &failingPublishProducer{err: errors.New("successor publish failed")}
-	runner.consumer = newAbortTeardownConsumer(nil, errors.New("consumer release failed"))
 	generation, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	runner.cancel = cancel
 
-	envelope := Envelope{SpecVersion: "1.0", ID: "handoff-release-failure", Source: "/test/orders", Type: "orders.created.v1", Priority: PriorityHigh, Attempt: 1}
-	require.False(t, retryAndSettle(runner, context.Background(), retryBridgeMessage(t, envelope, &stubDelivery{}), envelope, errors.New("temporary"), &deliveryState{}))
-	require.Error(t, generation.Err())
+	ctx, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	envelope := Envelope{SpecVersion: "1.0", ID: "held", Source: "/test/orders", Type: "orders.created.v1", Priority: PriorityHigh, Attempt: 1}
+	require.False(t, retryAndSettle(runner, ctx, retryBridgeMessage(t, envelope, &stubDelivery{}), envelope, errors.New("temporary"), &deliveryState{}))
+	require.NoError(t, generation.Err())
+	require.False(t, consumer.stopped)
 	client.mu.Lock()
-	kept := len(client.unreleasedConsumers)
-	client.mu.Unlock()
-	require.Equal(t, 1, kept)
+	defer client.mu.Unlock()
+	require.Empty(t, client.unreleasedConsumers)
 }

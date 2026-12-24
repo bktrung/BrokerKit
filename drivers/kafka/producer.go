@@ -94,7 +94,7 @@ func (p *producer) Publish(ctx context.Context, msgs ...driver.OutboundMessage) 
 		return &driver.PublishError{Failed: failed}
 	}
 
-	results := p.client.ProduceSync(ctx, records...)
+	results := p.produce(ctx, records)
 	brokerFailed, err := failedPublishIndexes(records, results)
 	if err != nil {
 		return classify("publish", driver.KindFatal, err)
@@ -106,6 +106,28 @@ func (p *producer) Publish(ctx context.Context, msgs ...driver.OutboundMessage) 
 		return &driver.PublishError{Failed: failed}
 	}
 	return nil
+}
+
+// produce sends the records and waits for every result. When the context of one publish ends, the client
+// can cancel the whole request and fail every record buffered for that partition, also those of other
+// publishes. A record that failed with a context error while ctx is live is such a neighbour: send it
+// again. The broker may have stored it already, so it can be written twice.
+func (p *producer) produce(ctx context.Context, records []*kgo.Record) kgo.ProduceResults {
+	var finished kgo.ProduceResults
+	for {
+		var again []*kgo.Record
+		for _, result := range p.client.ProduceSync(ctx, records...) {
+			if isContextError(result.Err) && ctx.Err() == nil {
+				again = append(again, result.Record)
+				continue
+			}
+			finished = append(finished, result)
+		}
+		if len(again) == 0 {
+			return finished
+		}
+		records = again
+	}
 }
 
 func (p *producer) currentTime() time.Time {

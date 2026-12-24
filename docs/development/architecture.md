@@ -289,7 +289,8 @@ Retry and dead-letter handling use successor messages. The worker must complete
 the successor publication handoff before acknowledging the original delivery.
 This prevents the source from being lost when the replacement was not durably
 accepted, while still allowing duplicates if acknowledgement or connection
-state is uncertain.
+state is uncertain. While a successor cannot be published, the subscription
+starts no new delivery and keeps trying.
 
 The implementation path is in [`successor.go`](https://github.com/bktrung/brokerkit/blob/main/successor.go) and
 [`settlement.go`](https://github.com/bktrung/brokerkit/blob/main/settlement.go). The ordering is protected by

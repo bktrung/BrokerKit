@@ -103,7 +103,28 @@ sequenceDiagram
     K->>B: Ack original
 ```
 
-Outside the deliberate-drop cases below, BrokerKit waits for the broker to confirm the copy before acking the original. If a retry or dead-letter copy cannot be published within the time allowed for handing it to the broker, BrokerKit stops the subscription, reports the runtime error through `WithErrorHandler`, releases the consumer without acknowledging the original, and records the failure for `Health`.
+Outside the deliberate-drop cases below, BrokerKit waits for the broker to confirm the copy before acking the original. When a retry or dead-letter copy cannot be published, the subscription waits and tries again.
+
+### When a copy cannot be published
+
+The wait starts when a first round of three quick attempts fails, or when that round is still running after 5 seconds. During the wait:
+
+- BrokerKit keeps the original unacked and tries again after 1 second, then after twice as long each time, up to 30 seconds.
+- The subscription starts no new message, on any of its topics. Handlers that already run can finish.
+- `Client.Ready` returns an error that names the subscription and the cause. `Client.Health` stays nil, because a restart does not help and repeats finished work.
+- `WithErrorHandler` is called once, when the wait starts. Without a handler, BrokerKit logs an error. It logs once more when the subscription continues.
+
+The wait ends in one of three ways:
+
+| What happens | Result |
+| --- | --- |
+| The copy is published | BrokerKit acks the original and continues. |
+| The broker now says that the copy can never be accepted | BrokerKit drops the message, as described below. |
+| The subscription drains, reconnects, or replaces its consumer | BrokerKit hands the original back to the broker, which delivers it again. The interrupted copy may have been written, so a second copy is possible. A copy on its way in the first 5 seconds may still finish. |
+
+Fix the destination or its permissions; no restart is needed. One exception: a destination that does not exist is created only at startup, and only with `topology.policy: declare`. Alert on `Ready`. On RabbitMQ, a wait longer than the broker's consumer timeout returns every message the consumer holds to its queue. That can raise their delivery counts, and a message that reaches the delivery limit goes to [the broker's own dead-letter queue](/learn/glossary#backstop) without a handler seeing it. Check that queue after a long wait.
+
+### Copies that are dropped
 
 Dead-letter containment has three acknowledged-without-copy exceptions in [`deadLetterAndSettle`](https://github.com/bktrung/brokerkit/blob/main/successor.go): a poison message (`ReasonPoison`) has no dead-letter route; the broker refuses the dead-letter copy as too large; or the copy's headers cannot be encoded. To avoid the missing-route drop, create the dead-letter destinations and routes before deployment. To avoid the broker-size drop, keep message size below the broker limit minus room for retry and dead-letter headers. To avoid the encoding drop, keep headers within the effective header cap and reserve room for death metadata. BrokerKit acknowledges the original without retaining a copy in these cases so the subscription can keep consuming. After trying to ack, BrokerKit emits `ObserverPoisonRejected` and reports the drop through `WithErrorHandler`, or an error log when no handler is configured; `otelkit` records the [`brokerkit.messaging.poison_dropped` counter](/advanced-topics/observability#opentelemetry-metrics), which has a [drop alert](/advanced-topics/alerts#poison-messages-dropped-without-a-retained-copy). A retry copy that is too large goes through the dead-letter path first; if that copy is also unpublishable, the same drop applies. If no ack attempt succeeded, the report says that the acknowledgement is not confirmed, and the same message can be delivered and reported again. This happens for example when the RabbitMQ connection is lost between the drop and its ack. Notifications and metrics are not retained copies.
 
@@ -157,7 +178,7 @@ The notification surfaces have different meanings.
 | --- | --- | --- |
 | `Subscription.OnDeadLetter` | A confirmed dead-letter outcome and its reason | A dead-letter copy the broker has not confirmed |
 | `Subscription.OnDiscarded` | An unmatched or explicitly dropped event | Retried or dead-lettered handler errors |
-| `brokerkit.WithErrorHandler` | Driver errors, failures to publish a retry or dead-letter copy, and a dropped copy that can never be published | Ordinary handler errors already covered by retry or dead-letter policy |
+| `brokerkit.WithErrorHandler` | Driver errors, the start of a wait to publish a retry or dead-letter copy, and a dropped copy that can never be published | Ordinary handler errors already covered by retry or dead-letter policy |
 
 The event passed to `WithErrorHandler` identifies the affected delivery when there is one. It is `nil` for a connection-level error. The callback runs asynchronously with a bounded context and must remain safe to drop or repeat.
 

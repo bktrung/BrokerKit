@@ -402,6 +402,7 @@ type publishConn struct {
 	mu               sync.Mutex
 	producer         driver.Producer
 	producerErr      error
+	pingErr          error
 	caps             driver.Capabilities
 	info             driver.BrokerInfo
 	producerCalls    int
@@ -416,8 +417,8 @@ func (c *publishConn) BrokerInfo() driver.BrokerInfo     { return c.info }
 func (*publishConn) Consumer(context.Context, driver.ConsumerConfig) (driver.Consumer, error) {
 	return nil, driver.ErrUnsupported
 }
-func (*publishConn) Admin() driver.Admin        { return nil }
-func (*publishConn) Ping(context.Context) error { return nil }
+func (*publishConn) Admin() driver.Admin          { return nil }
+func (c *publishConn) Ping(context.Context) error { return c.pingErr }
 
 func (c *publishConn) Producer(context.Context, driver.ProducerConfig) (driver.Producer, error) {
 	c.mu.Lock()

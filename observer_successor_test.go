@@ -137,25 +137,33 @@ func TestObserverSuccessorRetryAndDeadLetter(t *testing.T) {
 func TestObserverSuccessorPublishFailures(t *testing.T) {
 	t.Run("dead letter transient failure", func(t *testing.T) {
 		rec := &stubObserver{}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
 		_, runner, _ := successorObserverRunner(t, failingPublishStub(driver.KindTransient, errors.New("broker busy")), rec, nil)
 		env := successorTestEnvelope("dlq-fail-1")
 		msg := retryBridgeMessage(t, env, &dispatchSettler{})
-		require.False(t, deadLetterAndSettle(runner, context.Background(), msg, env, ReasonTerminal, errors.New("bad"), &deliveryState{headerMaxBytes: CoreMaxHeaderBytes}))
+		require.False(t, deadLetterAndSettle(runner, ctx, msg, env, ReasonTerminal, errors.New("bad"), &deliveryState{headerMaxBytes: CoreMaxHeaderBytes}))
 		pf := rec.finishesOf(ObserverPublish)[0]
 		require.Equal(t, ObserverOutcomeError, pf.Outcome)
 		require.Equal(t, ErrorClassDriverTransient, pf.ErrorClass)
-		require.Equal(t, ErrorClassDriverTransient, rec.pointsOf(ObserverDeadLetterFailed)[0].ErrorClass)
+		require.Greater(t, len(rec.finishesOf(ObserverPublish)), 1, "every round has its own publish event")
+		failed := rec.pointsOf(ObserverDeadLetterFailed)
+		require.Len(t, failed, 1)
+		require.Equal(t, ErrorClassDriverTransient, failed[0].ErrorClass)
 		require.Empty(t, rec.pointsOf(ObserverDeadLetterPublished))
 		require.Empty(t, rec.pointsOf(ObserverRetryScheduled))
 	})
 	t.Run("retry transient failure", func(t *testing.T) {
 		rec := &stubObserver{}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
 		_, runner, _ := successorObserverRunner(t, failingPublishStub(driver.KindTransient, errors.New("broker busy")), rec, nil)
 		env := successorTestEnvelope("retry-fail-1")
 		msg := retryBridgeMessage(t, env, &dispatchSettler{})
-		require.False(t, retryAndSettle(runner, context.Background(), msg, env, errors.New("boom"), &deliveryState{headerMaxBytes: CoreMaxHeaderBytes}))
+		require.False(t, retryAndSettle(runner, ctx, msg, env, errors.New("boom"), &deliveryState{headerMaxBytes: CoreMaxHeaderBytes}))
 		require.Equal(t, ObserverOutcomeError, rec.finishesOf(ObserverPublish)[0].Outcome)
 		require.Empty(t, rec.pointsOf(ObserverRetryScheduled))
+		require.Empty(t, rec.pointsOf(ObserverDeadLetterFailed))
 	})
 	t.Run("oversized dead letter drops once", func(t *testing.T) {
 		rec := &stubObserver{}

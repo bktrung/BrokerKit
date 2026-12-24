@@ -486,13 +486,7 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		// attempt in flight waits that attempt out and reports its outcome,
 		// which is how a fatal rebuild stops every runner it abandoned. And one
 		// that failed for its own reason asks for a rebuild.
-		// A successor handoff failure means the retry/DLQ copy could not be
-		// persisted within budget and the consumer was released; stop this
-		// subscription immediately rather than reconnecting into a new
-		// generation that discards the handoff error.
-		var handoffErr *successorHandoffError
 		if ctx.Err() != nil || owner.draining ||
-			errors.As(generationErr, &handoffErr) ||
 			(!clientReconnecting && cause == nil && !owner.abandoned && !r.client.claimReplaced(openedEpoch)) {
 			runErr = generationErr
 			break

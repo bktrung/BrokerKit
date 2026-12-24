@@ -155,6 +155,7 @@ type Runner struct {
 	// recordedFailure is guarded by client.mu; a runner records at most once.
 	recordedFailure bool
 	inflight        dispatch.Registry
+	holds           successorHolds
 	// handled records that this generation settled at least one handled delivery.
 	handled   atomic.Bool
 	plan      atomic.Pointer[consumePlan]

@@ -113,8 +113,9 @@ const (
 	// ObserverDeadLetterPublished is a point kind emitted when a dead-letter
 	// copy is confirmed.
 	ObserverDeadLetterPublished ObserverKind = "dead_letter_published"
-	// ObserverDeadLetterFailed is a point kind emitted when publishing a
-	// dead-letter copy fails.
+	// ObserverDeadLetterFailed is a point kind emitted once for a dead-letter
+	// copy that is not published at first. The subscription then keeps trying,
+	// so ObserverDeadLetterPublished can follow, or the message is dropped.
 	ObserverDeadLetterFailed ObserverKind = "dead_letter_failed"
 	// ObserverPoisonRejected is a point kind emitted after a dead-letter publish
 	// fails and the delivery is dropped because its reason is poison with no

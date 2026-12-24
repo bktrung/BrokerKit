@@ -131,6 +131,15 @@ valid.
 Set the topic limit at or above the driver's cap and verify the effective broker
 configuration before publishing large events.
 
+### Kafka publish deadlines
+
+`Publish` returns when its context ends, even if the broker has not confirmed the
+record. The record may still have been written, for example when the broker stored
+it but could not reach enough replicas. A caller who publishes the message again
+can then create a duplicate. Messages that other callers send to the same partition
+at that moment can be written twice too, because the client cancels a whole request.
+Keep handlers idempotent.
+
 ### Kafka delayed records
 
 A held retry head prevents later records on its partition from passing it,

@@ -68,8 +68,10 @@ func runDispatchPipeline(r *Runner, ctx context.Context, deliveries <-chan deliv
 	for {
 		// Choose only what the workers can start now. The scheduler is asked for
 		// an item once a worker is free, so its answer stays current instead of
-		// being queued behind earlier picks.
-		for running < concurrency {
+		// being queued behind earlier picks. While a copy waits to be published
+		// nothing new starts. The worker that holds it ends the hold before it
+		// reports to finished, which wakes this loop.
+		for running < concurrency && r.holds.waiting() == nil {
 			item, prom, ok := scheduler.Next()
 			if !ok {
 				break

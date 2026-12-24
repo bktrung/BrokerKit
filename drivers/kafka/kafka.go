@@ -143,6 +143,10 @@ func (o parsedOptions) producerOpts() []kgo.Opt {
 	return []kgo.Opt{
 		kgo.ProducerBatchCompression(o.compression...),
 		kgo.ProducerLinger(o.batchLinger),
+		// Without this, franz-go keeps a record that may already be written until the broker
+		// answers, however long that takes, and Publish outlasts its context. The price is a
+		// possible duplicate when the caller publishes it again.
+		kgo.AllowIdempotentProduceCancellation(),
 	}
 }
 

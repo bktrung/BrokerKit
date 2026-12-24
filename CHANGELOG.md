@@ -23,6 +23,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **Breaking:** `driver.ConsumerConfig.Ordering` replaces `Exclusive`. This affects only custom drivers
   and code that opens a driver consumer directly: use `driver.OrderingKey` where `Exclusive` was true.
+- A retry or dead-letter copy that cannot be published no longer ends the subscription, and `Run` no longer
+  returns that error. The subscription starts no new message and tries again until the copy is published.
+  `Client.Ready` fails meanwhile and gives the cause; `Client.Health` stays nil. Alert on `Ready`, and see
+  "When a copy cannot be published" in the failure handling guide.
+- A failed retry or dead-letter copy makes the client reconnect only if the connection does not answer a ping
+  either.
+- On Kafka, `Publish` returns when its context ends even if the record may already be written. Publishing
+  the message again can then create a duplicate. Messages that other callers send to the same partition at that
+  moment can be written twice too.
 - When the ack of a handled message fails, only the ack is repeated. The message is no longer requeued, so
   its handler does not run again because of a failed ack alone. A custom driver may refuse a `Nack` after a
   failed `Ack` with `driver.ErrAlreadySettled`.

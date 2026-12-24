@@ -1713,7 +1713,7 @@ func TestReconnectBackoffBudgetHealthAndClose(t *testing.T) {
 }
 
 func TestSubscriptionFailureRecording(t *testing.T) {
-	t.Run("successor publish failure recorded", func(t *testing.T) {
+	t.Run("a copy that cannot be published is no subscription failure", func(t *testing.T) {
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 8)}
 		client := newReconnectTestClient(t, d, nil, 0)
 		runner := reconnectSub(t, client, "orders", "orders.created", func(context.Context, *Event) error { return errors.New("handler failed") }, func(s *Subscription) { s.Retry = RetryConfig{MaxAttempts: 1} })
@@ -1726,10 +1726,12 @@ func TestSubscriptionFailureRecording(t *testing.T) {
 		c := <-d.created
 		waitReconnectCondition(t, func() bool { return runnerState(runner) == lifecycle.Ready })
 		require.True(t, c.send(validReconnectMessage(t, "succ-fail")))
-		require.ErrorIs(t, waitCh(t, done, 3*time.Second, "Run"), pubErr)
-		h := client.Health(context.Background())
-		require.ErrorIs(t, h, pubErr)
-		require.ErrorContains(t, h, "subscription orders failed")
+		waitReconnectCondition(t, func() bool { return errors.Is(client.Ready(context.Background()), pubErr) })
+		require.NoError(t, client.Health(context.Background()))
+		require.Empty(t, done)
+		cancel()
+		require.NoError(t, waitCh(t, done, 3*time.Second, "Run"))
+		require.NoError(t, client.Health(context.Background()))
 	})
 	t.Run("fatal reconnect failure recorded", func(t *testing.T) {
 		d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 8)}

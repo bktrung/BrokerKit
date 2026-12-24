@@ -241,37 +241,3 @@ func TestSuccessorContainmentDropsAndContinues(t *testing.T) {
 		})
 	}
 }
-
-// TestTransientSuccessorRefusalStillStopsTheSubscription pins that a refusal which can heal is a
-// problem of the destination and not of the message: stop and report it, never drop.
-func TestTransientSuccessorRefusalStillStopsTheSubscription(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct{ name, dest, id string }{
-		{"dead-letter copy", containmentDLQDest(), containmentTerminalID},
-		{"retry copy", containmentRetryDest(), containmentRetryID},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			cause := errors.New("broker refused the publish")
-			sc := newContainment(t, 0, destRefusal{tc.dest, driver.KindTransient, cause})
-			s := sc.deliver(t, containmentEnv(tc.id))
-			runErr := waitCh(t, sc.runDone, containmentTimeout, "Run stop")
-			require.ErrorIs(t, runErr, cause)
-			h := sc.client.Health(context.Background())
-			require.ErrorIs(t, h, cause)
-			require.Contains(t, h.Error(), "subscription "+containmentSubscription+" failed")
-			require.Zero(t, s.acks())
-			require.Empty(t, s.nacks())
-			sc.consumer.mu.Lock()
-			released := sc.consumer.released
-			sc.consumer.mu.Unlock()
-			require.True(t, released)
-			require.Equal(t, []string{tc.dest}, sc.refusedDests())
-			_, callErr := sc.waitReport(t)
-			_, ok := errors.AsType[*driver.Error](callErr)
-			require.True(t, ok)
-			require.False(t, strings.HasPrefix(callErr.Error(), "brokerkit: message dropped: event_id="))
-			require.Equal(t, 1, sc.recorder.count())
-		})
-	}
-}

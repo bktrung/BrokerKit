@@ -221,6 +221,18 @@ no handler matched event type
 
 **Fix** Correct the event type or handler registration when the event is valid. Otherwise choose the unmatched policy that matches the intended retention behavior. See [Dead letters and discarded events](/advanced-topics/failure-handling#dead-letters-and-discarded-events).
 
+### A retry or dead-letter copy cannot be published
+
+```text
+brokerkit: subscription %s waits to publish a retry or dead-letter copy: %w
+brokerkit cannot publish a retry or dead-letter copy; the subscription waits and tries again
+brokerkit: %s successor handoff failed: %v
+```
+
+**Why** The retry or dead-letter destination does not accept the copy: it is missing, the user may not write to it, or the broker lacks the replicas to confirm it. The cause `publish still running after 5s` means that the broker has not answered yet. The subscription keeps the original message, starts no new one, and tries again at least every 30 seconds.
+
+**Fix** Repair the destination or its permissions. The subscription continues by itself; do not restart the process, because that repeats finished messages. A missing destination has to be created. A restart does that only with `topology.policy: declare`. On RabbitMQ, check [the broker's own dead-letter queue](/learn/glossary#backstop) after a long wait. See [When a copy cannot be published](/advanced-topics/failure-handling#when-a-copy-cannot-be-published).
+
 ### A poison message's copy cannot be kept
 
 ```text
