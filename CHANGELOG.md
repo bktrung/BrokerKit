@@ -18,6 +18,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   RabbitMQ has no partitions, so `Subscribe` refuses the mode there.
 - A delivery that moved to another consumer before its handler started is skipped, and the new
   `delivery_lost` observer event reports it.
+- `broker.kafka.maxUncommittedSpan` limits how many offsets of a partition work may run ahead of the last
+  stored position. The default is 2000.
 
 ### Changed
 
@@ -52,6 +54,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   failed `Ack` with `driver.ErrAlreadySettled`.
 - A dropped message is reported even when none of the ack attempts succeeded, and the drop report says so.
   `OnDiscarded` and the error handler can therefore see the same message again if the broker redelivers it.
+- The Kafka warning about fewer partitions than delivery slots appears only with `OrderedByPartition`. The
+  other modes no longer leave slots idle.
+- The driver conformance suite is stricter. A driver that hands out many messages at once is checked for
+  messages finished out of order, and settling a delivery after its partition moved must return an error that
+  wraps `driver.ErrDeliveryLost`.
+
+### Fixed
+
+- On Kafka with static membership, an instance that stops no longer removes a replacement that already
+  started with the same instance ID from the consumer group.
 
 ## [0.4.0] - 2026-12-23
 

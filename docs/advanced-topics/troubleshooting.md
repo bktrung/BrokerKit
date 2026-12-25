@@ -128,9 +128,19 @@ destination %q has %d partitions, fewer than maxExpectedInstances %d
 Kafka consumer holds fewer partitions than the subscription's slot budget; raising the destination's partition count gives this member more of them and re-maps the keys published to it
 ```
 
-**Why** The destination or this consumer owns fewer Kafka partitions than the configured delivery-slot floor, so configured concurrency cannot become active parallelism.
+**Why** The first message means that the destination has fewer partitions than the instances you expect, so some instances would receive nothing. The second appears only with `OrderedByPartition`: this consumer owns fewer partitions than it has delivery slots, and each partition runs one delivery, so some slots stay idle.
 
-**Fix** Increase the destination partition count, or review `broker.kafka.maxExpectedInstances` and instance count. Increasing partitions remaps keys, so plan the change. See [Kafka parallelism and partitions](/drivers/kafka#kafka-parallelism-and-partitions).
+**Fix** Increase the destination partition count, or review `broker.kafka.maxExpectedInstances` and instance count. If you need order per key and not per partition, use `OrderedByKey`, which has no such limit. Increasing partitions remaps keys, so plan the change. See [Kafka parallelism and partitions](/drivers/kafka#kafka-parallelism-and-partitions).
+
+### A Kafka partition does not move
+
+```text
+kafka: partitions do not move past an unfinished record: orders/0 at offset 1204 for 30s with 312 later records fetched
+```
+
+**Why** The first unfinished record of the partition has stood in front of others for 30 seconds. Its handler may be slow or stuck, its retry or dead-letter copy may not be publishable, or no worker is free for it. Later records can still finish, but Kafka cannot store that yet: a crash repeats them. Once work is `broker.kafka.maxUncommittedSpan` offsets ahead, the partition stops.
+
+**Fix** Find the record by its topic, partition, and offset, and check its handler. The driver reports each unfinished record once, so a later message about the same partition means that it moved and stopped again. See [How far work may run ahead](/deep-dives/kafka-ack-tracker#how-far-work-may-run-ahead).
 
 ### A handler exceeds the stuck thresholds
 
@@ -229,7 +239,7 @@ brokerkit cannot publish a retry or dead-letter copy; the subscription waits and
 brokerkit: %s successor handoff failed: %v
 ```
 
-**Why** The retry or dead-letter destination does not accept the copy: it is missing, the user may not write to it, or the broker lacks the replicas to confirm it. The cause `publish still running after 5s` means that the broker has not answered yet. The subscription keeps the original message, starts no new one, and tries again at least every 30 seconds.
+**Why** The retry or dead-letter destination does not accept the copy: it is missing, the user may not write to it, or the broker lacks the replicas to confirm it. The cause `publish still running after 5s` means that the broker has not answered yet. The subscription keeps the original message, starts no new one, and tries again at most 30 seconds after each failed attempt. An attempt that gets no answer keeps running until the broker answers, or the subscription drains or reconnects.
 
 **Fix** Repair the destination or its permissions. The subscription continues by itself; do not restart the process, because that repeats finished messages. A missing destination has to be created. A restart does that only with `topology.policy: declare`. On RabbitMQ, check [the broker's own dead-letter queue](/learn/glossary#backstop) after a long wait. See [When a copy cannot be published](/advanced-topics/failure-handling#when-a-copy-cannot-be-published).
 

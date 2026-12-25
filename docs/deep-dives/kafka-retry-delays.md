@@ -6,7 +6,7 @@ A retry delay gives a failed dependency time to recover. RabbitMQ can [park a re
 
 ## Background
 
-Kafka partitions preserve offset order, not timestamp order. Keeping a delayed retry at the head preserves the order in which BrokerKit [finishes records](/learn/glossary#settlement), at the cost of holding records behind it. Other partitions can continue independently. The [consumer-side delay source](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/deferral.go) owns eligibility and the independent reasons a partition stays paused.
+Kafka partitions preserve offset order, not timestamp order. A record that is not due yet holds back the records behind it, so delayed records start in offset order. Records that were due earlier may still be running at the same time. Other partitions can continue independently. The [consumer-side delay source](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/deferral.go) owns eligibility and the independent reasons a partition stays paused.
 
 ## Eligibility and ordering
 
@@ -32,6 +32,6 @@ Records already fetched behind a held head wait in the consumer's memory. Broker
 
 - [Kafka driver](/drivers/kafka#kafka-retry-timing) - retry timing, timestamps, and clock requirements.
 - [RabbitMQ retry parking](/deep-dives/rabbitmq-delay-ladder) - the same retry steps on a broker that can hold a message.
-- [Kafka ack tracker](/deep-dives/kafka-ack-tracker) - why a partition lets in one delivery at a time.
+- [Kafka ack tracker](/deep-dives/kafka-ack-tracker) - how offsets are committed while many records are in flight.
 - [Retries and dead letters](/deep-dives/retries-and-dead-letters) - how BrokerKit chooses the retry step.
 - [Source-reading guide](/development/source-reading-guide#code-behind-the-deep-dives) - where this lives in the code.

@@ -59,6 +59,10 @@ An ack or nack also ends at its time limit, with a transient error, and the writ
 goes on in the background. `Client.Health` reports
 `rabbitmq: connection blocked by broker` until the alarm clears.
 
+A failed publish makes the client reconnect only if a ping fails too. During an alarm
+the ping fails, so publishes that time out can replace the consumers, and finished
+messages can be delivered again.
+
 ### The management HTTP API is a deployment requirement
 
 The adapter inspects broker-side state through the RabbitMQ management HTTP

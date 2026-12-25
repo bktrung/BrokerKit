@@ -149,7 +149,7 @@ same delivery to be settled twice; subsequent calls should expose
 [`ErrAlreadySettled`](https://github.com/bktrung/brokerkit/blob/main/driver/errors.go) or the equivalent documented
 portable error.
 
-For Kafka's partition cursor and commit ordering, see [the Kafka ack tracker](/deep-dives/kafka-ack-tracker).
+For Kafka's committed offset and commit ordering, see [the Kafka ack tracker](/deep-dives/kafka-ack-tracker).
 
 - `Ack` marks the original delivery successfully handled. A nil error means this
   consumer will not deliver it again while it keeps the partition or queue. It
@@ -411,10 +411,9 @@ results, and client buffers do not enlarge SDK admission.
 
 A ceiling is not a floor. A driver may hold fewer deliveries than the
 configuration allows when its own transport bounds it lower. The Kafka driver
-is the shipped case: it admits one delivery per partition, so the ceiling that
-binds a destination is the number of partitions assigned to the consumer, which
-can be below the `PerDestination` allocation even though the driver never
-exceeds it.
+is the shipped case: with `OrderingPartition` it admits one delivery per partition,
+and with every ordering it stops handing out records too far above the stored
+position. Both can keep a destination below its `PerDestination` allocation.
 
 ## Capability reporting
 

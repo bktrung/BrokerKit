@@ -204,7 +204,7 @@ See [RabbitMQ retry parking](/deep-dives/rabbitmq-delay-ladder).
 
 ### Partition-bound scaling
 
-Partition-bound scaling limits a member's parallelism by its assigned partitions; unlike free scaling, raising concurrency or prefetch cannot create another delivery without another partition.
+Partition-bound scaling limits how many instances can share a topic: each partition belongs to one member, so a member without a partition stays idle. Within a member, partitions limit parallelism only with `OrderedByPartition`.
 
 See [Kafka parallelism and partitions](/drivers/kafka#kafka-parallelism-and-partitions).
 

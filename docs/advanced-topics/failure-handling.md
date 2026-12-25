@@ -112,6 +112,7 @@ The wait starts when a first round of three quick attempts fails, or when that r
 - BrokerKit keeps the original unacked and tries again after 1 second, then after twice as long each time, up to 30 seconds.
 - The subscription starts no new message, on any of its topics. Handlers that already run can finish.
 - `Client.Ready` returns an error that names the subscription and the cause. `Client.Health` stays nil, because a restart does not help and repeats finished work.
+- On Kafka, a rebalance that takes the message's partition waits up to `lifecycle.rebalanceDrainTimeout` for it. The next owner then handles the message again, but this instance stays paused until its own copy is published. Both can publish a copy.
 - `WithErrorHandler` is called once, when the wait starts. Without a handler, BrokerKit logs an error. It logs once more when the subscription continues.
 
 The wait ends in one of three ways:
@@ -119,7 +120,7 @@ The wait ends in one of three ways:
 | What happens | Result |
 | --- | --- |
 | The copy is published | BrokerKit acks the original and continues. |
-| The broker now says that the copy can never be accepted | BrokerKit drops the message, as described below. |
+| The broker now says that the copy can never be accepted | A retry copy moves on to the dead-letter path. If the dead-letter copy can never be accepted either, BrokerKit drops the message, as described below. |
 | The subscription drains, reconnects, or replaces its consumer | BrokerKit hands the original back to the broker, which delivers it again. The interrupted copy may have been written, so a second copy is possible. A copy on its way in the first 5 seconds may still finish. |
 
 Fix the destination or its permissions; no restart is needed. One exception: a destination that does not exist is created only at startup, and only with `topology.policy: declare`. Alert on `Ready`. On RabbitMQ, a wait longer than the broker's consumer timeout returns every message the consumer holds to its queue. That can raise their delivery counts, and a message that reaches the delivery limit goes to [the broker's own dead-letter queue](/learn/glossary#backstop) without a handler seeing it. Check that queue after a long wait.

@@ -72,7 +72,7 @@ reader can still match a log line or a field name to the page.
 | retry tier, retry ladder | retry step, the list of retry delays |
 | cursor (Kafka) | committed offset |
 | native, emulated | done by the broker, done by BrokerKit |
-| partition-bound, free scaling | limited by partition count, not limited by partitions |
+| partition-bound, free scaling | partitions limit how many instances share a topic, not limited by partitions |
 | capability report | the list of features the connected broker supports |
 | abandon (a delivery) | give up on |
 | physical destination, logical topic | broker queue or topic name, topic name in your code |

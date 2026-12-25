@@ -150,6 +150,8 @@ BrokerKit carries both an enqueue timestamp and its source.
 
 Broker wait uses only `source=broker`. A producer timestamp does not represent the current broker hop. Backlog samples report lag when the driver supports backlog reads. Oldest age is omitted when the broker gives no head timestamp; unknown age is not reported as zero.
 
+On Kafka, both count from the stored position. Lag therefore includes finished records above an unfinished one, and the oldest age is the age of the first unfinished record. A stuck partition shows up in the oldest age only on topics with `LogAppendTime`. On other topics, watch for the driver's [stuck-partition report](/advanced-topics/troubleshooting#a-kafka-partition-does-not-move).
+
 `WithBacklogPollInterval` controls sampling. Zero selects the 15-second default, a negative interval disables polling, and a positive interval below one second is rejected by `New`.
 
 ## Configure broker timestamps

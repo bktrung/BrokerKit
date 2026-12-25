@@ -137,7 +137,7 @@ Lifecycle time limits live in `LifecycleConfig`. Choose them from handler and de
 | --- | --- | --- |
 | `DrainTimeout` | Runner handler drain and finishing messages | Must be positive; subscription `HandlerTimeout` must be shorter. |
 | `HandlerGrace` | Final cancellation grace for handlers | Must not be negative. A value at or above `DrainTimeout` is treated as `0`, so handlers get no grace. |
-| `RebalanceDrainTimeout` | Kafka only: the wait for an in-flight delivery on each revoked partition during a rebalance | Must not exceed 0.6 times the smaller of `broker.kafka.sessionTimeout` and `broker.kafka.rebalanceTimeout`. Zero selects the package default. |
+| `RebalanceDrainTimeout` | Kafka only: the one wait, shared by all revoked partitions, for their running handlers during a rebalance | Must not exceed 0.6 times the smaller of `broker.kafka.sessionTimeout` and `broker.kafka.rebalanceTimeout`. Zero selects the package default. |
 | `ConsumerDrainTimeout` | `Client.Close` waiting for runner drains | Zero leaves the caller's context as the only bound. |
 | `CloseTimeout` | Consumer Stop and Release waits outside retirement attempts, the supervisor wait, each retired teardown wait, and current producer and connection close waits | Zero selects the package default. |
 

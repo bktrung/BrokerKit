@@ -105,14 +105,14 @@ The diagram shows why `OrderedByKey` is a per-attempt execution guarantee, not a
 
 ## Configure execution capacity
 
-`Concurrency`, `Prefetch`, [lane](/learn/glossary#lane) capacity, the Kafka partition ceiling, and the handler workers form one bounded path. Raising one knob cannot exceed a lower ceiling later in the path.
+`Concurrency`, `Prefetch`, [lane](/learn/glossary#lane) capacity, the partition ceiling of `OrderedByPartition` on Kafka, and the handler workers form one bounded path. Raising one knob cannot exceed a lower ceiling later in the path.
 
 ```mermaid
 flowchart TB
     B[(broker)] --> P[Prefetch]
     C[Concurrency] --> W[handler workers]
     P --> L[lane capacity]
-    K[Kafka ceiling] --> L
+    K[partitions, OrderedByPartition only] --> L
     L --> W
     W --> H([handler])
 ```
