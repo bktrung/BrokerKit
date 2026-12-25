@@ -79,8 +79,8 @@ sequenceDiagram
     K->>O: revoke partition
     Note over O: hand out nothing more
     Note over O: wait up to rebalanceDrainTimeout for running handlers
-    O->>K: commit up to the first unfinished record
     Note over O: end the ownership
+    O->>K: commit up to the first unfinished record
     K->>N: assign partition
     N->>K: read from committed position
     Note over O: late ack is rejected

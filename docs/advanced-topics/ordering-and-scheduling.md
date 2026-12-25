@@ -25,7 +25,10 @@ runner, err := client.Subscribe(ctx, brokerkit.Subscription{
 Deliveries with the same key run one at a time, in the order they reach the
 subscription. That is not always the order they were published: each priority
 is a separate broker queue or topic, so a newer high-priority message can arrive
-before an older low-priority one with the same key. BrokerKit does not provide one
+before an older low-priority one with the same key. On Kafka, the partitions of
+different topics can belong to different instances. Two instances can therefore
+handle the same key at once when one message comes from the main topic and the other
+from a retry topic or another priority. BrokerKit does not provide one
 global order across topics, priorities, keys, or consumer instances.
 
 A delayed retry can run after a later same-key message. Setting

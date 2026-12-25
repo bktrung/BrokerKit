@@ -9,6 +9,7 @@ amqp091-go for RabbitMQ), with the same delivery guarantees, on the same machine
 | | |
 | --- | --- |
 | Machine | Intel Core Ultra 5 235U laptop, 15 GB RAM, Linux 7.0, Go 1.26.6 |
+| BrokerKit | v0.2.1, unless a table names another version |
 | Client | pinned to 4 cores, `GOMAXPROCS=4` |
 | Broker | Docker, pinned to 4 other cores, fsync on |
 | Kafka | 4.2.1, one broker |
@@ -56,7 +57,7 @@ CPU and 225 / 183 MB.
 A pre-loaded backlog is drained by a handler that holds each message for 20 ms. Ideal is workers
 divided by 20 ms.
 
-### Kafka, 64 partitions, v0.4.0
+### Kafka, 64 partitions, v0.2.1
 
 | Workers | Ideal msgs/s | msgs/s | CPU % | Memory MB |
 | ---: | ---: | ---: | ---: | ---: |
@@ -83,12 +84,15 @@ broker. Do not compare it with the tables above.
 | Load | 64 workers, 10 ms handler, one consumer, 5 seconds per run |
 | Runs | median of 3 per cell |
 
-| Partitions | Mode | v0.4.0 msgs/s | Now msgs/s | Ideal msgs/s |
+| Partitions | Mode | v0.4.0 msgs/s | After v0.4.0 msgs/s | Ideal msgs/s |
 | ---: | --- | ---: | ---: | ---: |
 | 8 | `Unordered` | 702 | 5,811 | 6,400 |
 | 8 | `OrderedByKey` | 707 | 5,819 | 6,400 |
 | 64 | `Unordered` | 5,568 | 5,446 | 6,400 |
 | 64 | `OrderedByKey` | 5,496 | 5,491 | 6,400 |
+
+These runs leave `Prefetch` unset. With 64 partitions and `Prefetch` set to the worker count of 64,
+the later version is about 9% slower than v0.4.0: about 5,050 against 5,530 msgs/s.
 
 Run it with `BROKERKIT_RATE=1 make kafka-stress`.
 

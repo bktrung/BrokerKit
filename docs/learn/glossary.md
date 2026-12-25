@@ -192,7 +192,7 @@ See [Read the connected feature list](/advanced-topics/topology-and-capabilities
 
 ### Ordered-by-key mode
 
-Ordered-by-key mode handles equal keys one at a time while allowing different keys to run concurrently; unlike global ordering, it does not serialize unrelated keys.
+Ordered-by-key mode handles equal keys one at a time while allowing different keys to run concurrently; unlike global ordering, it does not serialize unrelated keys. With several Kafka instances, the guarantee holds within one topic: a retry or another priority is a separate topic.
 
 See [Choose the ordering guarantee](/advanced-topics/ordering-and-scheduling#choose-the-ordering-guarantee).
 

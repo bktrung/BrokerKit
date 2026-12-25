@@ -132,8 +132,8 @@ needs a deployment plan for ownership transfer and possible duplicate work.
 `broker.kafka.sessionTimeout` and `broker.kafka.rebalanceTimeout`. That leaves
 room for the final commit and rejoin. The wait is shared by a revoke callback's
 partitions, not renewed for each partition. The commit that follows the wait is
-bounded too: it runs as one request for every revoked partition's settled prefix
-and gets one third of that timeout, so a whole revoke stays within 80% of the
+bounded too: it covers every revoked partition's settled prefix, is repeated while
+it fails, and gets one third of that timeout, so a whole revoke stays within 80% of the
 smaller group timeout. A commit that does not finish in its bound is reported on
 the consumer's error stream, and the partitions' next owner redelivers what the
 broker has not committed. See [rebalance ownership](/deep-dives/kafka-lane-balancer)

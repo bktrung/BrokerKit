@@ -44,24 +44,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   the subscription, and `Run` no longer returns that error. The subscription starts no new message and tries again until the copy is published.
   `Client.Ready` fails meanwhile and gives the cause; `Client.Health` stays nil. Alert on `Ready`, and see
   "When a copy cannot be published" in the failure handling guide.
-- A failed publish makes the client reconnect only if the connection does not answer a ping either. A short
+- **Breaking:** a failed publish makes the client reconnect only if the connection does not answer a ping either. A short
   deadline on a slow broker therefore no longer replaces the consumers.
 - **Breaking:** on Kafka, `Publish` returns when its context ends even if the record may already be written. Publishing
   the message again can then create a duplicate. Messages that other callers send to the same partition at that
   moment can be written twice too.
-- When the ack of a handled message fails, only the ack is repeated. The message is no longer requeued, so
+- **Breaking:** when the ack of a handled message fails, only the ack is repeated. The message is no longer requeued, so
   its handler does not run again because of a failed ack alone. A custom driver may refuse a `Nack` after a
   failed `Ack` with `driver.ErrAlreadySettled`.
-- A dropped message is reported even when none of the ack attempts succeeded, and the drop report says so.
+- **Breaking:** a dropped message is reported even when none of the ack attempts succeeded, and the drop report says so.
   `OnDiscarded` and the error handler can therefore see the same message again if the broker redelivers it.
 - The Kafka warning about fewer partitions than delivery slots appears only with `OrderedByPartition`. The
   other modes no longer leave slots idle.
 - The driver conformance suite is stricter. A driver that hands out many messages at once is checked for
   messages finished out of order, and settling a delivery after its partition moved must return an error that
-  wraps `driver.ErrDeliveryLost`.
+  wraps `driver.ErrDeliveryLost`. A driver that never has more than one message of a partition outstanding
+  sets the new `conformance.Suite.OnePerPartition`.
 
 ### Fixed
 
+- On Kafka, a client that was refused as a producer, because it could not write to any topic, can publish again
+  once it has the permission. Before, only a restart helped. The driver replaces just the client it publishes
+  with, so consumers keep running.
+- On RabbitMQ, a message whose `time` header cannot be read goes to the dead-letter queue and keeps the
+  value of that header as text. Before, its dead-letter copy could never be published.
 - On Kafka with static membership, an instance that stops no longer removes a replacement that already
   started with the same instance ID from the consumer group.
 
