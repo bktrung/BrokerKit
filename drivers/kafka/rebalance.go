@@ -33,7 +33,7 @@ func (c *consumer) closeLocked(o *ownership) {
 	}
 	o.close()
 	delete(c.owned, o.key)
-	c.order = slices.DeleteFunc(c.order, func(key partitionKey) bool { return key == o.key })
+	c.order = slices.DeleteFunc(c.order, func(other *ownership) bool { return other == o })
 	if o.running > 0 {
 		c.leftover[o.key] += o.running
 	}
@@ -149,9 +149,10 @@ func (c *consumer) onPartitionsAssigned(_ context.Context, _ *kgo.Client, partit
 			if o := c.owned[key]; o != nil {
 				c.abandonLocked(o)
 			}
-			c.owned[key] = newOwnership(key, &c.rules)
-			i, _ := slices.BinarySearchFunc(c.order, key, comparePartitionKeys)
-			c.order = slices.Insert(c.order, i, key)
+			o := newOwnership(key, &c.rules)
+			c.owned[key] = o
+			i, _ := slices.BinarySearchFunc(c.order, key, compareOwnership)
+			c.order = slices.Insert(c.order, i, o)
 		}
 	}
 	if c.client != nil && !c.draining && !c.stopped {

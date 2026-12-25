@@ -319,7 +319,7 @@ func TestLosingOnePartitionLeavesTheOthers(t *testing.T) {
 	w.lose(0)
 	w.charged(2)
 	require.Same(t, kept, w.owned[testPartition(1)])
-	require.Equal(t, []partitionKey{testPartition(1)}, w.order)
+	require.Equal(t, []*ownership{w.owned[testPartition(1)]}, w.order)
 	require.EqualValues(t, 1, kept.outstanding)
 }
 

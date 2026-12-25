@@ -373,7 +373,7 @@ func TestAssignmentReplacesAnOpenOwnership(t *testing.T) {
 	w.fetch(testPartition(0), 0)
 	message := w.started()[0]
 	w.assign(0)
-	require.Equal(t, []partitionKey{testPartition(0)}, w.order)
+	require.Equal(t, []*ownership{w.owned[testPartition(0)]}, w.order)
 	require.ErrorIs(t, ack(message), ErrRevoked)
 }
 

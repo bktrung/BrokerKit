@@ -23,7 +23,7 @@ const (
 
 // consumeRate returns the handled messages per second of one service through the public API, over
 // a backlog it cannot finish inside the window.
-func consumeRate(t *testing.T, partitions int, mode brokerkit.Mode) float64 {
+func consumeRate(t *testing.T, partitions int, mode brokerkit.Mode, prefetch int) float64 {
 	t.Helper()
 	cluster, err := kfake.NewCluster(kfake.NumBrokers(1))
 	if err != nil {
@@ -80,7 +80,7 @@ func consumeRate(t *testing.T, partitions int, mode brokerkit.Mode) float64 {
 
 	var handled atomic.Int64
 	runner, err := client.Subscribe(ctx, brokerkit.Subscription{
-		Name: "rate", Topics: []string{"orders.placed"}, Mode: mode, Concurrency: rateWorkers,
+		Name: "rate", Topics: []string{"orders.placed"}, Mode: mode, Concurrency: rateWorkers, Prefetch: prefetch,
 		Priorities: []brokerkit.Priority{brokerkit.PriorityMedium},
 		Handlers: map[string]brokerkit.Handler{
 			"orders.placed": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
@@ -121,9 +121,11 @@ func TestConsumeRate(t *testing.T) {
 	}
 	for _, partitions := range []int{8, 64} {
 		for name, mode := range map[string]brokerkit.Mode{"unordered": brokerkit.Unordered, "ordered by key": brokerkit.OrderedByKey} {
-			rate := consumeRate(t, partitions, mode)
-			ideal := float64(rateWorkers) / rateHandler.Seconds()
-			t.Logf("%d partitions, %s: %.0f msgs/s, %.0f%% of ideal", partitions, name, rate, 100*rate/ideal)
+			for _, prefetch := range []int{0, rateWorkers} { // 0 sizes it automatically, which never uses up the total
+				rate := consumeRate(t, partitions, mode, prefetch)
+				ideal := float64(rateWorkers) / rateHandler.Seconds()
+				t.Logf("%d partitions, %s, prefetch %d: %.0f msgs/s, %.0f%% of ideal", partitions, name, prefetch, rate, 100*rate/ideal)
+			}
 		}
 	}
 }

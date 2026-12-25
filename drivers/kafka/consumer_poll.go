@@ -86,11 +86,11 @@ func (c *consumer) storeRecords(fetches kgo.Fetches) {
 	}
 }
 
-func comparePartitionKeys(a, b partitionKey) int {
-	if order := strings.Compare(a.destination, b.destination); order != 0 {
+func compareOwnership(o *ownership, key partitionKey) int {
+	if order := strings.Compare(o.key.destination, key.destination); order != 0 {
 		return order
 	}
-	return cmp.Compare(a.partition, b.partition)
+	return cmp.Compare(o.key.partition, key.partition)
 }
 
 // admitAllLocked hands out records until nothing more is allowed. Topics take turns, and so do the
@@ -133,15 +133,15 @@ func (c *consumer) admitNextLocked(topic string) bool {
 		c.refusedTopics[topic] = true
 		return false
 	}
-	first, _ := slices.BinarySearchFunc(c.order, partitionKey{destination: topic, partition: math.MinInt32}, comparePartitionKeys)
+	first, _ := slices.BinarySearchFunc(c.order, partitionKey{destination: topic, partition: math.MinInt32}, compareOwnership)
 	partitions := c.order[first:]
-	if end := slices.IndexFunc(partitions, func(key partitionKey) bool { return key.destination != topic }); end >= 0 {
+	if end := slices.IndexFunc(partitions, func(o *ownership) bool { return o.key.destination != topic }); end >= 0 {
 		partitions = partitions[:end]
 	}
 	for range partitions {
 		cursor := (c.topicCursor[topic] + 1) % len(partitions)
 		c.topicCursor[topic] = cursor
-		if c.admitOneLocked(c.owned[partitions[cursor]]) {
+		if o := partitions[cursor]; o.hasWork() && c.admitOneLocked(o) {
 			return true
 		}
 	}

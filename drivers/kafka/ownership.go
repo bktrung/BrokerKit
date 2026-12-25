@@ -176,8 +176,17 @@ func (o *ownership) firstFree() *entry {
 		if _, busy := o.busy[e.key]; !busy || o.rules.ordering != driver.OrderingKey {
 			return e
 		}
+		if e.offset-o.committed >= o.rules.span {
+			return nil // no later record may be handed out either, and one fetch can bring thousands
+		}
 	}
 	return nil
+}
+
+// hasWork is false when next has nothing to look at. It spares a search of hundreds of partitions,
+// most of them of empty retry topics, the full check of each.
+func (o *ownership) hasWork() bool {
+	return len(o.waiting) > 0 || len(o.requeued) > 0 || o.paused
 }
 
 // admit marks an entry that next returned as handed out.

@@ -61,7 +61,7 @@ type consumer struct {
 
 	mu               sync.Mutex // guards the fields below, and every ownership
 	owned            map[partitionKey]*ownership
-	order            []partitionKey       // the keys of owned, sorted
+	order            []*ownership         // owned, sorted by key
 	cursor           int                  // the last of destinations that got a turn
 	leftover         map[partitionKey]int // started deliveries whose ownership is closed
 	unsettled        map[string]int
