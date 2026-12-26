@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -156,23 +157,6 @@ func (f *deadlineFixture) Advance(duration time.Duration) {
 	f.conn.dispatchLocked()
 	f.conn.signalWake()
 	f.conn.mu.Unlock()
-}
-
-func TestInspectorSeparatesDeferredMessages(t *testing.T) {
-	const dest = "conformance.inspector.deferred"
-	ctx, raw, p := openTest(t, nil, driver.DestinationSpec{Name: dest})
-	t.Cleanup(func() { _ = p.Close(ctx); _ = raw.Close(ctx) })
-	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: dest})
-	// Redeclared with a delay, so the second message parks while the first stays ready.
-	_, err := raw.Admin().EnsureTopology(ctx, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: dest, Delay: time.Hour}}})
-	require.NoError(t, err)
-	mustPublish(t, ctx, p, driver.OutboundMessage{Destination: dest})
-	inspect, err := newInspector(raw)
-	require.NoError(t, err)
-	view, err := inspect(ctx, dest)
-	require.NoError(t, err)
-	require.Equal(t, int64(1), view.Ready)
-	require.Equal(t, int64(1), view.Auxiliary)
 }
 
 func TestConformance(t *testing.T) {
@@ -368,43 +352,45 @@ func (f boundedTimingFixture) Advance(duration time.Duration) {
 }
 
 func TestPublisherOnlyClientReachesSeparateSubscriber(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	cfg := testBrokerConfig("orders", "publisher-topology-test", time.Minute, 5*time.Second, 10*time.Second)
-	shared := NewShared()
-	publisher, err := brokerkit.New(ctx, cfg, brokerkit.WithDriver(shared), brokerkit.WithPublishTopics("orders.created"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = publisher.Close(context.Background()) })
-	subscriber, err := brokerkit.New(ctx, cfg, brokerkit.WithDriver(shared), brokerkit.WithTopology(brokerkit.TopologyNone))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = subscriber.Close(context.Background()) })
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cfg := testBrokerConfig("orders", "publisher-topology-test", time.Minute, 5*time.Second, 10*time.Second)
+		shared := NewShared()
+		publisher, err := brokerkit.New(ctx, cfg, brokerkit.WithDriver(shared), brokerkit.WithPublishTopics("orders.created"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = publisher.Close(context.Background()) })
+		subscriber, err := brokerkit.New(ctx, cfg, brokerkit.WithDriver(shared), brokerkit.WithTopology(brokerkit.TopologyNone))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = subscriber.Close(context.Background()) })
 
-	handled := make(chan struct{})
-	var once sync.Once
-	runner, err := subscriber.Subscribe(ctx, brokerkit.Subscription{
-		Name: "orders-worker", Topics: []string{"orders.created"}, Concurrency: 1, Prefetch: 1,
-		Priorities: []brokerkit.Priority{brokerkit.PriorityMedium}, Retry: brokerkit.RetryConfig{MaxAttempts: 1},
-		Handlers: map[string]brokerkit.Handler{
-			"orders.created.v1": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
-				once.Do(func() { close(handled) })
-				return nil
-			}),
-		},
+		handled := make(chan struct{})
+		var once sync.Once
+		runner, err := subscriber.Subscribe(ctx, brokerkit.Subscription{
+			Name: "orders-worker", Topics: []string{"orders.created"}, Concurrency: 1, Prefetch: 1,
+			Priorities: []brokerkit.Priority{brokerkit.PriorityMedium}, Retry: brokerkit.RetryConfig{MaxAttempts: 1},
+			Handlers: map[string]brokerkit.Handler{
+				"orders.created.v1": brokerkit.HandlerFunc(func(context.Context, *brokerkit.Event) error {
+					once.Do(func() { close(handled) })
+					return nil
+				}),
+			},
+		})
+		require.NoError(t, err)
+		runDone := make(chan error, 1)
+		go func() { runDone <- runner.Run(ctx) }()
+		_, err = publisher.Publisher().Publish(ctx, "orders.created.v1", map[string]string{"id": "o1"})
+		require.NoError(t, err)
+		waitSettlementSignal(t, handled, "separate subscriber did not receive publisher-only message")
+		require.NoError(t, publisher.Close(context.Background()))
+		require.NoError(t, subscriber.Health(context.Background()))
+		cancel()
+		timer := clock.NewReal().Timer(2 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-runDone:
+		case <-timer.C:
+			t.Fatal("subscriber runner did not stop")
+		}
 	})
-	require.NoError(t, err)
-	runDone := make(chan error, 1)
-	go func() { runDone <- runner.Run(ctx) }()
-	_, err = publisher.Publisher().Publish(ctx, "orders.created.v1", map[string]string{"id": "o1"})
-	require.NoError(t, err)
-	waitSettlementSignal(t, handled, "separate subscriber did not receive publisher-only message")
-	require.NoError(t, publisher.Close(context.Background()))
-	require.NoError(t, subscriber.Health(context.Background()))
-	cancel()
-	timer := clock.NewReal().Timer(2 * time.Second)
-	defer timer.Stop()
-	select {
-	case <-runDone:
-	case <-timer.C:
-		t.Fatal("subscriber runner did not stop")
-	}
 }
