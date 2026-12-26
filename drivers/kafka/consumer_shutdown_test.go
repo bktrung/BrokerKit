@@ -97,6 +97,8 @@ func TestReleaseAbandonsWhatIsOutstanding(t *testing.T) {
 		require.ErrorIs(t, <-stuck, ErrRevoked)
 		require.ErrorIs(t, ack(messages[1]), ErrRevoked)
 		require.Equal(t, 1, w.log.requests())
+		_, open := <-w.Messages()
+		require.False(t, open, "Messages() is still open")
 	})
 }
 
@@ -126,8 +128,7 @@ func TestFailedCommitIsRetriedDuringADrain(t *testing.T) {
 		w.log.respond(failCommits)
 		require.Error(t, ack(messages[0]))
 		w.log.respond(nil)
-		time.Sleep(recommitInterval)
-		synctest.Wait()
+		synctest.Sleep(recommitInterval)
 		stored, _ := w.storedPosition(testPartition(0))
 		require.EqualValues(t, 1, stored)
 		require.NoError(t, ack(messages[1]))
@@ -261,7 +262,7 @@ func TestRetryLoopStopsWhenTheLeaveStarts(t *testing.T) {
 		synctest.Wait()
 		require.True(t, w.leaveRequested.Load())
 		before := w.log.requests()
-		time.Sleep(10 * recommitInterval)
+		synctest.Sleep(10 * recommitInterval)
 		require.Equal(t, before, w.log.requests(), "the leave stores the last positions itself")
 		close(release)
 		require.NoError(t, <-drained)

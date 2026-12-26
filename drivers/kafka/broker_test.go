@@ -59,8 +59,8 @@ func requireBroker(t *testing.T) {
 
 // assertFatalOpenError checks the shape of an Open refusal: a classified fatal
 // error, tagged with the open operation, carrying the expected text. It lives in
-// this file rather than beside the tests that use it because tls_test.go needs it
-// and tls_test.go is not an integration file, so a definition in an integration
+// this file rather than beside the tests that use it because kafka_test.go needs it
+// and kafka_test.go is not an integration file, so a definition in an integration
 // file would leave the broker-free build unable to compile.
 func assertFatalOpenError(t *testing.T, err error, wantText string) {
 	t.Helper()

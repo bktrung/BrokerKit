@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kmsg"
@@ -18,53 +21,44 @@ import (
 )
 
 func TestClassifyAdminErrorKinds(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		err  error
-		want driver.Kind
-	}{
-		{name: "unknown topic", err: kerr.UnknownTopicOrPartition, want: driver.KindNotFound},
-		{name: "invalid topic", err: kerr.InvalidTopicException, want: driver.KindFatal},
-		{name: "invalid partitions", err: kerr.InvalidPartitions, want: driver.KindFatal},
-		{name: "invalid replication factor", err: kerr.InvalidReplicationFactor, want: driver.KindFatal},
-		{name: "invalid config", err: kerr.InvalidConfig, want: driver.KindFatal},
-		{name: "topic deletion disabled", err: kerr.TopicDeletionDisabled, want: driver.KindFatal},
-		{name: "unmapped leader unavailable", err: kerr.LeaderNotAvailable, want: driver.KindTransient},
+	for want, causes := range map[driver.Kind][]error{
+		driver.KindNotFound: {kerr.UnknownTopicOrPartition, kerr.UnknownTopicID},
+		driver.KindFatal: {
+			kerr.InvalidTopicException, kerr.InvalidPartitions, kerr.InvalidReplicationFactor,
+			kerr.InvalidConfig, kerr.TopicDeletionDisabled,
+		},
+		driver.KindTransient: {kerr.LeaderNotAvailable},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var classified *driver.Error
-			if got := classifyAdminError("test", tc.err); !errors.As(got, &classified) || classified.Kind() != tc.want {
-				t.Fatalf("classifyAdminError(%v) = %v, want %s", tc.err, got, tc.want)
-			}
-		})
-	}
-	if got := kafkaErrorKind(kerr.UnknownTopicID); got != driver.KindNotFound {
-		t.Fatalf("kafkaErrorKind(UnknownTopicID) = %v, want %v", got, driver.KindNotFound)
-	}
-}
-
-func TestClassifyAdminErrorOffsetLookupMissingDestination(t *testing.T) {
-	for _, kerrVal := range []error{kerr.UnknownTopicOrPartition, kerr.UnknownTopicID} {
-		err := classifyAdminError("describe_topology", fmt.Errorf("list offsets: %w", kerrVal))
-		if !errors.Is(err, driver.ErrDestinationMissing) || !errors.Is(err, kerrVal) {
-			t.Fatalf("err = %v, want ErrDestinationMissing and %v", err, kerrVal)
-		}
-		if kind, ok := driver.Classify(err); !ok || kind != driver.KindNotFound {
-			t.Fatalf("classification = (%v, %t), want (not_found, true)", kind, ok)
+		for _, cause := range causes {
+			err := classifyAdminError("test", fmt.Errorf("list offsets: %w", cause))
+			requireKind(t, want, err)
+			require.ErrorIs(t, err, cause)
+			require.Equal(t, want == driver.KindNotFound, errors.Is(err, driver.ErrDestinationMissing), "%v", cause)
 		}
 	}
 }
 
 func TestAdminPurgeAndPruneWithNilConnDoNotPanic(t *testing.T) {
-	a := &admin{}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := a.Purge(ctx, "orders"); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Purge = %v, want context.Canceled", err)
-	}
-	if _, err := a.Prune(ctx, []string{"orders"}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Prune = %v, want context.Canceled", err)
-	}
+	_, err := (&admin{}).Purge(ctx, "orders")
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = (&admin{}).Prune(ctx, []string{"orders"})
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestMaintenanceWaitsForTheRunningOneWithinItsContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := make(chan struct{}, 1)
+		gate <- struct{}{}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		within(t, time.Second, func() {
+			_, err := (&admin{conn: &conn{maintenanceGate: gate}}).Purge(ctx, "orders")
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			requireKind(t, driver.KindTransient, err)
+		})
+	})
 }
 
 func TestAdminPruneBatchesBrokerRPCs(t *testing.T) {
@@ -99,25 +93,21 @@ func TestAdminPruneBatchesBrokerRPCs(t *testing.T) {
 				resp.Version, resp.ControllerID = version, 1
 				resp.Brokers = []kmsg.MetadataResponseBroker{{NodeID: 1, Host: "prune-wire", Port: 9092}}
 				mu.Lock()
-				if len(req.Topics) == 0 {
-					for tp := range offsets {
-						if !deleted[tp] {
-							name := tp
-							resp.Topics = append(resp.Topics, kmsg.MetadataResponseTopic{Topic: &name, Partitions: []kmsg.MetadataResponseTopicPartition{{Partition: 0, Leader: 1, Replicas: []int32{1}, ISR: []int32{1}}}})
-						}
+				var names []string
+				for _, topic := range req.Topics {
+					names = append(names, *topic.Topic)
+				}
+				if len(names) == 0 {
+					names = slices.Collect(maps.Keys(offsets))
+				}
+				for _, name := range names {
+					topic := kmsg.MetadataResponseTopic{Topic: &name}
+					if _, ok := offsets[name]; ok && !deleted[name] {
+						topic.Partitions = []kmsg.MetadataResponseTopicPartition{{Partition: 0, Leader: 1, Replicas: []int32{1}, ISR: []int32{1}}}
+					} else {
+						topic.ErrorCode = kerr.UnknownTopicOrPartition.Code
 					}
-				} else {
-					for _, rt := range req.Topics {
-						if rt.Topic == nil {
-							continue
-						}
-						name := *rt.Topic
-						if _, ok := offsets[name]; !ok || deleted[name] {
-							resp.Topics = append(resp.Topics, kmsg.MetadataResponseTopic{Topic: &name, ErrorCode: kerr.UnknownTopicOrPartition.Code})
-							continue
-						}
-						resp.Topics = append(resp.Topics, kmsg.MetadataResponseTopic{Topic: &name, Partitions: []kmsg.MetadataResponseTopicPartition{{Partition: 0, Leader: 1, Replicas: []int32{1}, ISR: []int32{1}}}})
-					}
+					resp.Topics = append(resp.Topics, topic)
 				}
 				mu.Unlock()
 				return resp.AppendTo(nil), true
@@ -189,8 +179,7 @@ func TestAdminPruneBatchesBrokerRPCs(t *testing.T) {
 				resp := kmsg.NewPtrDeleteTopicsResponse()
 				resp.Version = version
 				for _, tp := range req.TopicNames {
-					name := tp
-					resp.Topics = append(resp.Topics, kmsg.DeleteTopicsResponseTopic{Topic: &name})
+					resp.Topics = append(resp.Topics, kmsg.DeleteTopicsResponseTopic{Topic: &tp})
 				}
 				return resp.AppendTo(nil), true
 			default:
@@ -204,39 +193,29 @@ func TestAdminPruneBatchesBrokerRPCs(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		results, err := a.Prune(ctx, names)
-		if err != nil {
-			t.Fatalf("Prune: %v", err)
-		}
+		require.NoError(t, err)
 		mu.Lock()
 		defer mu.Unlock()
 		return results, stats
 	}
 
+	missing := driver.PruneResult{Name: "missing", Reason: "destination does not exist"}
+	nonempty := driver.PruneResult{Name: "nonempty", Reason: "destination holds 5 records"}
+	attached := driver.PruneResult{Name: "local-attached", Reason: "consumer attached"}
 	t.Run("mixed batch", func(t *testing.T) {
 		results, stats := runPrune(t, []string{"missing", "nonempty", "local-attached", "group-attached", "empty-a", "empty-b", "empty-a"})
-		want := []driver.PruneResult{
-			{Name: "missing", Reason: "destination does not exist"},
-			{Name: "nonempty", Reason: "destination holds 5 records"},
-			{Name: "local-attached", Reason: "consumer attached"},
+		require.Equal(t, []driver.PruneResult{
+			missing, nonempty, attached,
 			{Name: "group-attached", Reason: "consumer attached"},
 			{Name: "empty-a", Deleted: true},
 			{Name: "empty-b", Deleted: true},
 			{Name: "empty-a", Reason: "destination does not exist"},
-		}
-		if !slices.Equal(results, want) {
-			t.Fatalf("results = %#v, want %#v", results, want)
-		}
-		if stats.listOffsets != 2 || stats.listGroups != 1 || stats.describeGroups != 1 || stats.deleteTopics != 1 || !slices.Equal(stats.deletedNames, []string{"empty-a", "empty-b"}) {
-			t.Fatalf("stats = %+v, want listOffsets=2 listGroups=1 describeGroups=1 deleteTopics=1 deleted=[empty-a empty-b]", stats)
-		}
+		}, results)
+		require.Equal(t, counts{listOffsets: 2, listGroups: 1, describeGroups: 1, deleteTopics: 1, deletedNames: []string{"empty-a", "empty-b"}}, stats)
 	})
 	t.Run("no eligible candidates skips group and delete RPCs", func(t *testing.T) {
 		results, stats := runPrune(t, []string{"missing", "nonempty", "local-attached"})
-		if len(results) != 3 || results[0].Deleted || results[1].Deleted || results[2].Deleted {
-			t.Fatalf("results = %#v, want all refused", results)
-		}
-		if stats.listOffsets != 2 || stats.listGroups != 0 || stats.describeGroups != 0 || stats.deleteTopics != 0 {
-			t.Fatalf("stats = %+v, want listOffsets=2 and zero group/delete RPCs", stats)
-		}
+		require.Equal(t, []driver.PruneResult{missing, nonempty, attached}, results)
+		require.Equal(t, counts{listOffsets: 2}, stats)
 	})
 }

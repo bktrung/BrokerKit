@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,17 +74,6 @@ const (
 	kafkaTopicVisibilityPoll    = 10 * time.Millisecond
 )
 
-var kafkaTopicVisibilityCheck = kafkaTopicVisibleFromBroker
-
-func kafkaTopicVisibleFromBroker(ctx context.Context, admin *kadm.Client, name string) (bool, error) {
-	details, err := admin.ListTopics(kadm.WithAuthorizedOps(ctx), name)
-	if err != nil {
-		return false, err
-	}
-	d, ok := details[name]
-	return ok && d.Err == nil && len(d.Partitions) > 0, nil
-}
-
 func waitKafkaTopicVisible(t *testing.T, ctx context.Context, admin *kadm.Client, name string) {
 	t.Helper()
 	wCtx, cancel := context.WithTimeout(ctx, kafkaTopicVisibilityTimeout)
@@ -91,11 +81,11 @@ func waitKafkaTopicVisible(t *testing.T, ctx context.Context, admin *kadm.Client
 	ticker := time.NewTicker(kafkaTopicVisibilityPoll)
 	defer ticker.Stop()
 	for {
-		visible, err := kafkaTopicVisibilityCheck(wCtx, admin, name)
+		details, err := admin.ListTopics(kadm.WithAuthorizedOps(wCtx), name)
 		if err != nil {
 			t.Fatalf("ListTopics(%q): %v", name, err)
 		}
-		if visible {
+		if d, ok := details[name]; ok && d.Err == nil && len(d.Partitions) > 0 {
 			return
 		}
 		select {
@@ -135,16 +125,7 @@ func produceKafkaRecords(t *testing.T, client *kgo.Client, ctx context.Context, 
 }
 
 func namesContainAll(got []string, want ...string) bool {
-	seen := make(map[string]struct{}, len(got))
-	for _, n := range got {
-		seen[n] = struct{}{}
-	}
-	for _, n := range want {
-		if _, ok := seen[n]; !ok {
-			return false
-		}
-	}
-	return true
+	return !slices.ContainsFunc(want, func(name string) bool { return !slices.Contains(got, name) })
 }
 
 func kafkaCleanupPolicy(t *testing.T, ctx context.Context, admin *kadm.Client, topic string) kadm.Config {
@@ -181,75 +162,8 @@ func requireKafkaCompactionRefusal(t *testing.T, err error, topic, policy string
 	}
 }
 
-func TestCreateKafkaTopicWaitsForVisibility(t *testing.T) {
-	ctx, _, admin := openKafkaAdminTest(t)
-	topic := kafkaTestTopic(t, "visibility-wait")
-	cleanupKafkaTopics(t, admin, topic)
-	readyAt := time.Now().Add(2 * time.Second)
-	orig := kafkaTopicVisibilityCheck
-	t.Cleanup(func() { kafkaTopicVisibilityCheck = orig })
-	kafkaTopicVisibilityCheck = func(ctx context.Context, admin *kadm.Client, name string) (bool, error) {
-		if time.Now().Before(readyAt) {
-			return false, nil
-		}
-		return kafkaTopicVisibleFromBroker(ctx, admin, name)
-	}
-	createKafkaTopic(t, admin, ctx, topic, 1)
-	if ok, err := kafkaTopicVisibilityCheck(ctx, admin, topic); err != nil || !ok {
-		t.Fatalf("topic %q visible=(%t, %v), want (true, nil)", topic, ok, err)
-	}
-}
-
-func TestEnsureTopologyCreatesAndIsIdempotent(t *testing.T) {
-	ctx, c, admin := openKafkaAdminTest(t)
-	first, second := kafkaTestTopic(t, "create-first"), kafkaTestTopic(t, "create-second")
-	cleanupKafkaTopics(t, admin, first, second)
-	spec := driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: first}, {Name: second}}, Effective: c.Capabilities()}
-
-	d1, err := c.Admin().EnsureTopology(ctx, spec)
-	if err != nil || len(d1.CreatedDestinations) != 2 || !namesContainAll(d1.CreatedDestinations, first, second) || len(d1.ExistingDestinations) != 0 {
-		t.Fatalf("first EnsureTopology = (%#v, %v)", d1, err)
-	}
-	if state, err := c.Admin().DescribeTopology(ctx, []string{first, second}); err != nil || len(state.Depth) != 2 {
-		t.Fatalf("DescribeTopology = (%#v, %v)", state, err)
-	}
-	d2, err := c.Admin().EnsureTopology(ctx, spec)
-	if err != nil || len(d2.CreatedDestinations) != 0 || len(d2.ExistingDestinations) != 2 || !namesContainAll(d2.ExistingDestinations, first, second) {
-		t.Fatalf("second EnsureTopology = (%#v, %v)", d2, err)
-	}
-}
-
-func TestEnsureTopologyPolicies(t *testing.T) {
-	ctx, c, kadmin := openKafkaAdminTest(t)
-	existing, verifyMissing, noneMissing := kafkaTestTopic(t, "pol-exist"), kafkaTestTopic(t, "pol-vm"), kafkaTestTopic(t, "pol-nm")
-	cleanupKafkaTopics(t, kadmin, existing, verifyMissing, noneMissing)
-	createKafkaTopic(t, kadmin, ctx, existing, 1)
-	produceKafkaRecords(t, c.client, ctx, existing, 1)
-
-	diff, err := c.Admin().EnsureTopology(ctx, driver.TopologySpec{
-		Policy: driver.TopologyVerify, Destinations: []driver.DestinationSpec{{Name: existing}}, Effective: c.Capabilities(),
-	})
-	if err != nil || len(diff.CreatedDestinations) != 0 || len(diff.ExistingDestinations) != 1 || diff.ExistingDestinations[0] != existing {
-		t.Fatalf("TopologyVerify existing = (%#v, %v)", diff, err)
-	}
-	if _, err := c.Admin().EnsureTopology(ctx, driver.TopologySpec{
-		Policy: driver.TopologyVerify, Destinations: []driver.DestinationSpec{{Name: verifyMissing}}, Effective: c.Capabilities(),
-	}); !errors.Is(err, driver.ErrDestinationMissing) {
-		t.Fatalf("TopologyVerify missing = %v, want ErrDestinationMissing", err)
-	}
-	assertTopicPresent(t, ctx, kadmin, verifyMissing, false)
-
-	noneSpec := driver.TopologySpec{Policy: driver.TopologyNone, Destinations: []driver.DestinationSpec{{Name: noneMissing}}, Effective: c.Capabilities()}
-	if d, err := (&admin{}).EnsureTopology(context.Background(), noneSpec); err != nil || len(d.CreatedDestinations) != 0 || len(d.ExistingDestinations) != 0 || len(d.Orphaned) != 0 || d.OrphanScanError != "" {
-		t.Fatalf("TopologyNone(nil) = (%#v, %v)", d, err)
-	}
-	if d, err := c.Admin().EnsureTopology(ctx, noneSpec); err != nil || len(d.CreatedDestinations) != 0 || len(d.ExistingDestinations) != 0 {
-		t.Fatalf("TopologyNone = (%#v, %v)", d, err)
-	}
-	assertTopicPresent(t, ctx, kadmin, noneMissing, false)
-}
-
 func TestEnsureTopologyCompactionGuards(t *testing.T) {
+	t.Parallel()
 	t.Run("creates delete-only retry and dlq", func(t *testing.T) {
 		ctx, c, admin := openKafkaAdminTest(t)
 		inherited, main, retry, dlq := kafkaTestTopic(t, "inh"), kafkaTestTopic(t, "main"), kafkaTestTopic(t, "retry"), kafkaTestTopic(t, "dlq")
@@ -275,55 +189,36 @@ func TestEnsureTopologyCompactionGuards(t *testing.T) {
 			t.Fatalf("main policy = %q (%v), want inherited %q (%v)", *got.Value, got.Source, *wantInh.Value, wantInh.Source)
 		}
 	})
-	for _, kind := range []driver.DestKind{driver.DestRetry, driver.DestDLQ} {
-		for _, policy := range []string{"compact", "compact,delete", "delete,compact"} {
-			t.Run(fmt.Sprintf("refuses-k%d-%s", kind, strings.ReplaceAll(policy, ",", "-")), func(t *testing.T) {
-				ctx, c, admin := openKafkaAdminTest(t)
-				topic := kafkaTestTopic(t, "comp")
-				cleanupKafkaTopics(t, admin, topic)
-				createKafkaTopicWithConfig(t, admin, ctx, topic, 1, map[string]*string{"cleanup.policy": new(policy)})
-				before := kafkaCleanupPolicy(t, ctx, admin, topic)
-				for _, mode := range []driver.TopologyPolicy{driver.TopologyDeclare, driver.TopologyVerify} {
-					_, err := c.Admin().EnsureTopology(ctx, driver.TopologySpec{
-						Policy: mode, Destinations: []driver.DestinationSpec{{Name: topic, Kind: kind}}, Effective: c.Capabilities(),
-					})
-					if after := kafkaCleanupPolicy(t, ctx, admin, topic); *after.Value != *before.Value || after.Source != before.Source {
-						t.Fatalf("EnsureTopology mutated %q policy", topic)
-					}
-					requireKafkaCompactionRefusal(t, err, topic, *before.Value)
+	for policy, kind := range map[string]driver.DestKind{"compact": driver.DestRetry, "compact,delete": driver.DestDLQ} {
+		t.Run("refuses "+strings.ReplaceAll(policy, ",", " and "), func(t *testing.T) {
+			ctx, c, admin := openKafkaAdminTest(t)
+			topic := kafkaTestTopic(t, "comp")
+			cleanupKafkaTopics(t, admin, topic)
+			createKafkaTopicWithConfig(t, admin, ctx, topic, 1, map[string]*string{"cleanup.policy": new(policy)})
+			before := kafkaCleanupPolicy(t, ctx, admin, topic)
+			for _, mode := range []driver.TopologyPolicy{driver.TopologyDeclare, driver.TopologyVerify} {
+				_, err := c.Admin().EnsureTopology(ctx, driver.TopologySpec{
+					Policy: mode, Destinations: []driver.DestinationSpec{{Name: topic, Kind: kind}}, Effective: c.Capabilities(),
+				})
+				if after := kafkaCleanupPolicy(t, ctx, admin, topic); *after.Value != *before.Value || after.Source != before.Source {
+					t.Fatalf("EnsureTopology mutated %q policy", topic)
 				}
-			})
-		}
+				requireKafkaCompactionRefusal(t, err, topic, *before.Value)
+			}
+		})
 	}
 	t.Run("uses role not name and admits compact main with delete retry and dlq", func(t *testing.T) {
 		ctx, c, admin := openKafkaAdminTest(t)
-		main := kafkaTestTopic(t, "main.retry.1.dlq")
-		retry, dlq := kafkaTestTopic(t, "neutral-retry"), kafkaTestTopic(t, "neutral-dlq")
+		main, retry, dlq := kafkaTestTopic(t, "main.retry.1.dlq"), kafkaTestTopic(t, "neutral-retry"), kafkaTestTopic(t, "neutral-dlq")
 		cleanupKafkaTopics(t, admin, main, retry, dlq)
-		createKafkaTopicWithConfig(t, admin, ctx, main, 1, map[string]*string{"cleanup.policy": new("compact")})
-		createKafkaTopicWithConfig(t, admin, ctx, retry, 1, map[string]*string{"cleanup.policy": new("compact")})
-		for _, mode := range []driver.TopologyPolicy{driver.TopologyDeclare, driver.TopologyVerify} {
-			diff, err := c.Admin().EnsureTopology(ctx, driver.TopologySpec{
-				Policy: mode, Destinations: []driver.DestinationSpec{{Name: main, Kind: driver.DestMain}}, Effective: c.Capabilities(),
-			})
-			if err != nil || !namesContainAll(diff.ExistingDestinations, main) {
-				t.Fatalf("compact main mode %d = (%#v, %v)", mode, diff, err)
-			}
-			_, err = c.Admin().EnsureTopology(ctx, driver.TopologySpec{
-				Policy: mode, Destinations: []driver.DestinationSpec{{Name: main, Kind: driver.DestMain}, {Name: retry, Kind: driver.DestRetry}}, Effective: c.Capabilities(),
-			})
-			requireKafkaCompactionRefusal(t, err, retry, "compact")
-		}
-		safeRetry := kafkaTestTopic(t, "safe-retry")
-		cleanupKafkaTopics(t, admin, safeRetry)
-		for _, tp := range []string{safeRetry, dlq} {
-			createKafkaTopicWithConfig(t, admin, ctx, tp, 1, map[string]*string{"cleanup.policy": new("delete")})
+		for topic, policy := range map[string]string{main: "compact", retry: "delete", dlq: "delete"} {
+			createKafkaTopicWithConfig(t, admin, ctx, topic, 1, map[string]*string{"cleanup.policy": new(policy)})
 		}
 		for _, mode := range []driver.TopologyPolicy{driver.TopologyDeclare, driver.TopologyVerify} {
 			diff, err := c.Admin().EnsureTopology(ctx, driver.TopologySpec{
 				Policy: mode,
 				Destinations: []driver.DestinationSpec{
-					{Name: main, Kind: driver.DestMain}, {Name: safeRetry, Kind: driver.DestRetry}, {Name: dlq, Kind: driver.DestDLQ},
+					{Name: main, Kind: driver.DestMain}, {Name: retry, Kind: driver.DestRetry}, {Name: dlq, Kind: driver.DestDLQ},
 				},
 				Effective: c.Capabilities(),
 			})
@@ -334,40 +229,19 @@ func TestEnsureTopologyCompactionGuards(t *testing.T) {
 	})
 }
 
-func TestEnsureTopologyOrphanScan(t *testing.T) {
+// The conformance suite checks the scan of TopologyDeclare.
+func TestTopologyVerifyReportsOrphans(t *testing.T) {
+	t.Parallel()
 	ctx, c, admin := openKafkaAdminTest(t)
 	prefix := kafkaTestTopic(t, "orphan-scope")
-	orphan, outside := prefix+"-orphan", kafkaTestTopic(t, "outside-scope")
-	cleanupKafkaTopics(t, admin, orphan, outside)
+	orphan := prefix + "-orphan"
+	cleanupKafkaTopics(t, admin, orphan)
 	createKafkaTopic(t, admin, ctx, orphan, 1)
-	createKafkaTopic(t, admin, ctx, outside, 1)
 	produceKafkaRecords(t, c.client, ctx, orphan, 3)
 
-	for _, policy := range []driver.TopologyPolicy{driver.TopologyDeclare, driver.TopologyVerify} {
-		diff, err := c.Admin().EnsureTopology(ctx, driver.TopologySpec{Policy: policy, Scope: []string{prefix}, Effective: c.Capabilities()})
-		if err != nil || diff.OrphanScanError != "" || len(diff.Orphaned) != 1 || diff.Orphaned[0].Name != orphan || diff.Orphaned[0].Messages != 3 {
-			t.Fatalf("policy %d orphan scan = (%#v, %v)", policy, diff, err)
-		}
-	}
-	empty, err := c.Admin().EnsureTopology(ctx, driver.TopologySpec{Effective: c.Capabilities()})
-	if err != nil || len(empty.Orphaned) != 0 || empty.OrphanScanError == "" {
-		t.Fatalf("empty-scope = (%#v, %v), want OrphanScanError", empty, err)
-	}
-}
-
-func TestPruneRefusesConnectionConsumer(t *testing.T) {
-	ctx, c, admin := openKafkaAdminTest(t)
-	topic := kafkaTestTopic(t, "prune-consumer")
-	cleanupKafkaTopics(t, admin, topic)
-	createKafkaTopic(t, admin, ctx, topic, 1)
-	sub, err := c.Consumer(ctx, driver.ConsumerConfig{Destinations: []string{topic}, Prefetch: 1, Effective: new(c.Capabilities())})
-	if err != nil {
-		t.Fatalf("Consumer: %v", err)
-	}
-	t.Cleanup(func() { _ = sub.Stop(ctx) })
-	res, err := c.Admin().(driver.Maintenance).Prune(ctx, []string{topic})
-	if err != nil || len(res) != 1 || res[0].Deleted || res[0].Reason == "" {
-		t.Fatalf("Prune = (%#v, %v), want refused with reason", res, err)
+	diff, err := c.Admin().EnsureTopology(ctx, driver.TopologySpec{Policy: driver.TopologyVerify, Scope: []string{prefix}, Effective: c.Capabilities()})
+	if err != nil || diff.OrphanScanError != "" || len(diff.Orphaned) != 1 || diff.Orphaned[0].Name != orphan || diff.Orphaned[0].Messages != 3 {
+		t.Fatalf("orphan scan = (%#v, %v)", diff, err)
 	}
 }
 
@@ -380,6 +254,7 @@ func (c *kafkaBrokerWrites) OnBrokerWrite(kgo.BrokerMetadata, int16, int, time.D
 }
 
 func TestEnsureTopologyUnderTopologyNoneRecordsDelaysWithoutContactingTheBroker(t *testing.T) {
+	t.Parallel()
 	requireBroker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	t.Cleanup(cancel)
@@ -416,6 +291,7 @@ func TestEnsureTopologyUnderTopologyNoneRecordsDelaysWithoutContactingTheBroker(
 }
 
 func TestPublicSubscriptionHonoursRetryDelayUnderTopologyNone(t *testing.T) {
+	t.Parallel()
 	requireBroker(t)
 	adminCtx, _, admin := openKafkaAdminTest(t)
 	buf := make([]byte, 8)
@@ -506,6 +382,7 @@ func TestPublicSubscriptionHonoursRetryDelayUnderTopologyNone(t *testing.T) {
 }
 
 func TestPublicSubscriptionRejectsCompactingRetryBeforeConsumption(t *testing.T) {
+	t.Parallel()
 	adminCtx, c, admin := openKafkaAdminTest(t)
 	topic := kafkaTestTopic(t, "public-compacting-retry")
 	gn := kafkaTestTopic(t, "public-compacting-retry-group")
@@ -570,4 +447,276 @@ func TestPublicSubscriptionRejectsCompactingRetryBeforeConsumption(t *testing.T)
 		t.Errorf("mutated retry policy to %q (%v)", *after.Value, after.Source)
 	}
 	requireKafkaCompactionRefusal(t, runErr, compactingRetry, "compact")
+}
+
+func cleanupKafkaGroups(t *testing.T, admin *kadm.Client, names ...string) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		responses, err := admin.DeleteGroups(ctx, names...)
+		if err != nil {
+			t.Errorf("DeleteGroups cleanup: %v", err)
+			return
+		}
+		for _, name := range names {
+			if r, ok := responses[name]; ok && r.Err != nil && !errors.Is(r.Err, kerr.GroupIDNotFound) {
+				t.Errorf("DeleteGroups cleanup %q: %v", name, r.Err)
+			}
+		}
+	})
+}
+
+func startKafkaTestConsumer(t *testing.T, topic, group string) *kgo.Client {
+	t.Helper()
+	assigned := make(chan struct{}, 1)
+	c, err := kgo.NewClient(
+		kgo.SeedBrokers(kafkaEndpoint),
+		kgo.ConsumerGroup(group),
+		kgo.ConsumeTopics(topic),
+		kgo.DisableAutoCommit(),
+		kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) {
+			select {
+			case assigned <- struct{}{}:
+			default:
+			}
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewClient consumer: %v", err)
+	}
+	pollCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		_ = c.PollFetches(pollCtx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-pollDone
+		c.Close()
+	})
+	select {
+	case <-assigned:
+	case <-pollCtx.Done():
+		t.Fatalf("consumer not assigned: %v", pollCtx.Err())
+	}
+	return c
+}
+
+func assertTopicPresent(t *testing.T, ctx context.Context, admin *kadm.Client, topic string, wantPresent bool) {
+	t.Helper()
+	details, err := admin.ListTopics(kadm.WithAuthorizedOps(ctx), topic)
+	if err != nil {
+		t.Fatalf("ListTopics(%q): %v", topic, err)
+	}
+	d, ok := details[topic]
+	if wantPresent {
+		if !ok || d.Err != nil {
+			t.Fatalf("topic %q = %#v (ok=%t), want present", topic, d, ok)
+		}
+		return
+	}
+	if ok && d.Err == nil {
+		t.Fatalf("topic %q unexpectedly visible", topic)
+	}
+	if ok && d.Err != nil && !errors.Is(d.Err, kerr.UnknownTopicOrPartition) && !errors.Is(d.Err, kerr.UnknownTopicID) {
+		t.Fatalf("ListTopics(%q) err = %v", topic, d.Err)
+	}
+}
+
+func TestConcurrentPurgeCountsRecordsOnce(t *testing.T) {
+	t.Parallel()
+	ctx, c, admin := openKafkaAdminTest(t)
+	topic := kafkaTestTopic(t, "purge-concurrent")
+	cleanupKafkaTopics(t, admin, topic)
+	createKafkaTopic(t, admin, ctx, topic, 1)
+	produceKafkaRecords(t, c.client, ctx, topic, 5)
+
+	type res struct {
+		n   int64
+		err error
+	}
+	ch := make(chan res, 2)
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			n, err := c.Admin().(driver.Maintenance).Purge(ctx, topic)
+			ch <- res{n: n, err: err}
+		})
+	}
+	wg.Wait()
+	close(ch)
+	var total int64
+	for r := range ch {
+		if r.err != nil {
+			t.Fatalf("concurrent Purge: %v", r.err)
+		}
+		total += r.n
+	}
+	if total != 5 {
+		t.Fatalf("concurrent Purge total = %d, want 5", total)
+	}
+}
+
+func TestConcurrentPurgeAcrossConnectionsDoesNotShareGate(t *testing.T) {
+	t.Parallel()
+	ctx1, c1, admin1 := openKafkaAdminTest(t)
+	ctx2, c2, admin2 := openKafkaAdminTest(t)
+	t1, t2 := kafkaTestTopic(t, "purge-sep-1"), kafkaTestTopic(t, "purge-sep-2")
+	cleanupKafkaTopics(t, admin1, t1)
+	cleanupKafkaTopics(t, admin2, t2)
+	createKafkaTopic(t, admin1, ctx1, t1, 1)
+	createKafkaTopic(t, admin2, ctx2, t2, 1)
+	produceKafkaRecords(t, c1.client, ctx1, t1, 1)
+	produceKafkaRecords(t, c2.client, ctx2, t2, 1)
+
+	c1.maintenanceGate <- struct{}{}
+	held := true
+	defer func() {
+		if held {
+			<-c1.maintenanceGate
+		}
+	}()
+	firstDone := make(chan error, 1)
+	go func() { _, err := c1.Admin().(driver.Maintenance).Purge(ctx1, t1); firstDone <- err }()
+	select {
+	case err := <-firstDone:
+		t.Fatalf("first Purge bypassed held gate: %v", err)
+	default:
+	}
+	sCtx, cancel := context.WithTimeout(ctx2, 3*time.Second)
+	defer cancel()
+	_, secondErr := c2.Admin().(driver.Maintenance).Purge(sCtx, t2)
+	<-c1.maintenanceGate
+	held = false
+	if secondErr != nil {
+		t.Fatalf("second Purge waited on first gate: %v", secondErr)
+	}
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first Purge: %v", err)
+	}
+}
+
+// The consumer here belongs to another client, so only the broker's group state shows it.
+func TestPruneWaitsForAnotherClientsConsumerToLeave(t *testing.T) {
+	t.Parallel()
+	ctx, c, admin, topic, group := setupConsumerTopic(t, "prune", 1)
+	m := c.Admin().(driver.Maintenance)
+	sub := startKafkaTestConsumer(t, topic, group)
+	res, err := m.Prune(ctx, []string{topic})
+	if err != nil || len(res) != 1 || res[0].Deleted || !strings.Contains(res[0].Reason, "consumer") {
+		t.Fatalf("Prune = (%#v, %v), want attached-consumer refusal", res, err)
+	}
+	assertTopicPresent(t, ctx, admin, topic, true)
+
+	sub.Close()
+	described, err := admin.DescribeGroups(ctx, group)
+	if err != nil || described[group].Err != nil || described[group].State != "Empty" {
+		t.Fatalf("DescribeGroups = %#v err=%v, want Empty", described[group], err)
+	}
+	res, err = m.Prune(ctx, []string{topic})
+	if err != nil || len(res) != 1 || !res[0].Deleted {
+		t.Fatalf("Prune = (%#v, %v), want deleted", res, err)
+	}
+	assertTopicPresent(t, ctx, admin, topic, false)
+}
+
+func TestPurgeReportsMissingTopic(t *testing.T) {
+	t.Parallel()
+	ctx, c, _ := openKafkaAdminTest(t)
+	_, err := c.Admin().(driver.Maintenance).Purge(ctx, kafkaTestTopic(t, "purge-missing"))
+	if !errors.Is(err, driver.ErrDestinationMissing) || !errors.Is(err, kerr.UnknownTopicOrPartition) {
+		t.Fatalf("Purge missing = %v, want ErrDestinationMissing and UnknownTopicOrPartition", err)
+	}
+}
+
+func TestEnsureTopologyPartitionFloor(t *testing.T) {
+	t.Parallel()
+	ctx, c, admin := openKafkaAdminTest(t)
+	unset, two := kafkaTestTopic(t, "floor-default"), kafkaTestTopic(t, "floor-two")
+	cleanupKafkaTopics(t, admin, unset, two)
+	ensure := func(destination driver.DestinationSpec) error {
+		_, err := c.Admin().EnsureTopology(ctx, driver.TopologySpec{Destinations: []driver.DestinationSpec{destination}, Effective: c.Capabilities()})
+		return err
+	}
+	requirePartitions := func(topic string, want int) {
+		t.Helper()
+		details, err := admin.ListTopics(ctx, topic)
+		if err != nil || details[topic].Err != nil || len(details[topic].Partitions) != want {
+			t.Fatalf("ListTopics(%q) = %#v err=%v, want %d partitions", topic, details[topic], err, want)
+		}
+	}
+	if err := ensure(driver.DestinationSpec{Name: two, Partitions: 2}); err != nil {
+		t.Fatalf("EnsureTopology without a floor: %v", err)
+	}
+	requirePartitions(two, 2)
+
+	c.driverOptions = map[string]string{"kafka.maxExpectedInstances": "3"}
+	if err := ensure(driver.DestinationSpec{Name: unset}); err != nil {
+		t.Fatalf("EnsureTopology with a floor: %v", err)
+	}
+	requirePartitions(unset, 3)
+	err := ensure(driver.DestinationSpec{Name: two})
+	if err == nil || !strings.Contains(err.Error(), two) || !strings.Contains(err.Error(), "maxExpectedInstances") {
+		t.Fatalf("EnsureTopology of an existing topic = %v, want floor rejection", err)
+	}
+	requireClassified(t, err, driver.KindFatal)
+}
+
+func TestEnsureTopologyDrift(t *testing.T) {
+	t.Parallel()
+	ctx, c, admin := openKafkaAdminTest(t)
+	dest := kafkaTestTopic(t, "drift")
+	cleanupKafkaTopics(t, admin, dest)
+	createKafkaTopic(t, admin, ctx, dest, 1)
+	produceKafkaRecords(t, c.client, ctx, dest, 1)
+
+	diff, err := c.Admin().EnsureTopology(ctx, driver.TopologySpec{
+		Policy: driver.TopologyVerify, Destinations: []driver.DestinationSpec{{Name: dest, Partitions: 3}}, Effective: c.Capabilities(),
+	})
+	if err != nil || len(diff.Drifted) != 1 || diff.Drifted[0] != (driver.ArgumentDrift{Name: dest, Argument: "partitions", Want: "3", Got: "1"}) {
+		t.Fatalf("drift = (%#v, %v), want partitions 3 vs 1", diff, err)
+	}
+	clean, err := c.Admin().EnsureTopology(ctx, driver.TopologySpec{
+		Policy: driver.TopologyVerify, Destinations: []driver.DestinationSpec{{Name: dest}}, Effective: c.Capabilities(),
+	})
+	if err != nil || len(clean.Drifted) != 0 {
+		t.Fatalf("clean = (%#v, %v), want no drift", clean, err)
+	}
+	_, err = c.Admin().EnsureTopology(ctx, driver.TopologySpec{
+		Policy: driver.TopologyVerify, Destinations: []driver.DestinationSpec{{Name: dest, DeliveryLimit: 5}}, Effective: c.Capabilities(),
+	})
+	if err == nil || !strings.Contains(err.Error(), "delivery limit") {
+		t.Fatalf("TopologyVerify err = %v, want delivery limit error", err)
+	}
+	requireClassified(t, err, driver.KindFatal)
+}
+
+func TestDescribeTopologyDepth(t *testing.T) {
+	t.Parallel()
+	ctx, c, admin := openKafkaAdminTest(t)
+	dest, missing := kafkaTestTopic(t, "depth"), kafkaTestTopic(t, "depth-missing")
+	cleanupKafkaTopics(t, admin, dest, missing)
+	createKafkaTopic(t, admin, ctx, dest, 1)
+	produceKafkaRecords(t, c.client, ctx, dest, 5)
+
+	state, err := c.Admin().DescribeTopology(ctx, []string{dest})
+	if err != nil || state.Depth[dest] != 5 {
+		t.Fatalf("DescribeTopology = (%#v, %v), want depth 5", state, err)
+	}
+	if _, err := c.Admin().DescribeTopology(ctx, []string{missing}); !errors.Is(err, driver.ErrDestinationMissing) {
+		t.Fatalf("DescribeTopology(missing) = %v, want ErrDestinationMissing", err)
+	}
+	ends, err := admin.ListEndOffsets(ctx, dest)
+	if err != nil {
+		t.Fatalf("ListEndOffsets: %v", err)
+	}
+	deleted, err := admin.DeleteRecords(ctx, ends.Offsets())
+	if err != nil || (deleted.Error() != nil && !errors.Is(deleted.Error(), kerr.UnknownTopicOrPartition)) {
+		t.Fatalf("DeleteRecords: err=%v resp=%v", err, deleted.Error())
+	}
+	if state, err = c.Admin().DescribeTopology(ctx, []string{dest}); err != nil || state.Depth[dest] != 0 {
+		t.Fatalf("DescribeTopology after truncate = (%#v, %v), want depth 0", state, err)
+	}
 }

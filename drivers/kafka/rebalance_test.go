@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -86,37 +87,29 @@ func TestRevokeWaitsForStartedDeliveries(t *testing.T) {
 	})
 }
 
-// The consumer lives on after a revoke, so a delivery that can no longer start must give its slot back.
-func TestUnstartedDeliveryOfARevokedPartitionFreesItsSlot(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 1})
-		w.assign(0, 1)
-		w.fetch(testPartition(0), 0)
-		w.fetch(testPartition(1), 0)
-		within(t, 0, func() { w.revoke(0) })
-		require.ErrorIs(t, w.received()[0].Settle.(driver.Starter).Start(), driver.ErrDeliveryLost)
-		kept := w.started()
-		require.Len(t, kept, 1)
-		require.EqualValues(t, 1, kept[0].Ref.Partition)
-		require.NoError(t, ack(kept[0]))
-		require.NoError(t, w.Stop(context.Background()))
-	})
-}
-
-func TestLostPartitionIsGivenUpAtOnce(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 10})
-		w.log.respond(failCommits)
-		w.assign(0)
-		w.fetch(testPartition(0), 0, 1)
-		messages := w.started()
-		require.ErrorIs(t, ack(messages[0]), kerr.NotCoordinator)
-		sent := w.log.requests()
-		within(t, 0, func() { w.lose(0) })
-		require.Equal(t, sent, w.log.requests(), "the partition belongs to somebody else")
-		require.ErrorIs(t, ack(messages[0]), ErrRevoked)
-		require.ErrorIs(t, ack(messages[1]), ErrRevoked)
-	})
+// The core repeats a failed Ack. After the partition left, the answer must come at once: a worker that
+// waited here would hang, because its context has no deadline.
+func TestAckAfterThePartitionLeft(t *testing.T) {
+	for name, leave := range map[string]func(t *testing.T, w *testWindow){
+		"revoked": func(_ *testing.T, w *testWindow) { w.revoke(0) },
+		"lost": func(t *testing.T, w *testWindow) {
+			sent := w.log.requests()
+			within(t, 0, func() { w.lose(0) })
+			require.Equal(t, sent, w.log.requests(), "the partition belongs to somebody else")
+		},
+	} {
+		timed(t, name, func(t *testing.T) {
+			w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 10})
+			w.log.respond(failCommits)
+			w.assign(0)
+			w.fetch(testPartition(0), 0)
+			message := w.started()[0]
+			require.ErrorIs(t, ack(message), kerr.NotCoordinator)
+			leave(t, w)
+			within(t, 0, func() { require.ErrorIs(t, ack(message), ErrRevoked) })
+			require.ErrorIs(t, ack(message), driver.ErrAlreadySettled)
+		})
+	}
 }
 
 func TestFinalCommit(t *testing.T) {
@@ -229,22 +222,6 @@ func TestFinalCommit(t *testing.T) {
 	})
 }
 
-// The core repeats a failed Ack. After a revoke the answer must come at once: a worker that waited
-// here would hang, because its context has no deadline.
-func TestRepeatedAckAfterARevokeReturnsAtOnce(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 10})
-		w.assign(0)
-		w.fetch(testPartition(0), 0)
-		message := w.started()[0]
-		w.log.respond(failCommits)
-		require.ErrorIs(t, ack(message), kerr.NotCoordinator)
-		w.revoke(0)
-		within(t, 0, func() { require.ErrorIs(t, ack(message), ErrRevoked) })
-		require.ErrorIs(t, ack(message), driver.ErrAlreadySettled)
-	})
-}
-
 func TestAdmissionWhileCommitsFail(t *testing.T) {
 	for name, tc := range map[string]struct {
 		ordering driver.Ordering
@@ -271,8 +248,7 @@ func TestAdmissionWhileCommitsFail(t *testing.T) {
 			require.Equal(t, tc.handled, handled, "a crash must not repeat more than this")
 			w.charged(0)
 			w.log.respond(nil)
-			time.Sleep(recommitInterval)
-			synctest.Wait()
+			synctest.Sleep(recommitInterval)
 			require.NotEmpty(t, w.started())
 		})
 	}
@@ -315,7 +291,7 @@ func TestTruncatedLogReplacesTheConsumer(t *testing.T) {
 		require.Empty(t, w.owned)
 		require.Empty(t, w.received())
 		require.Len(t, w.reported(), cap(w.errors), "the buffer was full")
-		time.Sleep(3 * recommitInterval)
+		synctest.Sleep(3 * recommitInterval)
 		reported := w.reported()
 		require.Len(t, reported, 1, "it is offered until the buffer takes it, and then no more")
 		requireKind(t, driver.KindTransient, reported[0])
@@ -325,16 +301,6 @@ func TestTruncatedLogReplacesTheConsumer(t *testing.T) {
 			require.EqualValues(t, 7, round[testPartition(0)].epoch)
 		}
 	})
-}
-
-// A consumer that starts below a truncation point gets this error too, so it must not make the core
-// replace the consumer: the next one would get it again.
-func TestDataLossIsOnlyANotification(t *testing.T) {
-	w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 1})
-	require.True(t, w.handleFetches(kafkaTestFetchError(testTopic, 0, &kgo.ErrDataLoss{Topic: testTopic, ConsumedTo: 9, ResetTo: 5})))
-	reported := w.reported()
-	require.Len(t, reported, 1)
-	requireKind(t, driver.KindNotification, reported[0])
 }
 
 func TestAssignmentWarnings(t *testing.T) {
@@ -350,6 +316,7 @@ func TestAssignmentWarnings(t *testing.T) {
 	for _, ordering := range []driver.Ordering{driver.OrderingNone, driver.OrderingKey} {
 		require.Empty(t, warned(newTestWindow(t, driver.ConsumerConfig{Prefetch: 4, Ordering: ordering}), 0), "one partition can fill every slot")
 	}
+	require.Empty(t, warned(newTestWindow(t, partitionOrder), 0, 1, 2, 3), "one partition for each slot")
 	delayed := partitionOrder
 	delayed.Delays = map[string]time.Duration{testTopic: time.Second}
 	require.Empty(t, warned(newTestWindow(t, delayed), 0), "the slots of a retry destination wait out a delay")
@@ -398,4 +365,204 @@ func TestRebalanceNotificationsStopWithTheConsumer(t *testing.T) {
 	w.revoke(0)
 	w.lose(0)
 	require.NoError(t, next())
+}
+
+// A leave is not retried after it fails, and the broker expires the member by itself. Teardown
+// must still finish and report the error, or the connection could never close.
+func TestTeardownAfterAFailedLeave(t *testing.T) {
+	for name, tc := range map[string]struct {
+		drainFirst bool
+		teardown   func(*consumer, context.Context) error
+	}{
+		"release":          {teardown: (*consumer).Release},
+		"stop":             {teardown: (*consumer).Stop},
+		"stop after drain": {drainFirst: true, teardown: (*consumer).Stop},
+	} {
+		timed(t, name, func(t *testing.T) {
+			ctx := context.Background()
+			w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 1})
+			w.leaveFn = func(context.Context) error { return kerr.CoordinatorNotAvailable }
+			if tc.drainFirst {
+				require.ErrorIs(t, w.Drain(ctx), kerr.CoordinatorNotAvailable)
+				require.Contains(t, w.conn.consumers, w.consumer)
+			}
+			require.ErrorIs(t, tc.teardown(w.consumer, ctx), kerr.CoordinatorNotAvailable)
+			require.Empty(t, w.conn.consumers)
+			require.ErrorIs(t, <-w.Errors(), kerr.CoordinatorNotAvailable)
+			_, open := <-w.Errors()
+			require.False(t, open, "Errors() is still open")
+			_, open = <-w.Messages()
+			require.False(t, open, "Messages() is still open")
+			require.NoError(t, tc.teardown(w.consumer, ctx), "a second call has nothing to do")
+		})
+	}
+}
+
+// A caller that stops waiting has not ended the leave. The consumer stays registered so a later
+// call can wait for the result and finish the teardown.
+func TestTeardownKeepsConsumerWhenCallerContextEndsFirst(t *testing.T) {
+	type teardown = func(*consumer, context.Context) error
+	for name, calls := range map[string][]teardown{
+		"release":          {(*consumer).Release},
+		"stop":             {(*consumer).Stop},
+		"drain, then stop": {(*consumer).Drain, (*consumer).Stop},
+	} {
+		for cause, startContext := range map[error]func() (context.Context, context.CancelFunc){
+			context.DeadlineExceeded: func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), time.Second)
+			},
+			context.Canceled: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				time.AfterFunc(time.Second, cancel)
+				return ctx, cancel
+			},
+		} {
+			timed(t, name+"/"+cause.Error(), func(t *testing.T) {
+				w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 1})
+				release := make(chan struct{})
+				w.leaveFn = func(context.Context) error { <-release; return nil }
+				for _, call := range calls {
+					ctx, cancel := startContext()
+					err := call(w.consumer, ctx)
+					cancel()
+					require.ErrorIs(t, err, cause)
+					requireKind(t, driver.KindTransient, err)
+					require.Contains(t, w.conn.consumers, w.consumer)
+				}
+				close(release)
+				require.NoError(t, calls[len(calls)-1](w.consumer, context.Background()))
+				require.Empty(t, w.conn.consumers)
+			})
+		}
+	}
+	t.Run("stop with an ended context", func(t *testing.T) {
+		w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 1})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.ErrorIs(t, w.Stop(ctx), context.Canceled)
+		require.False(t, w.draining, "the consumer keeps working")
+	})
+}
+
+func TestWaitForLeavePrefersAFinishedOutcome(t *testing.T) {
+	c := newTestWindow(t, driver.ConsumerConfig{Prefetch: 1}).consumer
+	c.leaveRequested.Store(true)
+	c.leaveErr = errors.New("leave failed")
+	close(c.leaveDone)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// Both channels are ready and select picks one at random, so one pass could succeed by luck.
+	for range 100 {
+		finished, err := c.waitForLeave(ctx)
+		require.True(t, finished)
+		require.ErrorIs(t, err, c.leaveErr)
+	}
+}
+
+func TestConsumerBuildChecksRebalanceTimeout(t *testing.T) {
+	const explicit = 250 * time.Millisecond
+	for _, tc := range []struct {
+		name                    string
+		drain, bound, rebalance time.Duration
+		refused                 bool
+	}{
+		{"equal explicit", explicit, explicit, explicit, true},
+		{"below default", 0, defaultKafkaRebalanceDrainTimeout, defaultKafkaRebalanceDrainTimeout - time.Second, true},
+		{"above explicit", explicit, explicit, explicit + time.Second, false},
+		{"above default", 0, defaultKafkaRebalanceDrainTimeout, 2 * defaultKafkaRebalanceDrainTimeout, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &conn{
+				clientOpts: []kgo.Opt{noDialKafkaOption()}, rebalanceDrainTimeout: tc.drain,
+				driverOptions: map[string]string{"kafka.rebalanceTimeout": tc.rebalance.String()},
+			}
+			built, err := c.Consumer(context.Background(), driver.ConsumerConfig{Group: "rt", Destinations: []string{"topic"}, Prefetch: 1})
+			if tc.refused {
+				require.ErrorContains(t, err, "kafka.rebalanceTimeout")
+				require.ErrorContains(t, err, tc.rebalance.String())
+				require.ErrorContains(t, err, tc.bound.String())
+				requireKind(t, driver.KindFatal, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.bound, built.(*consumer).settleBound())
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			require.NoError(t, built.Stop(ctx))
+		})
+	}
+}
+
+// The commit gets a third of the drain bound. A bound of 2ns rounds that down to zero.
+func TestRevokeWithoutRoomForACommitSendsNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 1})
+		w.rebalanceDrainTimeout = 2 * time.Nanosecond
+		w.assign(0)
+		w.fetch(testPartition(0), 0)
+		w.revoke(0)
+		reported := w.reported()
+		require.Len(t, reported, 1)
+		require.ErrorIs(t, reported[0], errCommitBound)
+		requireKind(t, driver.KindNotification, reported[0])
+	})
+}
+
+// The protocol a member advertises decides whether its group rebalances cooperatively at all.
+func TestResolveBalancerProtocols(t *testing.T) {
+	for _, tc := range []struct {
+		options     map[string]string
+		want        string
+		cooperative bool
+	}{
+		{nil, "cooperative-sticky", true},
+		{map[string]string{"kafka.balancer": "cooperative-sticky"}, "cooperative-sticky", true},
+		{map[string]string{"kafka.balancer": "sticky"}, "sticky", false},
+		{map[string]string{"kafka.balancer": "range"}, "range", false},
+	} {
+		balancer, err := resolveBalancer(tc.options)
+		require.NoError(t, err, "%v", tc.options)
+		require.Equal(t, tc.want, balancer.ProtocolName(), "%v", tc.options)
+		require.Equal(t, tc.cooperative, balancer.IsCooperative(), "%v", tc.options)
+	}
+}
+
+// "lane" is the protocol this driver once had. Members whose protocols do not intersect cannot form a
+// group, so Open must name the values a deployment may move to. An empty value is refused too: only
+// an absent option means the default.
+func TestOpenRefusesUnknownBalancer(t *testing.T) {
+	for _, refused := range []string{"lane", "not-a-balancer", ""} {
+		t.Run("refuses "+refused, func(t *testing.T) {
+			_, err := (Driver{}).Open(context.Background(), driver.Config{
+				DriverOptions: map[string]string{"kafka.balancer": refused},
+			})
+			for _, want := range []string{"kafka.balancer", strconv.Quote(refused), "cooperative-sticky", "sticky", "range"} {
+				assertFatalOpenError(t, err, want)
+			}
+		})
+	}
+}
+
+// A destination with fewer partitions than instances would leave some instances without work.
+func TestTopologyRefusesDestinationBelowMaxExpectedInstances(t *testing.T) {
+	admin := &admin{conn: &conn{driverOptions: map[string]string{"kafka.maxExpectedInstances": "3"}}}
+	_, err := admin.EnsureTopology(context.Background(), driver.TopologySpec{
+		Destinations: []driver.DestinationSpec{{Name: "low", Partitions: 2}},
+	})
+	require.ErrorContains(t, err, "low")
+	require.ErrorContains(t, err, "maxExpectedInstances")
+	requireKind(t, driver.KindFatal, err)
+
+	floor, err := resolveMaxExpectedInstances(nil)
+	require.NoError(t, err)
+	require.Zero(t, floor)
+}
+
+func TestConsumerClientOptsUsesConfiguredBalancer(t *testing.T) {
+	values := consumerOptValues(t, &conn{balancer: kgo.RangeBalancer()}, kgo.Balancers)
+	require.Len(t, values, 1)
+	balancers, ok := values[0].([]kgo.GroupBalancer)
+	require.True(t, ok, "%T", values[0])
+	require.Len(t, balancers, 1)
+	require.Equal(t, "range", balancers[0].ProtocolName())
 }

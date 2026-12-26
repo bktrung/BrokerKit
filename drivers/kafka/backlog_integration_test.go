@@ -16,6 +16,7 @@ import (
 )
 
 func TestKafkaBacklogReportsLagHeadAndPreservesGroup(t *testing.T) {
+	t.Parallel()
 	ctx, c, admin := openKafkaAdminTest(t)
 	dest := kafkaTestTopic(t, "backlog-head")
 	empty := kafkaTestTopic(t, "backlog-empty")

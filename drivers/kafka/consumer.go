@@ -306,10 +306,6 @@ func classifyKafkaOffsetError(operation string, err error) error {
 	return classify(operation, kind, err)
 }
 
-func listKafkaOffsets(ctx context.Context, clk clock.Clock, list func(context.Context) (kadm.ListedOffsets, error)) (kadm.ListedOffsets, error) {
-	return listKafkaOffsetsWithTimeout(ctx, clk, 10*time.Second, list)
-}
-
 func listKafkaOffsetsWithTimeout(ctx context.Context, clk clock.Clock, maxWait time.Duration, list func(context.Context) (kadm.ListedOffsets, error)) (kadm.ListedOffsets, error) {
 	retryCtx, cancel := context.WithTimeout(ctx, maxWait)
 	defer cancel()

@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
+	"log/slog"
+	"maps"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -19,66 +23,52 @@ import (
 	"github.com/bktrung/brokerkit/internal/clock"
 )
 
+// consumerOptValues returns a franz-go option as the consumers of a connection get it.
+func consumerOptValues(t *testing.T, connection *conn, option any) []any {
+	t.Helper()
+	connection.clientOpts = []kgo.Opt{noDialKafkaOption()}
+	opts, err := consumerClientOpts(connection, driver.ConsumerConfig{Destinations: []string{testTopic}}, "group", nil)
+	require.NoError(t, err)
+	client, err := kgo.NewClient(opts...)
+	require.NoError(t, err)
+	defer client.Close()
+	return client.OptValues(option)
+}
+
 func TestConsumerFetchMaxWaitOption(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		options map[string]string
-		want    time.Duration
-	}{
-		{name: "default", want: 50 * time.Millisecond},
-		{name: "override", options: map[string]string{fetchMaxWaitOption: "125ms"}, want: 125 * time.Millisecond},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			opts, err := consumerClientOpts(&conn{clientOpts: []kgo.Opt{noDialKafkaOption()}, driverOptions: tc.options}, driver.ConsumerConfig{Destinations: []string{"topic"}}, "group", nil)
-			if err != nil {
-				t.Fatalf("consumerClientOpts: %v", err)
-			}
-			cl, err := kgo.NewClient(opts...)
-			if err != nil {
-				t.Fatalf("NewClient: %v", err)
-			}
-			defer cl.Close()
-			if got := cl.OptValues(kgo.FetchMaxWait); !reflect.DeepEqual(got, []any{tc.want}) {
-				t.Fatalf("FetchMaxWait = %v, want %v", got, tc.want)
-			}
-		})
-	}
-	t.Run("open refuses invalid", func(t *testing.T) {
-		_, err := (Driver{}).Open(context.Background(), driver.Config{Endpoints: []string{"localhost:1"}, DriverOptions: map[string]string{fetchMaxWaitOption: "not-a-duration"}})
-		assertFatalOpenError(t, err, fetchMaxWaitOption)
-	})
-	for _, val := range []string{"1ns", "1.5ms", (maxKafkaFetchMaxWait + time.Millisecond).String()} {
-		t.Run("rejects/"+val, func(t *testing.T) {
-			_, err := resolveFetchMaxWait(map[string]string{fetchMaxWaitOption: val})
-			if err == nil || !strings.Contains(err.Error(), "1ms") || !strings.Contains(err.Error(), maxKafkaFetchMaxWait.String()) {
-				t.Fatalf("resolveFetchMaxWait(%q) = %v, want range refusal", val, err)
+	require.Equal(t, []any{50 * time.Millisecond}, consumerOptValues(t, &conn{}, kgo.FetchMaxWait))
+	override := &conn{driverOptions: map[string]string{fetchMaxWaitOption: "125ms"}}
+	require.Equal(t, []any{125 * time.Millisecond}, consumerOptValues(t, override, kgo.FetchMaxWait))
+
+	for _, value := range []string{"not-a-duration", "1ns", "1.5ms", (maxKafkaFetchMaxWait + time.Millisecond).String()} {
+		t.Run("refuses "+value, func(t *testing.T) {
+			_, err := (Driver{}).Open(context.Background(), driver.Config{
+				Endpoints: []string{"localhost:1"}, ConnectTimeout: time.Second, DriverOptions: map[string]string{fetchMaxWaitOption: value},
+			})
+			for _, want := range []string{fetchMaxWaitOption, "1ms", maxKafkaFetchMaxWait.String()} {
+				assertFatalOpenError(t, err, want)
 			}
 		})
 	}
 }
 
 func TestInboundMessageEnqueueFields(t *testing.T) {
-	t.Parallel()
 	receivedAt := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
-	producerAt := receivedAt.Add(-time.Hour)
-	brokerAt := receivedAt.Add(-2 * time.Hour)
-	for _, tc := range []struct {
-		name       string
-		rec        *kgo.Record
-		wantAt     time.Time
-		wantSource driver.EnqueueSource
+	storedAt := receivedAt.Add(-time.Hour)
+	for name, tc := range map[string]struct {
+		record *kgo.Record
+		at     time.Time
+		source driver.EnqueueSource
 	}{
-		{name: "producer", rec: kafkaTestRecord(t, "orders", 0, 1, producerAt, 0, false), wantAt: producerAt, wantSource: driver.EnqueueSourceProducer},
-		{name: "broker", rec: kafkaTestRecord(t, "orders", 0, 1, brokerAt, 1, false), wantAt: brokerAt, wantSource: driver.EnqueueSourceBroker},
-		{name: "zero", rec: &kgo.Record{Topic: "orders", Partition: 0, Offset: 1}, wantSource: driver.EnqueueSourceUnknown},
-		{name: "unknown type", rec: kafkaTestRecord(t, "orders", 0, 1, producerAt, -1, false), wantSource: driver.EnqueueSourceUnknown},
+		"producer":     {kafkaTestRecord(t, "orders", 0, 1, storedAt, 0, false), storedAt, driver.EnqueueSourceProducer},
+		"broker":       {kafkaTestRecord(t, "orders", 0, 1, storedAt, 1, false), storedAt, driver.EnqueueSourceBroker},
+		"zero":         {&kgo.Record{Topic: "orders", Offset: 1}, time.Time{}, driver.EnqueueSourceUnknown},
+		"unknown type": {kafkaTestRecord(t, "orders", 0, 1, storedAt, -1, false), time.Time{}, driver.EnqueueSourceUnknown},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			msg := inboundMessage(tc.rec, nil, receivedAt)
-			if !msg.EnqueuedAt.Equal(tc.wantAt) || msg.EnqueuedAtSource != tc.wantSource || !msg.ReceivedAt.Equal(receivedAt) {
-				t.Fatalf("got (%v, %v, %v), want (%v, %v, %v)", msg.EnqueuedAt, msg.EnqueuedAtSource, msg.ReceivedAt, tc.wantAt, tc.wantSource, receivedAt)
-			}
-		})
+		message := inboundMessage(tc.record, nil, receivedAt)
+		require.True(t, message.EnqueuedAt.Equal(tc.at), "%s: enqueued at %v", name, message.EnqueuedAt)
+		require.Equal(t, tc.source, message.EnqueuedAtSource, name)
+		require.Equal(t, receivedAt, message.ReceivedAt, name)
 	}
 }
 
@@ -98,234 +88,177 @@ func waitForKafkaConsumerState(t *testing.T, c *consumer, description string, ch
 }
 
 func TestConsumerStaticMembershipOptionInspection(t *testing.T) {
-	cfg := driver.ConsumerConfig{Group: "group", Destinations: []string{"topic"}}
-	for _, tc := range []struct {
-		name       string
-		static     bool
-		instanceID string
-		enabled    bool
-	}{
-		{name: "enabled", static: true, instanceID: "worker-1", enabled: true},
-		{name: "disabled", instanceID: "worker-1"},
-		{name: "empty id", static: true},
+	static := &conn{staticMembership: true, instanceID: "worker-1"}
+	require.Equal(t, []any{"worker-1", true}, consumerOptValues(t, static, kgo.InstanceID))
+	for name, dynamic := range map[string]*conn{
+		"disabled": {instanceID: "worker-1"},
+		"empty id": {staticMembership: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			opts, err := consumerClientOpts(&conn{clientOpts: []kgo.Opt{noDialKafkaOption()}, staticMembership: tc.static, instanceID: tc.instanceID}, cfg, "group", nil)
-			if err != nil {
-				t.Fatalf("consumerClientOpts: %v", err)
-			}
-			cl, err := kgo.NewClient(opts...)
-			if err != nil {
-				t.Fatalf("NewClient: %v", err)
-			}
-			defer cl.Close()
-			vals := cl.OptValues(kgo.InstanceID)
-			if tc.enabled && (len(vals) != 2 || vals[0] != tc.instanceID || vals[1] != true) {
-				t.Fatalf("InstanceID = %v, want [%s true]", vals, tc.instanceID)
-			}
-			if !tc.enabled && len(vals) == 2 && vals[1] == true {
-				t.Fatalf("InstanceID unexpectedly enabled: %v", vals)
-			}
-		})
+		require.NotContains(t, consumerOptValues(t, dynamic, kgo.InstanceID), true, name)
 	}
 }
 
 func TestConsumerRefusesRebalanceTimeoutBelowRevokeBound(t *testing.T) {
 	const bound = 25 * time.Second
-	if _, err := resolveRebalanceTimeout(map[string]string{"kafka.rebalanceTimeout": "10s"}, bound); err == nil ||
-		!strings.Contains(err.Error(), "kafka.rebalanceTimeout") || !strings.Contains(err.Error(), "10s") || !strings.Contains(err.Error(), "25s") {
-		t.Fatalf("resolveRebalanceTimeout(10s, 25s) = %v", err)
-	}
-	if got, err := resolveRebalanceTimeout(map[string]string{"kafka.rebalanceTimeout": "60s"}, bound); err != nil || got != 60*time.Second {
-		t.Fatalf("60s = (%s, %v)", got, err)
-	}
-	if got, err := resolveRebalanceTimeout(nil, bound); err != nil || got != defaultKafkaRebalanceTimeout {
-		t.Fatalf("default = (%s, %v)", got, err)
-	}
-	if _, err := resolveRebalanceTimeout(map[string]string{"kafka.rebalanceTimeout": "soon"}, bound); err == nil {
-		t.Fatal("expected parse error for soon")
-	}
-	if got, err := resolveRebalanceTimeout(map[string]string{"kafka.rebalanceTimeout": "1s"}, 0); err != nil || got != time.Second {
-		t.Fatalf("unbounded = (%s, %v)", got, err)
+	for _, tc := range []struct {
+		options map[string]string
+		bound   time.Duration
+		want    time.Duration
+		refusal []string
+	}{
+		{nil, bound, defaultKafkaRebalanceTimeout, nil},
+		{map[string]string{"kafka.rebalanceTimeout": "60s"}, bound, time.Minute, nil},
+		{map[string]string{"kafka.rebalanceTimeout": "1s"}, 0, time.Second, nil},
+		{map[string]string{"kafka.rebalanceTimeout": "10s"}, bound, 0, []string{"kafka.rebalanceTimeout", "10s", "25s"}},
+		{map[string]string{"kafka.rebalanceTimeout": "soon"}, bound, 0, []string{"kafka.rebalanceTimeout", "soon"}},
+	} {
+		got, err := resolveRebalanceTimeout(tc.options, tc.bound)
+		if tc.refusal == nil {
+			require.NoError(t, err, "%v", tc.options)
+		}
+		for _, want := range tc.refusal {
+			require.ErrorContains(t, err, want, "%v", tc.options)
+		}
+		require.Equal(t, tc.want, got, "%v", tc.options)
 	}
 }
 
+// Only a fatal error fails the subscription, so nothing less may push it out of a full buffer.
 func TestConsumerErrorChannelPriority(t *testing.T) {
-	const capN = 8
-	t.Run("severe does not displace fatal", func(t *testing.T) {
-		c := &consumer{errors: make(chan error, capN)}
-		c.sendError(classify("consumer", driver.KindFatal, errors.New("fatal")))
-		for i := range capN - 1 {
-			c.sendError(classify("consumer", driver.KindTransient, fmt.Errorf("transient %d", i)))
-		}
-		c.sendError(classify("consumer", driver.KindNotFound, errors.New("missing")))
-		fatal := false
-		for range capN {
-			if k, ok := driver.Classify(<-c.errors); ok && k == driver.KindFatal {
-				fatal = true
+	notify := func(c *consumer) { c.sendRebalanceError("assigned", map[string][]int32{testTopic: {0}}) }
+	for name, send := range map[string]func(*consumer){
+		"severe":       func(c *consumer) { c.sendError(classify("consumer", driver.KindNotFound, errors.New("missing"))) },
+		"notification": notify,
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 1})
+			w.sendError(classify("consumer", driver.KindFatal, errors.New("fatal")))
+			for i := 1; i < cap(w.errors); i++ {
+				w.sendError(classify("consumer", driver.KindTransient, fmt.Errorf("transient %d", i)))
 			}
-		}
-		if !fatal {
-			t.Fatal("queued fatal displaced by severe error")
-		}
-	})
-	t.Run("notification does not displace fatal", func(t *testing.T) {
-		c := &consumer{errors: make(chan error, capN), clock: clock.NewReal()}
-		c.sendError(classify("consumer", driver.KindFatal, errors.New("fatal")))
-		for i := range capN - 1 {
-			c.sendError(classify("consumer", driver.KindTransient, fmt.Errorf("transient %d", i)))
-		}
-		c.sendRebalanceError("assigned", map[string][]int32{"topic": {0}})
-		fatal, note := false, false
-		for range capN {
-			k, ok := driver.Classify(<-c.Errors())
-			fatal = fatal || (ok && k == driver.KindFatal)
-			note = note || (ok && k == driver.KindNotification)
-		}
-		if !fatal || note {
-			t.Fatalf("fatal=%t note=%t, want true/false", fatal, note)
-		}
-		c.sendRebalanceError("assigned", map[string][]int32{"topic": {0}})
-		select {
-		case err := <-c.Errors():
-			if k, ok := driver.Classify(err); !ok || k != driver.KindNotification {
-				t.Fatalf("got (%v, %t), want notification", k, ok)
+			send(w.consumer)
+			kinds := make(map[driver.Kind]int)
+			for range cap(w.errors) {
+				kind, _ := driver.Classify(<-w.errors)
+				kinds[kind]++
 			}
-		default:
-			t.Fatal("notification dropped when channel had space")
-		}
-	})
+			require.Equal(t, map[driver.Kind]int{driver.KindFatal: 1, driver.KindTransient: cap(w.errors) - 1}, kinds)
+			notify(w.consumer)
+			require.Len(t, w.errors, 1)
+			requireKind(t, driver.KindNotification, <-w.errors)
+		})
+	}
 }
 
 func TestFormatKafkaRef(t *testing.T) {
-	t.Parallel()
+	require.Equal(t, "orders/3/42", formatKafkaRef("orders", 3, 42))
 	long := strings.Repeat("a", 80)
-	for _, tc := range []struct {
-		topic string
-		part  int32
-		off   int64
-		want  string
-	}{
-		{"orders", 3, 42, "orders/3/42"},
-		{"t", 0, 0, "t/0/0"},
-		{long, 12, 9876543210, long + "/12/9876543210"},
-	} {
-		if got := formatKafkaRef(tc.topic, tc.part, tc.off); got != tc.want {
-			t.Fatalf("formatKafkaRef() = %q, want %q", got, tc.want)
-		}
-	}
+	require.Equal(t, long+"/12/9876543210", formatKafkaRef(long, 12, 9876543210))
 }
 
 func TestReserveConsumerExclusiveScopedByGroup(t *testing.T) {
-	cn := &conn{consumers: make(map[*consumer]struct{})}
-	add := func(group string, dest string, ordering driver.Ordering) error {
-		return cn.reserveConsumer(&consumer{
-			cfg:          driver.ConsumerConfig{Group: group, Destinations: []string{dest}, Ordering: ordering},
-			destinations: []string{dest},
+	const exclusive, shared = driver.OrderingKey, driver.OrderingNone
+	claim := func(group string, ordering driver.Ordering, destinations ...string) *consumer {
+		return &consumer{cfg: driver.ConsumerConfig{Group: group, Ordering: ordering}, destinations: destinations}
+	}
+	for name, tc := range map[string]struct {
+		active, next *consumer
+		refused      bool
+	}{
+		"same group":                      {claim("g1", exclusive, "a"), claim("g1", exclusive, "a"), true},
+		"exclusive joins shared":          {claim("g1", shared, "a"), claim("g1", exclusive, "a"), true},
+		"shared joins exclusive":          {claim("g1", exclusive, "a"), claim("g1", shared, "a"), true},
+		"one of two destinations":         {claim("g1", exclusive, "a", "b"), claim("g1", exclusive, "b", "c"), true},
+		"no group joins a named one":      {claim("g1", exclusive, "a"), claim("", exclusive, "a"), true},
+		"a named group joins one without": {claim("", exclusive, "a"), claim("g1", exclusive, "a"), true},
+		"both shared":                     {claim("g1", shared, "a"), claim("g1", shared, "a"), false},
+		"other destination":               {claim("g1", exclusive, "a"), claim("g1", exclusive, "b"), false},
+		"other group":                     {claim("g1", exclusive, "a"), claim("g2", exclusive, "a"), false},
+		"other group, shared":             {claim("g1", exclusive, "a"), claim("g2", shared, "a"), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			connection := &conn{}
+			require.NoError(t, connection.reserveConsumer(tc.active))
+			err := connection.reserveConsumer(tc.next)
+			if tc.refused {
+				require.ErrorIs(t, err, errExclusiveConsumer)
+				require.Len(t, connection.consumers, 1)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, connection.consumers, 2)
 		})
 	}
-	if err := add("g1", "orders", driver.OrderingKey); err != nil {
-		t.Fatalf("first named group failed: %v", err)
-	}
-	if err := add("g2", "orders", driver.OrderingKey); err != nil {
-		t.Fatalf("distinct named group should be allowed: %v", err)
-	}
-	if err := add("g3", "orders", driver.OrderingNone); err != nil {
-		t.Fatalf("distinct non-exclusive named group should be allowed: %v", err)
-	}
-	if err := add("g1", "orders", driver.OrderingKey); !errors.Is(err, errExclusiveConsumer) {
-		t.Fatalf("same named group = %v, want errExclusiveConsumer", err)
-	}
-	if err := add("", "orders", driver.OrderingKey); !errors.Is(err, errExclusiveConsumer) {
-		t.Fatalf("anonymous exclusive group = %v, want errExclusiveConsumer", err)
-	}
-	if err := add("", "events", driver.OrderingKey); err != nil {
-		t.Fatalf("anonymous on disjoint topic failed: %v", err)
-	}
-	if err := add("g4", "events", driver.OrderingKey); !errors.Is(err, errExclusiveConsumer) {
-		t.Fatalf("named colliding with anonymous exclusive = %v, want errExclusiveConsumer", err)
+}
+
+func TestFetchErrors(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err          error
+		kind         driver.Kind
+		keepsPolling bool
+	}{
+		"fenced by another instance": {kerr.FencedInstanceID, driver.KindFatal, false},
+		// A consumer that starts below a truncation point gets this error too, so it must not make the
+		// core replace the consumer: the next one would get it again.
+		"data loss": {&kgo.ErrDataLoss{Topic: testTopic, ConsumedTo: 9, ResetTo: 5}, driver.KindNotification, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 1})
+			require.Equal(t, tc.keepsPolling, w.handleFetches(kafkaTestFetchError(testTopic, 0, tc.err)))
+			reported := w.reported()
+			require.Len(t, reported, 1)
+			requireKind(t, tc.kind, reported[0])
+			require.ErrorIs(t, reported[0], tc.err)
+		})
 	}
 }
 
-func TestHandleFetchesExitsOnFencedInstanceID(t *testing.T) {
-	cl, err := kgo.NewClient(noDialKafkaOption())
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
-	defer cl.Close()
-	c := &consumer{
-		client: cl,
-		errors: make(chan error, 4),
-	}
-	if cont := c.handleFetches(kafkaTestFetchError("orders", 0, kerr.FencedInstanceID)); cont {
-		t.Fatal("handleFetches returned true on FencedInstanceID, want false")
-	}
-	select {
-	case err := <-c.Errors():
-		if kind, ok := driver.Classify(err); !ok || kind != driver.KindFatal || !errors.Is(err, kerr.FencedInstanceID) {
-			t.Fatalf("error = %v (kind=%v ok=%t), want fatal FencedInstanceID", err, kind, ok)
-		}
-	default:
-		t.Fatal("expected fatal FencedInstanceID error on c.Errors()")
-	}
-}
-
-func TestConsumerLeaveSelectsMembershipPath(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
+func TestLeaveGroup(t *testing.T) {
+	for name, tc := range map[string]struct {
 		static     bool
 		instanceID string
+		want       string
 	}{
-		{name: "static instance", static: true, instanceID: "worker-1"},
-		{name: "dynamic member"},
+		"static instance":      {true, "worker-1", "static test-group/worker-1"},
+		"static without an id": {true, "", "dynamic"},
+		"dynamic member":       {false, "worker-1", "dynamic"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			wantErr := errors.New("leave failed")
-			var staticCalls, dynamicCalls int
-			var gotGroup, gotID string
-			c := &consumer{
-				group: "group", staticMembership: tc.static, instanceID: tc.instanceID,
-				errors: make(chan error, 1), clock: clock.NewReal(),
-				leaveCtx:  context.Background(),
-				leaveDone: make(chan struct{}),
-				draining:  true, stopRecommit: func() {},
-			}
-			c.leaveStatic = func(_ context.Context, g, id string) error { staticCalls++; gotGroup, gotID = g, id; return wantErr }
-			c.leaveDynamic = func(context.Context) error { dynamicCalls++; return wantErr }
-			c.leaveFn = c.leaveGroup
-			if _, err := c.waitForLeave(context.Background()); !errors.Is(err, wantErr) {
-				t.Fatalf("waitForLeave = %v, want %v", err, wantErr)
-			}
-			if tc.static && (staticCalls != 1 || dynamicCalls != 0 || gotGroup != "group" || gotID != tc.instanceID) {
-				t.Fatalf("static=(%d,%q,%q) dynamic=%d", staticCalls, gotGroup, gotID, dynamicCalls)
-			}
-			if !tc.static && (staticCalls != 0 || dynamicCalls != 1) {
-				t.Fatalf("static=%d dynamic=%d", staticCalls, dynamicCalls)
-			}
-			select {
-			case err := <-c.errors:
-				if !errors.Is(err, wantErr) {
-					t.Fatalf("Errors() = %v, want %v", err, wantErr)
+		for _, leaveErr := range []error{errors.New("leave failed"), kerr.UnknownMemberID} {
+			t.Run(name+"/"+leaveErr.Error(), func(t *testing.T) {
+				w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 1})
+				w.staticMembership, w.instanceID = tc.static, tc.instanceID
+				var leaves []string
+				w.leaveStatic = func(_ context.Context, group, id string) error {
+					leaves = append(leaves, "static "+group+"/"+id)
+					return leaveErr
 				}
-			default:
-				t.Fatal("leave error not reported")
-			}
-		})
+				w.leaveDynamic = func(context.Context) error { leaves = append(leaves, "dynamic"); return leaveErr }
+				w.leaveFn = w.leaveGroup
+				err := w.Release(context.Background())
+				require.Equal(t, []string{tc.want}, leaves)
+				require.Empty(t, w.conn.consumers)
+				if errors.Is(leaveErr, kerr.UnknownMemberID) {
+					require.NoError(t, err, "the member is already gone, which is what a leave wants")
+					require.Empty(t, w.reported())
+					return
+				}
+				require.ErrorIs(t, err, leaveErr)
+				require.ErrorIs(t, errors.Join(w.reported()...), leaveErr)
+			})
+		}
 	}
 }
 
 func TestDrainDoesNotWaitForALeaveAlreadyRequested(t *testing.T) {
-	c := newTestWindow(t, driver.ConsumerConfig{Prefetch: 1})
-	release := make(chan struct{})
-	c.leaveFn = func(context.Context) error { <-release; return errors.New("leave failed") }
-	c.requestLeave()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if err := c.Drain(ctx); err != nil {
-		t.Fatalf("Drain = %v, want nil while the leave runs", err)
-	}
-	close(release)
-	<-c.leaveDone
+	synctest.Test(t, func(t *testing.T) {
+		w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 1})
+		release := make(chan struct{})
+		w.leaveFn = func(context.Context) error { <-release; return errors.New("leave failed") }
+		w.requestLeave()
+		within(t, 0, func() { require.NoError(t, w.Drain(context.Background())) })
+		close(release)
+		<-w.leaveDone
+	})
 }
 
 func TestMaxUncommittedSpanOption(t *testing.T) {
@@ -385,4 +318,283 @@ func TestSendCommitsCarriesTheLeaderEpoch(t *testing.T) {
 		require.EqualValues(t, map[int32]int64{0: 42, 1: 1}[partition.Partition], partition.Offset)
 		require.EqualValues(t, 7, partition.LeaderEpoch)
 	}
+}
+
+const testTopic = "topic"
+
+func testPartition(partition int32) partitionKey {
+	return partitionKey{destination: testTopic, partition: partition}
+}
+
+type (
+	commitPoints = map[partitionKey]commitPoint
+	commitErrors = map[partitionKey]error
+)
+
+// commitLog stands in for the broker's side of an offset commit. It accepts everything unless answer
+// is set. request counts from 1.
+type commitLog struct {
+	mu     sync.Mutex
+	rounds []commitPoints
+	answer func(ctx context.Context, request int, points commitPoints) commitErrors
+}
+
+func (l *commitLog) send(ctx context.Context, points commitPoints) commitErrors {
+	l.mu.Lock()
+	l.rounds = append(l.rounds, maps.Clone(points))
+	request, answer := len(l.rounds), l.answer
+	l.mu.Unlock()
+	if answer == nil {
+		return nil
+	}
+	return answer(ctx, request, points)
+}
+
+func (l *commitLog) respond(answer func(ctx context.Context, request int, points commitPoints) commitErrors) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.answer = answer
+}
+
+// offsets returns every offset sent for a partition, in order.
+func (l *commitLog) offsets(key partitionKey) (sent []int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, round := range l.rounds {
+		if point, ok := round[key]; ok {
+			sent = append(sent, point.offset)
+		}
+	}
+	return sent
+}
+
+func (l *commitLog) requests() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.rounds)
+}
+
+// testWindow is a consumer without a poll loop. Its client never dials, and the test plays the part
+// of the group: it assigns, fetches and revokes.
+type testWindow struct {
+	*consumer
+	t   *testing.T
+	log *commitLog
+}
+
+func newTestWindow(t *testing.T, cfg driver.ConsumerConfig) *testWindow {
+	t.Helper()
+	if len(cfg.Destinations) == 0 {
+		cfg.Destinations = []string{testTopic}
+	}
+	client, err := kgo.NewClient(kgo.SeedBrokers("localhost:1"), noDialKafkaOption())
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+	pollDone := make(chan struct{})
+	close(pollDone)
+	log := &commitLog{}
+	c := &consumer{
+		conn: &conn{consumers: make(map[*consumer]struct{}), logger: slog.New(slog.DiscardHandler)}, client: client, cfg: cfg, group: "test-group",
+		destinations: cfg.Destinations, budgets: make(map[string]int),
+		messages: make(chan driver.InboundMessage, totalPrefetch(cfg)), errors: make(chan error, 8),
+		pollCtx: context.Background(), cancelPoll: func() {}, pollDone: pollDone, stopDone: make(chan struct{}),
+		settlerCh: make(chan struct{}, 1), rebalanceDrainTimeout: defaultKafkaRebalanceDrainTimeout,
+		clock: clock.NewReal(), commitFn: log.send,
+		committer: offsetCommitter{turn: make(chan struct{}, 1)}, stopRecommit: func() {},
+		owned: make(map[partitionKey]*ownership), leftover: make(map[partitionKey]int),
+		unsettled: make(map[string]int), refusedTopics: make(map[string]bool), topicCursor: make(map[string]int), userPaused: make(map[string]bool), warned: make(map[string]bool),
+		headTimerChanged: make(chan struct{}, 1), leaveCtx: context.Background(), leaveDone: make(chan struct{}),
+	}
+	c.rules = windowRules{ordering: cfg.Ordering, span: defaultKafkaMaxUncommittedSpan, now: c.currentTime, due: c.dueTime}
+	for i, destination := range cfg.Destinations {
+		c.budgets[destination] = cfg.DestinationPrefetch(i)
+	}
+	c.conn.consumers[c] = struct{}{}
+	w := &testWindow{consumer: c, t: t, log: log}
+	// franz-go revokes everything it holds while it leaves the group.
+	c.leaveFn = func(ctx context.Context) error {
+		if held := w.assigned(); len(held) > 0 {
+			c.onPartitionsRevoked(ctx, nil, held)
+		}
+		return nil
+	}
+	return w
+}
+
+// storedPosition returns where a crash would return to, and whether that is everything finished.
+func (w *testWindow) storedPosition(key partitionKey) (offset int64, all bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.owned[key].committed, !w.owned[key].unconfirmed()
+}
+
+func (w *testWindow) assigned() map[string][]int32 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	held := make(map[string][]int32)
+	for key := range w.owned {
+		held[key.destination] = append(held[key.destination], key.partition)
+	}
+	return held
+}
+
+func (w *testWindow) assign(partitions ...int32) {
+	w.onPartitionsAssigned(context.Background(), nil, map[string][]int32{w.destinations[0]: partitions})
+}
+
+func (w *testWindow) revoke(partitions ...int32) {
+	w.onPartitionsRevoked(context.Background(), nil, map[string][]int32{w.destinations[0]: partitions})
+}
+
+func (w *testWindow) lose(partitions ...int32) {
+	w.onPartitionsLost(context.Background(), nil, map[string][]int32{w.destinations[0]: partitions})
+}
+
+// fetch delivers records from a poll. Each has its own key, and the leader epoch 7.
+func (w *testWindow) fetch(key partitionKey, offsets ...int64) {
+	w.t.Helper()
+	records := make([]*kgo.Record, len(offsets))
+	for i, offset := range offsets {
+		records[i] = testRecord(key, offset)
+	}
+	require.True(w.t, w.handleFetches(kafkaTestFetches(key.destination, key.partition, records...)))
+}
+
+func testRecord(key partitionKey, offset int64) *kgo.Record {
+	return &kgo.Record{
+		Topic: key.destination, Partition: key.partition, Offset: offset, LeaderEpoch: 7,
+		Key: fmt.Append(nil, "key-", offset), Value: []byte("value"),
+	}
+}
+
+func offsetRange(first, end int64) (offsets []int64) {
+	for offset := first; offset < end; offset++ {
+		offsets = append(offsets, offset)
+	}
+	return offsets
+}
+
+// received returns everything waiting in the message channel. Admission runs inside the call that
+// allows it, so there is nothing to wait for.
+func (w *testWindow) received() (messages []driver.InboundMessage) {
+	for {
+		select {
+		case message, ok := <-w.messages:
+			if !ok {
+				return messages
+			}
+			messages = append(messages, message)
+		default:
+			return messages
+		}
+	}
+}
+
+// started receives like a worker: it claims every delivery.
+func (w *testWindow) started() []driver.InboundMessage {
+	w.t.Helper()
+	messages := w.received()
+	for _, message := range messages {
+		require.NoError(w.t, message.Settle.(driver.Starter).Start())
+	}
+	return messages
+}
+
+func refOffsets(messages []driver.InboundMessage) []int64 {
+	offsets := make([]int64, len(messages))
+	for i, message := range messages {
+		offsets[i] = message.Ref.Offset
+	}
+	return offsets
+}
+
+func ack(message driver.InboundMessage) error { return message.Settle.Ack(context.Background()) }
+
+func requeue(message driver.InboundMessage) error {
+	return message.Settle.Nack(context.Background(), driver.NackOptions{Requeue: true})
+}
+
+// inBackground runs a call that may block and returns its result later.
+func inBackground(call func() error) <-chan error {
+	result := make(chan error, 1)
+	go func() { result <- call() }()
+	return result
+}
+
+func requireBlocked(t *testing.T, result <-chan error) {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case err := <-result:
+		t.Fatalf("returned %v, want it to wait", err)
+	default:
+	}
+}
+
+// reported returns the errors sent so far, without the ones that only announce a rebalance.
+func (w *testWindow) reported() (reported []error) {
+	for {
+		select {
+		case err, ok := <-w.errors:
+			if !ok {
+				return reported
+			}
+			if !strings.Contains(err.Error(), "kafka partitions ") {
+				reported = append(reported, err)
+			}
+		default:
+			return reported
+		}
+	}
+}
+
+func requireKind(t *testing.T, want driver.Kind, err error) {
+	t.Helper()
+	kind, ok := driver.Classify(err)
+	require.True(t, ok, "%v is not classified", err)
+	require.Equal(t, want, kind, "%v", err)
+}
+
+// charged checks the three counts of outstanding deliveries against each other.
+func (w *testWindow) charged(want int) {
+	w.t.Helper()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	total := 0
+	for _, count := range w.unsettled {
+		total += count
+	}
+	require.Equal(w.t, want, total, "slots per destination")
+	require.Equal(w.t, want, w.admitted, "slots in all")
+}
+
+func (w *testWindow) fetchPaused(key partitionKey) bool {
+	return slices.Contains(w.client.PauseFetchPartitions(nil)[key.destination], key.partition)
+}
+
+// timed runs a test on a fake clock, which moves only while every goroutine waits.
+func timed(t *testing.T, name string, test func(t *testing.T)) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) { synctest.Test(t, test) })
+}
+
+func (w *testWindow) runRecommitLoop() {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.recommitLoop(ctx)
+	}()
+	w.stopRecommit = cancel
+	w.t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+}
+
+func within(t *testing.T, limit time.Duration, call func()) {
+	t.Helper()
+	start := time.Now()
+	call()
+	require.LessOrEqual(t, time.Since(start), limit)
 }

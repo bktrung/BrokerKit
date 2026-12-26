@@ -18,7 +18,7 @@ func (w *testWindow) fetchAt(key partitionKey, offset int64, at time.Time) {
 	w.t.Helper()
 	record := testRecord(key, offset)
 	record.Timestamp = at
-	require.True(w.t, w.handleFetches(kafkaTestFetches(w.t, key.destination, key.partition, 0, record)))
+	require.True(w.t, w.handleFetches(kafkaTestFetches(key.destination, key.partition, record)))
 }
 
 func delayedConfig(prefetch int) driver.ConsumerConfig {
@@ -68,8 +68,7 @@ func TestPauseEndsOnlyWithoutAnyReason(t *testing.T) {
 			w.fetchAt(key, offset, time.Now())
 		}
 		require.True(t, w.fetchPaused(key), "held head")
-		time.Sleep(10*time.Second + time.Millisecond)
-		synctest.Wait()
+		synctest.Sleep(10*time.Second + time.Millisecond)
 		messages := w.started()
 		require.Len(t, messages, 1)
 		require.True(t, w.fetchPaused(key), "99 records are still queued")
@@ -148,7 +147,7 @@ func TestReadAheadPausesOnBytesAndRecordsAndResumesAtHalf(t *testing.T) {
 				require.False(t, w.fetchPaused(key), "%d records queued", i)
 				record := testRecord(key, int64(i+1))
 				record.Key, record.Value = nil, make([]byte, tc.size)
-				w.handleFetches(kafkaTestFetches(t, testTopic, 0, 0, record))
+				w.handleFetches(kafkaTestFetches(testTopic, 0, record))
 			}
 			for queued := tc.limit; queued > tc.limit/2; queued-- {
 				require.True(t, w.fetchPaused(key), "%d records queued", queued)
@@ -299,13 +298,13 @@ func TestOldHandlerWakesADelayedHead(t *testing.T) {
 		w := newTestWindow(t, cfg)
 		w.runHeadHoldLoop()
 		w.assign(0)
-		w.handleFetches(kafkaTestFetches(t, testTopic, 0, 0, &kgo.Record{Topic: testTopic, Offset: 0}))
+		w.handleFetches(kafkaTestFetches(testTopic, 0, &kgo.Record{Topic: testTopic, Offset: 0}))
 		old := w.started()[0]
 		w.lose(0)
 		w.assign(0)
 		start := time.Now()
 		w.fetchAt(testPartition(0), 1, start)
-		time.Sleep(time.Minute)
+		synctest.Sleep(time.Minute)
 		require.Empty(t, w.received())
 		w.fetchAt(testPartition(0), 2, time.Now())
 		require.ErrorIs(t, ack(old), ErrRevoked)

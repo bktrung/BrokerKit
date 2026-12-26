@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -18,241 +20,204 @@ import (
 )
 
 func TestKafkaBacklogHeadSelection(t *testing.T) {
-	t.Parallel()
 	oldest := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
 	newer := oldest.Add(time.Second)
-
+	orders := backlogPartitionProbe{destination: "orders", lag: 1}
+	secondPartition := backlogPartitionProbe{destination: "orders", partition: 1, lag: 1}
+	events := backlogPartitionProbe{destination: "events", lag: 1}
+	record := func(probe backlogPartitionProbe, at time.Time, timestampType int8) kgo.Fetches {
+		return kafkaTestFetches(probe.destination, probe.partition, kafkaTestRecord(t, probe.destination, probe.partition, 0, at, timestampType, false))
+	}
 	for _, tc := range []struct {
 		name       string
 		fetches    kgo.Fetches
-		partitions []backlogPartitionProbe
+		probes     []backlogPartitionProbe
 		wantAt     time.Time
 		wantSource driver.EnqueueSource
 		wantKnown  bool
 	}{
 		{
-			name: "skip below committed",
-			fetches: kafkaTestFetches(t, "orders", 0, 5,
+			"skips below the committed offset, and control records",
+			kafkaTestFetches("orders", 0,
 				kafkaTestRecord(t, "orders", 0, 4, oldest.Add(-time.Second), 0, false),
 				kafkaTestRecord(t, "orders", 0, 5, oldest.Add(-500*time.Millisecond), 0, true),
 				kafkaTestRecord(t, "orders", 0, 6, oldest, 0, false)),
-			partitions: []backlogPartitionProbe{{destination: "orders", partition: 0, lag: 2, committed: 5}},
-			wantAt:     oldest, wantSource: driver.EnqueueSourceProducer, wantKnown: true,
+			[]backlogPartitionProbe{{destination: "orders", lag: 2, committed: 5}},
+			oldest, driver.EnqueueSourceProducer, true,
 		},
 		{
-			name: "oldest across partitions",
-			fetches: append(
-				kafkaTestFetches(t, "orders", 0, 0, kafkaTestRecord(t, "orders", 0, 0, newer, 0, false)),
-				kafkaTestFetches(t, "orders", 1, 0, kafkaTestRecord(t, "orders", 1, 0, oldest, 1, false))...),
-			partitions: []backlogPartitionProbe{
-				{destination: "orders", partition: 0, lag: 1},
-				{destination: "orders", partition: 1, lag: 1},
-			},
-			wantAt: oldest, wantSource: driver.EnqueueSourceBroker, wantKnown: true,
+			"oldest across partitions",
+			append(record(orders, newer, 0), record(secondPartition, oldest, 1)...),
+			[]backlogPartitionProbe{orders, secondPartition},
+			oldest, driver.EnqueueSourceBroker, true,
 		},
 		{
-			name: "shared batch across destinations",
-			fetches: append(
-				kafkaTestFetches(t, "orders", 0, 0, kafkaTestRecord(t, "orders", 0, 0, newer, 0, false)),
-				kafkaTestFetches(t, "events", 0, 0, kafkaTestRecord(t, "events", 0, 0, oldest, 1, false))...),
-			partitions: []backlogPartitionProbe{
-				{destination: "orders", partition: 0, lag: 1},
-				{destination: "events", partition: 0, lag: 1},
-			},
-			wantAt: oldest, wantSource: driver.EnqueueSourceBroker, wantKnown: true,
+			"oldest across destinations",
+			append(record(orders, newer, 0), record(events, oldest, 1)...),
+			[]backlogPartitionProbe{orders, events},
+			oldest, driver.EnqueueSourceBroker, true,
 		},
 		{
-			name: "first partition entry wins",
-			fetches: append(
-				kafkaTestFetches(t, "orders", 0, 0, kafkaTestRecord(t, "orders", 0, 0, oldest, 0, false)),
-				kafkaTestFetches(t, "orders", 0, 0, kafkaTestRecord(t, "orders", 0, 0, newer, 0, false))...),
-			partitions: []backlogPartitionProbe{{destination: "orders", partition: 0, lag: 1}},
-			wantAt:     oldest, wantSource: driver.EnqueueSourceProducer, wantKnown: true,
+			"first entry of a partition wins",
+			append(record(orders, oldest, 0), record(orders, newer, 0)...),
+			[]backlogPartitionProbe{orders},
+			oldest, driver.EnqueueSourceProducer, true,
 		},
 		{
-			name: "unreadable partition unknown",
-			fetches: append(
-				kafkaTestFetches(t, "orders", 0, 0, kafkaTestRecord(t, "orders", 0, 0, oldest, 0, false)),
-				kafkaTestFetchError("orders", 1, errKafkaBacklogProbe)...),
-			partitions: []backlogPartitionProbe{
-				{destination: "orders", partition: 0, lag: 1},
-				{destination: "orders", partition: 1, lag: 1},
-			},
+			"unreadable partition",
+			append(record(orders, oldest, 0), kafkaTestFetchError("orders", 1, errKafkaBacklogProbe)...),
+			[]backlogPartitionProbe{orders, secondPartition},
+			time.Time{},
+			driver.EnqueueSourceUnknown, false,
 		},
-		{
-			name:       "zero lag skips probe",
-			partitions: []backlogPartitionProbe{{destination: "orders", partition: 0}},
-		},
+		{"no lag", nil, []backlogPartitionProbe{{destination: "orders"}}, time.Time{}, driver.EnqueueSourceUnknown, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			at, src, known := selectKafkaBacklogHead(indexBacklogFetches(tc.fetches), tc.partitions)
-			if known != tc.wantKnown || (!known && (!at.IsZero() || src != driver.EnqueueSourceUnknown)) {
-				t.Fatalf("got (%v, %v, %t), want (%v, %v, %t)", at, src, known, tc.wantAt, tc.wantSource, tc.wantKnown)
-			}
-			if known && (!at.Equal(tc.wantAt) || src != tc.wantSource) {
-				t.Fatalf("got (%v, %v), want (%v, %v)", at, src, tc.wantAt, tc.wantSource)
-			}
+			at, source, known := selectKafkaBacklogHead(indexBacklogFetches(tc.fetches), tc.probes)
+			require.Equal(t, tc.wantKnown, known)
+			require.True(t, at.Equal(tc.wantAt), "head at %v, want %v", at, tc.wantAt)
+			require.Equal(t, tc.wantSource, source)
 		})
 	}
 }
 
-func TestKafkaOffsetSnapshotLagAndProbesClampsToStart(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name               string
-		start, end, commit int64
-		wantLag, wantComm  int64
-		wantProbe          bool
-	}{
-		{"retained only", 100, 110, 10, 10, 100, true},
-		{"fully purged", 110, 110, 10, 0, 0, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			snap := kafkaOffsetSnapshot{
-				destinations: []string{"orders"},
-				starts:       kadm.ListedOffsets{"orders": {0: {Offset: tc.start}}},
-				ends:         kadm.ListedOffsets{"orders": {0: {Offset: tc.end}}},
-				committed:    kadm.OffsetResponses{"orders": {0: {Offset: kadm.Offset{At: tc.commit}}}},
-			}
-			lag, probes, err := snap.lagAndProbes("test")
-			if err != nil || lag["orders"] != tc.wantLag || (len(probes["orders"]) > 0) != tc.wantProbe {
-				t.Fatalf("lag=%v probes=%v err=%v", lag, probes, err)
-			}
-			if tc.wantProbe && probes["orders"][0].committed != tc.wantComm {
-				t.Fatalf("committed = %d, want %d", probes["orders"][0].committed, tc.wantComm)
-			}
-		})
+func TestKafkaOffsetSnapshotLagAndProbes(t *testing.T) {
+	offsets := func(partitions ...int64) kadm.ListedOffsets {
+		listed := make(map[int32]kadm.ListedOffset)
+		for partition, offset := range partitions {
+			listed[int32(partition)] = kadm.ListedOffset{Offset: offset}
+		}
+		return kadm.ListedOffsets{"orders": listed}
 	}
+	// The group committed offset 10.
+	read := func(starts, ends kadm.ListedOffsets) (int64, []backlogPartitionProbe, error) {
+		lag, probes, err := kafkaOffsetSnapshot{
+			destinations: []string{"orders"}, starts: starts, ends: ends,
+			committed: kadm.OffsetResponses{"orders": {0: {Offset: kadm.Offset{At: 10}}}},
+		}.lagAndProbes("backlog")
+		return lag["orders"], probes["orders"], err
+	}
+	t.Run("the next records are gone", func(t *testing.T) {
+		lag, probes, err := read(offsets(100), offsets(110))
+		require.NoError(t, err)
+		require.EqualValues(t, 10, lag)
+		require.Equal(t, []backlogPartitionProbe{{destination: "orders", lag: 10, committed: 100}}, probes)
+	})
+	t.Run("every record is gone", func(t *testing.T) {
+		lag, probes, err := read(offsets(110), offsets(110))
+		require.NoError(t, err)
+		require.Zero(t, lag)
+		require.Empty(t, probes)
+	})
+	t.Run("a partition was added between the two reads", func(t *testing.T) {
+		_, _, err := read(offsets(0), offsets(5, 3))
+		require.ErrorIs(t, err, errOffsetSnapshotMismatch)
+		requireKind(t, driver.KindTransient, err)
+	})
+	t.Run("no start offsets", func(t *testing.T) {
+		_, _, err := read(nil, offsets(5))
+		requireKind(t, driver.KindNotFound, err)
+	})
 }
 
 func TestPollKafkaBacklogErrorHandling(t *testing.T) {
-	t.Parallel()
 	t.Run("stops on partition error", func(t *testing.T) {
-		cl := &kafkaBacklogPoller{batches: []kgo.Fetches{kafkaTestFetchError("orders", 1, errKafkaBacklogProbe), nil}}
-		fetches := pollKafkaBacklog(context.Background(), cl, map[partitionKey]struct{}{{destination: "orders", partition: 1}: {}})
-		if cl.polls != 1 {
-			t.Fatalf("polls = %d, want 1", cl.polls)
-		}
-		if _, _, known := selectKafkaBacklogHead(indexBacklogFetches(fetches), []backlogPartitionProbe{{destination: "orders", partition: 1, lag: 1}}); known {
-			t.Fatal("partition error produced known head")
-		}
+		poller := &kafkaBacklogPoller{batches: []kgo.Fetches{kafkaTestFetchError("orders", 1, errKafkaBacklogProbe), nil}}
+		fetches := pollKafkaBacklog(context.Background(), poller, map[partitionKey]struct{}{{destination: "orders", partition: 1}: {}})
+		require.Equal(t, 1, poller.polls)
+		_, _, known := selectKafkaBacklogHead(indexBacklogFetches(fetches), []backlogPartitionProbe{{destination: "orders", partition: 1, lag: 1}})
+		require.False(t, known)
 	})
 	t.Run("isolates error across destinations", func(t *testing.T) {
-		ts := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
-		cl := &kafkaBacklogPoller{batches: []kgo.Fetches{
+		at := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+		poller := &kafkaBacklogPoller{batches: []kgo.Fetches{
 			kafkaTestFetchError("bad", 0, errKafkaBacklogProbe),
-			kafkaTestFetches(t, "healthy", 0, 0, kafkaTestRecord(t, "healthy", 0, 0, ts, 0, false)),
+			kafkaTestFetches("healthy", 0, kafkaTestRecord(t, "healthy", 0, 0, at, 0, false)),
 		}}
-		fetches := pollKafkaBacklog(context.Background(), cl, map[partitionKey]struct{}{
+		index := indexBacklogFetches(pollKafkaBacklog(context.Background(), poller, map[partitionKey]struct{}{
 			{destination: "bad"}: {}, {destination: "healthy"}: {},
-		})
-		idx := indexBacklogFetches(fetches)
-		if _, _, badKnown := selectKafkaBacklogHead(idx, []backlogPartitionProbe{{destination: "bad", lag: 1}}); badKnown || cl.polls != 2 {
-			t.Fatalf("badKnown=%t polls=%d", badKnown, cl.polls)
-		}
-		if at, _, ok := selectKafkaBacklogHead(idx, []backlogPartitionProbe{{destination: "healthy", lag: 1}}); !ok || !at.Equal(ts) {
-			t.Fatalf("healthy = (%v, %t), want (%v, true)", at, ok, ts)
-		}
+		}))
+		require.Equal(t, 2, poller.polls)
+		_, _, known := selectKafkaBacklogHead(index, []backlogPartitionProbe{{destination: "bad", lag: 1}})
+		require.False(t, known)
+		head, _, known := selectKafkaBacklogHead(index, []backlogPartitionProbe{{destination: "healthy", lag: 1}})
+		require.True(t, known)
+		require.True(t, head.Equal(at), "head at %v", head)
 	})
-	t.Run("nil conn and invalid options", func(t *testing.T) {
-		if _, err := (&consumer{}).readKafkaOffsetSnapshot(context.Background(), "backlog"); err == nil {
-			t.Fatal("expected error for nil conn")
-		} else if k, ok := driver.Classify(err); !ok || k != driver.KindFatal {
-			t.Fatalf("kind = (%v, %t), want fatal", k, ok)
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		c := &consumer{
-			conn:              &conn{clientOpts: []kgo.Opt{noDialKafkaOption(), kgo.ConsumerGroup("bad")}},
-			pollCtx:           t.Context(),
-			backlogProbeToken: make(chan struct{}, 1),
-		}
-		t.Cleanup(c.closeBacklogClient)
-		if _, err := c.probeBacklog(ctx, kafkaTestBacklogProbes()); err == nil {
-			t.Fatal("expected error for invalid opts")
-		} else if k, ok := driver.Classify(err); !ok || k != driver.KindFatal {
-			t.Fatalf("kind = (%v, %t), want fatal", k, ok)
-		}
+	t.Run("nil conn", func(t *testing.T) {
+		_, err := (&consumer{}).readKafkaOffsetSnapshot(context.Background(), "backlog")
+		requireKind(t, driver.KindFatal, err)
 	})
-	t.Run("bounds missing topic retry", func(t *testing.T) {
-		start := time.Now()
-		_, err := listKafkaOffsetsWithTimeout(context.Background(), clock.NewReal(), 120*time.Millisecond, func(context.Context) (kadm.ListedOffsets, error) {
-			return nil, kerr.UnknownTopicOrPartition
+	t.Run("invalid client options", func(t *testing.T) {
+		c := newBacklogConsumer(t, kgo.ConsumerGroup("a group cannot read chosen partitions"))
+		_, err := c.probeBacklog(context.Background(), kafkaTestBacklogProbes())
+		requireKind(t, driver.KindFatal, err)
+	})
+	timed(t, "bounds missing topic retry", func(t *testing.T) {
+		const limit = 120 * time.Millisecond
+		within(t, limit, func() {
+			_, err := listKafkaOffsetsWithTimeout(context.Background(), clock.NewReal(), limit, func(context.Context) (kadm.ListedOffsets, error) {
+				return nil, kerr.UnknownTopicOrPartition
+			})
+			require.ErrorIs(t, err, kerr.UnknownTopicOrPartition)
 		})
-		if !errors.Is(err, kerr.UnknownTopicOrPartition) || time.Since(start) > 2*time.Second {
-			t.Fatalf("err=%v elapsed=%s", err, time.Since(start))
-		}
 	})
 }
 
+// newBacklogConsumer returns a consumer that has only what a backlog probe needs.
+func newBacklogConsumer(t *testing.T, opts ...kgo.Opt) *consumer {
+	c := &consumer{
+		conn:              &conn{clientOpts: append(opts, noDialKafkaOption())},
+		pollCtx:           t.Context(),
+		backlogProbeToken: make(chan struct{}, 1),
+	}
+	t.Cleanup(c.closeBacklogClient)
+	return c
+}
+
 func TestKafkaBacklogProbeOwnership(t *testing.T) {
-	t.Parallel()
-	probes := kafkaTestBacklogProbes()
 	// A read whose context ends must not wait for the probe that owns the client. That owner may
 	// be stuck on an unreachable partition for much longer than the caller allows.
-	t.Run("gives up while held", func(t *testing.T) {
-		c := &consumer{conn: &conn{clientOpts: []kgo.Opt{noDialKafkaOption()}}, pollCtx: t.Context(), backlogProbeToken: make(chan struct{}, 1)}
+	timed(t, "gives up while held", func(t *testing.T) {
+		c := newBacklogConsumer(t)
 		c.backlogProbeToken <- struct{}{}
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan kgo.Fetches, 1)
-		go func() { f, _ := c.probeBacklog(ctx, probes); done <- f }()
-		cancel()
-		select {
-		case f := <-done:
-			if f != nil || c.backlogClient != nil {
-				t.Fatalf("f=%v client=%v", f, c.backlogClient)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("probeBacklog waited on held token")
-		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		within(t, time.Second, func() {
+			fetches, err := c.probeBacklog(ctx, kafkaTestBacklogProbes())
+			require.NoError(t, err)
+			require.Nil(t, fetches)
+		})
+		require.Nil(t, c.backlogClient)
+		<-c.backlogProbeToken
 	})
 	t.Run("returns token when already canceled", func(t *testing.T) {
-		c := &consumer{conn: &conn{clientOpts: []kgo.Opt{noDialKafkaOption()}}, pollCtx: t.Context(), backlogProbeToken: make(chan struct{}, 1)}
+		c := newBacklogConsumer(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
 		// The token is free and the context has ended, so select picks a branch at random. The
 		// loop covers the branch that takes the token, which must give it back without probing.
-		for i := range 50 {
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-			if f, err := c.probeBacklog(ctx, probes); f != nil || err != nil || c.backlogClient != nil {
-				t.Fatalf("iter %d: f=%v err=%v client=%v", i, f, err, c.backlogClient)
-			}
-			select {
-			case c.backlogProbeToken <- struct{}{}:
-				<-c.backlogProbeToken
-			default:
-				t.Fatal("token not returned")
-			}
+		for range 50 {
+			fetches, err := c.probeBacklog(ctx, kafkaTestBacklogProbes())
+			require.NoError(t, err)
+			require.Nil(t, fetches)
+			require.Nil(t, c.backlogClient)
+			require.Empty(t, c.backlogProbeToken, "token not returned")
 		}
 	})
-	t.Run("takes ownership after release", func(t *testing.T) {
-		created := make(chan struct{}, 1)
-		c := &consumer{
-			conn:              &conn{clientOpts: []kgo.Opt{noDialKafkaOption(), kgo.WithHooks(kafkaTestNewClientHook{created: created})}},
-			pollCtx:           t.Context(),
-			backlogProbeToken: make(chan struct{}, 1),
-		}
-		c.backlogProbeToken <- struct{}{}
-		<-c.backlogProbeToken
+	timed(t, "holds the token while it polls", func(t *testing.T) {
+		c := newBacklogConsumer(t)
 		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		done := make(chan struct{})
-		go func() { defer close(done); _, _ = c.probeBacklog(ctx, probes) }()
-		select {
-		// A new client shows that the probe took the token and started.
-		case <-created:
-		case <-time.After(time.Second):
-			t.Fatal("probe client not created")
-		}
+		probed := inBackground(func() error { _, err := c.probeBacklog(ctx, kafkaTestBacklogProbes()); return err })
+		requireBlocked(t, probed)
+		require.Len(t, c.backlogProbeToken, 1)
 		cancel()
-		select {
-		case <-done:
-		case <-time.After(time.Second):
-			t.Fatal("probe did not stop")
-		}
+		require.NoError(t, <-probed)
+		require.Empty(t, c.backlogProbeToken)
+		require.NotNil(t, c.backlogClient)
 		c.closeBacklogClient()
-		if c.backlogClient != nil || c.backlogPartitions != nil {
-			t.Fatal("closeBacklogClient left state")
-		}
+		require.Nil(t, c.backlogClient)
+		require.Nil(t, c.backlogPartitions)
 	})
 }
 
@@ -277,86 +242,43 @@ func (p *kafkaBacklogPoller) RemoveConsumePartitions(partitions map[string][]int
 }
 
 func TestPollKafkaBacklogBoundsRetainedFetches(t *testing.T) {
-	t.Parallel()
 	firstAt := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
 	batches := make([]kgo.Fetches, 100)
 	for i := range batches {
-		batch := append(
-			kafkaTestFetches(t, "orders", 0, 0, kafkaTestRecord(t, "orders", 0, int64(i), firstAt.Add(time.Duration(i)*time.Second), 0, false)),
-			kafkaTestFetches(t, "unwanted", 0, 0, kafkaTestRecord(t, "unwanted", 0, int64(i), firstAt, 0, false))...,
+		batches[i] = append(
+			kafkaTestFetches("orders", 0, kafkaTestRecord(t, "orders", 0, int64(i), firstAt.Add(time.Duration(i)*time.Second), 0, false)),
+			kafkaTestFetches("unwanted", 0, kafkaTestRecord(t, "unwanted", 0, int64(i), firstAt, 0, false))...,
 		)
-		batches[i] = batch
 	}
 	poller := &kafkaBacklogPoller{batches: batches}
-	wanted := map[partitionKey]struct{}{
-		{destination: "orders", partition: 0}: {},
+	fetches := pollKafkaBacklog(context.Background(), poller, map[partitionKey]struct{}{
+		{destination: "orders"}:               {},
 		{destination: "orders", partition: 1}: {},
-	}
-	fetches := pollKafkaBacklog(context.Background(), poller, wanted)
-	if poller.polls != 101 {
-		t.Fatalf("polls = %d, want 101", poller.polls)
-	}
-	retained := 0
+	})
+	require.Equal(t, 101, poller.polls)
+	var retained []string
 	for _, fetch := range fetches {
 		for _, topic := range fetch.Topics {
-			retained += len(topic.Partitions)
-			if topic.Topic != "orders" {
-				t.Fatalf("retained unwanted topic %q", topic.Topic)
+			for _, partition := range topic.Partitions {
+				retained = append(retained, fmt.Sprint(topic.Topic, "/", partition.Partition))
 			}
 		}
 	}
-	if retained != 1 {
-		t.Fatalf("retained partition entries = %d, want 1", retained)
-	}
-	at, src, ok := selectKafkaBacklogHead(indexBacklogFetches(fetches), []backlogPartitionProbe{{destination: "orders", partition: 0, lag: 1}})
-	if !ok || !at.Equal(firstAt) || src != driver.EnqueueSourceProducer {
-		t.Fatalf("head = (%v, %v, %t), want (%v, producer, true)", at, src, ok, firstAt)
-	}
-	if len(poller.removed) != 1 || len(poller.removed[0]["orders"]) != 1 || poller.removed[0]["orders"][0] != 0 {
-		t.Fatalf("RemoveConsumePartitions calls = %v, want single removal of orders[0]", poller.removed)
-	}
-}
-
-func TestKafkaOffsetSnapshotPartitionGrowthIsTransient(t *testing.T) {
-	t.Parallel()
-	snap := kafkaOffsetSnapshot{
-		destinations: []string{"orders"},
-		starts:       kadm.ListedOffsets{"orders": {0: {Offset: 0}}},
-		ends:         kadm.ListedOffsets{"orders": {0: {Offset: 5}, 1: {Offset: 3}}},
-	}
-	_, _, err := snap.lagAndProbes("backlog")
-	if kind, ok := driver.Classify(err); !ok || kind != driver.KindTransient || !errors.Is(err, errOffsetSnapshotMismatch) {
-		t.Fatalf("lagAndProbes = %v (kind=%v ok=%t), want transient snapshot mismatch", err, kind, ok)
-	}
-
-	missingSnap := kafkaOffsetSnapshot{
-		destinations: []string{"orders"},
-		starts:       kadm.ListedOffsets{},
-		ends:         kadm.ListedOffsets{"orders": {0: {Offset: 5}}},
-	}
-	_, _, err = missingSnap.lagAndProbes("backlog")
-	if kind, ok := driver.Classify(err); !ok || kind != driver.KindNotFound {
-		t.Fatalf("lagAndProbes(missing start) = %v (kind=%v ok=%t), want not_found", err, kind, ok)
-	}
+	require.Equal(t, []string{"orders/0"}, retained)
+	at, source, known := selectKafkaBacklogHead(indexBacklogFetches(fetches), []backlogPartitionProbe{{destination: "orders", lag: 1}})
+	require.True(t, known)
+	require.True(t, at.Equal(firstAt), "head at %v", at)
+	require.Equal(t, driver.EnqueueSourceProducer, source)
+	require.Equal(t, []map[string][]int32{{"orders": {0}}}, poller.removed)
 }
 
 func kafkaTestBacklogProbes() map[string][]backlogPartitionProbe {
 	return map[string][]backlogPartitionProbe{"orders": {{destination: "orders", partition: 0, lag: 1}}}
 }
 
-type kafkaTestNewClientHook struct{ created chan struct{} }
-
-func (h kafkaTestNewClientHook) OnNewClient(*kgo.Client) {
-	select {
-	case h.created <- struct{}{}:
-	default:
-	}
-}
-
 var errKafkaBacklogProbe = errors.New("backlog probe failed")
 
-func kafkaTestFetches(t *testing.T, topic string, partition int32, _ int64, records ...*kgo.Record) kgo.Fetches {
-	t.Helper()
+func kafkaTestFetches(topic string, partition int32, records ...*kgo.Record) kgo.Fetches {
 	return kgo.Fetches{{Topics: []kgo.FetchTopic{{Topic: topic, Partitions: []kgo.FetchPartition{{Partition: partition, Records: records}}}}}}
 }
 
