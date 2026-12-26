@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -22,19 +25,53 @@ type fakeConfirmation struct {
 }
 
 func unresolved() *fakeConfirmation { return &fakeConfirmation{done: make(chan struct{})} }
+
 func resolved(acked bool) *fakeConfirmation {
 	c := &fakeConfirmation{done: make(chan struct{}), acked: acked}
 	close(c.done)
 	return c
 }
+
 func (f *fakeConfirmation) Done() <-chan struct{} { return f.done }
 func (f *fakeConfirmation) Acked() bool           { return f.acked }
+
 func (f *fakeConfirmation) WaitContext(ctx context.Context) (bool, error) {
 	select {
 	case <-f.done:
 		return f.acked, nil
 	case <-ctx.Done():
 		return false, ctx.Err()
+	}
+}
+
+type watcherFixture struct {
+	conn    *conn
+	returns chan amqp.Return
+	closes  chan *amqp.Error
+	watcher *publishWatcher
+}
+
+func newWatcherFixture(t *testing.T) *watcherFixture {
+	t.Helper()
+	fx := &watcherFixture{conn: &conn{}, returns: make(chan amqp.Return, 16), closes: make(chan *amqp.Error, 1)}
+	fx.watcher = startPublishWatcher(fx.conn, fx.returns, fx.closes)
+	return fx
+}
+
+// shutDown follows the client's order on a channel shutdown: the close reason first, then the
+// returns.
+func (f *watcherFixture) shutDown(reason *amqp.Error) {
+	if reason != nil {
+		f.closes <- reason
+	}
+	close(f.closes)
+	close(f.returns)
+}
+
+func mustRegister(t *testing.T, w *publishWatcher, ids ...string) {
+	t.Helper()
+	if busy, live := w.register(ids); !live || busy != nil {
+		t.Fatalf("register(%q) = (busy=%v, live=%t)", ids, busy, live)
 	}
 }
 
@@ -49,11 +86,6 @@ func segmentMessage(index int, id, exchange string, confirm publishConfirmation)
 	return outboundMessage{index: index, exchange: exchange, publishing: amqp.Publishing{MessageId: id}, confirm: confirm}
 }
 
-func isAMQPCode(err error, code int) bool {
-	var amqpErr *amqp.Error
-	return errors.As(err, &amqpErr) && amqpErr.Code == code
-}
-
 // The cancelled message is still in flight, so the broker can yet return it. If its id were free at
 // once, a retry copy with the same id could register it and be failed by that return.
 func TestDecideHoldsACancelledCallsIDsUntilResolved(t *testing.T) {
@@ -61,7 +93,7 @@ func TestDecideHoldsACancelledCallsIDsUntilResolved(t *testing.T) {
 	msg := segmentMessage(0, "held", "", inFlight)
 	p, ch, fx := decideFixture(t, msg)
 	defer fx.shutDown(nil)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	failed := make(map[int]error)
 	outcome := p.decide(ctx, ch, []outboundMessage{msg}, nil, writeResult{}, failed)
@@ -73,227 +105,176 @@ func TestDecideHoldsACancelledCallsIDsUntilResolved(t *testing.T) {
 		t.Fatalf("register held id = (busy=%v, live=%t)", busy, live)
 	}
 	close(inFlight.done)
-	select {
-	case <-busy:
-	case <-time.After(5 * time.Second):
-		t.Fatal("id stayed held after confirmation resolved")
-	}
+	await(t, busy, "the resolved confirmation to free the id")
 	mustRegister(t, ch.watcher, "held")
 }
 
 func TestDecideCloseHandling(t *testing.T) {
-	t.Run("republishes unblamed segment", func(t *testing.T) {
-		acked := segmentMessage(0, "acked", "", resolved(true))
-		lost := segmentMessage(1, "lost", "", resolved(false))
-		unwritten := segmentMessage(2, "unwritten", "", nil)
-		p, ch, fx := decideFixture(t, acked, lost, unwritten)
-		fx.shutDown(&amqp.Error{Code: 404, Server: true, Reason: "NOT_FOUND - no exchange 'elsewhere' in vhost '/'"})
-		failed := make(map[int]error)
-		out := p.decide(context.Background(), ch, []outboundMessage{acked, lost}, []outboundMessage{unwritten}, writeResult{err: classify("publish", driver.KindTransient, amqp.ErrClosed)}, failed)
-		if out.err != nil || len(failed) != 0 || len(out.republish) != 2 || out.republish[0].index != 1 || out.republish[1].index != 2 {
-			t.Fatalf("decide = %+v failed=%v", out, failed)
-		}
-	})
-	t.Run("fails blamed segment", func(t *testing.T) {
-		refused := segmentMessage(0, "refused", "missing", resolved(false))
-		neighbour := segmentMessage(1, "neighbour", "", resolved(false))
-		p, ch, fx := decideFixture(t, refused, neighbour)
-		fx.shutDown(&amqp.Error{Code: 404, Server: true, Reason: "NOT_FOUND - no exchange 'missing' in vhost '/'"})
-		failed := make(map[int]error)
-		out := p.decide(context.Background(), ch, []outboundMessage{refused, neighbour}, nil, writeResult{}, failed)
-		if len(out.republish) != 0 || out.err == nil || !isAMQPCode(failed[0], 404) || !errors.Is(failed[1], amqp.ErrClosed) {
-			t.Fatalf("decide = %+v failed=%v", out, failed)
-		}
-	})
-	// Republishing the lost message would put it behind one the call sent later.
-	t.Run("keeps order over republishing", func(t *testing.T) {
-		lost := segmentMessage(0, "lost", "", resolved(false))
-		acked := segmentMessage(1, "acked", "", resolved(true))
-		p, ch, fx := decideFixture(t, lost, acked)
-		fx.shutDown(&amqp.Error{Code: 404, Server: true, Reason: "NOT_FOUND - no exchange 'elsewhere' in vhost '/'"})
-		failed := make(map[int]error)
-		out := p.decide(context.Background(), ch, []outboundMessage{lost, acked}, nil, writeResult{}, failed)
-		if kind, ok := driver.Classify(failed[0]); len(out.republish) != 0 || !ok || kind != driver.KindTransient || failed[1] != nil {
-			t.Fatalf("decide = %+v failed=%v", out, failed)
-		}
-	})
-	// The client marks a channel closed before it sends the notification. Deciding in that gap would
-	// see an open channel and fail the unwritten message instead of republishing it.
-	t.Run("waits for close after failed write", func(t *testing.T) {
+	elsewhere := &amqp.Error{Code: 404, Server: true, Reason: "NOT_FOUND - no exchange 'elsewhere' in vhost '/'"}
+	unnamed := &amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - denied"}
+	message := func(index int, exchange string, confirm publishConfirmation) outboundMessage {
+		return segmentMessage(index, fmt.Sprintf("mine-%d", index), exchange, confirm)
+	}
+	acked, lost := resolved(true), resolved(false)
+	for _, tc := range []struct {
+		name      string
+		written   []outboundMessage
+		unwritten []outboundMessage
+		shared    bool // another call has a message on the channel
+		reason    *amqp.Error
+		republish []int
+		failed    map[int]driver.Kind
+	}{
+		{
+			name:    "republishes the tail of an unblamed segment",
+			written: []outboundMessage{message(0, "", acked), message(1, "", lost)}, unwritten: []outboundMessage{message(2, "", nil)},
+			reason: elsewhere, republish: []int{1, 2},
+		},
+		{
+			name:    "fails the message a missing exchange blames",
+			written: []outboundMessage{message(0, "missing", lost), message(1, "", lost)},
+			reason:  &amqp.Error{Code: 404, Server: true, Reason: "NOT_FOUND - no exchange 'missing' in vhost '/'"},
+			failed:  map[int]driver.Kind{0: driver.KindNotFound, 1: driver.KindTransient},
+		},
+		{
+			name:    "fails the message a refused exchange blames",
+			written: []outboundMessage{message(0, "denied", lost), message(1, "allowed", lost)},
+			reason:  &amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - access to exchange 'denied' in vhost '/' refused for user 'app'"},
+			failed:  map[int]driver.Kind{0: driver.KindPermission, 1: driver.KindTransient},
+		},
+		{
+			// Republishing the lost message would put it behind one the call sent later.
+			name:    "keeps order over republishing",
+			written: []outboundMessage{message(0, "", lost), message(1, "", acked)},
+			reason:  elsewhere, failed: map[int]driver.Kind{0: driver.KindTransient},
+		},
+		{
+			name:    "ignores a close after everything was decided",
+			written: []outboundMessage{message(0, "", acked)},
+			reason:  &amqp.Error{Code: 320, Server: true, Reason: "CONNECTION_FORCED - broker forced connection closure"},
+		},
+		{
+			name:    "republishes several messages after a 403 that names none",
+			written: []outboundMessage{message(0, "a", lost), message(1, "b", lost)},
+			reason:  unnamed, republish: []int{0, 1},
+		},
+		{
+			name:    "republishes one message after a 403 that may be another call's",
+			written: []outboundMessage{message(0, "a", lost)}, shared: true,
+			reason: unnamed, republish: []int{0},
+		},
+		{
+			name:    "fails the only message on the channel after a 403",
+			written: []outboundMessage{message(0, "a", lost)},
+			reason:  unnamed, failed: map[int]driver.Kind{0: driver.KindPermission},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, ch, fx := decideFixture(t, slices.Concat(tc.written, tc.unwritten)...)
+			if tc.shared {
+				mustRegister(t, fx.watcher, "another call's")
+			}
+			fx.shutDown(tc.reason)
+			var result writeResult
+			if len(tc.unwritten) != 0 {
+				result.err = classify("publish", driver.KindTransient, amqp.ErrClosed)
+			}
+			errs := make(map[int]error)
+			out := p.decide(t.Context(), ch, tc.written, tc.unwritten, result, errs)
+			var republish []int
+			for _, item := range out.republish {
+				republish = append(republish, item.index)
+			}
+			failed := make(map[int]driver.Kind)
+			for index, err := range errs {
+				kind, ok := driver.Classify(err)
+				if !ok {
+					t.Errorf("message %d failed with an unclassified error: %v", index, err)
+				}
+				failed[index] = kind
+			}
+			if !slices.Equal(republish, tc.republish) || !maps.Equal(failed, tc.failed) || (out.err != nil) != (len(tc.failed) != 0) {
+				t.Fatalf("republish=%v failed=%v err=%v, want republish=%v failed=%v", republish, errs, out.err, tc.republish, tc.failed)
+			}
+		})
+	}
+}
+
+// The client marks a channel closed before it sends the notification. Deciding in that gap would see
+// an open channel and fail the unwritten message instead of republishing it.
+func TestDecideWaitsForTheCloseReasonAfterAFailedWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
 		unwritten := segmentMessage(0, "unwritten", "", nil)
 		p, ch, fx := decideFixture(t, unwritten)
-		decided := make(chan segmentOutcome, 1)
 		failed := make(map[int]error)
-		go func() {
-			decided <- p.decide(context.Background(), ch, nil, []outboundMessage{unwritten}, writeResult{err: classify("publish", driver.KindTransient, amqp.ErrClosed)}, failed)
-		}()
-		select {
-		case out := <-decided:
-			t.Fatalf("decide returned %+v before close", out)
-		case <-time.After(50 * time.Millisecond):
-		}
+		decided := async(func() segmentOutcome {
+			return p.decide(t.Context(), ch, nil, []outboundMessage{unwritten}, writeResult{err: classify("publish", driver.KindTransient, amqp.ErrClosed)}, failed)
+		})
+		synctest.Wait()
+		early := len(decided) != 0
 		fx.shutDown(&amqp.Error{Code: 404, Server: true, Reason: "NOT_FOUND - no exchange 'elsewhere' in vhost '/'"})
-		if out := <-decided; out.err != nil || len(failed) != 0 || len(out.republish) != 1 {
-			t.Fatalf("decide = %+v failed=%v", out, failed)
-		}
-	})
-	t.Run("ignores close after all decided", func(t *testing.T) {
-		acked := segmentMessage(0, "acked", "", resolved(true))
-		p, ch, fx := decideFixture(t, acked)
-		fx.shutDown(&amqp.Error{Code: 320, Server: true, Reason: "CONNECTION_FORCED - broker forced connection closure"})
-		failed := make(map[int]error)
-		if out := p.decide(context.Background(), ch, []outboundMessage{acked}, nil, writeResult{}, failed); out.err != nil || len(out.republish) != 0 || len(failed) != 0 {
-			t.Fatalf("decide = %+v failed=%v", out, failed)
-		}
-	})
-	t.Run("isolates matched 403 exchange refusal", func(t *testing.T) {
-		culprit := segmentMessage(0, "culprit", "denied", resolved(false))
-		bystander := segmentMessage(1, "bystander", "allowed", resolved(false))
-		p, ch, fx := decideFixture(t, culprit, bystander)
-		fx.shutDown(&amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - access to exchange 'denied' in vhost '/' refused for user 'app'"})
-		failed := make(map[int]error)
-		out := p.decide(context.Background(), ch, []outboundMessage{culprit, bystander}, nil, writeResult{}, failed)
-		if len(out.republish) != 0 {
-			t.Fatalf("expected no republish when culprit present, got %+v", out)
-		}
-		if kind, ok := driver.Classify(failed[0]); !ok || kind != driver.KindPermission {
-			t.Fatalf("culprit = %v (kind=%v), want KindPermission", failed[0], kind)
-		}
-		if kind, ok := driver.Classify(failed[1]); !ok || kind != driver.KindTransient {
-			t.Fatalf("bystander = %v (kind=%v), want KindTransient", failed[1], kind)
-		}
-	})
-	t.Run("republishes unmatched 403 on multi-message segment", func(t *testing.T) {
-		first := segmentMessage(0, "first", "a", resolved(false))
-		second := segmentMessage(1, "second", "b", resolved(false))
-		p, ch, fx := decideFixture(t, first, second)
-		fx.shutDown(&amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - denied"})
-		failed := make(map[int]error)
-		out := p.decide(context.Background(), ch, []outboundMessage{first, second}, nil, writeResult{}, failed)
-		if out.err != nil || len(failed) != 0 || len(out.republish) != 2 {
-			t.Fatalf("decide = %+v failed=%v, want republish of 2", out, failed)
-		}
-	})
-	t.Run("republishes unmatched 403 on shared channel", func(t *testing.T) {
-		mine := segmentMessage(0, "mine", "a", resolved(false))
-		other := segmentMessage(1, "other", "b", resolved(false))
-		p, ch, fx := decideFixture(t, mine)
-		mustRegister(t, fx.watcher, other.publishing.MessageId)
-		fx.shutDown(&amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - denied"})
-		failed := make(map[int]error)
-		out := p.decide(context.Background(), ch, []outboundMessage{mine}, nil, writeResult{}, failed)
-		if out.err != nil || len(failed) != 0 || len(out.republish) != 1 {
-			t.Fatalf("decide = %+v failed=%v, want republish of 1", out, failed)
-		}
-	})
-	t.Run("unmatched 403 fails single unshared caller with KindPermission", func(t *testing.T) {
-		sole := segmentMessage(0, "sole", "denied", resolved(false))
-		p, ch, fx := decideFixture(t, sole)
-		fx.shutDown(&amqp.Error{Code: 403, Server: true, Reason: "ACCESS_REFUSED - denied"})
-		failed := make(map[int]error)
-		out := p.decide(context.Background(), ch, []outboundMessage{sole}, nil, writeResult{}, failed)
-		if len(out.republish) != 0 {
-			t.Fatalf("unexpected republish: %+v", out)
-		}
-		if kind, ok := driver.Classify(failed[0]); !ok || kind != driver.KindPermission {
-			t.Fatalf("sole = %v (kind=%v), want KindPermission", failed[0], kind)
+		if out := <-decided; early || out.err != nil || len(failed) != 0 || len(out.republish) != 1 {
+			t.Fatalf("decide = %+v failed=%v, before the close reason: %t", out, failed, early)
 		}
 	})
 }
 
 func TestProducerCloseIsBoundedByItsContext(t *testing.T) {
-	p := &producer{conn: &conn{}}
-	if !p.enter() {
-		t.Fatal("enter on open producer refused")
-	}
-	defer p.exit()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- p.Close(ctx) }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Close waited past context deadline")
-	}
-	if p.enter() {
-		t.Fatal("enter on closed producer admitted publish")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		p := &producer{conn: &conn{}}
+		if !p.enter() {
+			t.Fatal("an open producer refused a publish")
+		}
+		defer p.exit()
+		start := time.Now()
+		_ = p.Close(within(t, time.Second))
+		if waited := time.Since(start); waited != time.Second {
+			t.Fatalf("Close waited %s for the publish in flight, want until its deadline after 1s", waited)
+		}
+		if err := p.Publish(t.Context(), driver.OutboundMessage{Destination: "orders"}); !isTransient(err, amqp.ErrClosed) {
+			t.Fatalf("Publish on a closed producer = %v, want a transient closed error", err)
+		}
+	})
 }
 
 // AMQP puts a one-byte length before a short string, so 255 bytes fit and 256 do not. The client
 // finds out only after the method frame is on the wire and then shuts the whole connection down, so
 // the refusal has to happen here. The error must not repeat the value.
 func TestAmqpPublishingShortStringAndHeaderKeyLimits(t *testing.T) {
-	for _, prop := range []struct {
-		name, key string
-		value     func(amqp.Publishing) string
+	const prefix = "cloudEvents:"
+	atLimit := strings.Repeat("x", 255)
+	key := atLimit[len(prefix):]
+	message := func(key, value string) driver.OutboundMessage {
+		return driver.OutboundMessage{Headers: []driver.Header{{Key: key, Value: []byte(value)}}}
+	}
+	for _, tc := range []struct {
+		name         string
+		fits, over   driver.OutboundMessage
+		want, reason string
+		value        func(amqp.Publishing) any
 	}{
-		{"CorrelationId", wire.CorrelationID, func(p amqp.Publishing) string { return p.CorrelationId }},
-		{"MessageId", wire.ID, func(p amqp.Publishing) string { return p.MessageId }},
-		{"Type", wire.Type, func(p amqp.Publishing) string { return p.Type }},
-		{"ContentType", wire.DataContentType, func(p amqp.Publishing) string { return p.ContentType }},
+		{"CorrelationId", message(wire.CorrelationID, atLimit), message(wire.CorrelationID, atLimit+"x"), atLimit, "property CorrelationId is 256 bytes", func(p amqp.Publishing) any { return p.CorrelationId }},
+		{"MessageId", message(wire.ID, atLimit), message(wire.ID, atLimit+"x"), atLimit, "property MessageId is 256 bytes", func(p amqp.Publishing) any { return p.MessageId }},
+		{"Type", message(wire.Type, atLimit), message(wire.Type, atLimit+"x"), atLimit, "property Type is 256 bytes", func(p amqp.Publishing) any { return p.Type }},
+		{"ContentType", message(wire.DataContentType, atLimit), message(wire.DataContentType, atLimit+"x"), atLimit, "property ContentType is 256 bytes", func(p amqp.Publishing) any { return p.ContentType }},
+		{"header key", message(key, "value"), message(key+"x", "value"), "value", "header key is 256 bytes", func(p amqp.Publishing) any { return p.Headers[prefix+key] }},
 	} {
-		t.Run(prop.name, func(t *testing.T) {
-			atLimit := strings.Repeat("x", 255)
-			pub, err := amqpPublishing(driver.OutboundMessage{Headers: []driver.Header{{Key: prop.key, Value: []byte(atLimit)}}})
-			if err != nil || prop.value(pub) != atLimit {
-				t.Fatalf("255-byte %s failed: err=%v len=%d", prop.name, err, len(prop.value(pub)))
+		t.Run(tc.name, func(t *testing.T) {
+			if publishing, err := amqpPublishing(tc.fits); err != nil || tc.value(publishing) != tc.want {
+				t.Fatalf("255 bytes = (%v, %v)", tc.value(publishing), err)
 			}
-			over := atLimit + "x"
-			_, err = amqpPublishing(driver.OutboundMessage{Headers: []driver.Header{{Key: prop.key, Value: []byte(over)}}})
-			if kind, ok := driver.Classify(err); err == nil || !ok || kind != driver.KindTooLarge || !strings.Contains(err.Error(), fmt.Sprintf("property %s is 256 bytes", prop.name)) || strings.Contains(err.Error(), over) {
-				t.Fatalf("256-byte %s = %v", prop.name, err)
+			// Every message of this call is refused, so it needs no connection and no channel.
+			failed := make(map[int]error)
+			if consumed, err := (&producer{}).publishSegment(t.Context(), []driver.OutboundMessage{tc.over, tc.over}, 0, failed); err != nil || consumed != 2 || len(failed) != 2 {
+				t.Fatalf("publishSegment = (%d, %v) failed=%v, want both messages refused", consumed, err, failed)
+			}
+			for index, err := range failed {
+				if kind, ok := driver.Classify(err); !ok || kind != driver.KindTooLarge || !strings.Contains(err.Error(), tc.reason) || strings.Contains(err.Error(), key) {
+					t.Errorf("message %d = %v, want %q without the value", index, err, tc.reason)
+				}
 			}
 		})
 	}
-	t.Run("header key limit", func(t *testing.T) {
-		atLimit := strings.Repeat("x", 243)
-		over := atLimit + "x"
-		batch := []driver.OutboundMessage{
-			{Headers: []driver.Header{{Key: atLimit, Value: []byte("before")}}},
-			{Headers: []driver.Header{{Key: over, Value: []byte("refused")}}},
-			{Headers: []driver.Header{{Key: atLimit, Value: []byte("after")}}},
-		}
-		for i, msg := range batch {
-			pub, err := amqpPublishing(msg)
-			if i != 1 {
-				if err != nil || pub.Headers["cloudEvents:"+atLimit] != string(msg.Headers[0].Value) {
-					t.Fatalf("msg %d err=%v", i, err)
-				}
-				continue
-			}
-			if kind, ok := driver.Classify(err); err == nil || !ok || kind != driver.KindTooLarge || !strings.Contains(err.Error(), "header key is 256 bytes") || strings.Contains(err.Error(), over) {
-				t.Fatalf("oversized key err=%v", err)
-			}
-		}
-		failed := make(map[int]error)
-		// A refused segment must need no connection and no channel.
-		if consumed, err := (&producer{}).publishSegment(context.Background(), batch[1:2], 0, failed); err != nil || consumed != 1 {
-			t.Fatalf("publishSegment = (%d, %v)", consumed, err)
-		}
-		if kind, ok := driver.Classify(failed[0]); !ok || kind != driver.KindTooLarge {
-			t.Fatalf("segment refusal = %v", failed[0])
-		}
-	})
-	t.Run("only oversized message in batch refused", func(t *testing.T) {
-		batch := []driver.OutboundMessage{
-			{Destination: "orders", Headers: []driver.Header{{Key: wire.ID, Value: []byte("before")}}},
-			{Destination: "orders", Headers: []driver.Header{{Key: wire.ID, Value: []byte("refused")}, {Key: wire.CorrelationID, Value: []byte(strings.Repeat("x", 256))}}},
-			{Destination: "orders", Headers: []driver.Header{{Key: wire.ID, Value: []byte("after")}}},
-		}
-		for i, msg := range batch {
-			_, err := amqpPublishing(msg)
-			if i != 1 && err != nil {
-				t.Fatalf("msg %d refused: %v", i, err)
-			}
-			if i == 1 {
-				if kind, ok := driver.Classify(err); err == nil || !ok || kind != driver.KindTooLarge {
-					t.Fatalf("msg 1 err=%v", err)
-				}
-			}
-		}
-	})
 }
 
 // Another producer can send a time this SDK cannot read. The dead-letter copy of such a message carries
@@ -414,5 +395,155 @@ func TestPublishingDoesNotShareTheCallersBody(t *testing.T) {
 	copy(body, "after!")
 	if string(publishing.Body) != "before" {
 		t.Fatalf("Body = %q, an abandoned write would send the caller's later data", publishing.Body)
+	}
+}
+
+// The loop reads parkArguments itself, so an argument added there must show up in the message.
+// Durability is a declare flag and not in that table, so its wording is checked separately: a
+// non-durable parking queue loses every parked message on a broker restart.
+func TestParkingFailureRendersEveryDeclareArgument(t *testing.T) {
+	const dest = "orders.deferred"
+	cause := classify("publish", driver.KindNotFound, errors.Join(driver.ErrDestinationMissing, errors.New("rabbitmq: publish returned by broker: 312 NO_ROUTE")))
+	parking := parkQueueName(dest)
+	for _, kind := range []queueKind{queueKindQuorum, queueKindClassic} {
+		t.Run(string(kind), func(t *testing.T) {
+			err := parkingFailure(parking, kind, cause)
+			msg := err.Error()
+			for key, val := range parkArguments(dest, kind) {
+				rendered := fmt.Sprint(val)
+				if s, ok := val.(string); ok {
+					rendered = strconv.Quote(s)
+				}
+				if !strings.Contains(msg, key+"="+rendered) {
+					t.Fatalf("parking failure %q missing %s=%s", msg, key, rendered)
+				}
+			}
+			for _, want := range []string{parking, "declares the queue durable", "TopologyDeclare", "TopologyVerify", "TopologyNone"} {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("parking failure %q missing %q", msg, want)
+				}
+			}
+			if !errors.Is(err, driver.ErrDestinationMissing) {
+				t.Fatalf("parking failure dropped ErrDestinationMissing")
+			}
+		})
+	}
+}
+
+// answerSettle has the state answer a settle directly, as if the request had won the watcher's
+// select over events that are already buffered.
+func answerSettle(returns chan amqp.Return, closes chan *amqp.Error, id string) watcherReply {
+	state := watcherState{registered: map[string]*watcherRegistration{id: {}}, returns: returns, closes: closes}
+	req := watcherRequest{op: watchSettle, ids: []string{id}, reply: make(chan watcherReply, 1)}
+	state.answer(req)
+	return <-req.reply
+}
+
+func TestPublishWatcherAnswersWithBufferedReturn(t *testing.T) {
+	returns := make(chan amqp.Return, 1)
+	returns <- amqp.Return{ReplyCode: 312, ReplyText: "NO_ROUTE", MessageId: "returned"}
+	if reply := answerSettle(returns, make(chan *amqp.Error, 1), "returned"); reply.returned["returned"] == nil {
+		t.Fatalf("settle missed buffered return: %+v", reply)
+	}
+}
+
+func TestPublishWatcherFilesReturnUnderOwnID(t *testing.T) {
+	fx := newWatcherFixture(t)
+	defer fx.shutDown(nil)
+	mustRegister(t, fx.watcher, "call-a-0", "call-a-1")
+	mustRegister(t, fx.watcher, "call-b-0")
+	fx.returns <- amqp.Return{ReplyCode: 312, ReplyText: "NO_ROUTE", MessageId: "call-a-1"}
+	if reply := fx.watcher.settle([]string{"call-b-0"}); len(reply.returned) != 0 || reply.closed {
+		t.Fatalf("call-b saw return: %+v", reply)
+	}
+	reply := fx.watcher.settle([]string{"call-a-0", "call-a-1"})
+	failure := reply.returned["call-a-1"]
+	if kind, ok := driver.Classify(failure); len(reply.returned) != 1 || !errors.Is(failure, driver.ErrDestinationMissing) || !ok || kind != driver.KindNotFound {
+		t.Fatalf("call-a returned = %+v", reply.returned)
+	}
+}
+
+// The refusal must reserve none of the ids, so a waiting call does not hold up others.
+func TestPublishWatcherRefusesHeldID(t *testing.T) {
+	fx := newWatcherFixture(t)
+	defer fx.shutDown(nil)
+	mustRegister(t, fx.watcher, "shared")
+	busy, live := fx.watcher.register([]string{"fresh", "shared"})
+	if !live || busy == nil {
+		t.Fatalf("register held id = (busy=%v, live=%t)", busy, live)
+	}
+	mustRegister(t, fx.watcher, "fresh")
+	select {
+	case <-busy:
+		t.Fatal("wait ended while id held")
+	default:
+	}
+	fx.watcher.release([]string{"shared"})
+	await(t, busy, "the release to wake the waiting call")
+	mustRegister(t, fx.watcher, "shared")
+}
+
+// A settle can find the closed return stream and the buffered reason together. Stopping at the
+// closed stream would report a refused message as a lost channel.
+func TestPublishWatcherReportsClose(t *testing.T) {
+	sizeRefusal := &amqp.Error{Code: 406, Server: true, Reason: "PRECONDITION_FAILED - message size 16777217 is larger than configured max size 16777216"}
+	for _, tc := range []struct {
+		name   string
+		reason *amqp.Error
+		want   driver.Kind
+		cause  error
+	}{
+		{"size refusal", sizeRefusal, driver.KindTooLarge, sizeRefusal},
+		{"closed without reason", nil, driver.KindTransient, amqp.ErrClosed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			returns, closes := make(chan amqp.Return), make(chan *amqp.Error, 1)
+			if tc.reason != nil {
+				closes <- tc.reason
+			}
+			close(closes)
+			close(returns)
+			reply := answerSettle(returns, closes, "undecided")
+			if kind, ok := driver.Classify(reply.closeErr); !reply.closed || !ok || kind != tc.want || !errors.Is(reply.closeErr, tc.cause) {
+				t.Fatalf("reply = %+v", reply)
+			}
+		})
+	}
+}
+
+// The watcher must outlive the channel until its last call has settled, or that call could not ask
+// for the returns filed under its ids.
+func TestPublishWatcherClosedLifecycle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fx := newWatcherFixture(t)
+		mustRegister(t, fx.watcher, "last")
+		fx.returns <- amqp.Return{ReplyCode: 312, ReplyText: "NO_ROUTE", MessageId: "last"}
+		fx.shutDown(nil)
+		for range 50 {
+			if busy, live := fx.watcher.register([]string{"late"}); live || busy != nil {
+				t.Fatalf("register on closed channel = (busy=%v, live=%t)", busy, live)
+			}
+		}
+		synctest.Wait()
+		select {
+		case <-fx.watcher.done:
+			t.Fatal("watcher exited while id still held")
+		default:
+		}
+		if reply := fx.watcher.settle([]string{"last"}); reply.returned["last"] == nil {
+			t.Fatalf("settle after close = %+v", reply)
+		}
+		// synctest reports a deadlock if the watcher does not exit once its last call has settled.
+		fx.conn.detachWatch.Wait()
+	})
+}
+
+// The publish path relies on this. With recovery off, a channel shutdown resolves every pending
+// confirmation and closes the return stream. With it on, the client keeps both open across a
+// reconnect, and a call would wait for a confirmation that never comes. The core owns reconnection.
+func TestAMQPConfigLeavesRecoveryOff(t *testing.T) {
+	cfg, err := makeAMQPConfig(driver.Config{Endpoints: []string{defaultRabbitMQEndpoint}})
+	if err != nil || cfg.Recovery != nil {
+		t.Fatalf("makeAMQPConfig() = (recovery=%+v, err=%v)", cfg.Recovery, err)
 	}
 }
