@@ -6,6 +6,8 @@ export default defineConfig({
   lang: 'en-US',
   title: 'BrokerKit Event-Driven Messaging SDK',
   description: 'Reliable event-driven messaging for Go services.',
+  // GitHub Pages serves the site under the repository name.
+  base: '/BrokerKit/',
   cleanUrls: true,
   markdown: {
     lineNumbers: false,

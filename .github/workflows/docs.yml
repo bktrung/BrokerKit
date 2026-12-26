@@ -1,0 +1,52 @@
+# Builds the documentation site and publishes it to GitHub Pages. The build fails on a dead link, so
+# pull requests build the site too, but only main publishes it.
+
+name: docs
+
+on:
+  push:
+    branches: [main]
+    paths: ["docs/**", "README.md", "package.json", "package-lock.json", ".github/workflows/docs.yml"]
+  pull_request:
+    paths: ["docs/**", "README.md", "package.json", "package-lock.json", ".github/workflows/docs.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer build of the same branch replaces a waiting one, but never stops a deployment halfway.
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run docs:build
+      - if: github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs/.vitepress/dist
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

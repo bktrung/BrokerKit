@@ -41,6 +41,10 @@ features:
     linkText: Topology and capabilities
 ---
 
+<script setup>
+import { withBase } from 'vitepress'
+</script>
+
 ## At a glance
 
 The driver is chosen once, when the client is built. Everything after that line is broker-free:
@@ -85,19 +89,19 @@ return runner.Run(ctx)
 ## Choose your path
 
 <div class="brokerkit-paths">
-  <a class="brokerkit-path" href="/learn/getting-started">
+  <a class="brokerkit-path" :href="withBase('/learn/getting-started')">
     <span class="brokerkit-path__eyebrow">Build a service</span>
     <strong class="brokerkit-path__title">Publish and consume events</strong>
     <span class="brokerkit-path__body">Install the module, connect a driver, then follow Basics for the message and subscription model and Advanced for failures, ordering and shutdown.</span>
     <span class="brokerkit-path__cta">Getting started -&gt;</span>
   </a>
-  <a class="brokerkit-path" href="/development/architecture">
+  <a class="brokerkit-path" :href="withBase('/development/architecture')">
     <span class="brokerkit-path__eyebrow">Understand the runtime</span>
     <strong class="brokerkit-path__title">Follow a message end to end</strong>
     <span class="brokerkit-path__body">How a message travels from Publish to its final ack, and which package owns each step of the way.</span>
     <span class="brokerkit-path__cta">Architecture map -&gt;</span>
   </a>
-  <a class="brokerkit-path" href="/development/driver-contract">
+  <a class="brokerkit-path" :href="withBase('/development/driver-contract')">
     <span class="brokerkit-path__eyebrow">Write or review a driver</span>
     <strong class="brokerkit-path__title">Implement the port</strong>
     <span class="brokerkit-path__body">The interfaces every broker adapter implements, and the conformance suite that proves an adapter keeps BrokerKit's semantics.</span>
