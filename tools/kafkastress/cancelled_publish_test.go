@@ -36,6 +36,7 @@ func (l *syncLog) String() string {
 // same partition is on its way to a slow broker. The client library fails both, so the driver has to
 // send the other one again.
 func TestCancelledPublishLeavesOthersAlone(t *testing.T) {
+	t.Parallel()
 	b := newBroker(t, newLedger(scopeRecord, drainBound), 1, false, "brokerkit.test.orders.medium")
 	b.ControlKey(int16(kmsg.Produce), func(kmsg.Request) (kmsg.Response, error, bool) {
 		b.KeepControl()

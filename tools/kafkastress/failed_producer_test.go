@@ -24,6 +24,7 @@ import (
 // client never retries. Every later publish through that client fails, although the broker is healthy,
 // so the driver has to replace it. The connection stays.
 func TestClientReplacesAProducerThatFailedForGood(t *testing.T) {
+	t.Parallel()
 	b := newBroker(t, newLedger(scopeRecord, drainBound), 1, false, "brokerkit.test.orders.medium")
 	b.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.InitProducerID}, Err: kerr.UnknownServerError, Count: 1})
 	log := &syncLog{}
@@ -63,6 +64,7 @@ func TestClientReplacesAProducerThatFailedForGood(t *testing.T) {
 // write to any topic. Dead-letter copies wait until the permission is there, and then the subscription
 // continues without a restart or a reconnect, and no message is handled twice.
 func TestSubscriptionContinuesOnceItMayPublish(t *testing.T) {
+	t.Parallel()
 	const messages, bad = 40, 10
 	topics := []string{"brokerkit.test.orders.medium", coreDeadLetters}
 	b := newBroker(t, newLedger(scopeRecord, drainBound), 1, false, topics...)

@@ -296,6 +296,7 @@ func (s *subscriber) awaitHold(t *testing.T) time.Time {
 // TestUnwritableDeadLetterTopic pins that a dead-letter topic nobody can write to pauses the
 // subscription, without a restart, a repeat or a loss.
 func TestUnwritableDeadLetterTopic(t *testing.T) {
+	t.Parallel()
 	const (
 		records = 500
 		bad     = 100 // the record whose handler fails for good
@@ -398,6 +399,7 @@ func TestUnwritableDeadLetterTopic(t *testing.T) {
 // one joins. The new owner must run the hung records again, and nobody may run a record twice at once
 // apart from those.
 func TestHungHandlerDuringRebalance(t *testing.T) {
+	t.Parallel()
 	for name, mode := range map[string]brokerkit.Mode{"unordered": brokerkit.Unordered, "ordered by key": brokerkit.OrderedByKey} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -484,6 +486,7 @@ func TestHungHandlerDuringRebalance(t *testing.T) {
 
 // TestDelayedRetries fails every fifth record once.
 func TestDelayedRetries(t *testing.T) {
+	t.Parallel()
 	const (
 		records = 2000
 		delay   = 2 * time.Second
@@ -518,6 +521,7 @@ func TestDelayedRetries(t *testing.T) {
 
 // TestStaticMemberRestart restarts one of two instances with static membership.
 func TestStaticMemberRestart(t *testing.T) {
+	t.Parallel()
 	const records = 1000
 	begin := func(t *testing.T) (b *broker, h *handlings, open func(name string) *subscriber) {
 		b, h = newCoreBroker(t, records), newHandlings()

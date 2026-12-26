@@ -94,6 +94,7 @@ func runScenario(t *testing.T, s scenario) *ledger {
 }
 
 func TestStress(t *testing.T) {
+	t.Parallel()
 	base := scenario{
 		scope: scopeRecord, partitions: 8, topics: []string{"orders"},
 		corpus: corpus{records: 2000, perTxn: 25, keys: 1000, hotShare: 0.05, seed: 1, pace: 100 * time.Millisecond},
@@ -137,6 +138,7 @@ func TestStress(t *testing.T) {
 // TestLedgerCatchesBrokenMembers proves the checks in TestStress can fail, and that they pass for a
 // member that breaks nothing.
 func TestLedgerCatchesBrokenMembers(t *testing.T) {
+	t.Parallel()
 	for name, c := range map[string]struct {
 		fault    fault
 		ordering driver.Ordering

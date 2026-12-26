@@ -11,6 +11,7 @@ import (
 // TestReplacedMemberKeepsItsPartitions stops an instance after a new one has joined with the same
 // instance ID, as an overlapping deploy does. The leave of the old one must not remove the new one.
 func TestReplacedMemberKeepsItsPartitions(t *testing.T) {
+	t.Parallel()
 	for name, wait := range map[string]bool{"before it knows": false, "after its fatal error": true} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

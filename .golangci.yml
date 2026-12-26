@@ -237,7 +237,7 @@ linters:
         - pattern: '^time\.Since(\(\))?$'
           msg: "use a clock.Clock's Since, not time.Since directly"
         - pattern: '^time\.Sleep(\(\))?$'
-          msg: "use a clock.Clock's Sleep, not time.Sleep directly"
+          msg: "use a clock.Clock's Sleep, not time.Sleep directly; in a test, use synctest.Sleep inside synctest.Test"
         - pattern: '^time\.After(\(\))?$'
           msg: "use a clock.Clock's Timer, not time.After directly"
         - pattern: '^time\.Tick(\(\))?$'
@@ -258,11 +258,16 @@ linters:
         linters:
           - forbidigo
         text: "use a clock.Clock's"
-      # Tests and the stdlib-only conformance suite may use wall-clock time APIs.
+      # Tests and the stdlib-only conformance suite may use wall-clock time APIs, except that only a
+      # broker test may sleep. A unit test that waits runs in testing/synctest, where time is fake.
       - path: _test\.go$
         linters:
           - forbidigo
-        text: "use a clock.Clock's"
+        text: "use a clock.Clock's (Now|Since|Timer|Ticker)"
+      - path: _integration_test\.go$
+        linters:
+          - forbidigo
+        text: "use a clock.Clock's Sleep"
       - path: driver/conformance/
         linters:
           - forbidigo
