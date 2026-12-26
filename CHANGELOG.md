@@ -70,6 +70,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   value of that header as text. Before, its dead-letter copy could never be published.
 - On Kafka with static membership, an instance that stops no longer removes a replacement that already
   started with the same instance ID from the consumer group.
+- The deferred delivery checks of the driver conformance suite no longer fail a correct driver on a slow
+  machine or while its consumer is still joining the group.
 
 ## [0.4.0] - 2026-12-23
 
