@@ -2,6 +2,8 @@
 /bin/
 /dist/
 slides/build/
+# Slide decks stay on the author's machine
+/slide/
 docs/.vitepress/cache/
 docs/.vitepress/.temp/
 docs/.vitepress/dist/

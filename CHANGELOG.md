@@ -7,6 +7,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- The documentation is published at <https://bktrung.github.io/BrokerKit/>, and the README opens with an animated overview.
+- The module download is about 1 MB instead of 5 MB. It no longer contains a slide deck and the documentation.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added
