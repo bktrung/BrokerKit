@@ -294,8 +294,8 @@ starts no new delivery and keeps trying.
 
 The implementation path is in [`successor.go`](https://github.com/bktrung/brokerkit/blob/main/successor.go) and
 [`settlement.go`](https://github.com/bktrung/brokerkit/blob/main/settlement.go). The ordering is protected by
-[`worker_settlement_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_settlement_test.go) and the retry
-bridge tests in [`worker_retry_bridge_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_retry_bridge_test.go).
+[`settlement_test.go`](https://github.com/bktrung/brokerkit/blob/main/settlement_test.go) and the retry
+bridge tests in [`successor_test.go`](https://github.com/bktrung/brokerkit/blob/main/successor_test.go).
 
 ### Delivery is at least once
 

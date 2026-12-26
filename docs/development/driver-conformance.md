@@ -86,7 +86,7 @@ the port alone:
   deadline fixture.
 - `drivers/rabbitmq/conformance_integration_test.go` adapts RabbitMQ queue and parked
   message inspection and uses the RabbitMQ fault injector from
-  [`drivers/rabbitmq/fault_injector_test.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/fault_injector_test.go).
+  [`drivers/rabbitmq/rabbitmq_test.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/rabbitmq_test.go).
 - `drivers/kafka/conformance_integration_test.go` adapts Kafka offsets, consumer-group
   state, deferred records, and the Kafka fault injector. Its `TestConformance`
   runs under the integration tag, like RabbitMQ's.
@@ -344,9 +344,9 @@ dedicated `make test-kafka-conformance` target reruns only `TestConformance`
 with verbose output.
 
 When changing a port contract or adapter lifecycle, run the shared harness,
-the in-memory conformance, and the affected broker-backed suite. In CI, Kafka
-conformance runs inside the `test-kafka` job, and RabbitMQ conformance has a job
-of its own. Both are defined in
+the in-memory conformance, and the affected broker-backed suite. In CI, each
+broker's conformance runs with the rest of its driver tests, in the `test-kafka`
+and `test-rabbitmq` jobs. Both are defined in
 [`.github/workflows/ci.yml`](https://github.com/bktrung/brokerkit/blob/main/.github/workflows/ci.yml).
 
 ## Maintainer reading order

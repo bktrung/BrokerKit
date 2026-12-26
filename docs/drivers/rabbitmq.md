@@ -252,7 +252,7 @@ released even if no handler ran.
 at `deliveryCount`, owns the mapping from broker metadata, including the
 priority of `x-acquired-count` over `x-delivery-count` and the unavailable-count
 sentinel. The
-[broker-prefetch integration scenario](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/broker_prefetch_integration_test.go)
+[broker-prefetch integration scenario](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/consumer_integration_test.go)
 is the evidence owner for held-delivery redelivery.
 
 

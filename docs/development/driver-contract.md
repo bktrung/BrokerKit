@@ -450,7 +450,7 @@ count, native broker DLQ, and lag-query declarations. A driver must branch on
 `ConsumerConfig.Effective`, not on its own raw connection capability cache.
 
 The strict behavior is tested in
-[`driver/capability_test.go`](https://github.com/bktrung/brokerkit/blob/main/driver/capability_test.go) and compared
+[`driver/driver_test.go`](https://github.com/bktrung/brokerkit/blob/main/driver/driver_test.go) and compared
 against the full profile by the conformance suite.
 
 ## Errors and classification
@@ -494,7 +494,7 @@ classification among the failed indexes, not counting notifications, so it is
 `KindTransient` only when every other failure is transient. When every cause is
 a notification, `Kind` is `KindNotification`.
 
-The rules are exercised by [`driver/errors_test.go`](https://github.com/bktrung/brokerkit/blob/main/driver/errors_test.go)
+The rules are exercised by [`driver/driver_test.go`](https://github.com/bktrung/brokerkit/blob/main/driver/driver_test.go)
 and the provider error tests.
 
 ## Context cancellation
