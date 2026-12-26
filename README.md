@@ -1,6 +1,15 @@
 # BrokerKit - Event-Driven Messaging SDK
 
+[![ci](https://github.com/bktrung/BrokerKit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/bktrung/BrokerKit/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/bktrung/brokerkit.svg)](https://pkg.go.dev/github.com/bktrung/brokerkit)
+
 BrokerKit is a Go SDK for publishing and consuming events without writing broker code.
+
+**[Documentation](https://bktrung.github.io/BrokerKit/)** · **[Getting started](https://bktrung.github.io/BrokerKit/learn/getting-started)** · **[Quickstart](https://bktrung.github.io/BrokerKit/learn/quickstart)**
+
+<a href="https://bktrung.github.io/BrokerKit/"><img src="docs/public/intro.webp" width="100%" alt="An animation in five parts. You write one handler. BrokerKit acks a message when the handler succeeds, retries it after 1, 5 and 25 seconds when it fails, and dead-letters a message that can never work, with the reason. The same handler runs on the in-memory, RabbitMQ and Kafka drivers. On SIGTERM, accepted messages finish before the service stops."></a>
+
+<sub>Click the picture to open the documentation, where you can pause this animation and jump between its parts.</sub>
 
 An HTTP handler never reads a request off a socket; `net/http` does that for it. BrokerKit does the same job
 for message brokers. The RabbitMQ and Kafka client libraries hand you raw deliveries and leave the
@@ -91,7 +100,7 @@ func main() {
 ```
 
 It prints `billing order 42`. To use RabbitMQ or Kafka, change the driver and the configuration; the
-handler stays the same. See [Getting started](docs/learn/getting-started.md), or run the
+handler stays the same. See [Getting started](https://bktrung.github.io/BrokerKit/learn/getting-started), or run the
 [RabbitMQ quickstart](#quickstart-with-rabbitmq) below.
 
 ## Guarantees
@@ -131,7 +140,7 @@ each push to `main` and each pull request, through the same [Makefile](Makefile)
   are selected by the application and import-boundary linting is enforced by `make verify-agnostic`.
 <!-- #endregion guarantees -->
 
-For poison-message loss, see [exceptions and prevention](docs/advanced-topics/failure-handling.md#follow-a-failed-delivery), the `otelkit` [`brokerkit.messaging.poison_dropped` counter](docs/advanced-topics/observability.md#opentelemetry-metrics), and its [drop alert](docs/advanced-topics/alerts.md#poison-messages-dropped-without-a-retained-copy).
+For poison-message loss, see [exceptions and prevention](https://bktrung.github.io/BrokerKit/advanced-topics/failure-handling#follow-a-failed-delivery), the `otelkit` [`brokerkit.messaging.poison_dropped` counter](https://bktrung.github.io/BrokerKit/advanced-topics/observability#opentelemetry-metrics), and its [drop alert](https://bktrung.github.io/BrokerKit/advanced-topics/alerts#poison-messages-dropped-without-a-retained-copy).
 
 ## Observability
 
@@ -140,20 +149,8 @@ metrics without adding instrumentation to handlers. The adapter uses an
 application-owned `MeterProvider` and records publish, receive, process,
 ack, retry, dead-letter, backlog, and scheduler metrics. It is safe for
 concurrent calls and uses BrokerKit event timestamps. See the [observability
-guide](docs/advanced-topics/observability.md) for the adapter contract, metric
+guide](https://bktrung.github.io/BrokerKit/advanced-topics/observability) for the adapter contract, metric
 attributes, enqueue-time sources, and broker settings.
-
-## Local documentation site
-
-The Markdown under `docs/` is also available as a local VitePress site. Use Node.js 18 or newer,
-then install the pinned dependencies and choose a command:
-
-```sh
-npm ci
-npm run docs:dev       # live authoring server
-npm run docs:build     # static output under docs/.vitepress/dist
-npm run docs:preview   # preview the last build
-```
 
 ## Quickstart with RabbitMQ
 
@@ -225,15 +222,24 @@ Comments should help a reader understand the code without narrating obvious stat
 Reference guides: [Go Doc Comments](https://go.dev/doc/comment), [Go Code Review Comments](https://go.dev/wiki/CodeReviewComments),
 and the [Google Go Style Guide](https://google.github.io/styleguide/go/guide.html).
 
-## Project documentation
+## Documentation
 
-Start with these local documents:
+The documentation is at **<https://bktrung.github.io/BrokerKit/>**. Good places to start:
 
-- [`docs/index.md`](docs/index.md) - documentation home: guarantees at a glance and a path for service authors, runtime readers, and driver authors.
-- [`docs/learn/getting-started.md`](docs/learn/getting-started.md) - install and connect the SDK in a Go service.
-- [`docs/advanced-topics/running-in-production.md`](docs/advanced-topics/running-in-production.md) - production configuration, probes, shutdown, observability, and launch checklist.
-- [`docs/development/architecture.md`](docs/development/architecture.md) - current package boundaries and invariants.
-- This README - product guarantees, installation, and quickstart.
+- [Getting started](https://bktrung.github.io/BrokerKit/learn/getting-started) - install and connect the SDK in a Go service.
+- [Failure handling](https://bktrung.github.io/BrokerKit/advanced-topics/failure-handling) - retries, dead letters and what an error means.
+- [Running in production](https://bktrung.github.io/BrokerKit/advanced-topics/running-in-production) - production configuration, probes, shutdown, observability, and launch checklist.
+- [Architecture](https://bktrung.github.io/BrokerKit/development/architecture) - current package boundaries and invariants.
+
+The site is built from the Markdown under `docs/` and published from `main`. To work on it, use Node.js 18 or
+newer:
+
+```sh
+npm ci
+npm run docs:dev       # live authoring server
+npm run docs:build     # static output under docs/.vitepress/dist; fails on a dead link
+npm run docs:preview   # preview the last build
+```
 
 ## License
 

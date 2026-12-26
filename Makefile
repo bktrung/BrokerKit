@@ -150,7 +150,7 @@ verify-self-contained:
 		exit 1; \
 	fi; \
 	process_pattern='(^|[^[:alnum:]_-])(phase[[:space:]]+[0-9]+[[:alpha:]]?|owner[[:space:]]+(approval|$$)|without[[:space:]]+owner[[:space:]]*$$|draft[[:space:]]+(API|$$)|is[[:space:]]+a[[:space:]]+draft[[:space:]]*$$)($$|[^[:alnum:]_-])'; \
-	process_matches=$$(git grep -nIE "$$process_pattern" -- . ':!Makefile' ':!slide/' ':!docs/development/api-compatibility.md'); \
+	process_matches=$$(git grep -nIE "$$process_pattern" -- . ':!Makefile' ':!docs/development/api-compatibility.md'); \
 	process_status=$$?; \
 	if [ "$$process_status" -gt 1 ]; then \
 		exit "$$process_status"; \
