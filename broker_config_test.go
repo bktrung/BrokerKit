@@ -2,17 +2,14 @@ package brokerkit
 
 import (
 	"context"
-	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -103,33 +100,21 @@ func TestDriverOptionsDocumented(t *testing.T) {
 // Accepting it would silently ignore a setting the operator believes is on.
 func TestUnknownAndRemovedDriverOptionsFailToLoad(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct{ driver, endpoint, key, val string }{
-		{"rabbitmq", "amqp://broker:5672/", "maxLength", "1000"},
-		{"rabbitmq", "amqp://broker:5672/", "deliveryLimitMargin", "2"},
-		{"rabbitmq", "amqp://broker:5672/", "deadLetterStrategy", "reject"},
-		{"rabbitmq", "amqp://broker:5672/", "useNativeDelay", "true"},
-		{"rabbitmq", "amqp://broker:5672/", "publisherConfirmTimeout", "5s"},
-		{"rabbitmq", "amqp://broker:5672/", "quorumInitialGroupSize", "3"},
-		{"kafka", "localhost:19092", "linger", "5ms"},
-		{"kafka", "localhost:19092", "partitions", "6"},
-		{"kafka", "localhost:19092", "maxAckGap", "10000"},
+	for name, keys := range map[string][]string{
+		"rabbitmq": {"maxLength", "deliveryLimitMargin", "deadLetterStrategy", "useNativeDelay", "publisherConfirmTimeout", "quorumInitialGroupSize"},
+		"kafka":    {"linger", "partitions", "maxAckGap"},
 	} {
-		t.Run(tc.driver+"_"+tc.key, func(t *testing.T) {
-			t.Parallel()
-			path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: "+tc.driver+"\n    endpoints: ["+tc.endpoint+"]\n    "+tc.driver+":\n      "+tc.key+": "+tc.val+"\n")
-			_, err := LoadConfig(path)
-			require.ErrorContains(t, err, "brokerkit: unknown broker."+tc.driver+"."+tc.key)
-		})
+		for _, key := range keys {
+			_, err := loadTestConfig(t, "{driver: "+name+", endpoints: [\"b:1\"], "+name+": {"+key+": 1}}", "")
+			require.ErrorContains(t, err, "brokerkit: unknown broker."+name+"."+key)
+		}
 	}
-	t.Run("live_rabbitmq_and_kafka_and_tls_servername_load", func(t *testing.T) {
-		t.Parallel()
-		_, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      vhost: /orders\n      queueType: quorum\n      consumerTimeout: 90s\n      trustBrokerTimestamp: true\n      brokerPrefetch: 64\n      managementPort: 15672\n"))
-		require.NoError(t, err)
-		cfg, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [kafka://broker:9092]\n    tls:\n      serverName: broker.alias.example\n    kafka:\n      fetchMaxWait: 200ms\n"))
-		require.NoError(t, err)
-		require.Equal(t, "200ms", cfg.Broker.DriverOptions["kafka.fetchMaxWait"])
-		require.Equal(t, "broker.alias.example", cfg.Broker.TLS.ServerName)
-	})
+	cfg, err := loadTestConfig(t, "{driver: rabbitmq, endpoints: [\"amqp://b\"], rabbitmq: {vhost: /orders, queueType: quorum, consumerTimeout: 90s, trustBrokerTimestamp: true, brokerPrefetch: 64, managementPort: 15672}}", "")
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{
+		"rabbitmq.vhost": "/orders", "rabbitmq.queueType": "quorum", "rabbitmq.consumerTimeout": "90s",
+		"rabbitmq.trustBrokerTimestamp": "true", "rabbitmq.brokerPrefetch": "64", "rabbitmq.managementPort": "15672",
+	}, cfg.Broker.DriverOptions)
 }
 
 // TestNewDriverOptionsValidation covers a Config built in Go, which skips LoadConfig. New must
@@ -139,184 +124,67 @@ func TestUnknownAndRemovedDriverOptionsFailToLoad(t *testing.T) {
 func TestNewDriverOptionsValidation(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name, driver string
-		endpoints    []string
-		opts         map[string]string
-		wantErr      string
+		driver, key, value string
+		valid              bool
 	}{
-		{"unknown_kafka_key", "kafka", []string{"localhost:19092"}, map[string]string{"kafka.maxExpectedInstancesX": "1"}, "brokerkit: unknown broker.kafka.maxExpectedInstancesX"},
-		{"other_broker_key", "kafka", []string{"localhost:19092"}, map[string]string{"rabbitmq.brokerPrefetch": "1"}, "brokerkit: unknown broker.rabbitmq.brokerPrefetch"},
-		{"unscoped_key", "kafka", []string{"localhost:19092"}, map[string]string{"queueType": "1"}, "brokerkit: unknown broker.queueType"},
-		{"inmem_option", "inmem", nil, map[string]string{"inmem.maxQueueDepth": "1"}, "brokerkit: unknown broker.inmem.maxQueueDepth"},
-		{"valid_kafka_keys", "kafka", []string{"localhost:19092"}, map[string]string{"kafka.compression": "lz4", "kafka.maxExpectedInstances": "6"}, ""},
-		{"valid_rabbitmq_prefetch", "rabbitmq", []string{"amqp://localhost:5672/"}, map[string]string{"rabbitmq.brokerPrefetch": "64"}, ""},
+		{"kafka", "kafka.maxExpectedInstancesX", "1", false},
+		{"kafka", "rabbitmq.brokerPrefetch", "1", false},
+		{"kafka", "queueType", "1", false},
+		{"inmem", "inmem.maxQueueDepth", "1", false},
+		{"custom", "kafka.balancer", "x", false},
+		{"kafka", "kafka.compression", "lz4", true},
+		{"kafka", "kafka.maxExpectedInstances", "6", true},
+		{"rabbitmq", "rabbitmq.brokerPrefetch", "64", true},
+		{"custom", "custom.region", "us-east-1", true}, // the driver checks its own key names in Open
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			cfg := Config{Env: "test", Service: "orders", Broker: BrokerConfig{Driver: tc.driver, Endpoints: tc.endpoints, DriverOptions: tc.opts}}
-			client, err := New(context.Background(), cfg, WithDriver(&testDriver{name: tc.driver, conn: &testConn{}}))
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
-				return
-			}
-			require.NoError(t, err)
-			require.NoError(t, client.Close(context.Background()))
-		})
-	}
-}
-
-type stubExtDriver struct {
-	name           string
-	opened         bool
-	gotOptions     map[string]string
-	mu             sync.Mutex
-	gotProducerCfg *driver.ProducerConfig
-	gotConsumerCfg *driver.ConsumerConfig
-}
-
-var _ driver.Driver = (*stubExtDriver)(nil)
-
-func (d *stubExtDriver) Name() string { return d.name }
-
-func (d *stubExtDriver) Capabilities() driver.Capabilities {
-	// Strict() clears NativeDeliveryCount and LagQueryable, yielding all-zero.
-	return driver.Capabilities{NativeDeliveryCount: true, LagQueryable: true}
-}
-
-func (d *stubExtDriver) Open(_ context.Context, cfg driver.Config) (driver.Conn, error) {
-	d.gotOptions = cfg.DriverOptions
-	for k := range cfg.DriverOptions {
-		if k != "custom.region" {
-			return nil, fmt.Errorf("custom driver: unknown option %q", k)
+		d := &stubDriver{name: tc.driver}
+		options := map[string]string{tc.key: tc.value}
+		cfg := Config{Env: "test", Service: "orders", Broker: BrokerConfig{Driver: tc.driver, Endpoints: []string{"b:1"}, DriverOptions: options}}
+		client, err := New(context.Background(), cfg, WithDriver(d))
+		if !tc.valid {
+			require.ErrorContains(t, err, "brokerkit: unknown broker."+tc.key)
+			require.Empty(t, d.opens(), tc.key)
+			continue
 		}
+		require.NoError(t, err, tc.key)
+		require.Equal(t, options, d.opens()[0].DriverOptions)
+		require.NoError(t, client.Close(context.Background()))
 	}
-	d.opened = true
-	return &stubExtConn{drv: d}, nil
 }
 
-type stubExtConn struct {
-	driver.Conn
-	drv *stubExtDriver
-}
-
-func (c *stubExtConn) Capabilities() driver.Capabilities { return c.drv.Capabilities() }
-func (c *stubExtConn) BrokerInfo() driver.BrokerInfo     { return driver.BrokerInfo{Kind: c.drv.name} }
-func (c *stubExtConn) Admin() driver.Admin               { return &topologyRecordingAdmin{} }
-func (c *stubExtConn) Ping(context.Context) error        { return nil }
-func (c *stubExtConn) Close(context.Context) error       { return nil }
-
-func (c *stubExtConn) Producer(_ context.Context, cfg driver.ProducerConfig) (driver.Producer, error) {
-	cp := cfg
-	c.drv.mu.Lock()
-	c.drv.gotProducerCfg = &cp
-	c.drv.mu.Unlock()
-	return &stubExtProducer{}, nil
-}
-
-func (c *stubExtConn) Consumer(_ context.Context, cfg driver.ConsumerConfig) (driver.Consumer, error) {
-	cp := cfg
-	c.drv.mu.Lock()
-	c.drv.gotConsumerCfg = &cp
-	c.drv.mu.Unlock()
-	return &stubExtConsumer{msgs: make(chan driver.InboundMessage), errs: make(chan error)}, nil
-}
-
-type stubExtProducer struct{}
-
-func (*stubExtProducer) Publish(context.Context, ...driver.OutboundMessage) error { return nil }
-func (*stubExtProducer) Close(context.Context) error                              { return nil }
-
-// stubExtConsumer intentionally does NOT implement driver.Pauser.
-type stubExtConsumer struct {
-	msgs chan driver.InboundMessage
-	errs chan error
-}
-
-func (c *stubExtConsumer) Messages() <-chan driver.InboundMessage { return c.msgs }
-func (c *stubExtConsumer) Errors() <-chan error                   { return c.errs }
-func (c *stubExtConsumer) Drain(context.Context) error            { return nil }
-func (c *stubExtConsumer) Stop(context.Context) error             { close(c.msgs); return nil }
-func (c *stubExtConsumer) Release(context.Context) error          { return nil }
-func (c *stubExtConsumer) Lag(context.Context) (map[string]int64, error) {
-	return nil, driver.ErrUnsupported
-}
-
-func TestCustomFourthDriverExtensionTrace(t *testing.T) {
+// TestCustomDriverNeedsNoCoreChange runs a driver the core has never heard of, whose consumer lacks
+// the optional Pauser, with every optional capability turned off by WithStrictPortability.
+func TestCustomDriverNeedsNoCoreChange(t *testing.T) {
 	t.Parallel()
-	require.NotImplements(t, (*driver.Pauser)(nil), &stubExtConsumer{})
+	_, err := loadTestConfig(t, "{driver: custom}", "")
+	require.ErrorContains(t, err, `broker.driver "custom" is unsupported`, "LoadConfig has no driver to match the name")
 
-	// Without WithDriver, LoadConfig still rejects unknown driver names.
-	_, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: custom\n"))
-	require.ErrorContains(t, err, `broker.driver "custom" is unsupported`)
-
-	// A custom driver refuses option names it does not know in Open.
-	badDrv := &stubExtDriver{name: "custom"}
-	badCfg := Config{
-		Env:     "test",
-		Service: "orders",
-		Broker: BrokerConfig{
-			Driver:        "custom",
-			DriverOptions: map[string]string{"custom.bogus": "x"},
+	consumer := struct{ driver.Consumer }{newStubConsumer()}
+	require.NotImplements(t, (*driver.Pauser)(nil), consumer)
+	opened := make(chan struct{})
+	conn := &stubConn{
+		caps: driver.Capabilities{NativeDeliveryCount: true, LagQueryable: true},
+		onConsume: func(context.Context, driver.ConsumerConfig) (driver.Consumer, error) {
+			close(opened)
+			return consumer, nil
 		},
-		Codec:     CodecConfig{Default: "json", MaxHeaderBytes: CoreMaxHeaderBytes, MaxBodyBytes: 4096},
-		Lifecycle: LifecycleConfig{DrainTimeout: time.Second},
 	}
-	_, err = New(context.Background(), badCfg, WithDriver(badDrv))
-	require.ErrorContains(t, err, `unknown option "custom.bogus"`)
-	require.False(t, badDrv.opened)
-
-	// The core refuses a key outside the driver's namespace without calling Open.
-	badDrv = &stubExtDriver{name: "custom"}
-	badCfg.Broker.DriverOptions = map[string]string{"kafka.balancer": "x"}
-	_, err = New(context.Background(), badCfg, WithDriver(badDrv))
-	require.ErrorContains(t, err, "unknown broker.kafka.balancer")
-	require.Nil(t, badDrv.gotOptions)
-
-	// Valid custom driver + options + WithStrictPortability works with zero core allowlist edits.
-	drv := &stubExtDriver{name: "custom"}
-	cfg := Config{
-		Env:     "test",
-		Service: "orders",
-		Broker: BrokerConfig{
-			Driver:        "custom",
-			DriverOptions: map[string]string{"custom.region": "us-east-1"},
-		},
-		Topology:  TopologyConfig{Policy: TopologyDeclare, Priorities: []Priority{PriorityMedium}},
-		Codec:     CodecConfig{Default: "json", MaxHeaderBytes: CoreMaxHeaderBytes, MaxBodyBytes: 4096},
-		Lifecycle: LifecycleConfig{DrainTimeout: 5 * time.Second, HandlerGrace: time.Second, CloseTimeout: time.Second},
-	}
-	client, err := New(context.Background(), cfg, WithDriver(drv), WithStrictPortability())
+	cfg := Config{Env: "test", Service: "orders", Broker: BrokerConfig{Driver: "custom"}}
+	client, err := New(context.Background(), cfg, WithDriver(&stubDriver{name: "custom", conn: conn}), WithStrictPortability())
 	require.NoError(t, err)
-	require.True(t, drv.opened)
-	require.Equal(t, map[string]string{"custom.region": "us-east-1"}, drv.gotOptions)
 	require.Equal(t, driver.Capabilities{}, client.effective)
-
 	runner, err := client.Subscribe(context.Background(), Subscription{
-		Name:           "custom-worker",
-		Topics:         []string{"orders.created"},
-		Concurrency:    1,
-		Prefetch:       1,
-		Priorities:     []Priority{PriorityMedium},
-		Retry:          RetryConfig{MaxAttempts: 1},
-		HandlerTimeout: time.Second,
-		Handlers:       map[string]Handler{"orders.created": HandlerFunc(func(context.Context, *Event) error { return nil })},
+		Name: "custom-worker", Topics: []string{"orders.created"},
+		Handlers: map[string]Handler{"orders.created": HandlerFunc(func(context.Context, *Event) error { return nil })},
 	})
 	require.NoError(t, err)
-	runCtx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- runner.Run(runCtx) }()
-	require.Eventually(t, func() bool {
-		drv.mu.Lock()
-		defer drv.mu.Unlock()
-		return drv.gotConsumerCfg != nil
-	}, 5*time.Second, 10*time.Millisecond)
+	go func() { done <- runner.Run(ctx) }()
+	waitSignal(t, opened, 5*time.Second, "consumer open")
 	cancel()
-	require.NoError(t, <-done)
-	drv.mu.Lock()
-	gotConsumer := drv.gotConsumerCfg
-	drv.mu.Unlock()
-	require.NotNil(t, gotConsumer.Effective)
-	require.Equal(t, driver.Capabilities{}, *gotConsumer.Effective)
+	require.NoError(t, waitCh(t, done, 5*time.Second, "Run"))
+	require.Equal(t, &driver.Capabilities{}, conn.consumers()[0].Effective)
 	require.NoError(t, client.Close(context.Background()))
 }
 
@@ -326,34 +194,29 @@ func TestLoadConfigChecksNestedBrokerKeys(t *testing.T) {
 	for name, tc := range map[string]struct {
 		broker  string
 		wantErr string
-		wantTLS bool
+		wantTLS driver.TLSConfig
 	}{
 		"misspelled tls key":         {broker: "tls: {enable: true}", wantErr: `broker.tls: brokerkit: unknown key "enable"`},
 		"misspelled skip verify key": {broker: "tls: {enabled: true, insecureSkipVerfy: true}", wantErr: `unknown key "insecureSkipVerfy"`},
 		"misspelled sasl key":        {broker: "sasl: {mechansim: plain}", wantErr: `broker.sasl: brokerkit: unknown key "mechansim"`},
 		"misspelled key via alias":   {broker: "kafka: &shared {enable: \"true\"}\n    tls: *shared", wantErr: `unknown key "enable"`},
-		"every tls key":              {broker: "tls: {enabled: true, caFile: a, certFile: b, keyFile: c, serverName: d, insecureSkipVerify: false}", wantTLS: true},
+		"every tls key":              {broker: "tls: {enabled: true, caFile: a, certFile: b, keyFile: c, serverName: d, insecureSkipVerify: true}", wantTLS: driver.TLSConfig{Enabled: true, CAFile: "a", CertFile: "b", KeyFile: "c", ServerName: "d", InsecureSkipVerify: true}},
 		"empty blocks":               {broker: "tls:\n    sasl:"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "config.yaml")
-			document := "brokerkit:\n  env: dev\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [\"localhost:9092\"]\n    " + tc.broker + "\n"
-			require.NoError(t, os.WriteFile(path, []byte(document), 0o600))
-			cfg, err := LoadConfig(path)
+			cfg, err := loadTestConfig(t, "\n    driver: kafka\n    endpoints: [\"localhost:9092\"]\n    "+tc.broker, "")
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, tc.wantTLS, cfg.Broker.TLS.Enabled)
+			require.Equal(t, tc.wantTLS, cfg.Broker.TLS)
 		})
 	}
 }
 
 func TestLoadConfigResolvesAliasedEnums(t *testing.T) {
-	path := writeConfig(t, "brokerkit:\n  env: dev\n  service: orders\n  broker: {driver: kafka, endpoints: [\"localhost:9092\"]}\n"+
-		"  subscriptions:\n    a: {topics: [a], mode: &mode orderedByKey}\n    b: {topics: [b], mode: *mode}\n")
-	cfg, err := LoadConfig(path)
+	cfg, err := loadTestConfig(t, "{driver: inmem}", "subscriptions:\n    a: {topics: [a], mode: &mode orderedByKey}\n    b: {topics: [b], mode: *mode}")
 	require.NoError(t, err)
 	require.Equal(t, OrderedByKey, cfg.Subscriptions["b"].Mode)
 }

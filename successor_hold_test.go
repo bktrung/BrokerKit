@@ -105,6 +105,23 @@ func refusedAs(kind driver.Kind) error {
 	return &driver.Error{Driver: "inmem", Op: "publish", K: kind, Err: errRefusedCopy}
 }
 
+// hang answers no publish until its context ends.
+func hang(ctx context.Context, _ string) error { <-ctx.Done(); return ctx.Err() }
+
+func accept(context.Context, string) error { return nil }
+
+// after publishes a copy that needs d.
+func after(d time.Duration) func(context.Context, string) error {
+	return func(ctx context.Context, _ string) error {
+		select {
+		case <-time.After(d):
+			return nil
+		case <-ctx.Done():
+			return &driver.Error{Driver: "inmem", Op: "publish", K: driver.KindTransient, Err: ctx.Err()}
+		}
+	}
+}
+
 func (f *holdFixture) setAnswer(answer func(ctx context.Context, id string) error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -161,18 +178,19 @@ func TestRefusedCopyHoldsTheSubscription(t *testing.T) {
 		t.Run(id, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newHoldFixture(t, refuse)
+				f.requireRunning()
 				held := f.deliver(id)
-				time.Sleep(time.Second)
+				synctest.Sleep(time.Second)
 				waiting := f.deliver("later")
-				time.Sleep(10 * time.Minute)
+				synctest.Sleep(10 * time.Minute)
 				f.requireHolding(errRefusedCopy.Error())
 				require.Empty(t, f.runDone)
 				require.Equal(t, []string{id}, f.handlersStarted(), "no new message starts during a hold")
 				require.Zero(t, held.acks())
 				require.Empty(t, held.nacks())
 
-				f.setAnswer(func(context.Context, string) error { return nil })
-				time.Sleep(holdMaxWait)
+				f.setAnswer(accept)
+				synctest.Sleep(holdMaxWait)
 				f.requireRunning()
 				require.Equal(t, []string{id}, f.copies())
 				require.Equal(t, 1, held.acks())
@@ -188,45 +206,25 @@ func TestRefusedCopyHoldsTheSubscription(t *testing.T) {
 				}
 				require.Len(t, f.observer.pointsOf(ObserverDeadLetterFailed), wantFailed)
 				require.Len(t, f.driver.opens(), 1, "the connection answers pings, so it stays")
+				require.Len(t, f.conn.consumers(), 1, "the hold keeps the consumer")
+				require.Empty(t, f.client.unreleasedConsumers)
 			})
 		})
 	}
 }
 
-func TestReadyFailsWhileACopyWaits(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newHoldFixture(t, refuse)
-		f.requireRunning()
-		f.deliver("terminal")
-		time.Sleep(time.Second)
-		f.requireHolding(errRefusedCopy.Error())
-		f.setAnswer(func(context.Context, string) error { return nil })
-		time.Sleep(holdMaxWait)
-		f.requireRunning()
-	})
-}
-
 func TestHangingCopyHoldsTheSubscription(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := newHoldFixture(t, func(ctx context.Context, _ string) error {
-			select {
-			case <-time.After(time.Minute):
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		})
+		f := newHoldFixture(t, after(time.Minute))
 		held := f.deliver("terminal")
-		time.Sleep(holdAfter - time.Millisecond)
-		synctest.Wait()
+		synctest.Sleep(holdAfter - time.Millisecond)
 		f.requireRunning()
-		time.Sleep(time.Millisecond)
-		synctest.Wait()
+		synctest.Sleep(time.Millisecond)
 		f.requireHolding(errCopyStillPublishing.Error())
 		require.Equal(t, 1, f.recorder.count())
 		f.deliver("later")
 		require.Equal(t, []string{"terminal"}, f.handlersStarted())
-		time.Sleep(time.Minute)
+		synctest.Sleep(time.Minute)
 		f.requireRunning()
 		require.Equal(t, 1, held.acks())
 		require.Equal(t, []string{"terminal", "later"}, f.handlersStarted())
@@ -238,7 +236,7 @@ func TestHoldLastsUntilEveryCopyIsPublished(t *testing.T) {
 		f := newHoldFixture(t, refuse)
 		first, second := f.deliver("terminal-gated-1"), f.deliver("terminal-gated-2")
 		close(f.gate)
-		time.Sleep(time.Second)
+		synctest.Sleep(time.Second)
 		f.deliver("later")
 		f.setAnswer(func(_ context.Context, id string) error {
 			if id == "terminal-gated-1" {
@@ -246,13 +244,13 @@ func TestHoldLastsUntilEveryCopyIsPublished(t *testing.T) {
 			}
 			return refusedAs(driver.KindTransient)
 		})
-		time.Sleep(time.Minute)
+		synctest.Sleep(time.Minute)
 		require.Equal(t, 1, first.acks())
 		require.Zero(t, second.acks())
 		f.requireHolding(errRefusedCopy.Error())
 		require.Len(t, f.handlersStarted(), 2)
-		f.setAnswer(func(context.Context, string) error { return nil })
-		time.Sleep(holdMaxWait)
+		f.setAnswer(accept)
+		synctest.Sleep(holdMaxWait)
 		f.requireRunning()
 		require.Equal(t, 1, second.acks())
 		require.Len(t, f.handlersStarted(), 3)
@@ -263,13 +261,13 @@ func TestHoldLastsUntilEveryCopyIsPublished(t *testing.T) {
 func TestDrainDuringAHoldRequeuesTheMessage(t *testing.T) {
 	for name, answer := range map[string]func(context.Context, string) error{
 		"refused": refuse,
-		"hanging": func(ctx context.Context, _ string) error { <-ctx.Done(); return ctx.Err() },
+		"hanging": hang,
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newHoldFixture(t, answer)
 				held := f.deliver("terminal")
-				time.Sleep(time.Minute)
+				synctest.Sleep(time.Minute)
 				start := time.Now()
 				require.NoError(t, f.runner.Drain(context.Background()))
 				require.Zero(t, time.Since(start))
@@ -284,7 +282,7 @@ func TestDrainDuringAHoldRequeuesTheMessage(t *testing.T) {
 func TestCopyThatFirstFailsDuringADrainRequeuesTheMessage(t *testing.T) {
 	for name, answer := range map[string]func(context.Context, string) error{
 		"refused": refuse,
-		"hanging": func(ctx context.Context, _ string) error { <-ctx.Done(); return ctx.Err() },
+		"hanging": hang,
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -315,16 +313,9 @@ func TestDrainWaitsForACopyOnItsWay(t *testing.T) {
 	}{{"healthy broker", 20 * time.Millisecond, true}, {"hanging broker", time.Hour, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				f := newHoldFixture(t, func(ctx context.Context, _ string) error {
-					select {
-					case <-time.After(tc.needs):
-						return nil
-					case <-ctx.Done():
-						return &driver.Error{Driver: "inmem", Op: "publish", K: driver.KindTransient, Err: ctx.Err()}
-					}
-				})
+				f := newHoldFixture(t, after(tc.needs))
 				sent := f.deliver("terminal")
-				time.Sleep(10 * time.Millisecond)
+				synctest.Sleep(10 * time.Millisecond)
 				start := time.Now()
 				require.NoError(t, f.runner.Drain(context.Background()))
 				require.LessOrEqual(t, time.Since(start), holdAfter)
@@ -347,9 +338,9 @@ func TestHeldCopyThatBecomesTooLargeIsDropped(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newHoldFixture(t, refuse)
 		held := f.deliver("terminal")
-		time.Sleep(time.Second)
+		synctest.Sleep(time.Second)
 		f.setAnswer(func(context.Context, string) error { return refusedAs(driver.KindTooLarge) })
-		time.Sleep(holdMaxWait)
+		synctest.Sleep(holdMaxWait)
 		f.requireRunning()
 		require.Equal(t, 1, held.acks())
 		require.Equal(t, 2, f.recorder.count(), "one call for the hold and one for the drop")
@@ -365,7 +356,7 @@ func TestCopyAfterARepairOutlastsTheDrainTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newHoldFixture(t, refuse)
 		first := f.deliver("terminal")
-		time.Sleep(time.Minute)
+		synctest.Sleep(time.Minute)
 		f.mu.Lock()
 		broken := f.consumers[0]
 		f.mu.Unlock()
@@ -376,16 +367,9 @@ func TestCopyAfterARepairOutlastsTheDrainTimeout(t *testing.T) {
 		require.Len(t, f.conn.consumers(), 2)
 
 		publishFor := 2 * f.client.config.Lifecycle.DrainTimeout
-		f.setAnswer(func(ctx context.Context, _ string) error {
-			select {
-			case <-time.After(publishFor):
-				return nil
-			case <-ctx.Done():
-				return &driver.Error{Driver: "inmem", Op: "publish", K: driver.KindTransient, Err: ctx.Err()}
-			}
-		})
+		f.setAnswer(after(publishFor))
 		second := f.deliver("terminal-again")
-		time.Sleep(publishFor + time.Second)
+		synctest.Sleep(publishFor + time.Second)
 		require.Equal(t, 1, second.acks())
 		require.Equal(t, []string{"terminal-again"}, f.copies())
 		f.requireRunning()
@@ -429,12 +413,12 @@ func TestCopyThatMayStillBePublishedIsNotDropped(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newHoldFixture(t, func(context.Context, string) error { return refusal })
 				held := f.deliver("terminal")
-				time.Sleep(10 * time.Minute)
+				synctest.Sleep(10 * time.Minute)
 				f.requireHolding(refusal.Error())
 				require.Zero(t, held.acks())
 				require.Empty(t, f.observer.pointsOf(ObserverPoisonRejected))
-				f.setAnswer(func(context.Context, string) error { return nil })
-				time.Sleep(holdMaxWait)
+				f.setAnswer(accept)
+				synctest.Sleep(holdMaxWait)
 				f.requireRunning()
 				require.Equal(t, 1, held.acks())
 			})
@@ -450,8 +434,7 @@ func TestHoldWaitsLongerAfterEveryAttempt(t *testing.T) {
 			return refusedAs(driver.KindTransient)
 		})
 		f.deliver("terminal")
-		time.Sleep(3 * time.Minute)
-		synctest.Wait()
+		synctest.Sleep(3 * time.Minute)
 		var waits []float64
 		for i := range attempts[1:] {
 			if wait := attempts[i+1].Sub(attempts[i]); wait >= holdFirstWait { // shorter waits are between the attempts of one round
@@ -473,7 +456,7 @@ func TestDrainDoesNotWaitForThePing(t *testing.T) {
 			return ctx.Err()
 		}
 		held := f.deliver("terminal")
-		time.Sleep(300 * time.Millisecond) // the first round has failed
+		synctest.Sleep(300 * time.Millisecond) // the first round has failed
 		synctest.Wait()
 		require.True(t, pinging)
 		start := time.Now()

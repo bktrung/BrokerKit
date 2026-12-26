@@ -2,6 +2,7 @@ package brokerkit
 
 import (
 	"context"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -12,14 +13,13 @@ import (
 )
 
 var (
-	_ driver.Driver      = (*stubDriver)(nil)
-	_ driver.Conn        = (*stubConn)(nil)
-	_ driver.Producer    = (*stubProducer)(nil)
-	_ driver.Consumer    = (*stubConsumer)(nil)
-	_ driver.Admin       = (*stubAdmin)(nil)
-	_ driver.Maintenance = (*stubAdmin)(nil)
-	_ driver.Settler     = (*stubDelivery)(nil)
-	_ Observer           = (*stubObserver)(nil)
+	_ driver.Driver   = (*stubDriver)(nil)
+	_ driver.Conn     = (*stubConn)(nil)
+	_ driver.Producer = (*stubProducer)(nil)
+	_ driver.Consumer = (*stubConsumer)(nil)
+	_ driver.Admin    = (*stubAdmin)(nil)
+	_ driver.Settler  = (*stubDelivery)(nil)
+	_ Observer        = (*stubObserver)(nil)
 )
 
 type stubDriver struct {
@@ -78,7 +78,6 @@ type stubConn struct {
 	mu            sync.Mutex
 	producerCalls []driver.ProducerConfig
 	consumerCalls []driver.ConsumerConfig
-	pingCalls     int
 	closeCalls    int
 }
 
@@ -86,9 +85,7 @@ func (c *stubConn) Capabilities() driver.Capabilities {
 	return c.caps
 }
 
-func (c *stubConn) BrokerInfo() driver.BrokerInfo {
-	return c.info
-}
+func (c *stubConn) BrokerInfo() driver.BrokerInfo { return c.info }
 
 func (c *stubConn) Producer(ctx context.Context, cfg driver.ProducerConfig) (driver.Producer, error) {
 	c.mu.Lock()
@@ -131,10 +128,6 @@ func (c *stubConn) Admin() driver.Admin {
 }
 
 func (c *stubConn) Ping(ctx context.Context) error {
-	c.mu.Lock()
-	c.pingCalls++
-	c.mu.Unlock()
-
 	if c.onPing != nil {
 		return c.onPing(ctx)
 	}
@@ -220,110 +213,35 @@ func (p *stubProducer) closes() int {
 type stubConsumer struct {
 	messages  chan driver.InboundMessage
 	errors    chan error
-	onPause   func(destinations ...string) error
-	onResume  func(destinations ...string) error
-	onDrain   func(ctx context.Context) error
-	onStop    func(ctx context.Context) error
 	onRelease func(ctx context.Context) error
 	onLag     func(ctx context.Context) (map[string]int64, error)
 
-	mu           sync.Mutex
-	closeOnce    sync.Once
-	pauseCalls   [][]string
-	resumeCalls  [][]string
-	drainCalls   int
-	stopCalls    int
-	releaseCalls int
-	lagCalls     int
+	mu        sync.Mutex
+	closeOnce sync.Once
+	stopCalls int
+	lagCalls  int
 }
 
 func newStubConsumer() *stubConsumer {
-	return &stubConsumer{
-		messages: make(chan driver.InboundMessage, 16),
-		errors:   make(chan error, 8),
-	}
+	return &stubConsumer{messages: make(chan driver.InboundMessage, 16), errors: make(chan error, 8)}
 }
 
-func (c *stubConsumer) ensureChannels() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.messages == nil {
-		c.messages = make(chan driver.InboundMessage, 16)
-	}
-	if c.errors == nil {
-		c.errors = make(chan error, 8)
-	}
-}
+func (c *stubConsumer) Messages() <-chan driver.InboundMessage { return c.messages }
+func (c *stubConsumer) Errors() <-chan error                   { return c.errors }
+func (*stubConsumer) Pause(...string) error                    { return nil }
+func (*stubConsumer) Resume(...string) error                   { return nil }
+func (*stubConsumer) Drain(context.Context) error              { return nil }
+func (c *stubConsumer) closeMessages()                         { c.closeOnce.Do(func() { close(c.messages) }) }
 
-func (c *stubConsumer) closeMessages() {
-	c.ensureChannels()
-	c.closeOnce.Do(func() {
-		close(c.messages)
-	})
-}
-
-func (c *stubConsumer) Messages() <-chan driver.InboundMessage {
-	c.ensureChannels()
-	return c.messages
-}
-
-func (c *stubConsumer) Errors() <-chan error {
-	c.ensureChannels()
-	return c.errors
-}
-
-func (c *stubConsumer) Pause(destinations ...string) error {
-	c.mu.Lock()
-	c.pauseCalls = append(c.pauseCalls, slices.Clone(destinations))
-	c.mu.Unlock()
-
-	if c.onPause != nil {
-		return c.onPause(destinations...)
-	}
-	return nil
-}
-
-func (c *stubConsumer) Resume(destinations ...string) error {
-	c.mu.Lock()
-	c.resumeCalls = append(c.resumeCalls, slices.Clone(destinations))
-	c.mu.Unlock()
-
-	if c.onResume != nil {
-		return c.onResume(destinations...)
-	}
-	return nil
-}
-
-func (c *stubConsumer) Drain(ctx context.Context) error {
-	c.mu.Lock()
-	c.drainCalls++
-	c.mu.Unlock()
-
-	if c.onDrain != nil {
-		return c.onDrain(ctx)
-	}
-	return nil
-}
-
-func (c *stubConsumer) Stop(ctx context.Context) error {
+func (c *stubConsumer) Stop(context.Context) error {
 	c.mu.Lock()
 	c.stopCalls++
 	c.mu.Unlock()
-
-	if c.onStop != nil {
-		if err := c.onStop(ctx); err != nil {
-			return err
-		}
-	}
 	c.closeMessages()
 	return nil
 }
 
 func (c *stubConsumer) Release(ctx context.Context) error {
-	c.mu.Lock()
-	c.releaseCalls++
-	c.mu.Unlock()
-
 	if c.onRelease != nil {
 		if err := c.onRelease(ctx); err != nil {
 			return err
@@ -357,16 +275,10 @@ func (c *stubConsumer) lags() int {
 }
 
 type stubAdmin struct {
-	onEnsureTopology   func(ctx context.Context, spec driver.TopologySpec) (driver.TopologyDiff, error)
-	onDescribeTopology func(ctx context.Context, names []string) (driver.TopologyState, error)
-	onPurge            func(ctx context.Context, destination string) (int64, error)
-	onPrune            func(ctx context.Context, names []string) ([]driver.PruneResult, error)
+	onEnsureTopology func(ctx context.Context, spec driver.TopologySpec) (driver.TopologyDiff, error)
 
-	mu            sync.Mutex
-	ensureCalls   []driver.TopologySpec
-	describeCalls [][]string
-	purgeCalls    []string
-	pruneCalls    [][]string
+	mu          sync.Mutex
+	ensureCalls []driver.TopologySpec
 }
 
 func (a *stubAdmin) EnsureTopology(ctx context.Context, spec driver.TopologySpec) (driver.TopologyDiff, error) {
@@ -380,41 +292,8 @@ func (a *stubAdmin) EnsureTopology(ctx context.Context, spec driver.TopologySpec
 	return driver.TopologyDiff{}, nil
 }
 
-func (a *stubAdmin) DescribeTopology(ctx context.Context, names []string) (driver.TopologyState, error) {
-	a.mu.Lock()
-	a.describeCalls = append(a.describeCalls, slices.Clone(names))
-	a.mu.Unlock()
-
-	if a.onDescribeTopology != nil {
-		return a.onDescribeTopology(ctx, names)
-	}
-	return driver.TopologyState{Depth: map[string]int64{}}, nil
-}
-
-func (a *stubAdmin) Purge(ctx context.Context, destination string) (int64, error) {
-	a.mu.Lock()
-	a.purgeCalls = append(a.purgeCalls, destination)
-	a.mu.Unlock()
-
-	if a.onPurge != nil {
-		return a.onPurge(ctx, destination)
-	}
-	return 0, nil
-}
-
-func (a *stubAdmin) Prune(ctx context.Context, names []string) ([]driver.PruneResult, error) {
-	a.mu.Lock()
-	a.pruneCalls = append(a.pruneCalls, slices.Clone(names))
-	a.mu.Unlock()
-
-	if a.onPrune != nil {
-		return a.onPrune(ctx, names)
-	}
-	results := make([]driver.PruneResult, len(names))
-	for i, name := range names {
-		results[i] = driver.PruneResult{Name: name, Deleted: true}
-	}
-	return results, nil
+func (*stubAdmin) DescribeTopology(context.Context, []string) (driver.TopologyState, error) {
+	return driver.TopologyState{}, nil
 }
 
 type stubDelivery struct {
@@ -469,7 +348,6 @@ type stubObserver struct {
 	starts     []StartEvent
 	finishes   []FinishEvent
 	points     []PointEvent
-	tokens     []Token
 	order      []string
 	onStart    func(ctx context.Context, event StartEvent, token Token) context.Context
 	onFinish   func(token Token, event FinishEvent)
@@ -488,7 +366,6 @@ func (o *stubObserver) Start(ctx context.Context, event StartEvent) (context.Con
 	o.nextHandle++
 	token := Token{Kind: event.Kind, Start: event.At, Handle: o.nextHandle}
 	o.starts = append(o.starts, event)
-	o.tokens = append(o.tokens, token)
 	o.order = append(o.order, "start "+string(event.Kind))
 	hook := o.onStart
 	o.notifyLocked()
@@ -530,46 +407,19 @@ func (o *stubObserver) snapshot() ([]StartEvent, []FinishEvent, []PointEvent) {
 	return slices.Clone(o.starts), slices.Clone(o.finishes), slices.Clone(o.points)
 }
 
-func (o *stubObserver) snapshotAll() ([]StartEvent, []FinishEvent, []PointEvent, []string) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return slices.Clone(o.starts), slices.Clone(o.finishes), slices.Clone(o.points), slices.Clone(o.order)
-}
-
 func (o *stubObserver) startsOf(kind ObserverKind) []StartEvent {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	var out []StartEvent
-	for _, s := range o.starts {
-		if s.Kind == kind {
-			out = append(out, s)
-		}
-	}
-	return out
+	starts, _, _ := o.snapshot()
+	return slices.DeleteFunc(starts, func(event StartEvent) bool { return event.Kind != kind })
 }
 
 func (o *stubObserver) finishesOf(kind ObserverKind) []FinishEvent {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	var out []FinishEvent
-	for _, f := range o.finishes {
-		if f.Kind == kind {
-			out = append(out, f)
-		}
-	}
-	return out
+	_, finishes, _ := o.snapshot()
+	return slices.DeleteFunc(finishes, func(event FinishEvent) bool { return event.Kind != kind })
 }
 
 func (o *stubObserver) pointsOf(kind ObserverKind) []PointEvent {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	var out []PointEvent
-	for _, p := range o.points {
-		if p.Kind == kind {
-			out = append(out, p)
-		}
-	}
-	return out
+	_, _, points := o.snapshot()
+	return slices.DeleteFunc(points, func(event PointEvent) bool { return event.Kind != kind })
 }
 
 func (o *stubObserver) orders() []string {
@@ -628,7 +478,7 @@ func waitUntil(t *testing.T, timeout time.Duration, check func() bool) {
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	ticker := time.NewTicker(5 * time.Millisecond)
+	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 
 	for {
@@ -659,13 +509,7 @@ func waitCh[T any](t *testing.T, ch <-chan T, timeout time.Duration, what string
 
 func waitSignal(t *testing.T, ch <-chan struct{}, timeout time.Duration, what string) {
 	t.Helper()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-ch:
-	case <-timer.C:
-		t.Fatalf("timed out after %s waiting for %s", timeout, what)
-	}
+	waitCh(t, ch, timeout, what)
 }
 
 func requireNoSignal(t *testing.T, ch <-chan struct{}, window time.Duration, what string) {
@@ -679,44 +523,37 @@ func requireNoSignal(t *testing.T, ch <-chan struct{}, window time.Duration, wha
 	}
 }
 
-func moduleGoroutineIDs() map[string]struct{} {
-	stacks := ModuleGoroutineStacks()
-	if stacks == "<none>" {
-		return nil
-	}
-	ids := make(map[string]struct{})
-	for block := range strings.SplitSeq(stacks, "\n\n") {
-		if header, _, ok := strings.Cut(block, "\n"); ok {
-			if rest, ok := strings.CutPrefix(header, "goroutine "); ok {
-				if id, _, ok := strings.Cut(rest, " "); ok {
-					ids[id] = struct{}{}
-				}
+// moduleGoroutineIDs returns the stack of every live goroutine that runs non-test code of this
+// module, by goroutine ID.
+func moduleGoroutineIDs() map[string]string {
+	const modulePath = "github.com/bktrung/brokerkit"
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+	stacks := make(map[string]string)
+	for stack := range strings.SplitSeq(string(buf), "\n\n") {
+		lines := strings.Split(stack, "\n")
+		for i := 1; i+1 < len(lines) && !strings.HasPrefix(lines[i], "created by "); i++ {
+			source := strings.TrimSpace(lines[i+1])
+			if strings.Contains(lines[i], modulePath) && strings.Contains(source, ".go:") && !strings.Contains(source, "_test.go:") {
+				stacks[strings.Fields(lines[0])[1]] = stack // the first line is "goroutine 12 [running]:"
+				break
 			}
 		}
 	}
-	return ids
+	return stacks
 }
 
-func assertNoNewModuleGoroutines(t *testing.T, before map[string]struct{}, timeout time.Duration) {
+func assertNoNewModuleGoroutines(t *testing.T, before map[string]string, timeout time.Duration) {
 	t.Helper()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	ticker := time.NewTicker(5 * time.Millisecond)
+	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {
-		stacks := ModuleGoroutineStacks()
 		var leaked []string
-		if stacks != "<none>" {
-			for block := range strings.SplitSeq(stacks, "\n\n") {
-				if header, _, ok := strings.Cut(block, "\n"); ok {
-					if rest, ok := strings.CutPrefix(header, "goroutine "); ok {
-						if id, _, ok := strings.Cut(rest, " "); ok {
-							if _, existed := before[id]; !existed {
-								leaked = append(leaked, block)
-							}
-						}
-					}
-				}
+		for id, stack := range moduleGoroutineIDs() {
+			if _, existed := before[id]; !existed {
+				leaked = append(leaked, stack)
 			}
 		}
 		if len(leaked) == 0 {
@@ -728,30 +565,6 @@ func assertNoNewModuleGoroutines(t *testing.T, before map[string]struct{}, timeo
 		case <-ticker.C:
 		}
 	}
-}
-
-func TestHarnessSmoke(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	d := &stubDriver{}
-	c, err := d.Open(ctx, driver.Config{ClientID: "c1"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sc := c.(*stubConn)
-	p, _ := sc.Producer(ctx, driver.ProducerConfig{})
-	_ = p.Publish(ctx, driver.OutboundMessage{Destination: "orders"})
-	_ = p.Close(ctx)
-	con, _ := sc.Consumer(ctx, driver.ConsumerConfig{Group: "g1"})
-	_ = con.Stop(ctx)
-	_ = sc.Close(ctx)
-	obs := &stubObserver{}
-	_, tok := obs.Start(ctx, StartEvent{Kind: ObserverPublish})
-	obs.Finish(tok, FinishEvent{Kind: ObserverPublish, Outcome: ObserverOutcomeOK})
-	obs.waitFor(t, time.Second, func(st []StartEvent, fn []FinishEvent, _ []PointEvent) bool {
-		return len(st) == 1 && len(fn) == 1
-	})
-	waitUntil(t, time.Second, func() bool { return true })
 }
 
 func headerSlice(headers map[string]string) []driver.Header {

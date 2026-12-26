@@ -1,7 +1,6 @@
 package brokerkit
 
 import (
-	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -18,441 +17,273 @@ func writeConfig(t *testing.T, content string) string {
 	return path
 }
 
-func validateConfiguredConfig(cfg Config) error { return validateConfig(cfg, cfg.Broker.Driver, nil) }
-
-func validValidationConfig() Config {
-	cfg := defaultConfig()
-	cfg.Env, cfg.Service, cfg.Broker.Driver = "test", "orders", "inmem"
-	cfg.Subscriptions = map[string]SubscriptionConfig{
-		"orders": {
-			Topics:         []string{"orders"},
-			Concurrency:    1,
-			Prefetch:       64,
-			Priorities:     []Priority{PriorityMedium},
-			Retry:          RetryConfig{MaxAttempts: 2, Tiers: []time.Duration{time.Second}},
-			HandlerTimeout: time.Second,
-		},
-	}
-	return cfg
+// loadTestConfig loads a file for service orders in env test with this broker block. rest holds
+// further top-level keys.
+func loadTestConfig(t *testing.T, broker, rest string) (Config, error) {
+	t.Helper()
+	return LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker: "+broker+"\n  "+rest+"\n"))
 }
 
-func withRetry(sub SubscriptionConfig, retry RetryConfig) SubscriptionConfig {
-	sub.Retry = retry
-	return sub
-}
-
-func withPriorities(sub SubscriptionConfig, priorities []Priority) SubscriptionConfig {
-	sub.Priorities = priorities
-	return sub
-}
-
-func invalidRetryValueCases() []struct {
-	name, field string
-	set         func(*RetryConfig)
-} {
-	return []struct {
-		name, field string
-		set         func(*RetryConfig)
-	}{
-		{"negative initial interval", "initialInterval", func(c *RetryConfig) { c.InitialInterval = -time.Second }},
-		{"negative multiplier", "multiplier", func(c *RetryConfig) { c.Multiplier = -1 }},
-		{"nan multiplier", "multiplier", func(c *RetryConfig) { c.Multiplier = math.NaN() }},
-		{"pos inf multiplier", "multiplier", func(c *RetryConfig) { c.Multiplier = math.Inf(1) }},
-		{"neg inf multiplier", "multiplier", func(c *RetryConfig) { c.Multiplier = math.Inf(-1) }},
-		{"negative max interval", "maxInterval", func(c *RetryConfig) { c.MaxInterval = -time.Second }},
-		{"negative retry tier", "tiers", func(c *RetryConfig) { c.Tiers = []time.Duration{-time.Second} }},
-		{"tier past longest delay", "longest retry delay", func(c *RetryConfig) { c.Tiers = []time.Duration{maxRetryDelay + time.Millisecond} }},
-		{"backoff past longest delay", "longest retry delay", func(c *RetryConfig) {
-			c.MaxAttempts, c.Tiers, c.InitialInterval, c.Multiplier, c.MaxInterval = 3, nil, 30*24*time.Hour, 1, 0
-		}},
-	}
-}
-
-func TestLoadConfigStrictUnknownKeys(t *testing.T) {
+func TestLoadConfigRejections(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name, key, yaml string
-	}{
-		{"root unknown", "unknown", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  unknown: true\n"},
-		{"broker nested unknown", "broker.kafka.typo", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    kafka:\n      typo: true\n"},
-		{"fairness nested unknown", "deadlinePromotionEnbaled", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n      fairness:\n        deadlinePromotionEnbaled: false\n"},
+	orders := func(fields string) string { return "subscriptions: {orders: {" + fields + "}}" }
+	for _, tc := range []struct{ name, broker, rest, wantErr string }{
+		{"unknown key", "{driver: inmem}", "unknown: true", `unknown key "unknown"`},
+		{"unknown driver option", "{driver: kafka, endpoints: [b:9092], kafka: {typo: true}}", "", "unknown broker.kafka.typo"},
+		{"unknown nested key", "{driver: inmem}", orders("topics: [orders], fairness: {deadlinePromotionEnbaled: false}"), `unknown key "deadlinePromotionEnbaled"`},
+		{"unknown fairness priority", "{driver: inmem}", orders("topics: [orders], fairness: {weights: {bogus: 99}}"), "fairness.weights.bogus"},
+		{"nested priorities", "{driver: inmem}", orders("topics: [orders], priorities: [[high, low]]"), "cannot unmarshal"},
+		// The environment is lenient about spelling, the file is not.
+		{"environment spelling of mode", "{driver: inmem}", orders("topics: [orders], mode: ordered_by_key"), `unsupported mode "ordered_by_key"`},
+		{"environment spelling of unmatched policy", "{driver: inmem}", orders("topics: [orders], unmatchedPolicy: DeadLetter"), `unsupported unmatched policy "DeadLetter"`},
+		{"no topics", "{driver: inmem}", orders(""), "subscriptions.orders.topics"},
+		// Written out, a zero is a mistake. It must not turn into the default.
+		{"explicit zero concurrency", "{driver: inmem}", orders("topics: [orders], concurrency: 0"), "subscriptions.orders.concurrency must be between"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := LoadConfig(writeConfig(t, tc.yaml))
-			require.ErrorContains(t, err, tc.key)
+			_, err := loadTestConfig(t, tc.broker, tc.rest)
+			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
 }
 
 func TestLoadConfigParsingAndDefaults(t *testing.T) {
 	t.Parallel()
-	t.Run("kafka flattens options and keeps compatible defaults", func(t *testing.T) {
-		t.Parallel()
-		cfg, err := LoadConfig(writeConfig(t, `
-brokerkit:
-  env: test
-  service: orders
-  broker:
-    driver: kafka
-    endpoints: [kafka://broker:9092]
-    connectTimeout: 4s
-    kafka:
-      compression: lz4
-      sessionTimeout: 60s
-      maxExpectedInstances: "3"
-`))
-		require.NoError(t, err)
-		require.Equal(t, "lz4", cfg.Broker.DriverOptions["kafka.compression"])
-		require.Equal(t, "3", cfg.Broker.DriverOptions["kafka.maxExpectedInstances"])
-		require.Equal(t, 4*time.Second, cfg.Broker.ConnectTimeout)
-		// A nonzero default would start bounding Close for callers who never asked for it.
-		require.Zero(t, cfg.Lifecycle.ConsumerDrainTimeout)
-		require.Equal(t, []string{"kafka://broker:9092"}, cfg.Broker.Endpoints)
-		require.Equal(t, TopologyVerify, cfg.Topology.Policy)
-		require.Equal(t, 1024*1024, cfg.Codec.MaxBodyBytes)
-	})
-	t.Run("bare kafka uses compatible rebalance drain default", func(t *testing.T) {
-		t.Parallel()
-		cfg, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [kafka://broker:9092]\n"))
-		require.NoError(t, err)
-		require.Equal(t, 25*time.Second, cfg.Lifecycle.RebalanceDrainTimeout)
-	})
-	t.Run("rabbitmq management port flattened", func(t *testing.T) {
-		t.Parallel()
-		cfg, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      managementPort: 18080\n"))
-		require.NoError(t, err)
-		require.Equal(t, "18080", cfg.Broker.DriverOptions["rabbitmq.managementPort"])
-	})
-	t.Run("subscription decoding and fairness map merge", func(t *testing.T) {
-		t.Parallel()
-		cfg, err := LoadConfig(writeConfig(t, `
-brokerkit:
-  env: test
-  service: orders
-  broker:
-    driver: inmem
-  subscriptions:
+	cfg, err := loadTestConfig(t, `{driver: kafka, endpoints: ["kafka://broker:9092"], connectTimeout: 4s, kafka: {compression: lz4, sessionTimeout: 60s, maxExpectedInstances: "3"}}`, "")
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"kafka.compression": "lz4", "kafka.sessionTimeout": "60s", "kafka.maxExpectedInstances": "3"}, cfg.Broker.DriverOptions)
+	require.Equal(t, 4*time.Second, cfg.Broker.ConnectTimeout)
+	require.Equal(t, []string{"kafka://broker:9092"}, cfg.Broker.Endpoints)
+	require.Equal(t, TopologyVerify, cfg.Topology.Policy)
+	require.Equal(t, 1024*1024, cfg.Codec.MaxBodyBytes)
+	require.Equal(t, 25*time.Second, cfg.Lifecycle.RebalanceDrainTimeout)
+	// A nonzero default would start bounding Close for callers who never asked for it.
+	require.Zero(t, cfg.Lifecycle.ConsumerDrainTimeout)
+
+	cfg, err = loadTestConfig(t, "{driver: inmem}", `subscriptions:
     orders:
       topics: [com.za.order.created]
       mode: orderedByKey
       unmatchedPolicy: deadletter
-      retry:
-        tiers: [1s, 5s]
-      fairness:
-        weights: {high: 8}
-        budgets: {high: 2s}
-`))
-		require.NoError(t, err)
-		sub := cfg.Subscriptions["orders"]
-		require.Equal(t, OrderedByKey, sub.Mode)
-		require.Equal(t, DeadLetter, sub.UnmatchedPolicy)
-		require.Equal(t, 5*time.Second, sub.Retry.DelayFor(3))
-		defaults := defaultSubscription().Fairness
-		require.Equal(t, 8, sub.Fairness.Weights[PriorityHigh])
-		require.Equal(t, defaults.Weights[PriorityMedium], sub.Fairness.Weights[PriorityMedium])
-		require.Equal(t, 2*time.Second, sub.Fairness.Budgets[PriorityHigh])
-		require.Equal(t, defaults.Budgets[PriorityMedium], sub.Fairness.Budgets[PriorityMedium])
-		require.Equal(t, defaultConfig().Broker.DefaultPrefetch, sub.Prefetch)
-		require.Equal(t, cfg, normalizeConfig(cfg))
-	})
-	t.Run("broker defaultPrefetch fallback", func(t *testing.T) {
-		t.Parallel()
-		cfg, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n    defaultPrefetch: 128\n  subscriptions:\n    orders:\n      topics: [orders]\n"))
-		require.NoError(t, err)
-		require.Equal(t, 128, cfg.Subscriptions["orders"].Prefetch)
-	})
+      retry: {tiers: [1s, 5s]}
+      fairness: {weights: {high: 9}, budgets: {high: 2s}}`)
+	require.NoError(t, err)
+	sub, defaults := cfg.Subscriptions["orders"], defaultSubscription()
+	require.Equal(t, OrderedByKey, sub.Mode)
+	require.Equal(t, DeadLetter, sub.UnmatchedPolicy)
+	require.Equal(t, 5*time.Second, sub.Retry.DelayFor(3))
+	defaults.Fairness.Weights[PriorityHigh], defaults.Fairness.Budgets[PriorityHigh] = 9, 2*time.Second
+	require.Equal(t, defaults.Fairness, sub.Fairness)
+	require.Equal(t, defaultConfig().Broker.DefaultPrefetch, sub.Prefetch)
+	require.Equal(t, cfg, normalizeConfig(cfg), "New normalizes a loaded config again")
 }
 
 func TestLoadConfigEnvOverrides(t *testing.T) {
 	t.Setenv("BROKERKIT_ENV", "environment")
 	t.Setenv("BROKERKIT_BROKER_ENDPOINTS", "amqp://a, amqp://b,, ")
-	cfg, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: yaml\n  service: orders\n  broker:\n    driver: inmem\n"))
+	cfg, err := loadTestConfig(t, "{driver: inmem}", "")
 	require.NoError(t, err)
 	require.Equal(t, "environment", cfg.Env)
 	require.Equal(t, []string{"amqp://a", "amqp://b"}, cfg.Broker.Endpoints)
 }
 
-func TestLoadConfigValidationErrors(t *testing.T) {
+// validConfigWith changes a valid configuration and its only subscription.
+func validConfigWith(change func(*Config, *SubscriptionConfig)) Config {
+	cfg := defaultConfig()
+	cfg.Env, cfg.Service, cfg.Broker.Driver = "test", "orders", "inmem"
+	sub := SubscriptionConfig{
+		Topics: []string{"orders"}, Concurrency: 1, Prefetch: 64, Priorities: []Priority{PriorityMedium},
+		Retry: RetryConfig{MaxAttempts: 2, Tiers: []time.Duration{time.Second}}, HandlerTimeout: time.Second,
+	}
+	change(&cfg, &sub)
+	cfg.Subscriptions["orders"] = sub
+	return cfg
+}
+
+func validateConfiguredConfig(cfg Config) error { return validateConfig(cfg, cfg.Broker.Driver, nil) }
+
+func TestValidateConfig(t *testing.T) {
 	t.Parallel()
 	const maxOrderedPrefetch = maxOrderedBufferEntries / 1024
+	setDriver := func(cfg *Config, env, name, endpoint string, options map[string]string) {
+		cfg.Env, cfg.Broker.Driver, cfg.Broker.Endpoints, cfg.Broker.DriverOptions = env, name, []string{endpoint}, options
+	}
+	kafka := func(cfg *Config, env string, options map[string]string) {
+		setDriver(cfg, env, "kafka", "kafka://broker:9092", options)
+	}
+	rabbitmq := func(cfg *Config, env string, options map[string]string) {
+		setDriver(cfg, env, "rabbitmq", "amqp://broker:5672/", options)
+	}
+	consumerTimeout := func(handler, consumer time.Duration) func(*Config, *SubscriptionConfig) {
+		return func(cfg *Config, sub *SubscriptionConfig) {
+			rabbitmq(cfg, "test", map[string]string{"rabbitmq.consumerTimeout": consumer.String()})
+			sub.HandlerTimeout, cfg.Lifecycle.DrainTimeout = handler, handler+time.Nanosecond
+		}
+	}
+	const consumerTimeoutErr = "brokerkit: broker.rabbitmq.consumerTimeout must be at least subscriptions.orders.handlerTimeout x 3"
 	for _, tc := range []struct {
-		name, yaml, want string
-		wantExact        bool
+		name    string
+		wantErr string // empty for a valid configuration
+		change  func(*Config, *SubscriptionConfig)
 	}{
-		{"unsupported mode", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders.created]\n      mode: invalid\n", "unsupported mode", false},
-		{"nested priorities", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders.created]\n      priorities: [[high, low]]\n", "cannot unmarshal", false},
-		{"environment spelling of mode", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders.created]\n      mode: ordered_by_key\n", `unsupported mode "ordered_by_key"`, false},
-		{"environment spelling of unmatched policy", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders.created]\n      unmatchedPolicy: DeadLetter\n", `unsupported unmatched policy "DeadLetter"`, false},
-		{"empty topics", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders: {}\n", "subscriptions.orders.topics", false},
-		{"prefetch above ceiling", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n      prefetch: 65536\n", "brokerkit: subscriptions.orders.prefetch 65536 must be at most 65535", true},
-		{"ordered buffer above bound", fmt.Sprintf("brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n      mode: orderedByKey\n      concurrency: 1024\n      prefetch: %d\n", maxOrderedPrefetch+1), fmt.Sprintf("brokerkit: subscriptions.orders: ordered mode needs concurrency x prefetch at most %d, got 1024 x %d", maxOrderedBufferEntries, maxOrderedPrefetch+1), true},
-		{"unknown fairness priority", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n      fairness:\n        weights: {bogus: 99}\n", "fairness.weights.bogus", false},
-		{"rabbit tls scheme mismatch", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    tls:\n      enabled: true\n", "amqps://", false},
-		{"kafka drain too long", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [kafka://broker:9092]\n  lifecycle:\n    rebalanceDrainTimeout: 30s\n", "rebalanceDrainTimeout", false},
-		{"kafka malformed sessionTimeout", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [kafka://broker:9092]\n    kafka:\n      sessionTimeout: garbage\n", "sessionTimeout", false},
-		{"rabbit malformed consumerTimeout", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      consumerTimeout: garbage\n", "consumerTimeout", false},
-		{"rabbit short consumerTimeout", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      consumerTimeout: 10s\n  subscriptions:\n    orders:\n      topics: [orders]\n", "consumerTimeout", false},
-		{"explicit yaml concurrency zero", "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders.created]\n      concurrency: 0\n", "concurrency", false},
+		{"valid", "", func(*Config, *SubscriptionConfig) {}},
+		{"kafka without endpoints", "broker.endpoints", func(cfg *Config, _ *SubscriptionConfig) { cfg.Broker.Driver = "kafka" }},
+		{"rabbitmq without endpoints", "broker.endpoints", func(cfg *Config, _ *SubscriptionConfig) { cfg.Broker.Driver = "rabbitmq" }},
+
+		{"SASL without TLS in prod", "broker.sasl.mechanism requires broker.tls.enabled in prod", func(cfg *Config, _ *SubscriptionConfig) {
+			kafka(cfg, "prod", nil)
+			cfg.Broker.SASL.Mechanism = "plain"
+		}},
+		{"SASL with TLS in prod", "", func(cfg *Config, _ *SubscriptionConfig) {
+			kafka(cfg, "prod", nil)
+			cfg.Broker.SASL.Mechanism, cfg.Broker.TLS.Enabled = "plain", true
+		}},
+		{"SASL without TLS elsewhere", "", func(cfg *Config, _ *SubscriptionConfig) {
+			kafka(cfg, "staging", nil)
+			cfg.Broker.SASL.Mechanism = "plain"
+		}},
+		{"no SASL in prod", "", func(cfg *Config, _ *SubscriptionConfig) { kafka(cfg, "prod", nil) }},
+		{"rabbitmq TLS on a plain endpoint", "amqps://", func(cfg *Config, _ *SubscriptionConfig) {
+			rabbitmq(cfg, "test", nil)
+			cfg.Broker.TLS.Enabled = true
+		}},
+		{"rabbitmq TLS", "", func(cfg *Config, _ *SubscriptionConfig) {
+			setDriver(cfg, "test", "rabbitmq", "amqps://broker:5671/", nil)
+			cfg.Broker.TLS.Enabled = true
+		}},
+		{"rabbitmq default queue type in prod", "queueType must be quorum in prod", func(cfg *Config, _ *SubscriptionConfig) { rabbitmq(cfg, "prod", nil) }},
+		{"rabbitmq other queue type in prod", "queueType must be quorum in prod", func(cfg *Config, _ *SubscriptionConfig) {
+			rabbitmq(cfg, "prod", map[string]string{"rabbitmq.queueType": "garbage"})
+		}},
+		{"rabbitmq quorum queues in prod", "", func(cfg *Config, _ *SubscriptionConfig) {
+			rabbitmq(cfg, "prod", map[string]string{"rabbitmq.queueType": "quorum"})
+		}},
+
+		{"rebalance drain at the bound", "", func(cfg *Config, _ *SubscriptionConfig) {
+			kafka(cfg, "test", nil)
+			cfg.Lifecycle.RebalanceDrainTimeout = 27 * time.Second
+		}},
+		{"rebalance drain over the session timeout", "lifecycle.rebalanceDrainTimeout 30s exceeds 0.6 x broker.kafka.sessionTimeout 45s (broker.kafka.rebalanceTimeout=1m0s)", func(cfg *Config, _ *SubscriptionConfig) {
+			kafka(cfg, "test", nil)
+			cfg.Lifecycle.RebalanceDrainTimeout = 30 * time.Second
+		}},
+		{"rebalance drain over the rebalance timeout", "lifecycle.rebalanceDrainTimeout 25s exceeds 0.6 x broker.kafka.rebalanceTimeout 10s (broker.kafka.sessionTimeout=45s)", func(cfg *Config, _ *SubscriptionConfig) {
+			kafka(cfg, "test", map[string]string{"kafka.rebalanceTimeout": "10s"})
+		}},
+		{"malformed session timeout", "kafka.sessionTimeout", func(cfg *Config, _ *SubscriptionConfig) {
+			kafka(cfg, "test", map[string]string{"kafka.sessionTimeout": "garbage"})
+		}},
+		{"consumer timeout overflow", consumerTimeoutErr, consumerTimeout(1<<62, 90*time.Second)},
+		{"consumer timeout at the bound", "", consumerTimeout(time.Second+time.Nanosecond, 3*time.Second+3*time.Nanosecond)},
+		{"consumer timeout under the bound", consumerTimeoutErr, consumerTimeout(time.Second+time.Nanosecond, 3*time.Second+2*time.Nanosecond)},
+		{"negative consumer timeout", consumerTimeoutErr, consumerTimeout(time.Second, -time.Nanosecond)},
+
+		{"negative initial interval", "initialInterval", func(_ *Config, sub *SubscriptionConfig) { sub.Retry.InitialInterval = -time.Second }},
+		{"negative multiplier", "multiplier", func(_ *Config, sub *SubscriptionConfig) { sub.Retry.Multiplier = -1 }},
+		{"NaN multiplier", "multiplier", func(_ *Config, sub *SubscriptionConfig) { sub.Retry.Multiplier = math.NaN() }},
+		{"infinite multiplier", "multiplier", func(_ *Config, sub *SubscriptionConfig) { sub.Retry.Multiplier = math.Inf(1) }},
+		{"negative infinite multiplier", "multiplier", func(_ *Config, sub *SubscriptionConfig) { sub.Retry.Multiplier = math.Inf(-1) }},
+		{"negative max interval", "maxInterval", func(_ *Config, sub *SubscriptionConfig) { sub.Retry.MaxInterval = -time.Second }},
+		{"negative retry tier", "tiers", func(_ *Config, sub *SubscriptionConfig) { sub.Retry.Tiers = []time.Duration{-time.Second} }},
+		{"tier over the longest delay", "exceeds the longest retry delay", func(_ *Config, sub *SubscriptionConfig) {
+			sub.Retry.Tiers = []time.Duration{maxRetryDelay + time.Millisecond}
+		}},
+		{"backoff over the longest delay", "exceeds the longest retry delay", func(_ *Config, sub *SubscriptionConfig) {
+			sub.Retry = RetryConfig{MaxAttempts: 3, InitialInterval: 30 * 24 * time.Hour, Multiplier: 1}
+		}},
+
+		{"duplicate topic", "name the same topic", func(_ *Config, sub *SubscriptionConfig) { sub.Topics = []string{"orders", "orders"} }},
+		{"two versions of a topic", "name the same topic", func(_ *Config, sub *SubscriptionConfig) { sub.Topics = []string{"orders", "orders.v2"} }},
+		{"unknown mode", "subscriptions.orders.mode", func(_ *Config, sub *SubscriptionConfig) { sub.Mode = 99 }},
+		{"unknown unmatched policy", "subscriptions.orders.unmatchedPolicy", func(_ *Config, sub *SubscriptionConfig) { sub.UnmatchedPolicy = 99 }},
+		{"negative budget", "fairness.budgets", func(_ *Config, sub *SubscriptionConfig) {
+			sub.Fairness.Budgets = map[Priority]time.Duration{PriorityMedium: -time.Second}
+		}},
+		{"largest weight", "", func(_ *Config, sub *SubscriptionConfig) {
+			sub.Fairness.Weights = map[Priority]int{PriorityMedium: maxFairnessWeight}
+		}},
+		{"weight over the largest", "fairness.weights.medium must be between 1 and 65535", func(_ *Config, sub *SubscriptionConfig) {
+			sub.Fairness.Weights = map[Priority]int{PriorityMedium: maxFairnessWeight + 1}
+		}},
+		{"negative retry weight divisor", "retryWeightDivisor", func(_ *Config, sub *SubscriptionConfig) { sub.Fairness.RetryWeightDivisor = -1 }},
+		{"negative prefetch factor", "prefetchFactor", func(_ *Config, sub *SubscriptionConfig) { sub.Fairness.PrefetchFactor = -1 }},
+		{"overflowing prefetch factor", "prefetch 65536", func(_ *Config, sub *SubscriptionConfig) { sub.Prefetch, sub.Fairness.PrefetchFactor = 0, math.MaxInt }},
+		{"largest prefetch", "", func(_ *Config, sub *SubscriptionConfig) { sub.Prefetch = 65535 }},
+		{"prefetch over the largest", "brokerkit: subscriptions.orders.prefetch 65536 must be at most 65535", func(_ *Config, sub *SubscriptionConfig) { sub.Prefetch = 65536 }},
+		{"largest ordered buffer", "", func(_ *Config, sub *SubscriptionConfig) {
+			sub.Mode, sub.Concurrency, sub.Prefetch = OrderedByKey, 1024, maxOrderedPrefetch
+		}},
+		{"ordered buffer over the largest", "brokerkit: subscriptions.orders: ordered mode needs concurrency x prefetch at most", func(_ *Config, sub *SubscriptionConfig) {
+			sub.Mode, sub.Concurrency, sub.Prefetch = OrderedByKey, 1024, maxOrderedPrefetch+1
+		}},
+
+		{"negative drain timeout", "lifecycle.drainTimeout", func(cfg *Config, _ *SubscriptionConfig) { cfg.Lifecycle.DrainTimeout = -time.Second }},
+		{"handler timeout not below the drain timeout", "lifecycle.drainTimeout must exceed subscriptions.", func(cfg *Config, sub *SubscriptionConfig) {
+			sub.HandlerTimeout = cfg.Lifecycle.DrainTimeout
+		}},
+		{"no drain timeout", "lifecycle.drainTimeout must be positive", func(cfg *Config, _ *SubscriptionConfig) { cfg.Lifecycle.DrainTimeout = 0 }},
+		{"negative handler grace", "lifecycle.handlerGrace", func(cfg *Config, _ *SubscriptionConfig) { cfg.Lifecycle.HandlerGrace = -time.Second }},
+		{"negative consumer drain timeout", "lifecycle.consumerDrainTimeout", func(cfg *Config, _ *SubscriptionConfig) { cfg.Lifecycle.ConsumerDrainTimeout = -time.Second }},
+		{"negative close timeout", "lifecycle.closeTimeout", func(cfg *Config, _ *SubscriptionConfig) { cfg.Lifecycle.CloseTimeout = -time.Second }},
+		{"negative rebalance drain timeout", "lifecycle.rebalanceDrainTimeout", func(cfg *Config, _ *SubscriptionConfig) { cfg.Lifecycle.RebalanceDrainTimeout = -time.Second }},
+		{"no header bytes", "codec.maxHeaderBytes must be positive", func(cfg *Config, _ *SubscriptionConfig) { cfg.Codec.MaxHeaderBytes = 0 }},
+		{"negative header bytes", "codec.maxHeaderBytes must be positive", func(cfg *Config, _ *SubscriptionConfig) { cfg.Codec.MaxHeaderBytes = -1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := LoadConfig(writeConfig(t, tc.yaml))
-			if tc.wantExact {
-				require.EqualError(t, err, tc.want)
+			err := validateConfiguredConfig(validConfigWith(tc.change))
+			if tc.wantErr == "" {
+				require.NoError(t, err)
 			} else {
-				require.ErrorContains(t, err, tc.want)
+				require.ErrorContains(t, err, tc.wantErr)
 			}
 		})
 	}
-	t.Run("bounds at ceiling accepted", func(t *testing.T) {
-		t.Parallel()
-		cfg, err := LoadConfig(writeConfig(t, fmt.Sprintf("brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders]\n      prefetch: 65535\n    ord:\n      topics: [ord]\n      mode: orderedByKey\n      concurrency: 1024\n      prefetch: %d\n", maxOrderedPrefetch)))
-		require.NoError(t, err)
-		require.Equal(t, 65535, cfg.Subscriptions["orders"].Prefetch)
-		require.Equal(t, maxOrderedPrefetch, cfg.Subscriptions["ord"].Prefetch)
+
+	for name, priorities := range map[string][]Priority{"none": nil, "unknown": {99}, "duplicate": {PriorityHigh, PriorityHigh}} {
+		require.ErrorContains(t, validateConfiguredConfig(validConfigWith(func(cfg *Config, _ *SubscriptionConfig) { cfg.Topology.Priorities = priorities })), "topology.priorities", name)
+		require.ErrorContains(t, validateConfiguredConfig(validConfigWith(func(_ *Config, sub *SubscriptionConfig) { sub.Priorities = priorities })), "subscriptions.orders.priorities", name)
+	}
+
+	// A malformed value fails at load even without a subscription to compare it against.
+	cfg := validConfigWith(func(cfg *Config, _ *SubscriptionConfig) {
+		rabbitmq(cfg, "test", map[string]string{"rabbitmq.consumerTimeout": "garbage"})
 	})
+	cfg.Subscriptions = nil
+	require.ErrorContains(t, validateConfiguredConfig(cfg), "rabbitmq.consumerTimeout")
 }
 
-func TestLoadConfigSecurityAndProdRules(t *testing.T) {
+func TestValidateNames(t *testing.T) {
 	t.Parallel()
-	t.Run("rabbitmq prod requires quorum", func(t *testing.T) {
-		t.Parallel()
-		for _, qt := range []string{"", "garbage"} {
-			_, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: prod\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      queueType: "+qt+"\n"))
-			require.ErrorContains(t, err, "queueType")
+	// Production rules apply to env prod only, so a name that looks like it must not slip past them.
+	for env, valid := range map[string]bool{
+		"prod": true, "staging": true, "dev": true, "staging-eu": true,
+		"production": false, "Production": false, "PROD": false, "Prod": false, "prd": false, "prod/us": false, "prod.us": false,
+	} {
+		err := validateConfiguredConfig(validConfigWith(func(cfg *Config, _ *SubscriptionConfig) {
+			cfg.Env, cfg.Broker.Driver, cfg.Broker.Endpoints = env, "kafka", []string{"kafka://broker:9092"}
+		}))
+		if valid {
+			require.NoError(t, err, env)
+		} else {
+			require.ErrorContains(t, err, `env "`+env+`" must`)
 		}
-		_, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: prod\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n"))
-		require.ErrorContains(t, err, "queueType")
-		_, err = LoadConfig(writeConfig(t, "brokerkit:\n  env: prod\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      queueType: quorum\n"))
-		require.NoError(t, err)
-	})
-	t.Run("network drivers require endpoints", func(t *testing.T) {
-		t.Parallel()
-		for _, tc := range []struct {
-			drv     string
-			wantErr bool
-		}{
-			{"kafka", true},
-			{"rabbitmq", true},
-			{"inmem", false},
-		} {
-			cfg := validValidationConfig()
-			cfg.Broker.Driver = tc.drv
-			err := validateConfiguredConfig(cfg)
-			if tc.wantErr {
-				require.ErrorContains(t, err, "broker.endpoints")
-			} else {
-				require.NoError(t, err)
-			}
+	}
+	// With a dot allowed, topic "orders.created" with subscription "worker" and topic "orders" with
+	// subscription "created.worker" would name one queue.
+	cfg := validConfigWith(func(*Config, *SubscriptionConfig) {})
+	for name, valid := range map[string]bool{
+		"billing-worker": true, "billing_worker": true, "Worker2": true,
+		"created.worker": false, "billing/worker": false, "billing worker": false,
+	} {
+		err := validateSubscription(cfg, cfg.Broker.Driver, name, cfg.Subscriptions["orders"])
+		if valid {
+			require.NoError(t, err, name)
+		} else {
+			require.ErrorContains(t, err, name)
 		}
-	})
-	t.Run("rejects production aliases", func(t *testing.T) {
-		t.Parallel()
-		for _, tc := range []struct {
-			env     string
-			wantErr bool
-		}{
-			{"prod", false},
-			{"production", true},
-			{"Production", true},
-			{"PROD", true},
-			{"Prod", true},
-			{"prd", true},
-			{"staging", false},
-			{"dev", false},
-			{"prod/us", true},
-			{"prod.us", true},
-			{"staging-eu", false},
-		} {
-			cfg := validValidationConfig()
-			cfg.Env, cfg.Broker.Driver, cfg.Broker.Endpoints = tc.env, "kafka", []string{"kafka://broker:9092"}
-			err := validateConfiguredConfig(cfg)
-			if tc.wantErr {
-				require.ErrorContains(t, err, tc.env)
-				require.ErrorContains(t, err, "prod")
-			} else {
-				require.NoError(t, err)
-			}
-		}
-	})
-	t.Run("production SASL requires TLS", func(t *testing.T) {
-		t.Parallel()
-		for _, tc := range []struct {
-			env, sasl string
-			tls, err  bool
-		}{
-			{"prod", "plain", false, true},
-			{"prod", "plain", true, false},
-			{"prod", "", false, false},
-			{"staging", "plain", false, false},
-		} {
-			cfg := validValidationConfig()
-			cfg.Env, cfg.Broker.Driver, cfg.Broker.Endpoints = tc.env, "kafka", []string{"kafka://broker:9092"}
-			cfg.Broker.SASL.Mechanism, cfg.Broker.TLS.Enabled = tc.sasl, tc.tls
-			err := validateConfiguredConfig(cfg)
-			if tc.err {
-				require.ErrorContains(t, err, "broker.sasl.mechanism")
-				require.ErrorContains(t, err, "broker.tls.enabled")
-			} else {
-				require.NoError(t, err)
-			}
-		}
-	})
-	t.Run("rabbitmq TLS requires amqps", func(t *testing.T) {
-		t.Parallel()
-		cfg := validValidationConfig()
-		cfg.Broker.Driver, cfg.Broker.Endpoints, cfg.Broker.TLS.Enabled = "rabbitmq", []string{"amqps://broker:5671/"}, true
-		require.NoError(t, validateConfiguredConfig(cfg))
-		cfg.Broker.Endpoints = []string{"amqp://broker:5672/"}
-		require.ErrorContains(t, validateConfiguredConfig(cfg), "amqps://")
-	})
-}
-
-func TestValidateConfigAndSubscriptionBoundaries(t *testing.T) {
-	t.Parallel()
-	require.Equal(t, Unordered, Mode(0))
-	require.Equal(t, Ignore, UnmatchedPolicy(0))
-
-	t.Run("kafka timeout bounds", func(t *testing.T) {
-		t.Parallel()
-		cfg := validValidationConfig()
-		cfg.Broker.Driver, cfg.Broker.Endpoints = "kafka", []string{"kafka://broker:9092"}
-		cfg.Broker.DriverOptions = map[string]string{"kafka.rebalanceTimeout": "10s"}
-		cfg.Lifecycle.RebalanceDrainTimeout = 25 * time.Second
-		err := validateConfiguredConfig(cfg)
-		for _, want := range []string{"kafka.rebalanceTimeout", "10s", "45s", "25s"} {
-			require.ErrorContains(t, err, want)
-		}
-		cfg.Broker.DriverOptions = nil
-		cfg.Lifecycle.RebalanceDrainTimeout = 27 * time.Second
-		require.NoError(t, validateConfiguredConfig(cfg))
-	})
-
-	t.Run("rabbitmq consumerTimeout boundary", func(t *testing.T) {
-		t.Parallel()
-		for _, tc := range []struct {
-			name    string
-			ht, ct  time.Duration
-			wantErr bool
-		}{
-			{"overflow", 1 << 62, 90 * time.Second, true},
-			{"exact boundary", time.Second + time.Nanosecond, 3*time.Second + 3*time.Nanosecond, false},
-			{"one ns below", time.Second + time.Nanosecond, 3*time.Second + 2*time.Nanosecond, true},
-			{"negative", time.Second, -time.Nanosecond, true},
-		} {
-			cfg := validValidationConfig()
-			cfg.Broker.Driver, cfg.Broker.Endpoints = "rabbitmq", []string{"amqp://broker:5672/"}
-			cfg.Broker.DriverOptions = map[string]string{"rabbitmq.consumerTimeout": tc.ct.String()}
-			cfg.Lifecycle.DrainTimeout = tc.ht + time.Nanosecond
-			sub := cfg.Subscriptions["orders"]
-			sub.HandlerTimeout = tc.ht
-			cfg.Subscriptions["orders"] = sub
-			for _, err := range []error{validateConfiguredConfig(cfg), validateSubscription(cfg, cfg.Broker.Driver, "orders", sub)} {
-				if tc.wantErr {
-					require.EqualError(t, err, "brokerkit: broker.rabbitmq.consumerTimeout must be at least subscriptions.orders.handlerTimeout x 3")
-				} else {
-					require.NoError(t, err)
-				}
-			}
-		}
-	})
-
-	t.Run("invalid retry values", func(t *testing.T) {
-		for _, tc := range invalidRetryValueCases() {
-			cfg := validValidationConfig()
-			sub := cfg.Subscriptions["orders"]
-			tc.set(&sub.Retry)
-			cfg.Subscriptions["orders"] = sub
-			require.ErrorContains(t, validateConfiguredConfig(cfg), tc.field, tc.name)
-			require.ErrorContains(t, validateSubscription(cfg, cfg.Broker.Driver, "orders", sub), tc.field, tc.name)
-		}
-	})
-
-	t.Run("shared subscription rejections", func(t *testing.T) {
-		for _, tc := range []struct {
-			name, want string
-			set        func(*SubscriptionConfig)
-		}{
-			{"duplicate topic", "name the same topic", func(s *SubscriptionConfig) { s.Topics = []string{"orders", "orders"} }},
-			{"versioned duplicate topic", "name the same topic", func(s *SubscriptionConfig) { s.Topics = []string{"orders", "orders.v2"} }},
-			{"negative budget", "fairness.budgets", func(s *SubscriptionConfig) {
-				s.Fairness.Budgets = map[Priority]time.Duration{PriorityMedium: -time.Second}
-			}},
-			{"negative retry weight divisor", "retryWeightDivisor", func(s *SubscriptionConfig) { s.Fairness.RetryWeightDivisor = -1 }},
-			{"negative prefetch factor", "prefetchFactor", func(s *SubscriptionConfig) { s.Fairness.PrefetchFactor = -1 }},
-			{"overflowing prefetch factor", "prefetch 65536", func(s *SubscriptionConfig) { s.Prefetch, s.Fairness.PrefetchFactor = 0, int(^uint(0)>>1) }},
-			{"ordered buffer too large", "ordered mode", func(s *SubscriptionConfig) { s.Mode, s.Concurrency, s.Prefetch = OrderedByKey, 1024, maxPrefetch }},
-			{"invalid mode", "subscriptions.orders.mode", func(s *SubscriptionConfig) { s.Mode = Mode(99) }},
-			{"invalid unmatched policy", "subscriptions.orders.unmatchedPolicy", func(s *SubscriptionConfig) { s.UnmatchedPolicy = UnmatchedPolicy(99) }},
-		} {
-			cfg := validValidationConfig()
-			sub := cfg.Subscriptions["orders"]
-			tc.set(&sub)
-			cfg.Subscriptions["orders"] = sub
-			require.ErrorContains(t, validateConfig(cfg, cfg.Broker.Driver, nil), tc.want, tc.name)
-			require.ErrorContains(t, validateSubscription(cfg, cfg.Broker.Driver, "orders", sub), tc.want, tc.name)
-		}
-	})
-
-	t.Run("subscription names", func(t *testing.T) {
-		cfg := validValidationConfig()
-		sub := cfg.Subscriptions["orders"]
-		// With a dot allowed, topic "orders.created" with subscription "worker" and topic "orders"
-		// with subscription "created.worker" would name one queue.
-		for _, name := range []string{"created.worker", "billing/worker", "billing worker"} {
-			require.ErrorContains(t, validateSubscription(cfg, cfg.Broker.Driver, name, sub), name)
-		}
-		for _, name := range []string{"billing-worker", "billing_worker", "Worker2"} {
-			require.NoError(t, validateSubscription(cfg, cfg.Broker.Driver, name, sub))
-		}
-	})
-
-	t.Run("lifecycle and codec bounds", func(t *testing.T) {
-		for _, set := range []func(*LifecycleConfig){
-			func(c *LifecycleConfig) { c.DrainTimeout = -time.Second },
-			func(c *LifecycleConfig) { c.HandlerGrace = -time.Second },
-			func(c *LifecycleConfig) { c.ConsumerDrainTimeout = -time.Second },
-			func(c *LifecycleConfig) { c.CloseTimeout = -time.Second },
-			func(c *LifecycleConfig) { c.RebalanceDrainTimeout = -time.Second },
-		} {
-			cfg := validValidationConfig()
-			cfg.Subscriptions = nil
-			set(&cfg.Lifecycle)
-			require.ErrorContains(t, validateConfiguredConfig(cfg), "lifecycle")
-		}
-		cfg := validValidationConfig()
-		cfg.Lifecycle.DrainTimeout = 0
-		require.ErrorContains(t, validateConfiguredConfig(cfg), "drainTimeout")
-		require.ErrorContains(t, validateSubscription(cfg, cfg.Broker.Driver, "orders", cfg.Subscriptions["orders"]), "drainTimeout")
-		for _, v := range []int{0, -1} {
-			cfg = validValidationConfig()
-			cfg.Codec.MaxHeaderBytes = v
-			require.EqualError(t, validateConfiguredConfig(cfg), "brokerkit: codec.maxHeaderBytes must be positive")
-		}
-	})
-
-	t.Run("invalid priority lists", func(t *testing.T) {
-		for _, tc := range []struct {
-			want string
-			set  func(*Config)
-		}{
-			{"topology.priorities", func(c *Config) { c.Topology.Priorities = nil }},
-			{"topology.priorities", func(c *Config) { c.Topology.Priorities = []Priority{Priority(99)} }},
-			{"topology.priorities", func(c *Config) { c.Topology.Priorities = []Priority{PriorityHigh, PriorityHigh} }},
-			{"subscriptions.orders.priorities", func(c *Config) { c.Subscriptions["orders"] = withPriorities(c.Subscriptions["orders"], nil) }},
-			{"subscriptions.orders.priorities", func(c *Config) {
-				c.Subscriptions["orders"] = withPriorities(c.Subscriptions["orders"], []Priority{Priority(99)})
-			}},
-			{"subscriptions.orders.priorities", func(c *Config) {
-				c.Subscriptions["orders"] = withPriorities(c.Subscriptions["orders"], []Priority{PriorityMedium, PriorityMedium})
-			}},
-		} {
-			cfg := validValidationConfig()
-			tc.set(&cfg)
-			require.ErrorContains(t, validateConfiguredConfig(cfg), tc.want)
-		}
-	})
+	}
 }
 
 func TestRetryDelayAndSafety(t *testing.T) {
@@ -470,47 +301,44 @@ func TestRetryDelayAndSafety(t *testing.T) {
 	} {
 		require.Equal(t, tc.want, tc.cfg.DelayFor(tc.attempt), tc.name)
 	}
+	const tooLong, notPositive = "exceeds the longest retry delay", "retry delay must be positive"
 	for _, tc := range []struct {
-		name                            string
-		retry                           RetryConfig
-		attempt                         int
-		wantZero, wantOverflow, wantErr bool
-		wantSubstr                      string
+		name    string
+		retry   RetryConfig
+		attempt int
+		wantErr string
 	}{
-		{"explicit growing multiplier", RetryConfig{MaxAttempts: 20, InitialInterval: time.Second, Multiplier: 5}, 16, false, true, true, "exceeds the longest retry delay"},
-		{"default multiplier", RetryConfig{MaxAttempts: 20, InitialInterval: time.Second}, 16, false, true, true, "exceeds the longest retry delay"},
-		{"default initial interval", RetryConfig{MaxAttempts: 20, Multiplier: 5}, 16, false, true, true, "exceeds the longest retry delay"},
-		{"large initial interval", RetryConfig{MaxAttempts: 20, InitialInterval: 1 << 62, Multiplier: 2}, 2, false, true, true, "exceeds the longest retry delay"},
-		{"shrinking ns", RetryConfig{MaxAttempts: 20, InitialInterval: 100 * time.Nanosecond, Multiplier: .5}, 19, true, false, true, ""},
-		{"shrinking us", RetryConfig{MaxAttempts: 20, InitialInterval: time.Microsecond, Multiplier: .1}, 19, true, false, true, ""},
-		{"shrinking with cap", RetryConfig{MaxAttempts: 20, InitialInterval: 100 * time.Nanosecond, Multiplier: .5, MaxInterval: time.Second}, 8, true, false, true, ""},
-		{"default retry", defaultSubscription().Retry, 20, false, false, false, ""},
-		{"implicit defaults before overflow", RetryConfig{MaxAttempts: 4}, 3, false, false, false, ""},
-		{"explicit tiers no max", RetryConfig{MaxAttempts: 20, Multiplier: 5, Tiers: []time.Duration{time.Second, 2 * time.Second}}, 16, false, false, false, ""},
-		{"no retries", RetryConfig{MaxAttempts: 1, Multiplier: 5}, 1, false, false, false, ""},
-		{"decaying multiplier", RetryConfig{MaxAttempts: 20, InitialInterval: time.Second, Multiplier: .5}, 20, false, false, false, ""},
+		{"explicit growing multiplier", RetryConfig{MaxAttempts: 20, InitialInterval: time.Second, Multiplier: 5}, 16, tooLong},
+		{"default multiplier", RetryConfig{MaxAttempts: 20, InitialInterval: time.Second}, 16, tooLong},
+		{"default initial interval", RetryConfig{MaxAttempts: 20, Multiplier: 5}, 16, tooLong},
+		{"large initial interval", RetryConfig{MaxAttempts: 20, InitialInterval: 1 << 62, Multiplier: 2}, 2, tooLong},
+		{"shrinking ns", RetryConfig{MaxAttempts: 20, InitialInterval: 100 * time.Nanosecond, Multiplier: .5}, 19, notPositive},
+		{"shrinking us", RetryConfig{MaxAttempts: 20, InitialInterval: time.Microsecond, Multiplier: .1}, 19, notPositive},
+		{"shrinking with cap", RetryConfig{MaxAttempts: 20, InitialInterval: 100 * time.Nanosecond, Multiplier: .5, MaxInterval: time.Second}, 8, notPositive},
+		{"default retry", defaultSubscription().Retry, 20, ""},
+		{"implicit defaults before overflow", RetryConfig{MaxAttempts: 4}, 3, ""},
+		{"explicit tiers no max", RetryConfig{MaxAttempts: 20, Multiplier: 5, Tiers: []time.Duration{time.Second, 2 * time.Second}}, 16, ""},
+		{"no retries", RetryConfig{MaxAttempts: 1, Multiplier: 5}, 1, ""},
+		{"decaying multiplier", RetryConfig{MaxAttempts: 20, InitialInterval: time.Second, Multiplier: .5}, 20, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := tc.retry.DelayFor(tc.attempt)
-			if tc.wantOverflow {
-				require.Equal(t, time.Duration(math.MaxInt64), got)
+			// A delay that overflows saturates. Wrapping around would retry at once.
+			delay := tc.retry.DelayFor(tc.attempt)
+			require.Equal(t, tc.wantErr == tooLong, delay == math.MaxInt64, "delay %d", delay)
+			require.Equal(t, tc.wantErr == notPositive, delay == 0, "delay %d", delay)
+			err := validateConfiguredConfig(validConfigWith(func(_ *Config, sub *SubscriptionConfig) { sub.Retry = tc.retry }))
+			if tc.wantErr == "" {
+				require.NoError(t, err)
 			} else {
-				require.Equal(t, tc.wantZero, got == 0)
-			}
-			cfg := validValidationConfig()
-			cfg.Subscriptions["orders"] = withRetry(cfg.Subscriptions["orders"], tc.retry)
-			err := validateConfiguredConfig(cfg)
-			require.Equal(t, tc.wantErr, err != nil)
-			if tc.wantSubstr != "" {
-				require.ErrorContains(t, err, tc.wantSubstr)
+				require.ErrorContains(t, err, tc.wantErr)
 			}
 		})
 	}
 }
 
-func TestAutomaticPrefetchAndFairnessBounds(t *testing.T) {
+func TestAutomaticPrefetch(t *testing.T) {
 	t.Parallel()
-	sub := validValidationConfig().Subscriptions["orders"]
+	sub := validConfigWith(func(*Config, *SubscriptionConfig) {}).Subscriptions["orders"]
 	sub.Prefetch = 0
 	require.Equal(t, 12, automaticSubscriptionPrefetch(sub))
 	for _, tc := range []struct {
@@ -529,27 +357,9 @@ func TestAutomaticPrefetchAndFairnessBounds(t *testing.T) {
 		// capacity.
 		{"uneven weights round up", 10, map[Priority]int{PriorityHigh: 8, PriorityMedium: 4, PriorityLow: 1}, []Priority{PriorityHigh, PriorityMedium, PriorityLow}, 28},
 	} {
-		s := validValidationConfig().Subscriptions["orders"]
+		s := validConfigWith(func(*Config, *SubscriptionConfig) {}).Subscriptions["orders"]
 		s.Prefetch, s.Retry, s.Concurrency, s.Priorities, s.Fairness.Weights, s.Fairness.PrefetchFactor = 0, RetryConfig{MaxAttempts: 1}, tc.concurrency, tc.priorities, tc.weights, 2
 		require.Equal(t, tc.want, automaticSubscriptionPrefetch(s), tc.name)
-	}
-	for _, tc := range []struct {
-		w       int
-		wantErr bool
-	}{
-		{maxFairnessWeight, false},
-		{maxFairnessWeight + 1, true},
-	} {
-		cfg := validValidationConfig()
-		s := cfg.Subscriptions["orders"]
-		s.Fairness.Weights = map[Priority]int{PriorityMedium: tc.w}
-		cfg.Subscriptions["orders"] = s
-		err := validateConfiguredConfig(cfg)
-		if tc.wantErr {
-			require.ErrorContains(t, err, "fairness.weights.medium must be between 1 and 65535")
-		} else {
-			require.NoError(t, err)
-		}
 	}
 }
 
@@ -581,10 +391,12 @@ func TestNormalizeConfig(t *testing.T) {
 	require.Equal(t, CodecConfig{Default: "proto", MaxHeaderBytes: 4096, MaxBodyBytes: 2048}, cfg.Codec)
 	require.Equal(t, 3, cfg.Subscriptions["orders"].Concurrency)
 
-	path := writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n    defaultPrefetch: 128\n  subscriptions:\n    orders:\n      topics: [orders.created]\n      prefetch: 0\n")
-	loaded, err := LoadConfig(path)
+	// An explicit zero in the file asks for automatic sizing, so the broker default must not
+	// replace it.
+	loaded, err := loadTestConfig(t, "{driver: inmem, defaultPrefetch: 128}", "subscriptions: {automatic: {topics: [a], prefetch: 0}, unset: {topics: [b]}}")
 	require.NoError(t, err)
-	require.Zero(t, loaded.Subscriptions["orders"].Prefetch)
+	require.Zero(t, loaded.Subscriptions["automatic"].Prefetch)
+	require.Equal(t, 128, loaded.Subscriptions["unset"].Prefetch)
 
 	merged := mergeFairness(subDefaults.Fairness, FairnessConfig{Weights: map[Priority]int{PriorityHigh: 16}, Budgets: map[Priority]time.Duration{PriorityLow: 90 * time.Second}})
 	require.Equal(t, 16, merged.Weights[PriorityHigh])
