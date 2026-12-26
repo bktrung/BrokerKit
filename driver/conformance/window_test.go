@@ -50,7 +50,7 @@ func TestWindowChecksCatchBrokenDrivers(t *testing.T) {
 		t.Run(string(broken), func(t *testing.T) {
 			t.Parallel()
 			// A check fails the testing.T it runs under, so a broken driver needs a process of its own.
-			cmd := exec.Command(os.Args[0], "-test.run=^TestWindowChecksHelper$", "-test.v") //nolint:gosec // re-executes the test binary.
+			cmd := exec.Command(os.Args[0], "-test.run=^TestWindowChecksHelper$/^full$", "-test.v") //nolint:gosec // re-executes the test binary.
 			cmd.Env = append(os.Environ(), "WINDOW_DEFECT="+string(broken))
 			output, err := cmd.CombinedOutput()
 			if check == "" {
@@ -80,11 +80,14 @@ func TestWindowChecksHelper(t *testing.T) {
 		t.Skip("run by TestWindowChecksCatchBrokenDrivers")
 	}
 	useOnlyGroups(t, manifestEntry{name: "window", declared: 8, run: runWindow})
+	waitTimeout = 500 * time.Millisecond // this process runs nothing else
 	Run(t, Suite{
 		Driver: &logDriver{defect: broken, topics: map[string]*logTopic{}}, NewInspector: inspectLog,
-		OnePerPartition: broken == onePerPartition,
+		OnePerPartition: broken == onePerPartition, StabilityWindow: logStabilityWindow,
 	})
 }
+
+const logStabilityWindow = 100 * time.Millisecond
 
 // logDriver is a broker of one-partition logs that stores one position per group, like Kafka.
 // It is its own connection, producer and admin.
@@ -177,7 +180,7 @@ func (d *logDriver) Consumer(_ context.Context, cfg driver.ConsumerConfig) (driv
 	topic.consumer = c
 	if d.defect == defectJoinsLate && c.stored == 0 && topic.opened {
 		c.joining = true
-		time.AfterFunc(2*defaultStabilityWindow, func() {
+		time.AfterFunc(2*logStabilityWindow, func() {
 			d.mu.Lock()
 			defer d.mu.Unlock()
 			c.joining = false

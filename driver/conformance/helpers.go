@@ -51,8 +51,10 @@ func (g *groupContext) optionalMaintenance() driver.Maintenance {
 	return maintenance
 }
 
+// waitTimeout is a variable so that this package's own tests of broken drivers do not wait it out.
+var waitTimeout = 5 * time.Second
+
 const (
-	waitTimeout  = 5 * time.Second
 	waitInterval = 5 * time.Millisecond
 
 	// The stability window only needs to outlast the next dispatch, which is the mechanism
