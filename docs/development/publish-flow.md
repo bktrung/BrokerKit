@@ -65,7 +65,8 @@ are still accepted while the client drains, which lets a delivery in progress fi
 | Any other error | That error for every message and as the method error. |
 
 BrokerKit never replays a failed application publish: the broker may have accepted the
-message before the error became visible. A transient failure requests a reconnect, and the
+message before the error became visible. After a transient failure the
+client pings the broker in the background and reconnects only if the ping fails too. The
 caller decides whether to publish again.
 
 ## Go further

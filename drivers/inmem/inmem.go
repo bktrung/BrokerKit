@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"sync"
@@ -65,6 +66,7 @@ func (d Driver) Capabilities() driver.Capabilities {
 	caps := driver.Capabilities{
 		PerMessageAck:       true,
 		OrderedByKey:        true,
+		OrderedByPartition:  true,
 		NativeDelay:         true,
 		NativeDeliveryCount: true,
 		ConsumerScaling:     driver.ScalingFree,
@@ -77,6 +79,7 @@ func (d Driver) Capabilities() driver.Capabilities {
 		// one. ScalingPartitionBound is declared only to run that branch: dispatch does not
 		// enforce it, so the checks must use one consumer.
 		caps.OrderedByKey = false
+		caps.OrderedByPartition = false
 		caps.ConsumerScaling = driver.ScalingPartitionBound
 		caps.MaxMessageBytes = 0
 		caps.MaxHeaderBytes = 0
@@ -442,6 +445,9 @@ func (c *conn) newConsumer(ctx context.Context, cfg driver.ConsumerConfig, ackDe
 	if len(cfg.Destinations) == 0 {
 		return nil, classify("consumer", driver.KindFatal, errors.New("no destinations"))
 	}
+	if (cfg.Ordering == driver.OrderingKey && !c.caps.OrderedByKey) || (cfg.Ordering == driver.OrderingPartition && !c.caps.OrderedByPartition) {
+		return nil, classify("consumer", driver.KindFatal, fmt.Errorf("%w: ordering %d", driver.ErrUnsupported, cfg.Ordering))
+	}
 	destinations := dedupStrings(cfg.Destinations)
 	cfg.Destinations = append([]string(nil), destinations...)
 	c.mu.Lock()
@@ -456,7 +462,7 @@ func (c *conn) newConsumer(ctx context.Context, cfg driver.ConsumerConfig, ackDe
 	}
 	for _, name := range destinations {
 		for existing := range c.destinations[name].consumers {
-			if existing.cfg.Group == cfg.Group && (cfg.Exclusive || existing.cfg.Exclusive) {
+			if existing.cfg.Group == cfg.Group && (cfg.Ordering == driver.OrderingKey || existing.cfg.Ordering == driver.OrderingKey) {
 				return nil, classify("consumer", driver.KindFatal, errors.New("exclusive consumer already attached"))
 			}
 		}
@@ -765,6 +771,7 @@ func (c *conn) requeueDeliveryLocked(delivery *settler, now time.Time) {
 		return
 	}
 	delivery.retireLocked()
+	delivery.lost = true
 	delivery.mu.Unlock()
 	delivery.consumer.drainRetiredLocked()
 	consumer := delivery.consumer
@@ -981,6 +988,14 @@ func (c *conn) messageComplete(dest *destination, message *queuedMessage) bool {
 func (c *consumer) canReceive(destination string) bool {
 	if c.cfg.Prefetch > 0 && c.outstanding >= c.cfg.Prefetch {
 		return false
+	}
+	if c.cfg.Ordering == driver.OrderingPartition {
+		for peer := range c.conn.destinations[destination].consumers {
+			if peer.cfg.Group == c.cfg.Group && peer.unsettled[destination] > 0 {
+				return false
+			}
+		}
+		return true
 	}
 	return c.unsettled[destination] < destinationLimit(c.cfg, destination)
 }

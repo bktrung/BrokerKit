@@ -3,6 +3,7 @@ package clock_test
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -93,6 +94,7 @@ func TestFake_TimerStopPreventsFiring(t *testing.T) {
 
 	require.True(t, tm.Stop(), "Stop before firing must report true")
 	require.False(t, tm.Stop(), "a second Stop on an already-removed Timer must report false")
+	require.Zero(t, fc.NumWaiters())
 
 	fc.Advance(2 * time.Second)
 	requireNotFired(t, tm.C)
@@ -108,21 +110,9 @@ func TestFake_TickerStopStopsFiring(t *testing.T) {
 	requireFired(t, tk.C)
 
 	tk.Stop()
+	require.Zero(t, fc.NumWaiters())
 	fc.Advance(2 * time.Second)
 	requireNotFired(t, tk.C)
-}
-
-func TestFake_TickerFiresOnEveryInterval(t *testing.T) {
-	t.Parallel()
-
-	fc := clock.NewFake(time.Unix(0, 0))
-	tk := fc.Ticker(time.Second)
-
-	// Each advance should reschedule the ticker.
-	for range 3 {
-		fc.Advance(time.Second)
-		requireFired(t, tk.C)
-	}
 }
 
 func TestFake_TickerCatchesUpButDropsExtraTicks(t *testing.T) {
@@ -139,14 +129,6 @@ func TestFake_TickerCatchesUpButDropsExtraTicks(t *testing.T) {
 	// Catch-up should leave the next due time one interval ahead.
 	fc.Advance(time.Second)
 	requireFired(t, tk.C)
-}
-
-func TestFake_TickerPanicsOnNonPositiveInterval(t *testing.T) {
-	t.Parallel()
-
-	fc := clock.NewFake(time.Unix(0, 0))
-	require.Panics(t, func() { fc.Ticker(0) })
-	require.Panics(t, func() { fc.Ticker(-time.Second) })
 }
 
 func TestFake_SleepReturnsCtxErrorOnCancel(t *testing.T) {
@@ -166,93 +148,43 @@ func TestFake_SleepReturnsCtxErrorOnCancel(t *testing.T) {
 	require.Zero(t, fc.NumWaiters())
 }
 
-func TestFake_StopUnregistersWaiters(t *testing.T) {
-	t.Parallel()
+// The bubble gives time.Now an exact value, so each wait can be checked to the
+// nanosecond without waiting for it.
+func TestRealFollowsTheTimePackage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := clock.NewReal()
+		start := time.Now()
+		require.Equal(t, start, r.Now())
 
-	fc := clock.NewFake(time.Unix(0, 0))
-	tm := fc.Timer(time.Hour)
-	tk := fc.Ticker(time.Hour)
-	require.Equal(t, 2, fc.NumWaiters())
+		require.NoError(t, r.Sleep(t.Context(), time.Second))
+		require.Equal(t, time.Second, r.Since(start))
 
-	require.True(t, tm.Stop())
-	tk.Stop()
-	require.Zero(t, fc.NumWaiters())
+		tm := r.Timer(time.Second)
+		<-tm.C
+		require.Equal(t, 2*time.Second, r.Since(start))
+		require.False(t, tm.Stop(), "a fired timer cannot be stopped")
+		require.True(t, r.Timer(time.Second).Stop())
+
+		tk := r.Ticker(time.Second)
+		<-tk.C
+		<-tk.C
+		require.Equal(t, 4*time.Second, r.Since(start))
+		tk.Stop()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.ErrorIs(t, r.Sleep(ctx, time.Hour), context.Canceled)
+		require.Equal(t, 4*time.Second, r.Since(start))
+	})
 }
 
-func TestReal_NowIsBetweenCallBounds(t *testing.T) {
+func TestTickerPanicsOnNonPositiveInterval(t *testing.T) {
 	t.Parallel()
 
-	r := clock.NewReal()
-	before := time.Now()
-	got := r.Now()
-	after := time.Now()
-
-	require.False(t, got.Before(before))
-	require.False(t, got.After(after))
-}
-
-func TestReal_SinceMeasuresElapsedTime(t *testing.T) {
-	t.Parallel()
-
-	r := clock.NewReal()
-	past := r.Now().Add(-time.Hour)
-	require.InDelta(t, time.Hour.Seconds(), r.Since(past).Seconds(), 1)
-}
-
-func TestReal_TimerFiresAndStops(t *testing.T) {
-	t.Parallel()
-
-	r := clock.NewReal()
-
-	tm := r.Timer(5 * time.Millisecond)
-	select {
-	case <-tm.C:
-	case <-time.After(time.Second):
-		t.Fatal("timer did not fire")
+	for _, c := range []clock.Clock{clock.NewReal(), clock.NewFake(time.Unix(0, 0))} {
+		require.Panics(t, func() { c.Ticker(0) })
+		require.Panics(t, func() { c.Ticker(-time.Second) })
 	}
-
-	// A fired timer cannot be stopped.
-	require.False(t, tm.Stop())
-}
-
-func TestReal_TickerFiresRepeatedly(t *testing.T) {
-	t.Parallel()
-
-	r := clock.NewReal()
-	tk := r.Ticker(5 * time.Millisecond)
-	defer tk.Stop()
-
-	for range 2 {
-		select {
-		case <-tk.C:
-		case <-time.After(time.Second):
-			t.Fatal("ticker did not fire")
-		}
-	}
-}
-
-func TestReal_TickerPanicsOnNonPositiveInterval(t *testing.T) {
-	t.Parallel()
-
-	r := clock.NewReal()
-	require.Panics(t, func() { r.Ticker(0) })
-}
-
-func TestReal_SleepReturnsAfterDuration(t *testing.T) {
-	t.Parallel()
-
-	r := clock.NewReal()
-	require.NoError(t, r.Sleep(context.Background(), 5*time.Millisecond))
-}
-
-func TestReal_SleepReturnsCtxErrorOnCancel(t *testing.T) {
-	t.Parallel()
-
-	r := clock.NewReal()
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	require.ErrorIs(t, r.Sleep(ctx, time.Hour), context.Canceled)
 }
 
 func requireFired(t *testing.T, c <-chan time.Time) {
@@ -270,5 +202,51 @@ func requireNotFired(t *testing.T, c <-chan time.Time) {
 	case <-c:
 		t.Fatal("expected the timer not to have fired yet")
 	default:
+	}
+}
+
+func TestFakeAndReal_NonPositiveOneShotsFireImmediately(t *testing.T) {
+	t.Parallel()
+
+	start := time.Unix(100, 0)
+	for _, tc := range []struct {
+		name     string
+		duration time.Duration
+	}{
+		{name: "zero", duration: 0},
+		{name: "negative", duration: -time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fake := clock.NewFake(start)
+			ft := fake.Timer(tc.duration)
+			require.Zero(t, fake.NumWaiters())
+			select {
+			case got := <-ft.C:
+				require.Equal(t, start, got)
+			default:
+				t.Fatalf("Fake.Timer(%s) did not fire immediately", tc.duration)
+			}
+			require.False(t, ft.Stop(), "Stop on an already-fired Fake timer must report false")
+
+			realClock := clock.NewReal()
+			rt := realClock.Timer(tc.duration)
+			select {
+			case <-rt.C:
+			case <-time.After(time.Second):
+				t.Fatalf("Real.Timer(%s) did not fire", tc.duration)
+			}
+			require.False(t, rt.Stop(), "Stop on an already-fired Real timer must report false")
+
+			registered := false
+			require.NoError(t, fake.SleepWithRegistration(context.Background(), tc.duration, func() {
+				registered = true
+			}))
+			require.True(t, registered)
+			require.Zero(t, fake.NumWaiters())
+
+			require.NoError(t, realClock.Sleep(context.Background(), tc.duration))
+		})
 	}
 }

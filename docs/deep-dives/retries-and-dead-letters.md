@@ -65,22 +65,28 @@ it does not invent another handler execution.
 
 ## When the copy cannot be stored
 
-Publishing the copy uses the active context for
-[finishing the message](/learn/glossary#settlement), including its short
-republish attempts. On a healthy runner without an active runner window, that
-is the delivery's live caller context. `Lifecycle.DrainTimeout` bounds the
-drain window or a rescue window when that caller context has already ended;
-it is not a blanket timeout for healthy retry and dead-letter publishes.
+An unavailable destination is not a handler failure, and it is not a reason to
+restart either. After a few quick attempts, the subscription waits: it keeps the
+original unacked, starts no new message, and tries the copy again until it is
+published. See [When a copy cannot be published](/advanced-topics/failure-handling#when-a-copy-cannot-be-published).
 
-A temporarily unavailable destination is not a handler failure. If publishing
-still fails, BrokerKit reports the error, releases the consumer, and leaves the
-original unacked for redelivery. Release is not a nack and does not create
-another retry copy.
+Starting nothing new is deliberate. Work that finishes behind an unacked message
+cannot always be recorded. Kafka stores one position per partition, so a restart
+would repeat everything after the message that waits.
 
-An intrinsically bad copy follows a different path. If the copy cannot be encoded, or the broker rejects it as too large, trying again cannot make that same copy acceptable. BrokerKit moves into dead-letter handling instead of stopping the subscription.
+The copy is published on the delivery's own context, which ends when the
+subscription drains, reconnects, or replaces its consumer. BrokerKit then hands
+the original back to the broker. If the subscription is already ending when a
+copy is first needed, BrokerKit tries for up to 5 seconds before it does the same.
+
+A failed publish, a copy or your own, does not make the client reconnect while the
+connection still answers a ping. A reconnect replaces the consumer, and that would repeat finished
+messages for as long as only one destination is broken.
+
+An intrinsically bad copy follows a different path. If the copy cannot be encoded, or the broker rejects it as too large, trying again cannot make that same copy acceptable. BrokerKit moves into dead-letter handling instead of waiting.
 
 If the dead-letter copy is intrinsically unpublishable too, BrokerKit acks the original
-and reports the deliberate drop after that ack succeeds. A poison message whose
+and reports the deliberate drop after its attempts to ack. A poison message whose
 dead-letter route is missing is contained the same way; this exception does not
 apply to every missing route. The failed copy is visible to the observer, and
 the drop reaches `WithErrorHandler` with the affected event and publish error,
@@ -104,7 +110,7 @@ map rather than a second destination or reason inventory here.
 ## Limits and trade-offs
 
 - The retry delay is the chosen step's delay, not a promise of exact delivery time. Broker and driver delay behavior still controls when the copy returns.
-- A copy that temporarily fails to publish gives the original back to the broker; an original whose copy can never be published is deliberately acked after a visible drop.
+- A copy that fails to publish for now pauses the subscription until it is published. The original goes back to the broker only if the subscription drains, reconnects, or replaces its consumer first. An original whose copy can never be published is deliberately acked after a visible drop.
 - The dead-letter destination is derived from the consuming family, so a topic override is not silently confused with the event type.
 
 ## Go further

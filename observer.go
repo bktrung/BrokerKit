@@ -100,6 +100,10 @@ const (
 	// ObserverDeliveryReceived is a point kind emitted once for each delivery
 	// admitted to dispatch.
 	ObserverDeliveryReceived ObserverKind = "delivery_received"
+	// ObserverDeliveryLost is a point kind emitted when a received delivery moved
+	// to another consumer before its handler started. BrokerKit neither handles
+	// nor settles it here, so no process or settle event follows.
+	ObserverDeliveryLost ObserverKind = "delivery_lost"
 	// ObserverRetryScheduled is a point kind emitted when a retry successor is
 	// confirmed.
 	ObserverRetryScheduled ObserverKind = "retry_scheduled"
@@ -109,8 +113,9 @@ const (
 	// ObserverDeadLetterPublished is a point kind emitted when a dead-letter
 	// copy is confirmed.
 	ObserverDeadLetterPublished ObserverKind = "dead_letter_published"
-	// ObserverDeadLetterFailed is a point kind emitted when publishing a
-	// dead-letter copy fails.
+	// ObserverDeadLetterFailed is a point kind emitted once for a dead-letter
+	// copy that is not published at first. The subscription then keeps trying,
+	// so ObserverDeadLetterPublished can follow, or the message is dropped.
 	ObserverDeadLetterFailed ObserverKind = "dead_letter_failed"
 	// ObserverPoisonRejected is a point kind emitted after a dead-letter publish
 	// fails and the delivery is dropped because its reason is poison with no
@@ -399,24 +404,24 @@ type PointEvent struct {
 	Kind ObserverKind
 	// At is the client clock time. Set for every point kind.
 	At time.Time
-	// Topic is the logical topic. Set for delivery received when its
+	// Topic is the logical topic. Set for delivery received or lost when its
 	// destination is known to the consumer generation; set for retry
 	// scheduled, dead-letter decided, dead-letter published, dead-letter
 	// failed, poison rejected, backlog sampled and deadline promoted; zero for
 	// unknown destinations, connection lost, connection restored and driver
 	// selected.
 	Topic string
-	// Subscription names the subscription. Set for delivery received, retry
+	// Subscription names the subscription. Set for delivery received or lost, retry
 	// scheduled, dead-letter kinds, poison rejected, backlog sampled and
 	// deadline promoted; zero otherwise.
 	Subscription string
-	// ConsumerGroup names the consumer group. Set for delivery received where
+	// ConsumerGroup names the consumer group. Set for delivery received or lost where
 	// a group applies; zero otherwise.
 	ConsumerGroup string
 	// EventType is the event type. Set for retry scheduled, dead-letter kinds
 	// and poison rejected; zero otherwise.
 	EventType string
-	// Priority is the delivery lane. Set for delivery received when its
+	// Priority is the delivery lane. Set for delivery received or lost when its
 	// destination maps to one priority; set for retry scheduled, dead-letter
 	// kinds, poison rejected, backlog sampled and deadline promoted; the zero
 	// value, PriorityMedium, for unknown destinations, connection lost,
@@ -425,28 +430,28 @@ type PointEvent struct {
 	// Attempt is the one-based attempt. Set for retry scheduled, dead-letter
 	// kinds and poison rejected; zero otherwise.
 	Attempt int
-	// Destination is the physical destination. Set for delivery received,
+	// Destination is the physical destination. Set for delivery received or lost,
 	// retry scheduled, dead-letter kinds and poison rejected; zero otherwise.
 	Destination string
-	// MessageID is the envelope ID. Set for delivery received, retry
+	// MessageID is the envelope ID. Set for delivery received or lost, retry
 	// scheduled, dead-letter kinds and poison rejected; zero otherwise.
 	MessageID string
 	// CorrelationID is the workflow correlation ID. Set for delivery
-	// received, retry scheduled, dead-letter kinds and poison rejected; zero
+	// received or lost, retry scheduled, dead-letter kinds and poison rejected; zero
 	// otherwise.
 	CorrelationID string
 	// ErrorClass classifies the failure. Set for retry scheduled,
 	// dead-letter failed, poison rejected and connection lost; empty
 	// otherwise.
 	ErrorClass ErrorClass
-	// DeliveryCount counts broker deliveries. Set for delivery received,
+	// DeliveryCount counts broker deliveries. Set for delivery received or lost,
 	// retry scheduled, dead-letter kinds and poison rejected; zero otherwise.
 	DeliveryCount int
-	// EnqueuedAt is the broker enqueue time. Set for delivery received, retry
+	// EnqueuedAt is the broker enqueue time. Set for delivery received or lost, retry
 	// scheduled, dead-letter kinds and poison rejected when known; zero
 	// otherwise.
 	EnqueuedAt time.Time
-	// EnqueuedAtSource names the EnqueuedAt source. Set for delivery received,
+	// EnqueuedAtSource names the EnqueuedAt source. Set for delivery received or lost,
 	// retry scheduled, dead-letter kinds and poison rejected when EnqueuedAt is
 	// known; for backlog sampled, it names the head source when HeadAgeKnown.
 	// Unknown is reported otherwise.

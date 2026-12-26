@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -19,6 +21,8 @@ func (c *consumer) requestLeave() {
 	if !c.leaveRequested.CompareAndSwap(false, true) {
 		return
 	}
+	// The leave stores the last positions itself, in the revoke callback it runs.
+	c.stopRecommit()
 	go func() {
 		defer close(c.leaveDone)
 		if c.leaveErr = c.leaveFn(c.leaveCtx); c.leaveErr != nil {
@@ -27,12 +31,15 @@ func (c *consumer) requestLeave() {
 	}()
 }
 
-// waitForLeave waits for the leave. finished means the leave is over and leaveErr is its
+// waitForLeave waits for the leave, which starts once everything is settled and no rebalance callback
+// is in progress. finished means the leave is over and leaveErr is its
 // outcome. Not finished means ctx ended first and the leave is still running, so a later call
 // can observe it. The error alone cannot tell the two apart: the leave has its own timeout, so a
 // finished leave can also fail with a context error.
 func (c *consumer) waitForLeave(ctx context.Context) (finished bool, leaveErr error) {
-	c.requestLeave()
+	c.mu.Lock()
+	c.leaveWhenSettledLocked()
+	c.mu.Unlock()
 	select {
 	case <-c.leaveDone:
 		return true, c.leaveErr
@@ -66,27 +73,28 @@ func (c *consumer) leaveGroup(ctx context.Context) error {
 	return err
 }
 
-func (c *consumer) stopForwarders() {
-	c.forwarderStopOnce.Do(func() { close(c.forwarderStopC) })
+// outstandingLocked counts deliveries that still hold up a stop. Those of a closed ownership do not:
+// their records belong to someone else now.
+func (c *consumer) outstandingLocked() int {
+	count := 0
+	for _, o := range c.owned {
+		count += o.outstanding
+	}
+	return count
 }
 
 func (c *consumer) leaveWhenSettledLocked() {
-	if c.draining && len(c.settlers) == 0 {
+	if c.draining && c.callbacks == 0 && c.outstandingLocked() == 0 {
 		c.requestLeave()
 	}
 }
 
-// beginDrain stops forwarders, marks the consumer draining under deliveryMu+mu,
-// cancels polling, pauses topics, and waits for the poll loop to exit.
+// beginDrain marks the consumer draining, which ends admission, cancels polling, pauses topics, and
+// waits for the poll loop to exit.
 func (c *consumer) beginDrain(ctx context.Context, operation string) (alreadyStopped bool, err error) {
-	c.stopForwarders()
-	// Stop blocked handOff sends before locking deliveryMu so draining cannot
-	// return while a sender still races Messages vs forwarderStopC.
-	c.deliveryMu.Lock()
 	c.mu.Lock()
 	if c.stopped {
 		c.mu.Unlock()
-		c.deliveryMu.Unlock()
 		return true, nil
 	}
 	if !c.draining {
@@ -96,10 +104,8 @@ func (c *consumer) beginDrain(ctx context.Context, operation string) (alreadySto
 		// up more records.
 		c.client.PauseFetchTopics(c.destinations...)
 	}
-	pollDone := c.pollDone
 	c.mu.Unlock()
-	c.deliveryMu.Unlock()
-	return false, c.waitPoll(ctx, operation, pollDone)
+	return false, c.waitPoll(ctx, operation, c.pollDone)
 }
 
 func (c *consumer) waitStopDone(ctx context.Context, operation string) (bool, error) {
@@ -174,7 +180,7 @@ func (c *consumer) drain(ctx context.Context) (leaveFinished bool, err error) {
 	c.mu.Lock()
 	// A leave the last settlement already started reports through Errors and
 	// Stop; Drain does not wait for it.
-	leaveNow := len(c.settlers) == 0 && !c.leaveRequested.Load()
+	leaveNow := c.outstandingLocked() == 0 && !c.leaveRequested.Load()
 	c.mu.Unlock()
 	if leaveNow {
 		finished, leaveErr := c.waitForLeave(ctx)
@@ -214,7 +220,7 @@ func (c *consumer) Stop(ctx context.Context) error {
 		return err
 	}
 	c.mu.Lock()
-	if count := len(c.settlers); count != 0 {
+	if count := c.outstandingLocked(); count != 0 {
 		c.mu.Unlock()
 		return classify("stop", driver.KindFatal, fmt.Errorf("%w: %d outstanding messages", driver.ErrResourcesOutstanding, count))
 	}
@@ -224,6 +230,9 @@ func (c *consumer) Stop(ctx context.Context) error {
 	if !leaveFinished {
 		return stopContextError(leaveErr)
 	}
+	c.mu.Lock()
+	leaveErr = errors.Join(c.stopErr, leaveErr)
+	c.mu.Unlock()
 	return c.completeShutdown(ctx, "stop", leaveErr)
 }
 
@@ -247,9 +256,9 @@ func (c *consumer) closeTeardown(ctx context.Context) {
 		close(c.errors)
 	}
 	c.errorsMu.Unlock()
-	c.deliveryMu.Lock()
-	close(c.messages)
-	c.deliveryMu.Unlock()
+	c.mu.Lock()
+	close(c.messages) // stopped is set, so no admission can send any more
+	c.mu.Unlock()
 	close(c.stopDone)
 }
 
@@ -274,7 +283,10 @@ func (c *consumer) deleteGroup(ctx context.Context) error {
 	return nil
 }
 
-// Release abandons unsettled deliveries without committing their offsets and closes the consumer.
+// Release closes the consumer without waiting for unsettled deliveries, whose offsets are not
+// committed. With nothing unsettled it stores what was finished, like Stop. It only logs a position it
+// could not store: Release promises none, and an error would turn the repair of a consumer into a new
+// connection.
 func (c *consumer) Release(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return classify("release", driver.KindTransient, err)
@@ -287,18 +299,24 @@ func (c *consumer) Release(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	c.assignmentMu.Lock()
 	c.mu.Lock()
-	trackers := c.detachAllTrackersLocked()
-	c.mu.Unlock()
-	c.assignmentMu.Unlock()
-	for _, tracker := range trackers {
-		tracker.Drop()
+	abandoned := c.outstandingLocked() > 0
+	if abandoned {
+		for _, o := range slices.Collect(maps.Values(c.owned)) {
+			c.abandonLocked(o)
+		}
 	}
+	c.mu.Unlock()
 
 	leaveFinished, leaveErr := c.waitForLeave(ctx)
 	if !leaveFinished {
 		return classify("release", kafkaErrorKind(leaveErr), leaveErr)
+	}
+	c.mu.Lock()
+	stopErr := c.stopErr
+	c.mu.Unlock()
+	if stopErr != nil && !abandoned {
+		c.conn.log().Warn("released a Kafka consumer before its last positions were stored; those records are delivered again", "error", stopErr)
 	}
 	return c.completeShutdown(ctx, "release", leaveErr)
 }

@@ -3,11 +3,13 @@
 package rabbitmq
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -20,6 +22,7 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/bktrung/brokerkit/driver"
+	"github.com/bktrung/brokerkit/internal/clock"
 )
 
 // deleteQueue lives in the tests because the driver deletes queues only through Prune, over AMQP
@@ -33,136 +36,99 @@ func (m *managementClient) deleteQueue(ctx context.Context, name string) (bool, 
 	if resp.StatusCode == http.StatusNotFound {
 		return false, nil
 	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return false, fmt.Errorf("management API DELETE queue %q: %s: %s", name, resp.Status, strings.TrimSpace(string(body)))
+	if resp.StatusCode >= http.StatusMultipleChoices {
+		return false, newManagementHTTPError(resp, http.MethodDelete, fmt.Sprintf("queue %q", name))
 	}
 	return true, nil
 }
 
-func setupPruneTest(t *testing.T, kind queueKind, specs ...driver.DestinationSpec) (context.Context, *conn, *admin) {
-	t.Helper()
-	var names []string
-	for _, spec := range specs {
-		names = append(names, spec.Name)
-		if spec.Delay > 0 {
-			names = append(names, parkQueueName(spec.Name))
-		}
-	}
-	return setupPruneTopology(t, kind, driver.TopologySpec{Destinations: specs}, names, nil)
-}
-
-func setupPruneExchangeTest(t *testing.T, spec driver.TopologySpec) (context.Context, *conn, *admin) {
-	t.Helper()
-	var queues, exchanges []string
-	for _, d := range spec.Destinations {
-		queues = append(queues, d.Name)
-	}
-	for _, ex := range spec.Exchanges {
-		exchanges = append(exchanges, ex.Name)
-	}
-	return setupPruneTopology(t, queueKindQuorum, spec, queues, exchanges)
-}
-
-func setupPruneTopology(t *testing.T, kind queueKind, spec driver.TopologySpec, queues, exchanges []string) (context.Context, *conn, *admin) {
+// setupPruneTest declares spec on a connection of its own and deletes everything it names afterwards.
+func setupPruneTest(t *testing.T, kind queueKind, spec driver.TopologySpec) (context.Context, *conn, *admin) {
 	t.Helper()
 	requireBroker(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx := within(t, 15*time.Second)
 	mgmt := mustManagement(t)
 	cleanup := func() {
-		for _, q := range queues {
-			_, _ = mgmt.deleteQueue(context.Background(), q)
+		for _, d := range spec.Destinations {
+			_, _ = mgmt.deleteQueue(context.Background(), d.Name)
+			_, _ = mgmt.deleteQueue(context.Background(), parkQueueName(d.Name))
 		}
-		for _, ex := range exchanges {
-			_, _ = mgmt.deleteExchange(context.Background(), ex)
+		for _, ex := range spec.Exchanges {
+			_, _ = mgmt.deleteExchange(context.Background(), ex.Name)
 		}
 	}
 	cleanup()
+	t.Cleanup(cleanup)
 	raw := openIntegrationConn(t, ctx, map[string]string{"rabbitmq.queueType": string(kind)})
-	t.Cleanup(func() { cleanup(); cancel() })
 	mustEnsureTopology(t, ctx, raw, spec)
 	return ctx, raw.(*conn), raw.Admin().(*admin)
 }
 
-func openPrunePublisher(t *testing.T) (*amqp.Channel, <-chan amqp.Confirmation) {
-	t.Helper()
-	raw, err := amqp.Dial(defaultEndpoint)
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
+func durableQueues(names ...string) driver.TopologySpec {
+	var spec driver.TopologySpec
+	for _, name := range names {
+		spec.Destinations = append(spec.Destinations, driver.DestinationSpec{Name: name, Durable: true})
 	}
-	ch, err := raw.Channel()
-	if err != nil {
-		_ = raw.Close()
-		t.Fatalf("Channel: %v", err)
-	}
-	if err := ch.Confirm(false); err != nil {
-		_ = ch.Close()
-		_ = raw.Close()
-		t.Fatalf("Confirm: %v", err)
-	}
-	t.Cleanup(func() { _ = raw.CloseDeadline(time.Now().Add(3 * time.Second)) })
-	return ch, ch.NotifyPublish(make(chan amqp.Confirmation, 1))
+	return spec
 }
 
-func openConnPublisher(t *testing.T, c *conn) (*amqp.Channel, <-chan amqp.Confirmation) {
+// forBothQueueKinds runs test for a classic and a quorum queue. The driver relies on the broker's
+// conditional delete for the first and on its own repeated check for the second.
+func forBothQueueKinds(t *testing.T, test func(t *testing.T, kind queueKind)) {
+	for _, kind := range []queueKind{queueKindClassic, queueKindQuorum} {
+		t.Run(string(kind), func(t *testing.T) { test(t, kind) })
+	}
+}
+
+// confirmedPublisher sends messages and returns once the broker confirmed them.
+func confirmedPublisher(t *testing.T, ch *amqp.Channel) func(ctx context.Context, dest string, timestamps ...time.Time) {
+	t.Helper()
+	if err := ch.Confirm(false); err != nil {
+		t.Fatalf("Confirm: %v", err)
+	}
+	return func(ctx context.Context, dest string, timestamps ...time.Time) {
+		t.Helper()
+		for _, timestamp := range timestamps {
+			confirm, err := ch.PublishWithDeferredConfirmWithContext(ctx, "", dest, true, false, amqp.Publishing{
+				DeliveryMode: amqp.Persistent, Timestamp: timestamp, Body: []byte("message"),
+			})
+			if err != nil {
+				t.Errorf("Publish(%q): %v", dest, err)
+				return
+			}
+			if ok, err := confirm.WaitContext(ctx); err != nil || !ok {
+				t.Errorf("confirmation from %q = (%t, %v), want an ack", dest, ok, err)
+				return
+			}
+		}
+	}
+}
+
+// publishBeforeDelete publishes one message to name in the window between Prune's check and its
+// delete. The connection's own channel is needed to reach a non-durable, exclusive queue.
+func publishBeforeDelete(t *testing.T, ctx context.Context, c *conn, facade *admin, name string) (published *bool) {
 	t.Helper()
 	ch, err := c.amqp.Channel()
 	if err != nil {
 		t.Fatalf("Channel: %v", err)
 	}
-	if err := ch.Confirm(false); err != nil {
-		_ = ch.Close()
-		t.Fatalf("Confirm: %v", err)
-	}
 	t.Cleanup(func() { _ = ch.Close() })
-	return ch, ch.NotifyPublish(make(chan amqp.Confirmation, 1))
-}
-
-func publishPruneMessage(ctx context.Context, ch *amqp.Channel, conf <-chan amqp.Confirmation, dest string) error {
-	if err := ch.PublishWithContext(ctx, "", dest, true, false, amqp.Publishing{Body: []byte("raced")}); err != nil {
-		return err
-	}
-	select {
-	case c, ok := <-conf:
-		if !ok || !c.Ack {
-			return fmt.Errorf("publish confirmation ok=%t ack=%t", ok, c.Ack)
+	publish := confirmedPublisher(t, ch)
+	published = new(bool)
+	facade.pruneBeforeDeleteHook = func(deleting string) {
+		if deleting == name && !*published {
+			publish(ctx, name, time.Time{})
+			*published = true
 		}
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
 	}
+	return published
 }
 
 func attachPruneConsumer(t *testing.T, ctx context.Context, dest string) (*amqp.Channel, string) {
 	t.Helper()
-	raw, err := amqp.Dial(defaultEndpoint)
-	if err != nil {
-		t.Fatalf("Dial consumer: %v", err)
-	}
-	ch, err := raw.Channel()
-	if err != nil {
-		_ = raw.Close()
-		t.Fatalf("consumer Channel: %v", err)
-	}
-	tag := "rabbitmq-driver-prune-consumer-" + strings.ReplaceAll(t.Name(), "/", "-")
-	if _, err := ch.Consume(dest, tag, false, false, false, false, nil); err != nil {
-		_ = ch.Close()
-		_ = raw.Close()
-		t.Fatalf("Consume(%q): %v", dest, err)
-	}
-	probe, err := raw.Channel()
-	if err != nil {
-		_ = ch.Cancel(tag, false)
-		_ = ch.Close()
-		_ = raw.Close()
-		t.Fatalf("probe Channel: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = ch.Cancel(tag, false)
-		_ = ch.Close()
-		_ = probe.Close()
-		_ = raw.Close()
-	})
+	const tag = "prune-consumer"
+	ch, probe := rabbitRawChannel(t), rabbitRawChannel(t)
+	_ = mustConsumeAMQP(t, ch, dest, tag)
 	for {
 		q, err := probe.QueueDeclarePassive(dest, true, false, false, false, nil)
 		if err != nil {
@@ -179,31 +145,29 @@ func attachPruneConsumer(t *testing.T, ctx context.Context, dest string) (*amqp.
 	}
 }
 
-func findQueue(queues []managementQueue, name string) (managementQueue, bool) {
-	for _, q := range queues {
-		if q.Name == name {
-			return q, true
-		}
-	}
-	return managementQueue{}, false
-}
+// staleQueueListing makes the management API report a consumer on every queue, as it does for a while
+// after the last one left.
+type staleQueueListing struct{ next http.RoundTripper }
 
-func waitForPruneManagementConsumer(t *testing.T, ctx context.Context, facade *admin, dest string) {
-	t.Helper()
-	for {
-		queues, err := facade.conn.management.listQueues(ctx)
-		if err != nil {
-			t.Fatalf("listQueues: %v", err)
-		}
-		if q, ok := findQueue(queues, dest); ok && q.Consumers > 0 {
-			return
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("management snapshot for %q did not report consumer: %v", dest, ctx.Err())
-		case <-time.After(10 * time.Millisecond):
-		}
+func (s staleQueueListing) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := s.next.RoundTrip(request)
+	if err != nil || request.Method != http.MethodGet || !strings.Contains(request.URL.Path, "/api/queues") {
+		return response, err
 	}
+	defer response.Body.Close()
+	var queues []map[string]any
+	if err := json.NewDecoder(response.Body).Decode(&queues); err != nil {
+		return nil, err
+	}
+	for _, queue := range queues {
+		queue["consumers"] = 1
+	}
+	body, err := json.Marshal(queues)
+	if err != nil {
+		return nil, err
+	}
+	response.Body, response.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
+	return response, nil
 }
 
 func assertPruneQueuePresent(t *testing.T, ctx context.Context, facade *admin, name string, want bool) {
@@ -212,8 +176,22 @@ func assertPruneQueuePresent(t *testing.T, ctx context.Context, facade *admin, n
 	if err != nil {
 		t.Fatalf("listQueues: %v", err)
 	}
-	if _, ok := findQueue(queues, name); ok != want {
+	if ok := slices.ContainsFunc(queues, func(q managementQueue) bool { return q.Name == name }); ok != want {
 		t.Fatalf("queue %q present=%t, want %t", name, ok, want)
+	}
+}
+
+// requirePruned prunes the names of want in order and compares why each was kept. An empty reason
+// means deleted.
+func requirePruned(t *testing.T, ctx context.Context, facade *admin, want ...driver.PruneResult) {
+	t.Helper()
+	names := make([]string, len(want))
+	for i := range want {
+		names[i] = want[i].Name
+		want[i].Deleted = want[i].Reason == ""
+	}
+	if got, err := facade.Prune(ctx, names); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("Prune = (%+v, %v), want %+v", got, err, want)
 	}
 }
 
@@ -255,408 +233,252 @@ func managementRequest(t *testing.T, client *managementClient, method, path, bod
 	}
 }
 
-func TestPruneDeletesUnboundExchange(t *testing.T) {
-	const ex = "rabbitmq-driver-prune-unbound-exchange"
-	ctx, _, facade := setupPruneExchangeTest(t, driver.TopologySpec{
-		Exchanges: []driver.ExchangeSpec{{Name: ex, Kind: "fanout", Durable: true}},
-	})
-	assertPruneExchangePresent(t, ctx, facade, ex, true)
-	res, err := facade.Prune(ctx, []string{ex})
-	if err != nil || len(res) != 1 || res[0].Name != ex || !res[0].Deleted || res[0].Reason != "" {
-		t.Fatalf("Prune = (%+v, %v)", res, err)
+func TestPruneExchangesOnTheBroker(t *testing.T) {
+	t.Parallel()
+	const (
+		unbound, bound, queue  = "rabbitmq-driver-prune-unbound-exchange", "rabbitmq-driver-prune-bound-exchange", "rabbitmq-driver-prune-bound-queue"
+		otherBound, otherQueue = "rabbitmq-driver-prune-unrelated-exchange", "rabbitmq-driver-prune-unrelated-queue"
+		source, target         = "rabbitmq-driver-prune-e2e-source", "rabbitmq-driver-prune-e2e-target"
+		unknown                = "amq.not-created-by-rabbitmq-driver"
+	)
+	spec := durableQueues(queue, otherQueue)
+	for _, name := range []string{unbound, bound, otherBound, source, target} {
+		spec.Exchanges = append(spec.Exchanges, driver.ExchangeSpec{Name: name, Kind: "fanout", Durable: true})
 	}
-	assertPruneExchangePresent(t, ctx, facade, ex, false)
-}
-
-func TestPruneRefusesBoundExchange(t *testing.T) {
-	const ex, dest, otherEx, otherDest = "rabbitmq-driver-prune-bound-exchange", "rabbitmq-driver-prune-bound-exchange-queue", "rabbitmq-driver-prune-unrelated-exchange", "rabbitmq-driver-prune-unrelated-exchange-queue"
-	ctx, _, facade := setupPruneExchangeTest(t, driver.TopologySpec{
-		Exchanges:    []driver.ExchangeSpec{{Name: ex, Kind: "fanout", Durable: true}, {Name: otherEx, Kind: "fanout", Durable: true}},
-		Destinations: []driver.DestinationSpec{{Name: dest, Durable: true}, {Name: otherDest, Durable: true}},
-		Bindings:     []driver.BindingSpec{{Source: ex, Destination: dest}, {Source: otherEx, Destination: otherDest}},
-	})
-	res, err := facade.Prune(ctx, []string{ex})
-	want := fmt.Sprintf("exchange %q has binding to destination %q", ex, dest)
-	if err != nil || len(res) != 1 || res[0].Deleted || res[0].Reason != want {
-		t.Fatalf("Prune = (%+v, %v), want reason %q", res, err, want)
+	spec.Bindings = []driver.BindingSpec{{Source: bound, Destination: queue}, {Source: otherBound, Destination: otherQueue}}
+	ctx, _, facade := setupPruneTest(t, queueKindQuorum, spec)
+	if err := rabbitRawChannel(t).ExchangeBind(target, "", source, false, nil); err != nil {
+		t.Fatalf("ExchangeBind: %v", err)
 	}
-	assertPruneExchangePresent(t, ctx, facade, ex, true)
+	assertPruneExchangePresent(t, ctx, facade, unbound, true)
+	requirePruned(t, ctx, facade,
+		driver.PruneResult{Name: unbound},
+		driver.PruneResult{Name: bound, Reason: fmt.Sprintf("exchange %q has binding to destination %q", bound, queue)},
+		driver.PruneResult{Name: target, Reason: fmt.Sprintf("exchange %q has incoming binding from exchange %q", target, source)},
+		driver.PruneResult{Name: unknown, Reason: "destination does not exist"},
+	)
+	assertPruneExchangePresent(t, ctx, facade, unbound, false)
+	assertPruneExchangePresent(t, ctx, facade, bound, true)
+	assertPruneExchangePresent(t, ctx, facade, target, true)
+
+	// Deleting the queue removes its binding, so the exchange can go in the same call.
+	requirePruned(t, ctx, facade, driver.PruneResult{Name: queue}, driver.PruneResult{Name: bound})
+	assertPruneQueuePresent(t, ctx, facade, queue, false)
+	assertPruneExchangePresent(t, ctx, facade, bound, false)
 }
 
-func TestPruneRefusesIncomingE2EBoundExchangeAndAllowsIntraBatchQueueThenExchange(t *testing.T) {
-	t.Run("incoming e2e binding refused", func(t *testing.T) {
-		const srcEx, dstEx = "rabbitmq-driver-prune-e2e-src", "rabbitmq-driver-prune-e2e-dst"
-		ctx, c, facade := setupPruneExchangeTest(t, driver.TopologySpec{
-			Exchanges: []driver.ExchangeSpec{
-				{Name: srcEx, Kind: "fanout", Durable: true},
-				{Name: dstEx, Kind: "fanout", Durable: true},
-			},
-		})
-		ch, err := c.openChannel(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer ch.Close()
-		if err := ch.ExchangeBind(dstEx, "", srcEx, false, nil); err != nil {
-			t.Fatalf("ExchangeBind: %v", err)
-		}
-		res, err := facade.Prune(ctx, []string{dstEx})
-		want := fmt.Sprintf("exchange %q has incoming binding from exchange %q", dstEx, srcEx)
-		if err != nil || len(res) != 1 || res[0].Deleted || res[0].Reason != want {
-			t.Fatalf("Prune = (%+v, %v), want reason %q", res, err, want)
-		}
-		assertPruneExchangePresent(t, ctx, facade, dstEx, true)
-	})
-
-	t.Run("intra-batch queue then exchange", func(t *testing.T) {
-		const ex, dest = "rabbitmq-driver-prune-batch-ex", "rabbitmq-driver-prune-batch-q"
-		ctx, _, facade := setupPruneExchangeTest(t, driver.TopologySpec{
-			Exchanges:    []driver.ExchangeSpec{{Name: ex, Kind: "fanout", Durable: true}},
-			Destinations: []driver.DestinationSpec{{Name: dest, Durable: true}},
-			Bindings:     []driver.BindingSpec{{Source: ex, Destination: dest}},
-		})
-		res, err := facade.Prune(ctx, []string{dest, ex})
-		if err != nil || len(res) != 2 || !res[0].Deleted || !res[1].Deleted {
-			t.Fatalf("Prune([queue, ex]) = (%+v, %v), want both deleted", res, err)
-		}
-		assertPruneQueuePresent(t, ctx, facade, dest, false)
-		assertPruneExchangePresent(t, ctx, facade, ex, false)
-	})
-}
-
-func TestPruneReportsUnknownBuiltInNameAsMissing(t *testing.T) {
-	const name = "amq.not-created-by-rabbitmq-driver"
-	ctx, _, facade := setupPruneExchangeTest(t, driver.TopologySpec{})
-	res, err := facade.Prune(ctx, []string{name})
-	if err != nil || len(res) != 1 || res[0].Deleted || res[0].Reason != "destination does not exist" {
-		t.Fatalf("Prune = (%+v, %v)", res, err)
-	}
-}
-
-func TestPruneDoesNotDeleteQueueThatGainedAMessage(t *testing.T) {
-	for _, kind := range []queueKind{queueKindClassic, queueKindQuorum} {
-		t.Run(string(kind), func(t *testing.T) {
-			dest := "rabbitmq-driver-prune-precondition-message-" + string(kind)
-			ctx, _, facade := setupPruneTest(t, kind, driver.DestinationSpec{Name: dest, Durable: true})
-			pub, conf := openPrunePublisher(t)
-			published := false
-			facade.pruneBeforeDeleteHook = func(name string) {
-				if name == dest && !published {
-					if err := publishPruneMessage(ctx, pub, conf, dest); err != nil {
-						t.Errorf("publishPruneMessage: %v", err)
-					}
-					published = true
-				}
+// The refusal closes a channel on a classic queue. It must cost neither the remaining names nor the
+// connection, which owns the non-durable queues.
+func TestPruneKeepsAQueueThatGainedAMessage(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		kind    queueKind
+		durable bool
+	}{
+		{"classic", queueKindClassic, true},
+		{"classic-non-durable", queueKindClassic, false},
+		{"quorum", queueKindQuorum, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gained, idle := "rabbitmq-driver-prune-gained-message-"+tc.name, "rabbitmq-driver-prune-idle-"+tc.name
+			ctx, c, facade := setupPruneTest(t, tc.kind, driver.TopologySpec{Destinations: []driver.DestinationSpec{
+				{Name: gained, Durable: tc.durable}, {Name: idle, Durable: tc.durable},
+			}})
+			holds := fmt.Sprintf("destination %q holds 1 ready message(s)", gained)
+			reason := "destination is no longer prunable"
+			if tc.kind == queueKindQuorum {
+				reason = holds
 			}
-			res, err := facade.Prune(ctx, []string{dest})
-			if err != nil || !published || len(res) != 1 || res[0].Deleted || res[0].Reason == "" {
-				t.Fatalf("Prune = (%+v, %v) published=%t", res, err, published)
+			published := publishBeforeDelete(t, ctx, c, facade, gained)
+			requirePruned(t, ctx, facade, driver.PruneResult{Name: gained, Reason: reason}, driver.PruneResult{Name: idle})
+			if !*published {
+				t.Fatal("Prune did not reach the delete of the first queue")
 			}
-			assertPruneQueuePresent(t, ctx, facade, dest, true)
+			assertPruneQueuePresent(t, ctx, facade, gained, true)
+			assertPruneQueuePresent(t, ctx, facade, idle, false)
+			if state, err := facade.DescribeTopology(ctx, []string{gained}); err != nil || state.Depth[gained] != 1 {
+				t.Fatalf("DescribeTopology = (%+v, %v), want depth 1", state, err)
+			}
+			if err := c.Ping(ctx); err != nil {
+				t.Fatalf("Ping after Prune: %v", err)
+			}
+			requirePruned(t, ctx, facade, driver.PruneResult{Name: gained, Reason: holds})
 		})
 	}
 }
 
 func TestPruneDoesNotDeleteQueueThatGainedAConsumer(t *testing.T) {
-	for _, kind := range []queueKind{queueKindClassic, queueKindQuorum} {
-		t.Run(string(kind), func(t *testing.T) {
-			dest := "rabbitmq-driver-prune-precondition-consumer-" + string(kind)
-			ctx, _, facade := setupPruneTest(t, kind, driver.DestinationSpec{Name: dest, Durable: true})
-			attached := false
-			facade.pruneBeforeDeleteHook = func(name string) {
-				if name == dest && !attached {
-					_, _ = attachPruneConsumer(t, ctx, dest)
-					attached = true
-				}
+	t.Parallel()
+	forBothQueueKinds(t, func(t *testing.T, kind queueKind) {
+		dest := "rabbitmq-driver-prune-precondition-consumer-" + string(kind)
+		ctx, _, facade := setupPruneTest(t, kind, durableQueues(dest))
+		attached := false
+		facade.pruneBeforeDeleteHook = func(name string) {
+			if name == dest && !attached {
+				_, _ = attachPruneConsumer(t, ctx, dest)
+				attached = true
 			}
-			res, err := facade.Prune(ctx, []string{dest})
-			want := map[queueKind]string{
-				queueKindClassic: "destination is no longer prunable",
-				queueKindQuorum:  fmt.Sprintf("destination %q has consumers attached", dest),
-			}[kind]
-			if err != nil || !attached || len(res) != 1 || res[0].Deleted || res[0].Reason != want {
-				t.Fatalf("Prune = (%+v, %v) attached=%t want=%q", res, err, attached, want)
-			}
-			assertPruneQueuePresent(t, ctx, facade, dest, true)
-		})
-	}
+		}
+		reason := "destination is no longer prunable"
+		if kind == queueKindQuorum {
+			reason = fmt.Sprintf("destination %q has consumers attached", dest)
+		}
+		requirePruned(t, ctx, facade, driver.PruneResult{Name: dest, Reason: reason})
+		if !attached {
+			t.Fatal("Prune did not reach the delete")
+		}
+		assertPruneQueuePresent(t, ctx, facade, dest, true)
+	})
 }
 
-func TestPruneDeletesQueueWhoseConsumerJustDetached(t *testing.T) {
-	for _, kind := range []queueKind{queueKindClassic, queueKindQuorum} {
-		t.Run(string(kind), func(t *testing.T) {
-			dest := "rabbitmq-driver-prune-detached-consumer-" + string(kind)
-			ctx, _, facade := setupPruneTest(t, kind, driver.DestinationSpec{Name: dest, Durable: true})
-			ch, tag := attachPruneConsumer(t, ctx, dest)
-			waitForPruneManagementConsumer(t, ctx, facade, dest)
-			// Cancel, do not close the channel. A quorum queue keeps counting the consumer of a
-			// closed channel until the queue process handles it, so Prune could still refuse.
-			// Cancel is acknowledged only once the count no longer includes the consumer.
-			if err := ch.Cancel(tag, false); err != nil {
-				t.Fatalf("Cancel: %v", err)
-			}
-			queues, err := facade.conn.management.listQueues(ctx)
-			if err != nil {
-				t.Fatalf("listQueues: %v", err)
-			}
-			if q, ok := findQueue(queues, dest); !ok || q.Consumers == 0 {
-				t.Fatalf("management snapshot after detach = %+v, want Consumers > 0", q)
-			}
-			res, err := facade.Prune(ctx, []string{dest})
-			if err != nil || len(res) != 1 || !res[0].Deleted || res[0].Reason != "" {
-				t.Fatalf("Prune = (%+v, %v)", res, err)
-			}
-			assertPruneQueuePresent(t, ctx, facade, dest, false)
-		})
-	}
-}
-
-func TestPruneRefusesDestinationWithALiveConsumer(t *testing.T) {
-	for _, kind := range []queueKind{queueKindClassic, queueKindQuorum} {
-		t.Run(string(kind), func(t *testing.T) {
-			dest := "rabbitmq-driver-prune-live-consumer-" + string(kind)
-			ctx, _, facade := setupPruneTest(t, kind, driver.DestinationSpec{Name: dest, Durable: true})
-			_, _ = attachPruneConsumer(t, ctx, dest)
-			waitForPruneManagementConsumer(t, ctx, facade, dest)
-			res, err := facade.Prune(ctx, []string{dest})
-			want := fmt.Sprintf("destination %q has consumers attached", dest)
-			if err != nil || len(res) != 1 || res[0].Deleted || res[0].Reason != want {
-				t.Fatalf("Prune = (%+v, %v), want %q", res, err, want)
-			}
-		})
-	}
-}
-
-func TestPrunePreconditionFailureDoesNotAbortRemainingNames(t *testing.T) {
-	for _, kind := range []queueKind{queueKindClassic, queueKindQuorum} {
-		t.Run(string(kind), func(t *testing.T) {
-			first := "rabbitmq-driver-prune-precondition-first-" + string(kind)
-			second := "rabbitmq-driver-prune-precondition-second-" + string(kind)
-			ctx, _, facade := setupPruneTest(t, kind,
-				driver.DestinationSpec{Name: first, Durable: true},
-				driver.DestinationSpec{Name: second, Durable: true},
-			)
-			pub, conf := openPrunePublisher(t)
-			published := false
-			facade.pruneBeforeDeleteHook = func(name string) {
-				if name == first && !published {
-					if err := publishPruneMessage(ctx, pub, conf, first); err != nil {
-						t.Errorf("publishPruneMessage: %v", err)
-					}
-					published = true
-				}
-			}
-			res, err := facade.Prune(ctx, []string{first, second})
-			if err != nil || !published || len(res) != 2 || res[0].Deleted || !res[1].Deleted {
-				t.Fatalf("Prune = (%+v, %v) published=%t", res, err, published)
-			}
-			assertPruneQueuePresent(t, ctx, facade, first, true)
-			assertPruneQueuePresent(t, ctx, facade, second, false)
-		})
-	}
+func TestPruneDeletesAQueueOnlyAfterItsConsumerDetached(t *testing.T) {
+	t.Parallel()
+	forBothQueueKinds(t, func(t *testing.T, kind queueKind) {
+		dest := "rabbitmq-driver-prune-detached-consumer-" + string(kind)
+		ctx, _, facade := setupPruneTest(t, kind, durableQueues(dest))
+		ch, tag := attachPruneConsumer(t, ctx, dest)
+		requirePruned(t, ctx, facade, driver.PruneResult{Name: dest, Reason: fmt.Sprintf("destination %q has consumers attached", dest)})
+		// Cancel, do not close the channel. A quorum queue keeps counting the consumer of a
+		// closed channel until the queue process handles it, so Prune could still refuse.
+		// Cancel is acknowledged only once the count no longer includes the consumer.
+		if err := ch.Cancel(tag, false); err != nil {
+			t.Fatalf("Cancel: %v", err)
+		}
+		facade.conn.management.client.Transport = staleQueueListing{next: facade.conn.management.client.Transport}
+		queues, err := facade.conn.management.listQueues(ctx)
+		if err != nil {
+			t.Fatalf("listQueues: %v", err)
+		}
+		if !slices.ContainsFunc(queues, func(q managementQueue) bool { return q.Name == dest && q.Consumers > 0 }) {
+			t.Fatalf("management listing after the detach shows no consumer on %q: %+v", dest, queues)
+		}
+		requirePruned(t, ctx, facade, driver.PruneResult{Name: dest})
+		assertPruneQueuePresent(t, ctx, facade, dest, false)
+	})
 }
 
 func TestPruneDoesNotDeleteParkingQueueThatGainedAMessage(t *testing.T) {
-	for _, kind := range []queueKind{queueKindClassic, queueKindQuorum} {
-		t.Run(string(kind), func(t *testing.T) {
-			dest := "rabbitmq-driver-prune-parking-message-" + string(kind)
-			park := parkQueueName(dest)
-			ctx, _, facade := setupPruneTest(t, kind, driver.DestinationSpec{Name: dest, Durable: true, Delay: time.Hour})
-			pub, conf := openPrunePublisher(t)
-			published := false
-			facade.pruneBeforeDeleteHook = func(name string) {
-				if name == park && !published {
-					if err := publishPruneMessage(ctx, pub, conf, park); err != nil {
-						t.Errorf("publishPruneMessage: %v", err)
-					}
-					published = true
-				}
-			}
-			res, err := facade.Prune(ctx, []string{dest})
-			want := map[queueKind]string{
-				queueKindClassic: "parking destination is no longer prunable",
-				queueKindQuorum:  fmt.Sprintf("auxiliary %q holds 1 ready message(s)", park),
-			}[kind]
-			if err != nil || !published || len(res) != 1 || res[0].Deleted || res[0].Reason != want {
-				t.Fatalf("Prune = (%+v, %v) published=%t want=%q", res, err, published, want)
-			}
-			assertPruneQueuePresent(t, ctx, facade, dest, true)
-			assertPruneQueuePresent(t, ctx, facade, park, true)
-		})
-	}
-}
-
-func TestPruneQuorumKeepsTheConnectionAlive(t *testing.T) {
-	const dest = "rabbitmq-driver-prune-quorum-connection"
-	ctx, c, facade := setupPruneTest(t, queueKindQuorum, driver.DestinationSpec{Name: dest, Durable: true})
-	pub, conf := openPrunePublisher(t)
-	published := false
-	facade.pruneBeforeDeleteHook = func(name string) {
-		if name == dest && !published {
-			if err := publishPruneMessage(ctx, pub, conf, dest); err != nil {
-				t.Errorf("publishPruneMessage: %v", err)
-			}
-			published = true
+	t.Parallel()
+	forBothQueueKinds(t, func(t *testing.T, kind queueKind) {
+		dest := "rabbitmq-driver-prune-parking-message-" + string(kind)
+		park := parkQueueName(dest)
+		ctx, c, facade := setupPruneTest(t, kind, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: dest, Durable: true, Delay: time.Hour}}})
+		published := publishBeforeDelete(t, ctx, c, facade, park)
+		reason := "parking destination is no longer prunable"
+		if kind == queueKindQuorum {
+			reason = fmt.Sprintf("auxiliary %q holds 1 ready message(s)", park)
 		}
-	}
-	res, err := facade.Prune(ctx, []string{dest})
-	if err != nil || !published || len(res) != 1 || res[0].Deleted || !strings.Contains(res[0].Reason, "holds 1 ready message(s)") {
-		t.Fatalf("Prune = (%+v, %v)", res, err)
-	}
-	if state, err := facade.DescribeTopology(ctx, []string{dest}); err != nil || state.Depth[dest] != 1 {
-		t.Fatalf("DescribeTopology = (%+v, %v)", state, err)
-	}
-	if err := c.Ping(ctx); err != nil {
-		t.Fatalf("Ping after Prune: %v", err)
-	}
-}
-
-func TestPruneSurvivesAPreconditionFailure(t *testing.T) {
-	const dest = "rabbitmq-driver-prune-precondition-nondurable"
-	ctx, c, facade := setupPruneTest(t, queueKindClassic, driver.DestinationSpec{Name: dest})
-	pub, conf := openConnPublisher(t, c)
-	published := false
-	facade.pruneBeforeDeleteHook = func(name string) {
-		if name == dest && !published {
-			if err := publishPruneMessage(ctx, pub, conf, dest); err != nil {
-				t.Errorf("publishPruneMessage: %v", err)
-			}
-			published = true
+		requirePruned(t, ctx, facade, driver.PruneResult{Name: dest, Reason: reason})
+		if !*published {
+			t.Fatal("Prune did not reach the delete of the parking queue")
 		}
-	}
-	if res, err := facade.Prune(ctx, []string{dest}); err != nil || len(res) != 1 || res[0].Deleted || !strings.Contains(res[0].Reason, "no longer prunable") {
-		t.Fatalf("first Prune = (%+v, %v)", res, err)
-	}
-	if res, err := facade.Prune(ctx, []string{dest}); err != nil || len(res) != 1 || res[0].Deleted || !strings.Contains(res[0].Reason, "holds 1 ready message(s)") {
-		t.Fatalf("second Prune = (%+v, %v)", res, err)
-	}
+		assertPruneQueuePresent(t, ctx, facade, dest, true)
+		assertPruneQueuePresent(t, ctx, facade, park, true)
+	})
 }
 
 func TestConcurrentAdminOperationsDoNotCrossReplies(t *testing.T) {
+	t.Parallel()
 	const (
 		first, second          = "rabbitmq-driver-admin-concurrent-first", "rabbitmq-driver-admin-concurrent-second"
-		firstN, secondN        = int64(2), int64(5)
 		operationsPerIteration = 8
 		iterations             = 200
 	)
-	ctx, c, facade := setupPruneTest(t, queueKindClassic,
-		driver.DestinationSpec{Name: first, Delay: time.Hour},
-		driver.DestinationSpec{Name: second, Delay: time.Hour},
-	)
-	pub, conf := openConnPublisher(t, c)
-	for range firstN {
-		if err := publishPruneMessage(ctx, pub, conf, first); err != nil {
-			t.Fatal(err)
-		}
+	ctx, c, facade := setupPruneTest(t, queueKindClassic, driver.TopologySpec{Destinations: []driver.DestinationSpec{
+		{Name: first, Delay: time.Hour}, {Name: second, Delay: time.Hour},
+	}})
+	want := map[string]int64{first: 2, second: 5}
+	publish := confirmedPublisher(t, mustRawChannelOn(t, c))
+	for name, count := range want {
+		publish(ctx, name, make([]time.Time, count)...)
 	}
-	for range secondN {
-		if err := publishPruneMessage(ctx, pub, conf, second); err != nil {
-			t.Fatal(err)
-		}
-	}
-	names, rev := []string{first, second}, []string{second, first}
 	// The many round trips can outlast the setup budget on a busy machine. This test checks that
 	// replies are not crossed, not how fast they arrive.
-	loopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	type result struct {
-		state driver.TopologyState
-		err   error
-	}
-	for iter := range iterations {
+	loopCtx := within(t, 2*time.Minute)
+	for iteration := range iterations {
 		start := make(chan struct{})
-		ready := make(chan struct{}, operationsPerIteration)
-		results := make(chan result, operationsPerIteration)
-		var wg sync.WaitGroup
-		wg.Add(operationsPerIteration)
+		errs := make([]error, operationsPerIteration)
+		var ready, done sync.WaitGroup
+		ready.Add(operationsPerIteration)
 		for op := range operationsPerIteration {
-			targets := names
+			names := []string{first, second}
 			if op%2 == 1 {
-				targets = rev
+				names = []string{second, first}
 			}
-			go func(targets []string) {
-				defer wg.Done()
-				ready <- struct{}{}
+			done.Go(func() {
+				ready.Done()
 				<-start
-				st, err := facade.DescribeTopology(loopCtx, targets)
-				results <- result{st, err}
-			}(targets)
+				state, err := facade.DescribeTopology(loopCtx, names)
+				if err == nil && !maps.Equal(state.Depth, want) {
+					err = fmt.Errorf("depths = %v, want %v", state.Depth, want)
+				}
+				errs[op] = err
+			})
 		}
-		for range operationsPerIteration {
-			<-ready
-		}
+		ready.Wait()
 		close(start)
-		wg.Wait()
-		close(results)
-		for r := range results {
-			if r.err != nil || r.state.Depth[first] != firstN || r.state.Depth[second] != secondN {
-				t.Fatalf("iter %d: state=%+v err=%v", iter, r.state, r.err)
-			}
+		done.Wait()
+		if err := errors.Join(errs...); err != nil {
+			t.Fatalf("iteration %d: %v", iteration, err)
 		}
 	}
 }
 
+func mustRawChannelOn(t *testing.T, c *conn) *amqp.Channel {
+	t.Helper()
+	ch, err := c.amqp.Channel()
+	if err != nil {
+		t.Fatalf("Channel: %v", err)
+	}
+	t.Cleanup(func() { _ = ch.Close() })
+	return ch
+}
+
 func TestNonDurableDestinationOutlivesTheCallThatDeclaredIt(t *testing.T) {
+	t.Parallel()
 	const dest = "rabbitmq-driver-admin-nondurable-lifetime"
-	ctx, c, facade := setupPruneTest(t, queueKindClassic, driver.DestinationSpec{Name: dest})
-	pub, conf := openConnPublisher(t, c)
-	if q, err := pub.QueueDeclarePassive(dest, true, false, false, false, nil); err != nil || q.Messages != 0 {
+	ctx, c, facade := setupPruneTest(t, queueKindClassic, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: dest}}})
+	ch := mustRawChannelOn(t, c)
+	if q, err := ch.QueueDeclarePassive(dest, true, false, false, false, nil); err != nil || q.Messages != 0 {
 		t.Fatalf("QueueDeclarePassive = (%+v, %v)", q, err)
 	}
-	if err := publishPruneMessage(ctx, pub, conf, dest); err != nil {
-		t.Fatal(err)
-	}
+	confirmedPublisher(t, ch)(ctx, dest, time.Time{})
 	if st, err := facade.DescribeTopology(ctx, []string{dest}); err != nil || st.Depth[dest] != 1 {
 		t.Fatalf("DescribeTopology = (%+v, %v)", st, err)
 	}
 }
 
 func TestParkingQueuePruneDescribeAndPurge(t *testing.T) {
-	for _, tc := range []struct {
-		name, dest string
-		delay      time.Duration
-		wantReason string
-	}{
-		{"non-empty parking", "rabbitmq-driver-admin-prune-parking", time.Hour, ".park"},
-		{"fixed parking queue", "rabbitmq-driver-prune-fixed-queue", 5 * time.Second, fmt.Sprintf("auxiliary %q holds 1 ready message(s)", parkQueueName("rabbitmq-driver-prune-fixed-queue"))},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			park := parkQueueName(tc.dest)
-			ctx, c, facade := setupPruneTest(t, queueKindQuorum, driver.DestinationSpec{Name: tc.dest, Durable: true, Delay: tc.delay})
-			p, err := c.Producer(ctx, driver.ProducerConfig{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = p.Close(context.Background()) }()
-			if err := p.Publish(ctx, driver.OutboundMessage{Destination: tc.dest, Body: []byte("parked")}); err != nil {
-				t.Fatal(err)
-			}
-			if ready, err := facade.inspectQueue(ctx, park); err != nil || ready != 1 {
-				t.Fatalf("inspectQueue(%q) = (%d, %v), want 1", park, ready, err)
-			}
-			res, err := facade.Prune(ctx, []string{tc.dest})
-			if err != nil || len(res) != 1 || res[0].Deleted || !strings.Contains(res[0].Reason, tc.wantReason) {
-				t.Fatalf("Prune = (%+v, %v), want %q", res, err, tc.wantReason)
-			}
-			if st, err := facade.DescribeTopology(ctx, []string{tc.dest}); err != nil || st.Depth[tc.dest] != 1 {
-				t.Fatalf("DescribeTopology = (%+v, %v), want 1", st, err)
-			}
-			if purged, err := facade.Purge(ctx, tc.dest); err != nil || purged != 1 {
-				t.Fatalf("Purge = (%d, %v), want 1", purged, err)
-			}
-			if after, err := facade.inspectQueue(ctx, park); err != nil || after != 0 {
-				t.Fatalf("inspectQueue(%q) after Purge = (%d, %v), want 0", park, after, err)
-			}
-			assertPruneQueuePresent(t, ctx, facade, tc.dest, true)
-			assertPruneQueuePresent(t, ctx, facade, park, true)
-		})
+	t.Parallel()
+	const dest = "rabbitmq-driver-admin-prune-parking"
+	park := parkQueueName(dest)
+	ctx, c, facade := setupPruneTest(t, queueKindQuorum, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: dest, Durable: true, Delay: time.Hour}}})
+	if err := openTestProducer(t, ctx, c).Publish(ctx, driver.OutboundMessage{Destination: dest, Body: []byte("parked")}); err != nil {
+		t.Fatal(err)
 	}
+	if ready, err := facade.inspectQueue(ctx, park); err != nil || ready != 1 {
+		t.Fatalf("inspectQueue(%q) = (%d, %v), want 1", park, ready, err)
+	}
+	requirePruned(t, ctx, facade, driver.PruneResult{Name: dest, Reason: fmt.Sprintf("auxiliary %q holds 1 ready message(s)", park)})
+	if st, err := facade.DescribeTopology(ctx, []string{dest}); err != nil || st.Depth[dest] != 1 {
+		t.Fatalf("DescribeTopology = (%+v, %v), want 1", st, err)
+	}
+	if purged, err := facade.Purge(ctx, dest); err != nil || purged != 1 {
+		t.Fatalf("Purge = (%d, %v), want 1", purged, err)
+	}
+	if after, err := facade.inspectQueue(ctx, park); err != nil || after != 0 {
+		t.Fatalf("inspectQueue(%q) after Purge = (%d, %v), want 0", park, after, err)
+	}
+	assertPruneQueuePresent(t, ctx, facade, dest, true)
+	assertPruneQueuePresent(t, ctx, facade, park, true)
 }
 
 func TestPruneGuardAndTransportErrors(t *testing.T) {
+	t.Parallel()
 	t.Run("missing queue reported as disappeared", func(t *testing.T) {
 		const dest = "rabbitmq-driver-prune-guard-missing"
-		ctx, _, facade := setupPruneTest(t, queueKindQuorum, driver.DestinationSpec{Name: dest, Durable: true})
+		ctx, _, facade := setupPruneTest(t, queueKindQuorum, durableQueues(dest))
 		if del, err := facade.conn.management.deleteQueue(ctx, dest); err != nil || !del {
 			t.Fatalf("deleteQueue = (%t, %v)", del, err)
 		}
@@ -666,7 +488,7 @@ func TestPruneGuardAndTransportErrors(t *testing.T) {
 	})
 	t.Run("inspection transport error", func(t *testing.T) {
 		const dest = "rabbitmq-driver-prune-guard-transport"
-		ctx, c, facade := setupPruneTest(t, queueKindQuorum, driver.DestinationSpec{Name: dest, Durable: true})
+		ctx, c, facade := setupPruneTest(t, queueKindQuorum, durableQueues(dest))
 		next := facade.conn.management.client.Transport
 		if next == nil {
 			next = http.DefaultTransport
@@ -690,10 +512,10 @@ func TestPruneGuardAndTransportErrors(t *testing.T) {
 // A passive declare needs no configure permission, so the prune guard passes and only the delete
 // reports the 403. It must stay a permission error, not a transient one the core would retry.
 func TestPruneRefusesQueueDeleteWithoutConfigurePermission(t *testing.T) {
+	t.Parallel()
 	requireBroker(t)
-	const user, password, dest = "t089-prune-403-user", "t089-prune-403-password", "t089-prune-403-queue" //nolint:gosec // fixture credentials
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+	const user, password, dest = "rabbitmq-driver-prune-403-user", "rabbitmq-driver-prune-403-password", "rabbitmq-driver-prune-403-queue"
+	ctx := within(t, 15*time.Second)
 	guest := mustManagement(t)
 	restricted, err := url.Parse(defaultEndpoint)
 	if err != nil {
@@ -702,14 +524,14 @@ func TestPruneRefusesQueueDeleteWithoutConfigurePermission(t *testing.T) {
 	restricted.User = url.UserPassword(user, password)
 	vhost := url.PathEscape(guest.vhost)
 	managementRequest(t, guest, http.MethodPut, "/api/users/"+user, fmt.Sprintf(`{"password":%q,"tags":"monitoring"}`, password))
-	managementRequest(t, guest, http.MethodPut, "/api/permissions/"+vhost+"/"+user, `{"configure":"^t089-prune-403-allowed","write":".*","read":".*"}`)
+	managementRequest(t, guest, http.MethodPut, "/api/permissions/"+vhost+"/"+user, `{"configure":"^rabbitmq-driver-prune-403-allowed","write":".*","read":".*"}`)
 	t.Cleanup(func() {
 		managementRequest(t, guest, http.MethodDelete, "/api/permissions/"+vhost+"/"+user, "")
 		managementRequest(t, guest, http.MethodDelete, "/api/users/"+user, "")
 		managementRequest(t, guest, http.MethodDelete, "/api/queues/"+vhost+"/"+dest, "")
 	})
 	owner := openIntegrationConn(t, ctx, nil)
-	mustEnsureTopology(t, ctx, owner, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: dest, Durable: true}}})
+	mustEnsureTopology(t, ctx, owner, durableQueues(dest))
 	maintConn, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{restricted.String()}})
 	if err != nil {
 		t.Fatal(err)
@@ -726,23 +548,20 @@ func TestPruneRefusesQueueDeleteWithoutConfigurePermission(t *testing.T) {
 // A failed attempt must not end the connect while another endpoint, or the same one after its
 // refusal clears, can still serve it.
 func TestOpenStillConnectsWhenEarlierAttemptsFail(t *testing.T) {
+	t.Parallel()
 	requireBroker(t)
+	refusing, _ := refusingEndpoint(t, "")
 	for _, tc := range []struct {
 		name      string
-		endpoints func(*testing.T) []string
+		endpoints []string
 	}{
-		{"transient failure first", func(t *testing.T) []string { return []string{unreachableLoopbackEndpoint(t), defaultEndpoint} }},
-		{"refused credentials first", func(t *testing.T) []string {
-			r, _ := credentialRefusingEndpoint(t)
-			return []string{r, defaultEndpoint}
-		}},
-		{"refusal that clears", func(t *testing.T) []string { return []string{clearingEndpoint(t, 2)} }},
+		{"transient failure first", []string{unreachableLoopbackEndpoint(t), defaultEndpoint}},
+		{"refused credentials first", []string{refusing, defaultEndpoint}},
+		{"refusal that clears", []string{newRabbitProxy(t, 2).endpoint(t)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			c, err := (Driver{}).Open(ctx, driver.Config{
-				Endpoints: tc.endpoints(t), ConnectTimeout: 10 * time.Second,
+			c, err := (Driver{}).Open(within(t, 15*time.Second), driver.Config{
+				Endpoints: tc.endpoints, ConnectTimeout: 10 * time.Second,
 				DriverOptions: map[string]string{managementPortOption: strconv.Itoa(rabbitManagementPort(t))},
 			})
 			if err != nil {
@@ -755,50 +574,313 @@ func TestOpenStillConnectsWhenEarlierAttemptsFail(t *testing.T) {
 	}
 }
 
-// clearingEndpoint refuses the first connections the way rejected credentials look to the client,
-// then relays every later one to the fixture broker. It listens on plaintext loopback, so an amqps
-// fixture endpoint is not supported.
-func clearingEndpoint(t *testing.T, refusals int) string {
+// openParkTopology returns a connection and a raw channel, and deletes dest and its parking queue
+// before and after the test.
+func openParkTopology(t *testing.T, ctx context.Context, dest string, opts map[string]string) (driver.Conn, *amqp.Channel) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	broker := brokerAddress(defaultEndpoint)
-	go func() {
-		refused := 0
-		for {
-			in, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			if refused < refusals {
-				refused++
-				go refuseAfterStartOk(in)
-				continue
-			}
-			go proxyToBroker(in, broker)
-		}
-	}()
-	fixture, err := url.Parse(defaultEndpoint)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fixture.Scheme = "amqp"
-	fixture.Host = ln.Addr().String()
-	return fixture.String()
+	ch := openRawChannelWithCleanup(t, []string{parkQueueName(dest), dest})
+	return openIntegrationConn(t, ctx, opts), ch
 }
 
-func proxyToBroker(in net.Conn, broker string) {
-	defer in.Close()
-	out, err := net.Dial("tcp", broker)
-	if err != nil {
-		return
+func TestEnsureTopologyDeclaresFanoutAndBinding(t *testing.T) {
+	t.Parallel()
+	ctx := within(t, 15*time.Second)
+	const ex, q = "rabbitmq-driver-topology-exchange", "rabbitmq-driver-topology-queue"
+	ch := openRawChannelWithCleanup(t, []string{q}, ex)
+	c := openIntegrationConn(t, ctx, nil)
+	binding := driver.BindingSpec{Source: ex, Destination: q}
+	spec := driver.TopologySpec{
+		Exchanges:    []driver.ExchangeSpec{{Name: ex, Kind: "fanout", Durable: true}},
+		Destinations: []driver.DestinationSpec{{Name: q, Durable: true}},
+		Bindings:     []driver.BindingSpec{binding},
 	}
-	defer out.Close()
-	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(out, in); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(in, out); done <- struct{}{} }()
-	<-done
+	first := mustEnsureTopology(t, ctx, c, spec)
+	if !slices.Contains(first.CreatedExchanges, ex) || !slices.Contains(first.CreatedDestinations, q) || !slices.Contains(first.CreatedBindings, binding) {
+		t.Fatalf("first diff = %#v", first)
+	}
+	second := mustEnsureTopology(t, ctx, c, spec)
+	if slices.Contains(second.CreatedExchanges, ex) || slices.Contains(second.CreatedDestinations, q) || slices.Contains(second.CreatedBindings, binding) ||
+		!slices.Contains(second.ExistingExchanges, ex) || !slices.Contains(second.ExistingDestinations, q) || !slices.Contains(second.ExistingBindings, binding) {
+		t.Fatalf("second diff = %#v", second)
+	}
+	deliveries := mustConsumeAMQP(t, ch, q, "topology-test")
+	if err := ch.PublishWithContext(ctx, ex, "", false, false, amqp.Publishing{Body: []byte("routed")}); err != nil {
+		t.Fatal(err)
+	}
+	d := mustReceiveAMQP(t, ctx, deliveries)
+	if string(d.Body) != "routed" {
+		t.Fatalf("routed body = %q", d.Body)
+	}
+	if err := d.Ack(false); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ch.QueueUnbind(q, "", ex, nil); err != nil {
+		t.Fatal(err)
+	}
+	spec.Policy = driver.TopologyVerify
+	_, err := c.Admin().EnsureTopology(ctx, spec)
+	if err == nil || !strings.Contains(err.Error(), "binding") || !strings.Contains(err.Error(), ex) || !strings.Contains(err.Error(), q) {
+		t.Fatalf("verify after the binding was deleted = %v, want an error that names it", err)
+	}
+	spec.Policy = driver.TopologyDeclare
+	if repaired := mustEnsureTopology(t, ctx, c, spec); !slices.Contains(repaired.CreatedBindings, binding) {
+		t.Fatalf("repaired = %#v", repaired)
+	}
+}
+
+func TestVerifyTopologyReportsScopedOrphan(t *testing.T) {
+	t.Parallel()
+	ctx := within(t, 15*time.Second)
+	const q = "rabbitmq-driver-verify-orphan-queue"
+	ch := openRawChannelWithCleanup(t, []string{q})
+	if _, err := ch.QueueDeclare(q, true, false, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	c := openIntegrationConn(t, ctx, nil)
+	diff := mustEnsureTopology(t, ctx, c, driver.TopologySpec{Policy: driver.TopologyVerify, Scope: []string{"rabbitmq-driver-verify-orphan-"}})
+	if diff.OrphanScanError != "" || len(diff.Orphaned) != 1 || diff.Orphaned[0].Name != q {
+		t.Fatalf("orphan diff = %#v", diff)
+	}
+}
+
+func TestVerifyTopologyReportsArgumentDrift(t *testing.T) {
+	t.Parallel()
+	ctx := within(t, 15*time.Second)
+	const drifted, clean = "rabbitmq-driver-verify-drift-queue", "rabbitmq-driver-verify-drift-clean-queue"
+	park := parkQueueName(drifted)
+	ch := openRawChannelWithCleanup(t, []string{drifted, park, clean})
+	// The parking queue is declared by hand without the two at-least-once arguments, as by something
+	// other than this driver.
+	for name, args := range map[string]amqp.Table{
+		drifted: {"x-queue-type": "quorum", "x-delivery-limit": int32(3)},
+		park:    {"x-queue-type": "quorum", "x-dead-letter-exchange": "", "x-dead-letter-routing-key": drifted},
+	} {
+		if _, err := ch.QueueDeclare(name, true, false, false, false, args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := openIntegrationConn(t, ctx, nil)
+	diff := mustEnsureTopology(t, ctx, c, driver.TopologySpec{
+		Policy:       driver.TopologyVerify,
+		Destinations: []driver.DestinationSpec{{Name: drifted, Durable: true, DeliveryLimit: 7, Delay: time.Second}},
+	})
+	for _, want := range []driver.ArgumentDrift{
+		{Name: drifted, Argument: "x-delivery-limit", Want: "7", Got: "3"},
+		{Name: park, Argument: "x-dead-letter-strategy", Want: "at-least-once", Got: "<absent>"},
+	} {
+		if !slices.Contains(diff.Drifted, want) {
+			t.Fatalf("Drifted = %+v, want %+v", diff.Drifted, want)
+		}
+	}
+	// A matching queue must report no drift, or the check could simply always fail.
+	cleanSpec := driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: clean, Durable: true, DeliveryLimit: 7}}}
+	mustEnsureTopology(t, ctx, c, cleanSpec)
+	cleanSpec.Policy = driver.TopologyVerify
+	if cleanDiff := mustEnsureTopology(t, ctx, c, cleanSpec); len(cleanDiff.Drifted) != 0 {
+		t.Fatalf("clean Drifted = %+v", cleanDiff.Drifted)
+	}
+}
+
+// The arguments are read back through the management API, because an AMQP passive declare does not
+// report them. A queue TTL would cap every message's wait and could not follow a changed delay.
+func TestEnsureTopologyParkQueueArguments(t *testing.T) {
+	t.Parallel()
+	const quorum, classic = "rabbitmq-driver-park-args-queue", "rabbitmq-driver-park-args-classic-queue"
+	for _, tc := range []struct {
+		dest    string
+		options map[string]string
+		want    map[string]any
+		absent  []string
+	}{
+		{quorum, nil, map[string]any{
+			"x-queue-type": "quorum", "x-dead-letter-exchange": "", "x-dead-letter-routing-key": quorum,
+			"x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish",
+		}, []string{"x-message-ttl"}},
+		{
+			classic,
+			map[string]string{"rabbitmq.queueType": "classic"},
+			map[string]any{"x-queue-type": "classic"},
+			[]string{"x-message-ttl", "x-dead-letter-strategy", "x-overflow"},
+		},
+	} {
+		t.Run(tc.dest, func(t *testing.T) {
+			ctx := within(t, 15*time.Second)
+			park := parkQueueName(tc.dest)
+			c, _ := openParkTopology(t, ctx, tc.dest, tc.options)
+			diff := mustEnsureTopology(t, ctx, c, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: tc.dest, Durable: true, Delay: 2 * time.Second}}})
+			if !slices.Equal(diff.CreatedDestinations, []string{tc.dest, park}) {
+				t.Fatalf("CreatedDestinations = %v, want the destination and one parking queue", diff.CreatedDestinations)
+			}
+			q, err := mustManagement(t).getQueue(ctx, park)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for key, want := range tc.want {
+				if got, ok := q.Arguments[key]; !ok || got != want {
+					t.Fatalf("parking queue argument %q = (%v, %t), want %q", key, got, ok, want)
+				}
+			}
+			for _, key := range tc.absent {
+				if got, ok := q.Arguments[key]; ok {
+					t.Fatalf("unexpected parking queue argument %s=%v", key, got)
+				}
+			}
+		})
+	}
+}
+
+// RabbitMQ answers x-consumer-timeout on a classic queue with a 406 that closes the channel, so a
+// missing kind check would fail the classic case at the declare. The unset case guards against a
+// driver default, which would cancel consumers nobody asked to bound.
+func TestEnsureTopologyDeclaresConsumerTimeout(t *testing.T) {
+	t.Parallel()
+	ctx := within(t, 20*time.Second)
+	mgmt := mustManagement(t)
+	for _, tc := range []struct {
+		name, queue string
+		options     map[string]string
+		want        any
+	}{
+		{"quorum", "rabbitmq-driver-consumer-timeout-quorum", map[string]string{"rabbitmq.consumerTimeout": "90s"}, int64(90000)},
+		{"classic omits", "rabbitmq-driver-consumer-timeout-classic", map[string]string{"rabbitmq.queueType": "classic", "rabbitmq.consumerTimeout": "90s"}, nil},
+		{"unset", "rabbitmq-driver-consumer-timeout-unset", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_ = openRawChannelWithCleanup(t, []string{tc.queue})
+			c := openIntegrationConn(t, ctx, tc.options)
+			mustEnsureTopology(t, ctx, c, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: tc.queue, Durable: true}}})
+			q, err := mgmt.getQueue(ctx, tc.queue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, ok := q.Arguments["x-consumer-timeout"]
+			if tc.want == nil {
+				if ok {
+					t.Fatalf("unexpected x-consumer-timeout = %v", got)
+				}
+				return
+			}
+			if !ok || !argumentValuesEqual(tc.want, got) {
+				t.Fatalf("x-consumer-timeout = (%v, %t), want %v", got, ok, tc.want)
+			}
+		})
+	}
+}
+
+func TestEnsureTopologyDelayChangeReusesTheParkingQueue(t *testing.T) {
+	t.Parallel()
+	ctx := within(t, 15*time.Second)
+	const dest = "rabbitmq-driver-park-delay-change"
+	c, ch := openParkTopology(t, ctx, dest, nil)
+	spec := func(delay time.Duration) driver.TopologySpec {
+		return driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: dest, Durable: true, Delay: delay}}, Scope: []string{dest}}
+	}
+	mustEnsureTopology(t, ctx, c, spec(25*time.Second))
+	diff := mustEnsureTopology(t, ctx, c, spec(time.Second))
+	if len(diff.CreatedDestinations) != 0 || !slices.Contains(diff.ExistingDestinations, parkQueueName(dest)) || len(diff.Orphaned) != 0 {
+		t.Fatalf("delay change diff = %+v", diff)
+	}
+	deliveries := mustConsumeAMQP(t, ch, dest, "park-delay-change")
+	p := openTestProducer(t, ctx, c)
+	publishedAt := time.Now()
+	if err := p.Publish(ctx, driver.OutboundMessage{Destination: dest, Body: []byte("new-delay")}); err != nil {
+		t.Fatal(err)
+	}
+	d := mustReceiveAMQP(t, within(t, 5*time.Second), deliveries)
+	if waited := time.Since(publishedAt); waited < time.Second {
+		t.Fatalf("delivery arrived after %s, before the 1s delay", waited)
+	}
+	if err := d.Ack(false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func openBacklogFixture(t *testing.T, kind queueKind, name string) (context.Context, *consumer, *amqp.Channel) {
+	t.Helper()
+	// RabbitMQ refreshes its management statistics every 5 seconds by default, and the head timestamp
+	// can stay zero through two refreshes after a publish, so this leaves room for a third.
+	ctx := within(t, 20*time.Second)
+	ch := openRawChannelWithCleanup(t, []string{name})
+	if _, err := ch.QueueDeclare(name, true, false, false, false, amqp.Table{"x-queue-type": string(kind)}); err != nil {
+		t.Fatalf("QueueDeclare(%q): %v", name, err)
+	}
+	c := openIntegrationConn(t, ctx, map[string]string{"rabbitmq.queueType": string(kind)}).(*conn)
+	return ctx, &consumer{
+		conn:  c,
+		clock: clock.NewReal(),
+		cfg:   driver.ConsumerConfig{Effective: &driver.Capabilities{LagQueryable: true}},
+		lanes: []*lane{{destination: name}},
+	}, ch
+}
+
+// requireBacklogWithoutHead fails unless the backlog holds the count and no head time.
+func requireBacklogWithoutHead(t *testing.T, ctx context.Context, c *consumer, lag int64) {
+	t.Helper()
+	backlog, err := c.Backlog(ctx)
+	if err != nil {
+		t.Fatalf("Backlog: %v", err)
+	}
+	sample := backlog[c.lanes[0].destination]
+	if sample.Lag != lag || !sample.HeadEnqueuedAt.IsZero() || sample.HeadSource != driver.EnqueueSourceUnknown {
+		t.Fatalf("backlog = %+v, want lag %d and an unknown head", sample, lag)
+	}
+}
+
+func TestRabbitMQBacklogOfAClassicQueue(t *testing.T) {
+	t.Parallel()
+	const destination = "rabbitmq-driver-backlog-classic"
+	ctx, consumer, channel := openBacklogFixture(t, queueKindClassic, destination)
+	requireBacklogWithoutHead(t, ctx, consumer, 0)
+
+	head := time.Date(2026, time.January, 2, 3, 4, 5, 678_000_000, time.UTC)
+	confirmedPublisher(t, channel)(ctx, destination, head, head.Add(time.Second))
+	management := &consumer.conn.management.client
+	working, refused := management.Transport, 0
+	management.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		refused++
+		return nil, errors.New("injected management failure")
+	})
+	requireBacklogWithoutHead(t, ctx, consumer, 2)
+	if refused == 0 {
+		t.Fatal("Backlog did not ask the management API for the head")
+	}
+	management.Transport = working
+
+	var sample driver.BacklogSample
+	for sample.HeadEnqueuedAt.IsZero() {
+		backlog, err := consumer.Backlog(ctx)
+		if err != nil {
+			t.Fatalf("Backlog: %v", err)
+		}
+		sample = backlog[destination]
+		select {
+		case <-ctx.Done():
+			t.Fatalf("head did not appear: %v", ctx.Err())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	lag, err := consumer.Lag(ctx)
+	if err != nil {
+		t.Fatalf("Lag: %v", err)
+	}
+	if sample.Lag != 2 || lag[destination] != 2 {
+		t.Fatalf("Backlog lag = %d, Lag = %d; want both 2", sample.Lag, lag[destination])
+	}
+	// AMQP timestamps hold whole seconds.
+	if want := head.Truncate(time.Second); !sample.HeadEnqueuedAt.Equal(want) || sample.HeadSource != driver.EnqueueSourceProducer {
+		t.Fatalf("head = %s from %q, want %s from the producer", sample.HeadEnqueuedAt, sample.HeadSource, want)
+	}
+}
+
+func TestRabbitMQBacklogQuorumDoesNotReadManagement(t *testing.T) {
+	t.Parallel()
+	const destination = "rabbitmq-driver-backlog-quorum"
+	ctx, consumer, channel := openBacklogFixture(t, queueKindQuorum, destination)
+	consumer.conn.management.client.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		t.Errorf("unexpected management request %s %s", request.Method, request.URL)
+		return nil, errors.New("no management request expected")
+	})
+	confirmedPublisher(t, channel)(ctx, destination, time.Unix(1_724_123_456, 0), time.Unix(1_724_123_457, 0))
+	requireBacklogWithoutHead(t, ctx, consumer, 2)
 }

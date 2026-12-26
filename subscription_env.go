@@ -234,6 +234,8 @@ func parseMode(value string) (Mode, error) {
 		return Unordered, nil
 	case "orderedbykey", "ordered_by_key":
 		return OrderedByKey, nil
+	case "orderedbypartition", "ordered_by_partition":
+		return OrderedByPartition, nil
 	default:
 		return Unordered, fmt.Errorf("unsupported mode %q", value)
 	}

@@ -3,15 +3,13 @@ package brokerkit
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
-	"maps"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -21,128 +19,112 @@ import (
 	"github.com/bktrung/brokerkit/internal/lifecycle"
 )
 
+func testClientConfig(t *testing.T) Config {
+	t.Helper()
+	cfg, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n"))
+	require.NoError(t, err)
+	cfg.Topology.Policy = TopologyDeclare
+	return cfg
+}
+
 func TestNewValidatesOptionsAndNilConnection(t *testing.T) {
 	t.Parallel()
 	cfg := testClientConfig(t)
-	_, err := New(context.Background(), cfg)
-	require.ErrorContains(t, err, "WithDriver")
-	_, err = New(context.Background(), cfg, WithDriver((*testDriver)(nil)))
-	require.ErrorContains(t, err, "non-nil")
-	d := &testDriver{}
-	_, err = New(context.Background(), cfg, WithDriver(d), WithLogger(nil))
-	require.Error(t, err)
-	require.False(t, d.opened)
-	d2 := &testDriver{}
-	_, err = New(context.Background(), cfg, WithDriver(d2), withClock(nil))
-	require.ErrorContains(t, err, "withClock")
-	require.False(t, d2.opened)
+	d := &stubDriver{}
+	for _, tc := range []struct {
+		wantErr string
+		opts    []Option
+	}{
+		{"WithDriver", nil},
+		{"non-nil", []Option{WithDriver((*stubDriver)(nil))}},
+		{"WithLogger", []Option{WithDriver(d), WithLogger(nil)}},
+		{"withClock", []Option{WithDriver(d), withClock(nil)}},
+	} {
+		_, err := New(context.Background(), cfg, tc.opts...)
+		require.ErrorContains(t, err, tc.wantErr)
+	}
+	require.Empty(t, d.opens())
 
-	client, err := New(context.Background(), cfg, WithDriver(nilConnectionDriver{}))
+	client, err := New(context.Background(), cfg, WithDriver(&stubDriver{name: "nil-connection", onOpen: func(context.Context, driver.Config) (driver.Conn, error) { return nil, nil }}))
 	require.Nil(t, client)
 	require.EqualError(t, err, "brokerkit: open nil-connection driver: driver returned a nil connection")
+
+	refused := errors.New("refused")
+	client, err = New(context.Background(), cfg, WithDriver(&stubDriver{onOpen: func(context.Context, driver.Config) (driver.Conn, error) { return nil, refused }}))
+	require.Nil(t, client)
+	require.ErrorIs(t, err, refused)
 }
 
+// TestNewDriverIdentitySafeguards injects a driver other than the configured one. The production
+// and TLS rules follow the injected driver, which is the one that will connect.
 func TestNewDriverIdentitySafeguards(t *testing.T) {
 	t.Parallel()
-	t.Run("rejects_prod_inmem_injection", func(t *testing.T) {
-		cfg, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: prod\n  service: orders\n  broker:\n    driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      queueType: quorum\n"))
-		require.NoError(t, err)
+	for _, tc := range []struct{ name, injected, wantErr, env, broker string }{
+		{"in-memory driver in prod", "inmem", "brokerkit: broker.driver inmem is not allowed in prod", "prod", "driver: rabbitmq\n    endpoints: [amqp://broker:5672/]\n    rabbitmq:\n      queueType: quorum"},
+		{"RabbitMQ rules in prod", "rabbitmq", "brokerkit: broker.rabbitmq.queueType must be quorum in prod", "prod", "driver: kafka\n    endpoints: [localhost:19092]"},
+		{"RabbitMQ TLS endpoints", "rabbitmq", `brokerkit: broker.tls.enabled requires an amqps:// endpoint; got "amqp"`, "test", "driver: kafka\n    endpoints: [amqp://broker:5672/]\n    tls:\n      enabled: true"},
+		{"third-party driver", "third-party", "", "prod", "driver: kafka\n    endpoints: [localhost:19092]"},
+	} {
+		cfg, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: "+tc.env+"\n  service: orders\n  broker:\n    "+tc.broker+"\n"))
+		require.NoError(t, err, tc.name)
 		var logs logSink
-		_, err = New(context.Background(), cfg, WithDriver(&testDriver{name: "inmem", conn: &testConn{}}), WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
-		require.EqualError(t, err, "brokerkit: broker.driver inmem is not allowed in prod")
-		require.Equal(t, 1, strings.Count(logs.String(), "brokerkit driver identity mismatch"))
-		require.Contains(t, logs.String(), "configured_driver=rabbitmq")
-		require.Contains(t, logs.String(), "injected_driver=inmem")
-	})
-	t.Run("rejects_prod_rabbitmq_rail_for_injected", func(t *testing.T) {
-		cfg, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: prod\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [localhost:19092]\n"))
-		require.NoError(t, err)
-		_, err = New(context.Background(), cfg, WithDriver(&testDriver{name: "rabbitmq", conn: &testConn{}}))
-		require.EqualError(t, err, "brokerkit: broker.rabbitmq.queueType must be quorum in prod")
-	})
-	t.Run("rejects_tls_for_injected_rabbitmq", func(t *testing.T) {
-		cfg, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [amqp://broker:5672/]\n    tls:\n      enabled: true\n"))
-		require.NoError(t, err)
-		_, err = New(context.Background(), cfg, WithDriver(&testDriver{name: "rabbitmq", conn: &testConn{}}))
-		require.ErrorContains(t, err, "amqps://")
-	})
-	t.Run("allows_third_party_identity", func(t *testing.T) {
-		cfg, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: prod\n  service: orders\n  broker:\n    driver: kafka\n    endpoints: [localhost:19092]\n"))
-		require.NoError(t, err)
-		client, err := New(context.Background(), cfg, WithDriver(&testDriver{name: "third-party", conn: &testConn{}}))
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = client.Close(context.Background()) })
-	})
+		client, err := New(context.Background(), cfg, WithDriver(&stubDriver{name: tc.injected}), WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
+		if tc.wantErr == "" {
+			require.NoError(t, err, tc.name)
+			require.NoError(t, client.Close(context.Background()), tc.name)
+		} else {
+			require.EqualError(t, err, tc.wantErr, tc.name)
+		}
+		require.Equal(t, 1, strings.Count(logs.String(), "brokerkit driver identity mismatch"), tc.name)
+		require.Contains(t, logs.String(), "configured_driver="+cfg.Broker.Driver, tc.name)
+		require.Contains(t, logs.String(), "injected_driver="+tc.injected, tc.name)
+	}
 }
 
-func TestLogCapabilitiesLevelForOrderedByKey(t *testing.T) {
-	assertOrdered := func(t *testing.T, output, wantLevel string) {
-		t.Helper()
-		var matches []string
-		for line := range strings.SplitSeq(output, "\n") {
+// TestNewLogsNonNativeCapabilities pins that missing ordering is a warning only for a client that
+// has an ordered subscription.
+func TestNewLogsNonNativeCapabilities(t *testing.T) {
+	t.Parallel()
+	for level, mode := range map[string]Mode{"WARN": OrderedByKey, "INFO": Unordered} {
+		var logs logSink
+		cfg := testClientConfig(t)
+		subscription := defaultSubscription()
+		subscription.Topics, subscription.Mode = []string{"orders.created"}, mode
+		cfg.Subscriptions = map[string]SubscriptionConfig{"orders": subscription}
+		client, err := New(context.Background(), cfg, WithDriver(&stubDriver{}), WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
+		require.NoError(t, err)
+		require.NoError(t, client.Close(context.Background()))
+		var ordered []string
+		for line := range strings.Lines(logs.String()) {
 			if strings.Contains(line, "feature=ordered_by_key") {
-				matches = append(matches, line)
+				ordered = append(ordered, line)
 			}
 		}
-		require.Len(t, matches, 1)
-		require.Contains(t, matches[0], "level="+wantLevel+" ")
+		require.Len(t, ordered, 1)
+		require.Contains(t, ordered[0], "level="+level+" ")
+		require.Contains(t, logs.String(), "brokerkit capability emulated")
+		require.Contains(t, logs.String(), "brokerkit capability unavailable")
 	}
-	var logs logSink
-	cfg, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n  subscriptions:\n    orders:\n      topics: [orders.created]\n      mode: orderedByKey\n"))
-	require.NoError(t, err)
-	client, err := New(context.Background(), cfg, WithDriver(&testDriver{conn: &testConn{info: driver.BrokerInfo{Kind: "test", Version: "1"}}}), WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	assertOrdered(t, logs.String(), "WARN")
-
-	var logs2 logSink
-	client2, err := New(context.Background(), testClientConfig(t), WithDriver(&testDriver{conn: &testConn{info: driver.BrokerInfo{Kind: "test", Version: "1"}}}), WithLogger(slog.New(slog.NewTextHandler(&logs2, nil))))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = client2.Close(context.Background()) })
-	assertOrdered(t, logs2.String(), "INFO")
-}
-
-func TestCloseRefusesWithResourcesOutstanding(t *testing.T) {
-	t.Parallel()
-	d := &testDriver{conn: &testConn{closeErr: driver.ErrResourcesOutstanding}}
-	client, err := New(context.Background(), testClientConfig(t), WithDriver(d))
-	require.NoError(t, err)
-	require.ErrorIs(t, client.Close(context.Background()), driver.ErrResourcesOutstanding)
-	d.conn.closeErr = nil
-	require.NoError(t, client.Close(context.Background()))
-	require.NoError(t, client.Close(context.Background()))
-	require.Equal(t, 2, d.conn.closeCalls)
-}
-
-func TestNewStrictPortabilityKeepsConsumerScaling(t *testing.T) {
-	t.Parallel()
-	caps := driver.Capabilities{PerMessageAck: true, OrderedByKey: true, NativeDelay: true, ConsumerScaling: driver.ScalingFree, MaxMessageBytes: 10, MaxHeaderBytes: 20}
-	client, err := New(context.Background(), testClientConfig(t), WithDriver(&testDriver{conn: &testConn{caps: caps, info: driver.BrokerInfo{Kind: "test", Version: "1"}}}), WithStrictPortability())
-	require.NoError(t, err)
-	limits := client.Limits()
-	require.Equal(t, FeatureNative, featureStatus(limits, "ordered_by_key").Mode)
-	require.Equal(t, "free", featureStatus(limits, "consumer_scaling").Detail)
-	require.Equal(t, FeatureEmulated, featureStatus(limits, "per_message_ack").Mode)
-	require.NoError(t, client.Health(context.Background()))
 }
 
 func TestHealthAndReadyBasics(t *testing.T) {
 	t.Parallel()
-	want := errors.New("broker unavailable")
-	c1, err := New(context.Background(), testClientConfig(t), WithDriver(&testDriver{conn: &testConn{pingErr: want}}))
+	pingErr := errors.New("broker unavailable")
+	conn := &stubConn{onPing: func(context.Context) error { return pingErr }}
+	client, err := New(context.Background(), testClientConfig(t), WithDriver(&stubDriver{conn: conn}))
 	require.NoError(t, err)
-	require.ErrorIs(t, c1.Health(context.Background()), want)
-
-	c2, err := New(context.Background(), testClientConfig(t), WithDriver(&testDriver{conn: &testConn{}}))
-	require.NoError(t, err)
-	require.NoError(t, c2.Ready(context.Background()))
-	require.NoError(t, c2.Close(context.Background()))
-	require.ErrorContains(t, c2.Health(context.Background()), "closed")
+	require.ErrorIs(t, client.Health(context.Background()), pingErr)
+	require.ErrorIs(t, client.Ready(context.Background()), pingErr)
+	pingErr = nil
+	require.NoError(t, client.Health(context.Background()))
+	require.NoError(t, client.Ready(context.Background()), "there is no runner to wait for")
+	require.NoError(t, client.Close(context.Background()))
+	require.ErrorContains(t, client.Health(context.Background()), "closed")
 }
 
 func TestCloseDrainsAllRunnersAfterOneFails(t *testing.T) {
 	t.Parallel()
-	client, err := New(context.Background(), testClientConfig(t), WithDriver(&testDriver{conn: &testConn{}}))
+	client, err := New(context.Background(), testClientConfig(t), WithDriver(&stubDriver{}))
 	require.NoError(t, err)
 	firstErr, middleErr := errors.New("first runner failed"), errors.New("middle runner failed")
 	var drainCalls atomic.Int32
@@ -176,16 +158,16 @@ func TestCloseDrainsAllRunnersAfterOneFails(t *testing.T) {
 
 func TestCloseDoesNotWaitForHealthProbe(t *testing.T) {
 	t.Parallel()
-	conn := &testConn{pingStarted: make(chan struct{}), pingRelease: make(chan struct{})}
-	client, err := New(context.Background(), testClientConfig(t), WithDriver(&testDriver{conn: conn}), withClock(clock.NewReal()))
+	pingStarted, pingRelease := make(chan struct{}), make(chan struct{})
+	conn := &stubConn{onPing: func(context.Context) error { close(pingStarted); <-pingRelease; return nil }}
+	client, err := New(context.Background(), testClientConfig(t), WithDriver(&stubDriver{conn: conn}))
 	require.NoError(t, err)
-	healthDone := make(chan error, 1)
+	healthDone, closeDone := make(chan error, 1), make(chan error, 1)
 	go func() { healthDone <- client.Health(context.Background()) }()
-	waitSignal(t, conn.pingStarted, time.Second, "ping start")
-	closeDone := make(chan error, 1)
+	waitSignal(t, pingStarted, time.Second, "ping start")
 	go func() { closeDone <- client.Close(context.Background()) }()
 	require.NoError(t, waitCh(t, closeDone, time.Second, "close while health blocked"))
-	close(conn.pingRelease)
+	close(pingRelease)
 	require.NoError(t, waitCh(t, healthDone, time.Second, "health"))
 }
 
@@ -251,187 +233,61 @@ func featureStatus(limits Limits, name string) FeatureStatus {
 	return FeatureStatus{Feature: name, Mode: FeatureUnavailable}
 }
 
-func testClientConfig(t *testing.T) Config {
-	t.Helper()
-	cfg, err := LoadConfig(writeConfig(t, "brokerkit:\n  env: test\n  service: orders\n  broker:\n    driver: inmem\n"))
-	require.NoError(t, err)
-	cfg.Topology.Policy = TopologyDeclare
-	return cfg
-}
-
-type testDriver struct {
-	conn   *testConn
-	name   string
-	opened bool
-}
-
-type nilConnectionDriver struct{}
-
-func (nilConnectionDriver) Name() string                      { return "nil-connection" }
-func (nilConnectionDriver) Capabilities() driver.Capabilities { return driver.Capabilities{} }
-func (nilConnectionDriver) Open(context.Context, driver.Config) (driver.Conn, error) {
-	return nil, nil
-}
-
-func (d *testDriver) Name() string {
-	if d.name != "" {
-		return d.name
-	}
-	return "test"
-}
-func (*testDriver) Capabilities() driver.Capabilities { return driver.Capabilities{} }
-func (d *testDriver) Open(context.Context, driver.Config) (driver.Conn, error) {
-	d.opened = true
-	if d.conn == nil {
-		d.conn = &testConn{}
-	}
-	return d.conn, nil
-}
-
-type testConn struct {
-	caps        driver.Capabilities
-	info        driver.BrokerInfo
-	closeErr    error
-	pingErr     error
-	pingStarted chan struct{}
-	pingRelease chan struct{}
-	closeCalls  int
-}
-
-func (c *testConn) Capabilities() driver.Capabilities { return c.caps }
-func (c *testConn) BrokerInfo() driver.BrokerInfo     { return c.info }
-func (*testConn) Producer(context.Context, driver.ProducerConfig) (driver.Producer, error) {
-	return nil, errors.New("not implemented")
-}
-
-func (*testConn) Consumer(context.Context, driver.ConsumerConfig) (driver.Consumer, error) {
-	return nil, errors.New("not implemented")
-}
-func (*testConn) Admin() driver.Admin { return nil }
-func (c *testConn) Ping(context.Context) error {
-	if c.pingStarted != nil {
-		close(c.pingStarted)
-	}
-	if c.pingRelease != nil {
-		<-c.pingRelease
-	}
-	return c.pingErr
-}
-func (c *testConn) Close(context.Context) error { c.closeCalls++; return c.closeErr }
-
 func TestDriverConfigForwardingAndFallback(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
-	for _, tc := range []struct {
-		name, instance, wantClient string
-		timeout                    time.Duration
-		endpoints                  []string
-	}{
-		{"explicit_instance", "order-worker-1", "order-worker-1", 12 * time.Second, []string{"127.0.0.1:9092"}},
-		{"fallback_to_service", "", "order-service", 18 * time.Second, []string{"127.0.0.1:9092"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := Config{Service: "order-service", InstanceID: tc.instance, Lifecycle: LifecycleConfig{RebalanceDrainTimeout: tc.timeout}, Broker: BrokerConfig{Endpoints: tc.endpoints, ConnectTimeout: 5 * time.Second}}
-			got := driverConfig(cfg, logger)
-			require.Equal(t, tc.wantClient, got.ClientID)
-			require.Equal(t, logger, got.Logger)
-			require.Equal(t, tc.instance, got.InstanceID)
-			require.Equal(t, tc.timeout, got.RebalanceDrainTimeout)
-		})
+	for instance, wantClient := range map[string]string{"order-worker-1": "order-worker-1", "": "order-service"} {
+		got := driverConfig(Config{Service: "order-service", InstanceID: instance, Lifecycle: LifecycleConfig{RebalanceDrainTimeout: 12 * time.Second}}, logger)
+		require.Equal(t, wantClient, got.ClientID)
+		require.Equal(t, instance, got.InstanceID)
+		require.Equal(t, logger, got.Logger)
+		require.Equal(t, 12*time.Second, got.RebalanceDrainTimeout)
 	}
 }
 
 func TestCloseObserverBindingLifecycle(t *testing.T) {
-	t.Run("retryable_close_keeps_binding", func(t *testing.T) {
+	newBound := func(t *testing.T, conn *stubConn, rec *bindingObserver) (*Client, error) {
+		t.Helper()
+		return New(context.Background(), testClientConfig(t), WithDriver(&stubDriver{conn: conn}), WithObserver(rec))
+	}
+	t.Run("a close that can be retried keeps the binding", func(t *testing.T) {
 		rec := &bindingObserver{}
-		d := &testDriver{conn: &testConn{closeErr: driver.ErrResourcesOutstanding}}
-		client, err := New(context.Background(), testClientConfig(t), WithDriver(d), WithObserver(rec))
+		closeErr := driver.ErrResourcesOutstanding
+		conn := &stubConn{onClose: func(context.Context) error { return closeErr }}
+		client, err := newBound(t, conn, rec)
 		require.NoError(t, err)
 		require.ErrorIs(t, client.Close(context.Background()), driver.ErrResourcesOutstanding)
 		rec.requireState(t, true, 1, 0)
-		_, err = New(context.Background(), testClientConfig(t), WithDriver(&testDriver{conn: &testConn{}}), WithObserver(rec))
+		_, err = newBound(t, &stubConn{}, rec)
 		require.ErrorIs(t, err, errBindingObserverBound)
-		d.conn.closeErr = nil
-		require.NoError(t, client.Close(context.Background()))
-		rec.requireState(t, false, 1, 1)
+
+		closeErr = nil
+		for range 2 { // the second Close has nothing left to do
+			require.NoError(t, client.Close(context.Background()))
+			require.Equal(t, 2, conn.closes())
+			rec.requireState(t, false, 1, 1)
+		}
 	})
-	t.Run("terminal_producer_error_releases_binding", func(t *testing.T) {
-		rec := &bindingObserver{}
-		errClose := errors.New("producer close boom")
-		client := newPublishClient(t, &recordingProducer{closeErr: errClose}, WithObserver(rec))
-		_, err := client.Publisher().Publish(context.Background(), "orders.created", "payload")
+	t.Run("a second close is refused while the first runs", func(t *testing.T) {
+		rec := &bindingObserver{unbindStarted: make(chan struct{}), unbindRelease: make(chan struct{})}
+		closeStarted, closeRelease := make(chan struct{}), make(chan struct{})
+		client, err := newBound(t, &stubConn{onClose: func(context.Context) error { close(closeStarted); <-closeRelease; return nil }}, rec)
 		require.NoError(t, err)
-		require.ErrorIs(t, client.Close(context.Background()), errClose)
-		rec.requireState(t, false, 1, 1)
-		require.NoError(t, client.Close(context.Background()))
-		rec.requireState(t, false, 1, 1)
-	})
-	t.Run("concurrent_close_keeps_binding", func(t *testing.T) {
-		rec := &bindingObserver{}
-		p := &recordingProducer{closeStarted: make(chan struct{}), closeRelease: make(chan struct{})}
-		client := newPublishClient(t, p, WithObserver(rec))
-		_, err := client.Publisher().Publish(context.Background(), "orders.created", "payload")
-		require.NoError(t, err)
-		var once sync.Once
-		rel := func() { once.Do(func() { close(p.closeRelease) }) }
-		t.Cleanup(rel)
 		done := make(chan error, 1)
 		go func() { done <- client.Close(context.Background()) }()
-		waitSignal(t, p.closeStarted, time.Second, "producer close start")
+		waitSignal(t, closeStarted, time.Second, "connection close")
 		require.ErrorContains(t, client.Close(context.Background()), "client is closing")
 		rec.requireState(t, true, 1, 0)
-		rel()
-		require.NoError(t, waitCh(t, done, time.Second, "first close"))
-		rec.requireState(t, false, 1, 1)
-	})
-	t.Run("stays_draining_while_unbind_runs", func(t *testing.T) {
-		rec := &bindingObserver{unbindStarted: make(chan struct{}), unbindRelease: make(chan struct{})}
-		client, err := New(context.Background(), testClientConfig(t), WithDriver(&testDriver{conn: &testConn{}}), WithObserver(rec))
-		require.NoError(t, err)
-		var once sync.Once
-		rel := func() { once.Do(func() { close(rec.unbindRelease) }) }
-		t.Cleanup(rel)
-		done := make(chan error, 1)
-		go func() { done <- client.Close(context.Background()) }()
-		select {
-		case <-rec.unbindStarted:
-		case err := <-done:
-			t.Fatalf("Close() = %v returned without releasing observer binding", err)
-		}
+		close(closeRelease)
+		waitSignal(t, rec.unbindStarted, time.Second, "observer release")
 		require.ErrorContains(t, client.Close(context.Background()), "client is closing")
-		rel()
+		close(rec.unbindRelease)
 		require.NoError(t, waitCh(t, done, time.Second, "first close"))
 		rec.requireState(t, false, 1, 1)
 	})
 }
 
-type rollbackRecordingConn struct {
-	driver.Conn
-	admin        driver.Admin
-	closeErr     error
-	closeStarted chan struct{}
-	closeRelease <-chan struct{}
-	closeDone    chan struct{}
-	mu           sync.Mutex
-	contexts     []error
-	closed       atomic.Bool
-}
-
-func (c *rollbackRecordingConn) Admin() driver.Admin { return c.admin }
-func (c *rollbackRecordingConn) Close(ctx context.Context) error {
-	c.mu.Lock()
-	c.contexts = append(c.contexts, ctx.Err())
-	c.mu.Unlock()
-	close(c.closeStarted)
-	if c.closeRelease != nil {
-		<-c.closeRelease
-	}
-	if ctx.Err() == nil {
-		c.closed.Store(true)
-	}
-	close(c.closeDone)
-	return c.closeErr
-}
-
+// TestCancelledNewBoundsRollbackAndJoinsErrors pins that a cancelled New still closes the
+// connection it opened, on a context that has not ended, and does not wait for a close that hangs.
 func TestCancelledNewBoundsRollbackAndJoinsErrors(t *testing.T) {
 	for _, hung := range []bool{false, true} {
 		name := "cleanup_failure"
@@ -440,57 +296,54 @@ func TestCancelledNewBoundsRollbackAndJoinsErrors(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			topologyErr, cleanupErr := errors.New("topology refused after cancellation"), errors.New("rollback close failed")
-			ctx, cancel := context.WithCancel(context.Background())
-			t.Cleanup(cancel)
-			topologyEntered, topologyRelease, rawRelease := make(chan struct{}), make(chan struct{}), make(chan struct{})
-			var topoOnce, rawOnce sync.Once
-			relTopo := func() { topoOnce.Do(func() { close(topologyRelease) }) }
-			relRaw := func() { rawOnce.Do(func() { close(rawRelease) }) }
-			t.Cleanup(relTopo)
-			t.Cleanup(relRaw)
-			conn := &rollbackRecordingConn{
-				Conn: &testConn{}, closeErr: cleanupErr, closeStarted: make(chan struct{}), closeDone: make(chan struct{}),
-				admin: &reconnectTestAdmin{refuse: func(driver.TopologySpec) error { close(topologyEntered); <-topologyRelease; return topologyErr }},
+			topologyEntered, topologyRelease := make(chan struct{}), make(chan struct{})
+			closeContexts, closeRelease, closeDone := make(chan error, 2), make(chan struct{}), make(chan struct{})
+			if !hung {
+				close(closeRelease)
 			}
-			if hung {
-				conn.closeRelease = rawRelease
+			conn := &stubConn{
+				admin: &stubAdmin{onEnsureTopology: func(context.Context, driver.TopologySpec) (driver.TopologyDiff, error) {
+					close(topologyEntered)
+					<-topologyRelease
+					return driver.TopologyDiff{}, topologyErr
+				}},
+				onClose: func(ctx context.Context) error {
+					defer close(closeDone)
+					closeContexts <- ctx.Err()
+					<-closeRelease
+					return cleanupErr
+				},
 			}
-			fake := clock.NewFake(time.Unix(940, 0))
-			recorded := &recordingClock{Fake: fake, timerStarted: make(chan time.Duration, 32)}
+			recorded := &recordingClock{Fake: clock.NewFake(time.Unix(940, 0)), timerStarted: make(chan time.Duration, 32)}
 			cfg := testClientConfig(t)
 			cfg.Lifecycle.CloseTimeout = 100 * time.Millisecond
-			type newResult struct {
-				client *Client
-				err    error
-			}
-			result := make(chan newResult, 1)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			result := make(chan error, 1)
 			go func() {
-				c, err := New(ctx, cfg, WithDriver(&stubDriver{onOpen: func(context.Context, driver.Config) (driver.Conn, error) { return conn, nil }}), WithPublishTopics("orders.created"), withClock(recorded))
-				result <- newResult{c, err}
+				client, err := New(ctx, cfg, WithDriver(&stubDriver{conn: conn}), WithPublishTopics("orders.created"), withClock(recorded))
+				if client != nil {
+					err = errors.New("New returned a client")
+				}
+				result <- err
 			}()
 			waitForSignal(t, topologyEntered, "initial topology after Open")
 			cancel()
-			relTopo()
-			waitForSignal(t, conn.closeStarted, "rollback raw Close")
+			close(topologyRelease)
+			require.NoError(t, waitCh(t, closeContexts, time.Second, "rollback close"))
 			if hung {
 				require.Equal(t, cfg.Lifecycle.CloseTimeout, nextRetirementTimer(t, recorded))
-				fake.Advance(cfg.Lifecycle.CloseTimeout)
+				recorded.Advance(cfg.Lifecycle.CloseTimeout)
+				cleanupErr = context.DeadlineExceeded
 			}
-			got := waitCh(t, result, time.Second, "New rollback")
-			require.Nil(t, got.client)
-			require.ErrorIs(t, got.err, topologyErr)
-			conn.mu.Lock()
-			contexts := append([]error(nil), conn.contexts...)
-			conn.mu.Unlock()
-			require.Equal(t, []error{nil}, contexts)
+			err := waitCh(t, result, time.Second, "New rollback")
+			require.ErrorIs(t, err, topologyErr)
+			require.ErrorIs(t, err, cleanupErr)
 			if hung {
-				require.ErrorIs(t, got.err, context.DeadlineExceeded)
-				relRaw()
-				waitForSignal(t, conn.closeDone, "hung rollback cleanup")
-			} else {
-				require.ErrorIs(t, got.err, cleanupErr)
-				require.True(t, conn.closed.Load())
+				close(closeRelease)
 			}
+			waitForSignal(t, closeDone, "rollback cleanup")
+			require.Equal(t, 1, conn.closes())
 		})
 	}
 }
@@ -556,9 +409,15 @@ func TestLimitsReportsCoreFeatureDetails(t *testing.T) {
 		require.Equal(t, tc.wantMode, status.Mode, tc.feature)
 		require.Equal(t, tc.wantDetail, status.Detail, tc.feature)
 	}
-	got := featureStatus(reportedLimits(t, driver.Capabilities{NativeDelay: true, ConsumerScaling: driver.ScalingFree}, WithStrictPortability()), "native_delay")
-	require.Equal(t, FeatureEmulated, got.Mode)
-	require.Contains(t, got.Detail, "the driver holds each message")
+
+	// WithStrictPortability turns off what another driver may lack, but reports the rest as it is.
+	strict := reportedLimits(t, driver.Capabilities{PerMessageAck: true, OrderedByKey: true, NativeDelay: true, ConsumerScaling: driver.ScalingFree}, WithStrictPortability())
+	require.Equal(t, FeatureEmulated, featureStatus(strict, "native_delay").Mode)
+	require.Contains(t, featureStatus(strict, "native_delay").Detail, "the driver holds each message")
+	require.Equal(t, FeatureEmulated, featureStatus(strict, "per_message_ack").Mode)
+	require.Equal(t, FeatureNative, featureStatus(strict, "ordered_by_key").Mode)
+	require.Equal(t, "free", featureStatus(strict, "consumer_scaling").Detail)
+
 	limits := limitsFor("test", driver.BrokerInfo{Kind: "test"}, driver.Capabilities{})
 	require.Equal(t, FeatureUnavailable, featureStatus(limits, "ordered_by_key").Mode)
 	require.Equal(t, FeatureUnavailable, featureStatus(limits, "lag_metrics").Mode)
@@ -614,84 +473,268 @@ func TestSubscribeRejectsMalformedEnvironmentValues(t *testing.T) {
 	}
 }
 
-type customDeathDetailError struct{ details map[string]string }
-
-func (e customDeathDetailError) Error() string                   { return "custom failure" }
-func (e customDeathDetailError) DeathDetails() map[string]string { return e.details }
-
-type nilAsClassifiedError struct{ setNil bool }
-
-func (e nilAsClassifiedError) Error() string { return "nil as target" }
-func (e nilAsClassifiedError) As(target any) bool {
-	if p, ok := target.(**classifiedError); ok {
-		if e.setNil {
-			*p = nil
-		}
-		return true
-	}
-	return false
+func waitForSignal(t *testing.T, signal <-chan struct{}, what string) {
+	t.Helper()
+	waitSignal(t, signal, 2*time.Second, what)
 }
 
-func TestCollectDeathDetailsAndTerminal(t *testing.T) {
-	base := errors.New("failure")
-	for _, tc := range []struct {
-		name          string
-		err           error
-		want          map[string]string
-		wantDiscarded []string
-	}{
-		{"nil", nil, nil, nil},
-		{"nested", WithDetails(WithDetails(base, map[string]string{"a": "1"}), map[string]string{"b": "2"}), map[string]string{"a": "1", "b": "2"}, nil},
-		{"outer_wins", WithDetails(WithDetails(base, map[string]string{"a": "1"}), map[string]string{"a": "2"}), map[string]string{"a": "2"}, nil},
-		{"terminal_inside_details", Terminal(WithDetails(base, map[string]string{"a": "1"})), map[string]string{"a": "1"}, nil},
-		{"details_around_terminal", WithDetails(Terminal(base), map[string]string{"a": "1"}), map[string]string{"a": "1"}, nil},
-		{"custom_carrier", customDeathDetailError{details: map[string]string{"tenant": "acme", "BAD_KEY": "discard"}}, map[string]string{"tenant": "acme"}, []string{"BAD_KEY"}},
-		{"details_discard", WithDetails(base, map[string]string{"tenant": "acme", "BAD_KEY": "discard"}), map[string]string{"tenant": "acme"}, []string{"BAD_KEY"}},
-		{"joined", errors.Join(WithDetails(errors.New("left"), map[string]string{"tenant": "acme"}), WithDetails(errors.New("right"), map[string]string{"step": "charge"})), map[string]string{"tenant": "acme", "step": "charge"}, nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, discarded := collectDeathDetails(tc.err)
-			slices.Sort(discarded)
-			require.True(t, maps.Equal(got, tc.want))
-			require.True(t, slices.Equal(discarded, tc.wantDiscarded))
+// admissionProducer fails its first Close with firstCloseErr, if set.
+type admissionProducer struct {
+	stubProducer
+	firstCloseErr error
+	closed        atomic.Bool
+}
+
+func (p *admissionProducer) Close(ctx context.Context) error {
+	_ = p.stubProducer.Close(ctx)
+	if p.closes() == 1 && p.firstCloseErr != nil {
+		return p.firstCloseErr
+	}
+	p.closed.Store(true)
+	return nil
+}
+
+func (p *admissionProducer) requireCounts(t *testing.T, publishes, closes int) {
+	t.Helper()
+	require.Len(t, p.published(), publishes, "publishes")
+	require.Equal(t, closes, p.closes(), "closes")
+}
+
+func newAdmissionClient(t *testing.T, conn *stubConn, opts ...Option) *Client {
+	t.Helper()
+	client, err := New(context.Background(), testClientConfig(t), append([]Option{WithDriver(&stubDriver{name: "producer-admission-test", conn: conn})}, opts...)...)
+	require.NoError(t, err)
+	return client
+}
+
+// firstPublishes are the two ways to the shared producer: a successor copy the core sends, and an
+// application's publish.
+var firstPublishes = map[string]func(*Client) error{
+	"successor copy": func(client *Client) error {
+		return publishMessages(client, context.Background(), driver.OutboundMessage{Destination: "orders.created"})
+	},
+	"batch": func(client *Client) error {
+		result, err := client.Publisher().PublishBatch(context.Background(), []Message{{EventType: "orders.created", Payload: "1"}, {EventType: "orders.created", Payload: "2"}})
+		if len(result.Results) != 2 {
+			return errors.New("want one result per message")
+		}
+		for _, message := range result.Results {
+			if (message.ID != "") != (err == nil) || message.Err != nil {
+				return errors.New("want an ID exactly for each published message")
+			}
+		}
+		return err
+	},
+}
+
+func TestPublishProducerBuildAdmission(t *testing.T) {
+	t.Run("does not hold client lock", func(t *testing.T) {
+		buildStarted, buildRelease := make(chan struct{}), make(chan struct{})
+		built := &admissionProducer{}
+		var once sync.Once
+		conn := &stubConn{onProducer: func(context.Context, driver.ProducerConfig) (driver.Producer, error) {
+			once.Do(func() { close(buildStarted) })
+			<-buildRelease
+			return built, nil
+		}}
+		client := newAdmissionClient(t, conn)
+		publishDone, finished := make(chan error, 1), make(chan struct{})
+		var relOnce sync.Once
+		release := func() { relOnce.Do(func() { close(buildRelease) }) }
+		t.Cleanup(func() {
+			release()
+			waitSignal(t, finished, time.Second, "publish cleanup")
+			_ = client.Close(context.Background())
+		})
+		go func() {
+			defer close(finished)
+			publishDone <- publishMessages(client, context.Background(), driver.OutboundMessage{Destination: "orders.created"})
+		}()
+		waitForSignal(t, buildStarted, "producer construction")
+		healthDone, closeDone, limitsDone := make(chan error, 1), make(chan error, 1), make(chan struct{})
+		go func() { healthDone <- client.Health(context.Background()) }()
+		require.NoError(t, waitCh(t, healthDone, time.Second, "Health"))
+		go func() { _ = client.Limits(); close(limitsDone) }()
+		waitSignal(t, limitsDone, time.Second, "Limits")
+		go func() { closeDone <- client.Close(context.Background()) }()
+		require.NoError(t, waitCh(t, closeDone, time.Second, "Close"))
+		release()
+		require.Error(t, waitCh(t, publishDone, time.Second, "publish"))
+		built.requireCounts(t, 0, 1)
+	})
+	t.Run("rejects producer when close or epoch swap wins", func(t *testing.T) {
+		for name, publish := range firstPublishes {
+			for _, swap := range []bool{false, true} {
+				t.Run(name+map[bool]string{false: "/close wins", true: "/retired connection"}[swap], func(t *testing.T) {
+					built := &admissionProducer{}
+					var client *Client
+					client = newAdmissionClient(t, &stubConn{onProducer: func(context.Context, driver.ProducerConfig) (driver.Producer, error) {
+						if swap {
+							client.mu.Lock()
+							client.current = currentConnection{conn: &stubConn{}, epoch: client.current.epoch + 1}
+							client.mu.Unlock()
+						} else {
+							setClientLifecycle(client, lifecycle.Closed)
+						}
+						return built, nil
+					}})
+					defer func() { _ = client.Close(context.Background()) }()
+					err := publish(client)
+					if swap {
+						require.ErrorContains(t, err, "reconnecting")
+						kind, ok := driver.Classify(err)
+						require.True(t, ok)
+						require.Equal(t, driver.KindTransient, kind)
+					} else {
+						require.ErrorContains(t, err, "brokerkit: client is closed")
+					}
+					built.requireCounts(t, 0, 1)
+				})
+			}
+		}
+	})
+}
+
+// TestConcurrentFirstPublishesShareOneProducer pins that of two producers built at once one is
+// kept. The other is closed, and since that close fails here, Close must retry it before it closes
+// the connection.
+func TestConcurrentFirstPublishesShareOneProducer(t *testing.T) {
+	for name, publish := range firstPublishes {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var mu sync.Mutex
+				var producers []*admissionProducer
+				release := make(chan struct{})
+				conn := &stubConn{
+					onProducer: func(context.Context, driver.ProducerConfig) (driver.Producer, error) {
+						producer := &admissionProducer{firstCloseErr: errors.New("discarded producer first close failed")}
+						mu.Lock()
+						producers = append(producers, producer)
+						mu.Unlock()
+						<-release
+						return producer, nil
+					},
+					onClose: func(context.Context) error {
+						for _, producer := range producers {
+							if !producer.closed.Load() {
+								return driver.ErrResourcesOutstanding
+							}
+						}
+						return nil
+					},
+				}
+				client := newAdmissionClient(t, conn, withClock(clock.NewFake(time.Unix(950, 0))))
+				results := make(chan error, 2)
+				for range 2 {
+					go func() { results <- publish(client) }()
+				}
+				synctest.Wait()
+				require.Len(t, producers, 2)
+				close(release)
+				require.NoError(t, <-results)
+				require.NoError(t, <-results)
+
+				winner, loser := producers[0], producers[1]
+				if client.producerHandle != winner {
+					winner, loser = loser, winner
+				}
+				winner.requireCounts(t, 2, 0)
+				loser.requireCounts(t, 0, 1)
+				require.NoError(t, publish(client))
+				winner.requireCounts(t, 3, 0)
+				require.Len(t, conn.producers(), 2)
+
+				winner.firstCloseErr = nil // a failure below is then the loser's
+				require.NoError(t, client.Close(context.Background()))
+				winner.requireCounts(t, 3, 1)
+				loser.requireCounts(t, 0, 2)
+				require.Equal(t, 1, conn.closes())
+			})
 		})
 	}
-	t.Run("bounds", func(t *testing.T) {
-		input := map[string]string{"tenant": "acme", "BAD_KEY": "discard"}
-		for i := range maxDeathDetailKeys {
-			input[string(rune('a'+i))] = "value"
-		}
-		de, ok := errors.AsType[*detailsError](WithDetails(base, input))
-		require.True(t, ok)
-		require.Nil(t, de.details)
-		slices.Sort(de.discarded)
-		require.Equal(t, slices.Sorted(maps.Keys(input)), de.discarded)
+}
 
-		left, right := make(map[string]string, 9), make(map[string]string, 9)
-		for i := range 9 {
-			left[fmt.Sprintf("left%d", i)], right[fmt.Sprintf("right%d", i)] = "v", "v"
-		}
-		d, disc := collectDeathDetails(errors.Join(WithDetails(errors.New("l"), left), WithDetails(errors.New("r"), right)))
-		require.Nil(t, d)
-		require.Len(t, disc, 18)
-
-		d, disc = collectDeathDetails(WithDetails(WithDetails(errors.New("i"), map[string]string{"a": strings.Repeat("x", 600)}), map[string]string{"b": strings.Repeat("y", 600)}))
-		require.Nil(t, d)
-		require.Len(t, disc, 2)
-
-		inner, outer := make(map[string]string, 10), make(map[string]string, 10)
-		for i := range 10 {
-			inner[fmt.Sprintf("k%d", i)] = "inner"
-		}
-		for i := 8; i < 12; i++ {
-			outer[fmt.Sprintf("k%d", i)] = "outer"
-		}
-		d, disc = collectDeathDetails(WithDetails(WithDetails(base, inner), outer))
-		require.Empty(t, disc)
-		require.Len(t, d, 12)
-		require.Equal(t, "outer", d["k8"])
-		require.Equal(t, "inner", d["k0"])
+func TestDiscardedProducerRetirements(t *testing.T) {
+	t.Run("returns after close timeout", func(t *testing.T) {
+		fake := clock.NewFake(time.Unix(0, 0))
+		started, release := make(chan struct{}), make(chan struct{})
+		built := &admissionProducer{}
+		built.onClose = func(context.Context) error { close(started); <-release; return nil }
+		var client *Client
+		conn := &stubConn{onProducer: func(context.Context, driver.ProducerConfig) (driver.Producer, error) {
+			setClientLifecycle(client, lifecycle.Closed)
+			return built, nil
+		}}
+		cfg := testClientConfig(t)
+		cfg.Lifecycle.CloseTimeout = time.Second
+		var err error
+		client, err = New(context.Background(), cfg, WithDriver(&stubDriver{conn: conn}), withClock(fake))
+		require.NoError(t, err)
+		done, finished := make(chan error, 1), make(chan struct{})
+		t.Cleanup(func() {
+			close(release)
+			waitForSignal(t, finished, "caller cleanup")
+			_ = client.Close(context.Background())
+		})
+		go func() {
+			defer close(finished)
+			done <- publishMessages(client, context.Background(), driver.OutboundMessage{Destination: "orders.created"})
+		}()
+		waitForSignal(t, started, "discarded producer close")
+		waitUntil(t, time.Second, func() bool {
+			if fake.NumWaiters() > 0 {
+				fake.Advance(cfg.Lifecycle.CloseTimeout + time.Nanosecond)
+			}
+			select {
+			case err := <-done:
+				require.EqualError(t, err, "brokerkit: client is closed")
+				return true
+			default:
+				return false
+			}
+		})
+		built.requireCounts(t, 0, 1)
 	})
-	require.False(t, IsTerminal(nilAsClassifiedError{}))
-	require.False(t, IsTerminal(nilAsClassifiedError{setNil: true}))
+	t.Run("during draining retries before conn close", func(t *testing.T) {
+		discarded := &admissionProducer{firstCloseErr: errors.New("discarded producer close failed")}
+		conn := &stubConn{onClose: func(context.Context) error {
+			if !discarded.closed.Load() {
+				return driver.ErrResourcesOutstanding
+			}
+			return nil
+		}}
+		logs := newLevelRecorder()
+		client := newAdmissionClient(t, conn, withClock(clock.NewFake(time.Unix(960, 0))), WithLogger(slog.New(logs)))
+		client.mu.Lock()
+		_ = client.lifecycle.Transition(lifecycle.Draining)
+		client.producerTeardown = true
+		client.mu.Unlock()
+		closeDiscardedProducer(client, discarded, 1, context.Background())
+		require.Len(t, recordsWithMessage(logs.snapshot(), "brokerkit discarded producer close failed"), 1)
+		client.mu.Lock()
+		require.Len(t, client.retirements, 1)
+		client.mu.Unlock()
+		require.NoError(t, client.closeConnection(context.Background(), conn, nil))
+		require.Equal(t, 2, discarded.closes())
+		require.True(t, discarded.closed.Load())
+		require.Equal(t, 1, conn.closes())
+	})
+	t.Run("during conn close does not orphan retirement", func(t *testing.T) {
+		discarded := &admissionProducer{}
+		client := newAdmissionClient(t, &stubConn{}, withClock(clock.NewFake(time.Unix(961, 0))))
+		t.Cleanup(func() { _ = client.Close(context.Background()) })
+		client.mu.Lock()
+		_ = client.lifecycle.Transition(lifecycle.Draining)
+		client.producerTeardown = true
+		client.connCloseWait = make(chan error)
+		client.mu.Unlock()
+		closeDiscardedProducer(client, discarded, 1, context.Background())
+		client.mu.Lock()
+		re := len(client.retirements)
+		client.connCloseWait = nil
+		_ = client.lifecycle.Transition(lifecycle.Aborted)
+		client.mu.Unlock()
+		require.Zero(t, re)
+		require.True(t, discarded.closed.Load())
+	})
 }

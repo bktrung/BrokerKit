@@ -78,19 +78,26 @@ type LifecycleConfig struct {
 	RebalanceDrainTimeout time.Duration `yaml:"rebalanceDrainTimeout"`
 }
 
-// Mode selects whether a Subscription preserves per-key delivery order. Its
-// zero value, Unordered, makes no ordering guarantee.
+// Mode selects the delivery order a Subscription preserves. Its zero value,
+// Unordered, makes no ordering guarantee.
 type Mode int
 
 const (
-	// Unordered is the default delivery mode.
+	// Unordered is the default delivery mode. Deliveries run in parallel, also
+	// those from one Kafka partition, so handlers must protect shared state.
 	Unordered Mode = iota
 	// OrderedByKey requests per-key delivery order: deliveries that share a key
-	// are handled one at a time. The guarantee ends at a retry: a delivery that
+	// are handled one at a time, and different keys run in parallel. The guarantee ends at a retry: a delivery that
 	// fails is acknowledged as soon as its retry copy is stored, which releases
 	// the key, so a later delivery with that key is handled before the retry
 	// comes back.
 	OrderedByKey
+	// OrderedByPartition requests one delivery at a time from each broker
+	// partition of a destination, so a slow handler holds back its whole
+	// partition. Partitions are handled concurrently. Retries end the guarantee
+	// as they do for OrderedByKey. Subscribe refuses this mode on a broker
+	// without partitions, such as RabbitMQ.
+	OrderedByPartition
 )
 
 // UnmatchedPolicy selects how an event with no matching handler is settled.
@@ -435,7 +442,7 @@ func configFields(cfg *Config) yamlFields {
 func subscriptionFields(sub *SubscriptionConfig) yamlFields {
 	return yamlFields{
 		"topics":      yamlValue(&sub.Topics),
-		"mode":        yamlEnum("mode", map[string]Mode{"unordered": Unordered, "orderedByKey": OrderedByKey}, &sub.Mode),
+		"mode":        yamlEnum("mode", map[string]Mode{"unordered": Unordered, "orderedByKey": OrderedByKey, "orderedByPartition": OrderedByPartition}, &sub.Mode),
 		"concurrency": yamlValue(&sub.Concurrency),
 		"prefetch":    yamlValue(&sub.Prefetch),
 		"priorities":  yamlPriorities(&sub.Priorities),

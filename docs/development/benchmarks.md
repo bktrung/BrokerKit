@@ -9,6 +9,7 @@ amqp091-go for RabbitMQ), with the same delivery guarantees, on the same machine
 | | |
 | --- | --- |
 | Machine | Intel Core Ultra 5 235U laptop, 15 GB RAM, Linux 7.0, Go 1.26.6 |
+| BrokerKit | v0.2.1, unless a table names another version |
 | Client | pinned to 4 cores, `GOMAXPROCS=4` |
 | Broker | Docker, pinned to 4 other cores, fsync on |
 | Kafka | 4.2.1, one broker |
@@ -56,7 +57,7 @@ CPU and 225 / 183 MB.
 A pre-loaded backlog is drained by a handler that holds each message for 20 ms. Ideal is workers
 divided by 20 ms.
 
-### Kafka, 64 partitions
+### Kafka, 64 partitions, v0.2.1
 
 | Workers | Ideal msgs/s | msgs/s | CPU % | Memory MB |
 | ---: | ---: | ---: | ---: | ---: |
@@ -67,8 +68,33 @@ divided by 20 ms.
 | 128 | 6,400 | 3,048 / 3,106 | 14 / 2 | 175 / 91 |
 | 256 | 12,800 | 3,057 / 3,103 | 14 / 2 | 188 / 91 |
 
-Kafka delivers one message per partition at a time, so 64 partitions cap both clients at
-3,200 msgs/s.
+Both clients handled one message per partition at a time, so 64 partitions capped them at
+3,200 msgs/s. Later versions of BrokerKit do not have that limit in the default mode. This table has
+not been measured again on that laptop.
+
+### Kafka, many records of a partition at once
+
+This compares BrokerKit v0.4.0 with the version after it, on another machine and without a real
+broker. Do not compare it with the tables above.
+
+| | |
+| --- | --- |
+| Machine | Apple M1, 8 cores, 16 GB RAM, macOS, Go 1.27.5 |
+| Broker | franz-go's in-process fake, no network or disk |
+| Load | 64 workers, 10 ms handler, one consumer, 5 seconds per run |
+| Runs | median of 3 per cell |
+
+| Partitions | Mode | v0.4.0 msgs/s | After v0.4.0 msgs/s | Ideal msgs/s |
+| ---: | --- | ---: | ---: | ---: |
+| 8 | `Unordered` | 702 | 5,811 | 6,400 |
+| 8 | `OrderedByKey` | 707 | 5,819 | 6,400 |
+| 64 | `Unordered` | 5,568 | 5,446 | 6,400 |
+| 64 | `OrderedByKey` | 5,496 | 5,491 | 6,400 |
+
+These runs leave `Prefetch` unset. With 64 partitions and `Prefetch` set to the worker count of 64,
+the later version is about 9% slower than v0.4.0: about 5,050 against 5,530 msgs/s.
+
+Run it with `BROKERKIT_RATE=1 make kafka-stress`.
 
 ### RabbitMQ
 
@@ -88,7 +114,7 @@ A consume rate is the smallest of three limits. Find which one binds before you 
 | Limit | Rate ceiling | Raise it with |
 | --- | --- | --- |
 | Handler time | `Concurrency` / handler duration | More `Concurrency`, if the downstream can take it |
-| Kafka partitions | assigned partitions / handler duration | More partitions, which re-maps keys and cannot be undone |
+| Kafka partitions, with `OrderedByPartition` only | assigned partitions / handler duration | More partitions, which re-maps keys and cannot be undone |
 | Fetch from the broker | Lane capacity per destination, refilled once per broker round trip | `broker.rabbitmq.brokerPrefetch` on RabbitMQ |
 
 Most real handlers are bound by the first row. A handler that takes 5 ms at the default concurrency
@@ -96,8 +122,9 @@ of 16 cannot exceed 16 / 0.005 s = 3,200 messages/s, whatever the broker does. A
 call lowers it further: at 50 ms the same subscription tops out at 320 messages/s, and the fix is
 more concurrency or a faster dependency, not a bigger buffer.
 
-Kafka admits one delivery per partition at a time, so a subscription with 3 assigned partitions
-runs at most 3 handlers, even at concurrency 16. Plan the partition count before the first deploy.
+With `OrderedByPartition`, a subscription with 3 assigned partitions runs at most 3 handlers, even at
+concurrency 16. In every mode, a group cannot use more instances than the topic has partitions. Plan
+the partition count before the first deploy.
 See [Kafka parallelism and partitions](/drivers/kafka#kafka-parallelism-and-partitions).
 
 Only a fast handler reaches the fetch limit. On RabbitMQ each destination may have only its lane's
@@ -130,4 +157,4 @@ not run the raw clients or pin cores, so do not compare its numbers with the tab
 
 - [Testing](/development/testing) - the `make bench` target and what each cell reports.
 - [How BrokerKit picks the next message](/deep-dives/scheduler) - why lane capacity stays small.
-- [Kafka partitions and rebalances](/deep-dives/kafka-lane-balancer) - why partition count sets Kafka parallelism.
+- [Kafka partitions and rebalances](/deep-dives/kafka-lane-balancer) - how partitions move between instances.

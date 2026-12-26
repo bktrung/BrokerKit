@@ -6,7 +6,7 @@ For shared configuration and security, see [Drivers and capabilities](/drivers-a
 
 ## How the driver works
 
-The Kafka adapter uses consumer groups and franz-go. Its feature list shows that [parallelism is limited by partition count](/learn/glossary#partition-bound-scaling), and that
+The Kafka adapter uses consumer groups and franz-go. Its feature list shows that [partitions limit how many instances can share a topic](/learn/glossary#partition-bound-scaling), and that
 [BrokerKit does](/learn/glossary#emulated) delay, priority, delivery count, and dead-letter handling itself where Kafka has no
 built-in equivalent.
 
@@ -39,6 +39,7 @@ exactly-once.
 | `broker.kafka.compression` | Codec the producer compresses record batches with. A named codec stands alone: the producer does not fall back to another codec. | `none`, `gzip`, `snappy`, `lz4`, or `zstd`, case-insensitive. Any other value fails `Open`. | `snappy`, falling back to no compression for a batch snappy does not shrink. | Open |
 | `broker.kafka.batchLinger` | How long the producer waits for a batch to fill before sending it. `0` sends as soon as there is something to send. | Go duration, zero or positive. A negative duration fails `Open`. | `10ms` | Open |
 | `broker.kafka.fetchMaxBytes` | Byte ceiling a consumer asks each broker for in one fetch. | Integer from 1 to 2147483647. Any other value fails `Open`. | `52428800` (50 MiB) | Open |
+| `broker.kafka.maxUncommittedSpan` | How many offsets work on one partition may run ahead of the last stored position. A crash repeats at most this much finished work per partition. A lower value repeats less, but lets one slow record hold up its partition sooner. | Whole number from `1` to `1000000`. Any other value fails `Open`. | `2000` | Open, and per consumer |
 | `broker.kafka.fetchMaxWait` | Maximum time Kafka holds an empty fetch; bounding it prevents an exhausted destination from blocking a sibling on the same broker beyond this value. | Whole-millisecond Go duration from `1ms` to `596h31m23.647s`. Any other value fails `Open`. | `50ms` | Open, and per consumer |
 | `broker.kafka.sessionTimeout` | Session timeout the member carries in its join request; the group coordinator expires the member after that much silence. | Positive Go duration, and at least as long as `lifecycle.rebalanceDrainTimeout` divided by 0.6. It must also fall within the broker's `group.min.session.timeout.ms` and `group.max.session.timeout.ms`. | `45s` | Open |
 | `broker.kafka.rebalanceTimeout` | Window the coordinator allows a member to complete a rebalance before removing it from the group. | Positive Go duration, and at least as long as `lifecycle.rebalanceDrainTimeout` divided by 0.6. | `60s` | Open |
@@ -57,15 +58,35 @@ member receives enough partitions to fill its delivery budget.
 
 ### Kafka parallelism and partitions
 
-Kafka lets in at most one delivery from each partition owned by a consumer. A
-subscription's effective handler parallelism is therefore the smaller of its
-`Concurrency` and the number of partitions each member holds for a destination.
-Fairness weights can divide the available slots, but a weight above the assigned
-partition count cannot create another delivery.
+One consumer handles many records of a partition at once, so a few partitions can
+keep all of its workers busy. The [subscription mode](/advanced-topics/ordering-and-scheduling#choose-the-ordering-guarantee)
+decides what may overlap:
 
-For example, two service instances with `Concurrency: 16` sharing four
-partitions equally have only two partitions each. Sixteen worker slots do not
-turn those two partitions into sixteen independent deliveries.
+| Mode | Handled at once from one partition | Order it keeps |
+| --- | --- | --- |
+| `Unordered`, the default | Many records | None, not even within a partition |
+| `OrderedByKey` | One record per key | Per key |
+| `OrderedByPartition` | One record | The whole partition |
+
+Partitions still matter in two ways:
+
+- **Instances.** Each partition belongs to one member of the group. With 4
+  partitions, a fifth instance receives nothing.
+- **`OrderedByPartition`.** Parallelism is the smaller of `Concurrency` and the
+  partitions a member holds. Two instances with `Concurrency: 16` that share four
+  partitions run at most two handlers each.
+
+Kafka stores one position per partition, so finished records behind an unfinished
+one can be delivered again after a crash, a stop, or a rebalance.
+`broker.kafka.maxUncommittedSpan` limits how far that can go:
+
+- **Lower it** to repeat fewer records after a crash.
+- **Raise it** if a rare slow handler holds up its partition. A higher value uses
+  more memory for each stuck partition, and repeats more after a crash.
+- **Leave it** for a busy key. With `OrderedByKey`, 100 waiting records of one key
+  stop the partition first, and a larger span does not change that.
+
+The [offset tracker](/deep-dives/kafka-ack-tracker) explains both limits.
 
 For assignment and rebalance details, see [Kafka partition assignment and rebalancing](/deep-dives/kafka-lane-balancer).
 
@@ -73,8 +94,8 @@ Partition count is a one-way capacity decision: increasing it can remap keys,
 and it cannot later be lowered. Size retry and priority topics as well as the
 main topic; more main-topic partitions do not supply retry capacity.
 
-A partition-shortfall warning compares the assigned count with the resolved
-destination budget. A partial cooperative assignment can warn before later
+With `OrderedByPartition`, a partition-shortfall warning compares the assigned count
+with the resolved destination budget. A partial cooperative assignment can warn before later
 rounds fill that budget; retry destinations with a positive delay are excluded.
 Check the completed assignment before expanding topics. The
 [rebalance rationale](/deep-dives/kafka-lane-balancer#a-warning-can-precede-the-final-assignment)
@@ -111,8 +132,8 @@ needs a deployment plan for ownership transfer and possible duplicate work.
 `broker.kafka.sessionTimeout` and `broker.kafka.rebalanceTimeout`. That leaves
 room for the final commit and rejoin. The wait is shared by a revoke callback's
 partitions, not renewed for each partition. The commit that follows the wait is
-bounded too: it runs as one request for every revoked partition's settled prefix
-and gets one third of that timeout, so a whole revoke stays within 80% of the
+bounded too: it covers every revoked partition's settled prefix, is repeated while
+it fails, and gets one third of that timeout, so a whole revoke stays within 80% of the
 smaller group timeout. A commit that does not finish in its bound is reported on
 the consumer's error stream, and the partitions' next owner redelivers what the
 broker has not committed. See [rebalance ownership](/deep-dives/kafka-lane-balancer)
@@ -129,6 +150,15 @@ valid.
 
 Set the topic limit at or above the driver's cap and verify the effective broker
 configuration before publishing large events.
+
+### Kafka publish deadlines
+
+`Publish` returns when its context ends, even if the broker has not confirmed the
+record. The record may still have been written, for example when the broker stored
+it but could not reach enough replicas. A caller who publishes the message again
+can then create a duplicate. Messages that other callers send to the same partition
+at that moment can be written twice too, because the client cancels a whole request.
+Keep handlers idempotent.
 
 ### Kafka delayed records
 
@@ -215,6 +245,14 @@ effective value and its source with the commands in the
 
 Use lag as a trend signal, not an exact count of records or this member's
 share. Offset gaps and group-wide sampling make those interpretations unsafe.
+Lag counts from the stored position, so it also includes finished records above an
+unfinished one. A single slow record can therefore show a lag of up to
+`broker.kafka.maxUncommittedSpan` finished records on its partition.
+
+When the first unfinished record of a partition stands in front of others for 30
+seconds, the driver [reports the partition](/advanced-topics/troubleshooting#a-kafka-partition-does-not-move)
+once.
+
 Backlog-head observation requires additional fetches and can be unknown;
 unknown is not evidence of an empty backlog. The
 [backlog owner](https://github.com/bktrung/brokerkit/blob/main/drivers/kafka/backlog.go)

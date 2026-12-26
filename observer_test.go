@@ -1,60 +1,77 @@
 package brokerkit
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/bktrung/brokerkit/codec"
 	"github.com/bktrung/brokerkit/driver"
 	"github.com/bktrung/brokerkit/internal/clock"
-	"github.com/bktrung/brokerkit/internal/testhook"
+	"github.com/bktrung/brokerkit/internal/lifecycle"
+	"github.com/bktrung/brokerkit/internal/version"
 )
 
 type observerTestKey struct{}
 
-type panickingObserver struct{}
+type failEncodeCodec struct{}
 
-func (panickingObserver) Start(context.Context, StartEvent) (context.Context, Token) {
-	panic("observer start panic")
-}
-func (panickingObserver) Finish(Token, FinishEvent) { panic("observer finish panic") }
-func (panickingObserver) Record(PointEvent)         { panic("observer record panic") }
+func (failEncodeCodec) Name() string               { return "json" }
+func (failEncodeCodec) ContentType() string        { return "application/json" }
+func (failEncodeCodec) Encode(any) ([]byte, error) { return nil, errors.New("forced encode failure") }
+func (failEncodeCodec) Decode([]byte, any) error   { return nil }
 
-type failEncodeCodec struct{ err error }
-
-func (c failEncodeCodec) Name() string        { return "json" }
-func (c failEncodeCodec) ContentType() string { return "application/json" }
-func (c failEncodeCodec) Encode(any) ([]byte, error) {
-	if c.err != nil {
-		return nil, c.err
-	}
-	return nil, errors.New("encode payload: forced failure")
-}
-func (c failEncodeCodec) Decode([]byte, any) error { return nil }
-
-func TestObserverRecoverKeepsGoingAndLogsOncePerKind(t *testing.T) {
+// TestObserverPanicsAreLoggedOncePerKind also pins that no observer panic fails a publish, and that a
+// failed trace injection leaves the trace of the causing event in place.
+func TestObserverPanicsAreLoggedOncePerKind(t *testing.T) {
 	t.Parallel()
-	var logs logSink
-	client := newPublishClient(t, &recordingProducer{},
-		WithObserver(panickingObserver{}),
-		WithLogger(slog.New(slog.NewTextHandler(&logs, nil))),
-	)
-	basePanics := strings.Count(logs.String(), "brokerkit observer panicked")
-	for _, kind := range []ObserverKind{ObserverProcess, ObserverProcess, ObserverPublish} {
-		_, _ = client.observeStart(context.Background(), StartEvent{Kind: kind, At: client.options.clock.Now()})
-	}
-	quiescePublishClient(t, client)
-	if got := strings.Count(logs.String(), "brokerkit observer panicked") - basePanics; got != 2 {
-		t.Fatalf("panic log lines = %d, want 2; output=%q", got, logs.String())
+	for _, tc := range []struct {
+		phase string
+		kinds []ObserverKind
+	}{
+		{"start", []ObserverKind{ObserverPublish, ObserverMessageBuilt}},
+		{"finish", []ObserverKind{ObserverMessageBuilt, ObserverPublish}},
+		{"record", []ObserverKind{ObserverDriverSelected}},
+		{"inject", []ObserverKind{ObserverMessageBuilt}},
+	} {
+		t.Run(tc.phase, func(t *testing.T) {
+			t.Parallel()
+			observer := &tracingStubObserver{}
+			switch tc.phase {
+			case "start":
+				observer.onStart = func(context.Context, StartEvent, Token) context.Context { panic("start panic") }
+			case "finish":
+				observer.onFinish = func(Token, FinishEvent) { panic("finish panic") }
+			case "record":
+				observer.onRecord = func(PointEvent) { panic("record panic") }
+			case "inject":
+				observer.onInject = func(context.Context) (string, string) { panic("inject panic") }
+			}
+			var logs logSink
+			producer := &recordingProducer{}
+			client := newPublishClient(t, producer, WithObserver(observer), WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
+			cause := WithCausedBy(&Event{envelope: Envelope{ID: "cause-1", TraceParent: "00-parent-parent-01", TraceState: "parent=1"}})
+			for range 3 {
+				_, err := client.Publisher().Publish(context.Background(), "orders.created", "payload", cause)
+				require.NoError(t, err)
+				headers := messageHeaders(producer.lastPublished(t))
+				require.Equal(t, "00-parent-parent-01", headers["traceparent"])
+				require.Equal(t, "parent=1", headers["tracestate"])
+			}
+			quiescePublishClient(t, client)
+			require.Equal(t, len(tc.kinds), strings.Count(logs.String(), "brokerkit observer panicked"), logs.String())
+			for _, kind := range tc.kinds {
+				require.Contains(t, logs.String(), fmt.Sprintf("kind=%s phase=%s", kind, tc.phase))
+			}
+		})
 	}
 }
 
@@ -102,53 +119,23 @@ func TestObserverStartNilContextFallsBack(t *testing.T) {
 
 func TestWithBacklogPollInterval(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name    string
-		in      time.Duration
-		want    time.Duration
-		wantNeg bool
-		wantErr bool
-	}{
-		{"zero resolves to 15s", 0, 15 * time.Second, false, false},
-		{"1s accepted", time.Second, time.Second, false, false},
-		{"500ms rejected", 500 * time.Millisecond, 0, false, true},
-		{"minus one disables", -1, 0, true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			client, err := New(context.Background(), testClientConfig(t), WithDriver(&stubDriver{}), WithBacklogPollInterval(tc.in))
-			if tc.wantErr {
-				if err == nil || !strings.Contains(err.Error(), "WithBacklogPollInterval") {
-					t.Fatalf("error = %v, want WithBacklogPollInterval rejection", err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = client.Close(context.Background()) })
-			if tc.wantNeg {
-				if client.backlogPollInterval >= 0 {
-					t.Fatalf("interval = %v, want negative", client.backlogPollInterval)
-				}
-			} else if client.backlogPollInterval != tc.want {
-				t.Fatalf("interval = %v, want %v", client.backlogPollInterval, tc.want)
-			}
-		})
+	for in, want := range map[time.Duration]time.Duration{0: 15 * time.Second, time.Second: time.Second, -1: -1} {
+		client, err := New(context.Background(), testClientConfig(t), WithDriver(&stubDriver{}), WithBacklogPollInterval(in))
+		require.NoError(t, err, in)
+		require.Equal(t, want, client.backlogPollInterval, in)
+		require.NoError(t, client.Close(context.Background()))
 	}
+	_, err := New(context.Background(), testClientConfig(t), WithDriver(&stubDriver{}), WithBacklogPollInterval(500*time.Millisecond))
+	require.ErrorContains(t, err, "WithBacklogPollInterval")
 }
 
 func TestWithObserverNilIsNoObserver(t *testing.T) {
 	t.Parallel()
-	client, err := New(context.Background(), testClientConfig(t),
-		WithDriver(&stubDriver{}), WithObserver(nil), withClock(clock.NewFake(time.Unix(0, 0))))
-	if err != nil {
-		t.Fatal(err)
-	}
+	client, err := New(context.Background(), testClientConfig(t), WithDriver(&stubDriver{}), WithObserver(nil))
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	if client.observer != nil || client.traceInjector != nil {
-		t.Fatalf("observer/injector = (%v, %v), want nil", client.observer, client.traceInjector)
-	}
+	require.Nil(t, client.observer)
+	require.Nil(t, client.traceInjector)
 }
 
 func TestObserverPublishSingle(t *testing.T) {
@@ -159,8 +146,8 @@ func TestObserverPublishSingle(t *testing.T) {
 	if err != nil || id == "" {
 		t.Fatalf("Publish() = (%q, %v)", id, err)
 	}
-	starts, finishes, _, order := rec.snapshotAll()
-	require.Equal(t, []string{"record driver_selected", "start publish", "start message_built", "finish message_built", "finish publish"}, order)
+	starts, finishes, _ := rec.snapshot()
+	require.Equal(t, []string{"record driver_selected", "start publish", "start message_built", "finish message_built", "finish publish"}, rec.orders())
 	require.Len(t, starts, 2)
 	require.Len(t, finishes, 2)
 	require.Equal(t, PublishRoutePrimary, starts[0].Route)
@@ -176,48 +163,81 @@ func TestObserverPublishSingle(t *testing.T) {
 	require.Equal(t, []ObserverMessageResult{{ID: id}}, finishes[1].Results)
 }
 
-func TestObserverPublishBatchPartialAndBuildFailure(t *testing.T) {
+// TestObserverPublishBatchResults pins that the caller and the observer see the same result of each
+// message, and that installing an observer does not change what the caller gets.
+func TestObserverPublishBatchResults(t *testing.T) {
 	t.Parallel()
-	t.Run("partial failure", func(t *testing.T) {
-		t.Parallel()
-		classified := &driver.Error{Driver: "test", Op: "publish", K: driver.KindFatal, Err: errors.New("broker rejected index 1")}
-		rec := &stubObserver{}
-		client := newPublishClient(t, &recordingProducer{publishErr: &driver.PublishError{Failed: map[int]error{1: classified}}}, WithObserver(rec))
-		result, err := client.Publisher().PublishBatch(context.Background(), []Message{
-			{EventType: "orders.created", Payload: "one"},
-			{EventType: "orders.created", Payload: "two"},
-			{EventType: "orders.created", Payload: "three"},
-		})
-		require.NoError(t, err)
-		require.Equal(t, []int{1}, failedIndexes(result))
-		_, finishes, _, order := rec.snapshotAll()
-		require.Equal(t, []string{
-			"record driver_selected",
-			"start publish",
-			"start message_built", "finish message_built",
-			"start message_built", "finish message_built",
-			"start message_built", "finish message_built",
-			"finish publish",
-		}, order)
-		pf := finishes[len(finishes)-1]
-		require.Equal(t, ObserverOutcomeError, pf.Outcome)
-		require.Equal(t, ErrorClassDriverFatal, pf.ErrorClass)
-		require.Len(t, pf.Results, len(result.Results))
-		for i, want := range result.Results {
-			require.Equal(t, want.ID, pf.Results[i].ID)
-			require.Equal(t, errorClassOf(want.Err), pf.Results[i].ErrorClass)
+	fatal := &driver.Error{Driver: "test", Op: "publish", K: driver.KindFatal, Err: errors.New("broker refused")}
+	permission := &driver.Error{Driver: "test", Op: "publish", K: driver.KindPermission, Err: errors.New("permission denied")}
+	partial := func(failed map[int]error) error { return &driver.PublishError{Failed: failed} }
+	built := []string{"start message_built", "finish message_built"}
+	for _, tc := range []struct {
+		name       string
+		publishErr error
+		encoder    codec.Codec
+		methodErr  error // the exact error the call returns, when it is the driver's
+		errs       []error
+		classes    []ErrorClass
+		topClass   ErrorClass
+		builds     int // messages that got as far as an envelope
+	}{
+		{"partial", partial(map[int]error{1: fatal, 2: permission}), codec.JSON{}, nil, []error{nil, fatal, permission}, []ErrorClass{"", ErrorClassDriverFatal, ErrorClassDriverPermission}, ErrorClassDriverFatal, 3},
+		{"transport", fatal, codec.JSON{}, fatal, []error{fatal, fatal, fatal}, []ErrorClass{ErrorClassDriverFatal, ErrorClassDriverFatal, ErrorClassDriverFatal}, ErrorClassDriverFatal, 3},
+		{"missing partial cause", partial(map[int]error{1: nil}), codec.JSON{}, nil, nil, []ErrorClass{"", ErrorClassOther, ""}, ErrorClassOther, 3},
+		{"nothing attempted", nil, failEncodeCodec{}, nil, nil, []ErrorClass{"", "", ""}, ErrorClassOther, 0},
+	} {
+		for _, observed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/observed=%v", tc.name, observed), func(t *testing.T) {
+				t.Parallel()
+				rec := &stubObserver{}
+				opts := []Option{WithCodec(tc.encoder)}
+				if observed {
+					opts = append(opts, WithObserver(rec))
+				}
+				client := newPublishClient(t, &recordingProducer{publishErr: tc.publishErr}, opts...)
+				result, err := client.Publisher().PublishBatch(context.Background(), []Message{
+					{EventType: "orders.created", Payload: "one"},
+					{EventType: "orders.created", Payload: "two"},
+					{EventType: "orders.created", Payload: "three"},
+				})
+				unattempted := tc.publishErr == nil
+				switch {
+				case tc.methodErr != nil:
+					require.Same(t, tc.methodErr, err)
+				case unattempted:
+					require.ErrorContains(t, err, "forced encode failure")
+				default:
+					require.NoError(t, err)
+				}
+				for i, want := range tc.errs {
+					if want == nil {
+						require.NoError(t, result.Results[i].Err, "index %d", i)
+					} else {
+						require.Same(t, want, result.Results[i].Err, "index %d", i)
+					}
+				}
+				if !observed {
+					return
+				}
+				order := []string{"record driver_selected", "start publish"}
+				for range tc.builds {
+					order = append(order, built...)
+				}
+				require.Equal(t, append(order, "finish publish"), rec.orders())
+				finish := rec.finishesOf(ObserverPublish)[0]
+				require.Equal(t, ObserverOutcomeError, finish.Outcome)
+				require.Equal(t, tc.topClass, finish.ErrorClass)
+				require.Len(t, finish.Results, len(tc.classes))
+				for i, got := range finish.Results {
+					require.Equal(t, tc.classes[i], got.ErrorClass, "index %d", i)
+					require.Equal(t, !unattempted && tc.classes[i] == "", got.ID != "", "index %d has an ID only when it was published", i)
+					if !unattempted {
+						require.Equal(t, result.Results[i].ID, got.ID, "index %d", i)
+					}
+				}
+			})
 		}
-	})
-	t.Run("codec build failure", func(t *testing.T) {
-		t.Parallel()
-		rec := &stubObserver{}
-		client := newPublishClient(t, &recordingProducer{}, WithObserver(rec), WithCodec(failEncodeCodec{}))
-		_, err := client.Publisher().PublishBatch(context.Background(), []Message{{EventType: "orders.created", Payload: "boom"}})
-		require.Error(t, err)
-		pf := rec.finishesOf(ObserverPublish)
-		require.Len(t, pf, 1)
-		require.Equal(t, ObserverOutcomeError, pf[0].Outcome)
-	})
+	}
 }
 
 func TestObserverPublishTraceInjection(t *testing.T) {
@@ -251,285 +271,103 @@ func TestObserverPublishTraceInjection(t *testing.T) {
 			require.Equal(t, tc.wantTS, headers["tracestate"])
 		})
 	}
-	t.Run("injection never fails publish under header pressure", func(t *testing.T) {
+	t.Run("a trace that does not fit is left out", func(t *testing.T) {
 		t.Parallel()
-		cfg := testClientConfig(t)
-		cfg.Codec.MaxHeaderBytes = 512
-		big := strings.Repeat("x", 1000)
-		mk := func(opts ...Option) error {
-			c, err := New(context.Background(), cfg, append([]Option{WithDriver(&stubDriver{})}, opts...)...)
+		producer := &recordingProducer{}
+		rec := &tracingStubObserver{}
+		client := newPublishClient(t, producer, WithObserver(rec), withClock(clock.NewFake(time.Unix(1000, 0))))
+		publish := func() map[string]string {
+			_, err := client.Publisher().Publish(context.Background(), "orders.created", "payload")
 			require.NoError(t, err)
-			t.Cleanup(func() { _ = c.Close(context.Background()) })
-			_, err = c.Publisher().Publish(context.Background(), "orders.created", "payload", WithHeader("x-debug", big))
-			return err
+			return messageHeaders(producer.lastPublished(t))
 		}
-		injectErr := mk(WithObserver(&tracingStubObserver{traceParent: "00-abc-def-01", traceState: "rojo=1"}))
-		plainErr := mk()
-		require.Equal(t, plainErr == nil, injectErr == nil)
+		size := 0
+		for key, value := range publish() {
+			size += len(key) + len(value)
+		}
+		client.config.Codec.MaxHeaderBytes = size
+		rec.traceParent, rec.traceState = "00-abc-def-01", "rojo=1"
+		headers := publish()
+		require.NotContains(t, headers, "traceparent")
+		require.NotContains(t, headers, "tracestate")
 	})
 }
 
-func TestObserverPublishNoObserverHeadersUnchanged(t *testing.T) {
+func TestPublishedHeadersAreTheEncodedEnvelope(t *testing.T) {
 	t.Parallel()
 	fake := clock.NewFake(time.Unix(1000, 0))
 	producer := &recordingProducer{}
 	client := newPublishClient(t, producer, withClock(fake))
-	id, err := client.Publisher().Publish(context.Background(), "orders.created", "payload",
-		WithCorrelationID("corr-noobs"), WithKey("k1"))
+	id, err := client.Publisher().Publish(context.Background(), "orders.created", "payload", WithCorrelationID("corr-1"), WithKey("k1"))
 	require.NoError(t, err)
-	gotHeaders := messageHeaders(producer.messages[0])
-	expectedEnvelope := Envelope{
-		SpecVersion:     "1.0",
-		ID:              id,
-		Source:          client.source,
-		Type:            "orders.created",
-		Time:            fake.Now().UTC(),
-		DataContentType: client.options.codec.ContentType(),
-		Priority:        PriorityMedium,
-		Attempt:         1,
-		IdempotencyKey:  id,
-		CorrelationID:   "corr-noobs",
-		Producer:        client.producer,
-		PartitionKey:    "k1",
-	}
-	expected, err := expectedEnvelope.EncodeHeaders(effectiveHeaderLimit(client.config.Codec.MaxHeaderBytes, client.effective.MaxHeaderBytes))
+	want, err := Envelope{
+		SpecVersion: "1.0", ID: id, Source: client.source, Type: "orders.created", Time: fake.Now().UTC(),
+		DataContentType: "application/json", Priority: PriorityMedium, Attempt: 1, IdempotencyKey: id,
+		CorrelationID: "corr-1", Producer: client.producer, PartitionKey: "k1",
+	}.EncodeHeaders(CoreMaxHeaderBytes)
 	require.NoError(t, err)
-	require.True(t, maps.Equal(expected, gotHeaders), "headers mismatch: got=%v want=%v", gotHeaders, expected)
-	_, hasTrace := gotHeaders["traceparent"]
-	require.False(t, hasTrace)
+	require.Equal(t, want, messageHeaders(producer.messages[0]))
 }
 
-func TestErrorClassOfTable(t *testing.T) {
+func TestErrorClassOf(t *testing.T) {
 	t.Parallel()
+	driverError := func(kind driver.Kind) error {
+		return &driver.Error{Driver: "test", Op: "publish", K: kind, Err: errors.New("x")}
+	}
 	for _, tc := range []struct {
-		name string
 		err  error
 		want ErrorClass
 	}{
-		{"nil", nil, ""},
-		{"transient", &driver.Error{Driver: "test", Op: "publish", K: driver.KindTransient, Err: errors.New("x")}, ErrorClassDriverTransient},
-		{"fatal", &driver.Error{Driver: "test", Op: "publish", K: driver.KindFatal, Err: errors.New("x")}, ErrorClassDriverFatal},
-		{"not found", &driver.Error{Driver: "test", Op: "publish", K: driver.KindNotFound, Err: errors.New("x")}, ErrorClassDriverNotFound},
-		{"too large", &driver.Error{Driver: "test", Op: "publish", K: driver.KindTooLarge, Err: errors.New("x")}, ErrorClassDriverTooLarge},
-		{"permission", &driver.Error{Driver: "test", Op: "publish", K: driver.KindPermission, Err: errors.New("x")}, ErrorClassDriverPermission},
-		{"notification", &driver.Error{Driver: "test", Op: "publish", K: driver.KindNotification, Err: errors.New("x")}, ErrorClassDriverNotification},
-		{"terminal", Terminal(errors.New("terminal")), ErrorClassTerminal},
-		{"dropped", Drop(errors.New("dropped")), ErrorClassDropped},
-		{"other", errors.New("plain"), ErrorClassOther},
+		{nil, ""},
+		{driverError(driver.KindTransient), ErrorClassDriverTransient},
+		{driverError(driver.KindFatal), ErrorClassDriverFatal},
+		{driverError(driver.KindNotFound), ErrorClassDriverNotFound},
+		{driverError(driver.KindTooLarge), ErrorClassDriverTooLarge},
+		{driverError(driver.KindPermission), ErrorClassDriverPermission},
+		{driverError(driver.KindNotification), ErrorClassDriverNotification},
+		{Terminal(errors.New("x")), ErrorClassTerminal},
+		{Drop(errors.New("x")), ErrorClassDropped},
+		{errors.New("plain"), ErrorClassOther},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			require.Equal(t, tc.want, errorClassOf(tc.err))
-		})
+		require.Equal(t, tc.want, errorClassOf(tc.err), "%v", tc.err)
 	}
-	// Terminal and dropped markers outrank driver kind across both mappers.
-	for _, tc := range []struct {
-		name string
-		err  error
-		want ErrorClass
-	}{
-		{"terminal driver", Terminal(&driver.Error{Driver: "test", Op: "publish", K: driver.KindFatal, Err: errors.New("x")}), ErrorClassTerminal},
-		{"dropped driver", Drop(&driver.Error{Driver: "test", Op: "publish", K: driver.KindFatal, Err: errors.New("x")}), ErrorClassDropped},
+	// What the handler said outranks the kind of a driver error it wraps.
+	for want, err := range map[ErrorClass]error{
+		ErrorClassTerminal: Terminal(driverError(driver.KindFatal)),
+		ErrorClassDropped:  Drop(driverError(driver.KindFatal)),
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			require.Equal(t, tc.want, errorClassOf(tc.err))
-			outcome, class, terminal := processOutcome(handlerResult{err: tc.err}, nil)
-			require.Equal(t, ObserverOutcomeError, outcome)
-			require.Equal(t, tc.want, class)
-			require.True(t, terminal)
-		})
+		require.Equal(t, want, errorClassOf(err))
+		outcome, class, terminal := processOutcome(handlerResult{err: err}, nil)
+		require.Equal(t, ObserverOutcomeError, outcome)
+		require.Equal(t, want, class)
+		require.True(t, terminal, want)
 	}
 }
 
-func TestObserverPublishPanicLoggedOncePerKind(t *testing.T) {
+func TestObserverBatchTopicIsSetOnlyWhenShared(t *testing.T) {
 	t.Parallel()
-	t.Run("start panics once", func(t *testing.T) {
-		t.Parallel()
-		var buf bytes.Buffer
-		rec := &stubObserver{onStart: func(ctx context.Context, e StartEvent, _ Token) context.Context {
-			if e.Kind == ObserverMessageBuilt {
-				panic("message_built start panic")
-			}
-			return ctx
-		}}
-		client := newPublishClient(t, &recordingProducer{}, WithObserver(rec), WithLogger(slog.New(slog.NewTextHandler(&buf, nil))))
-		for i := range 5 {
-			_, err := client.Publisher().Publish(context.Background(), "orders.created", "payload")
-			require.NoError(t, err, "publish %d", i)
-		}
-		quiescePublishClient(t, client)
-		out := buf.String()
-		require.Equal(t, 1, strings.Count(out, "brokerkit observer panicked"), out)
-		require.Contains(t, out, "kind=message_built")
-		require.Contains(t, out, "phase=start")
-	})
-	t.Run("inject panics once", func(t *testing.T) {
-		t.Parallel()
-		var buf bytes.Buffer
-		producer := &recordingProducer{}
-		rec := &tracingStubObserver{onInject: func(context.Context) (string, string) { panic("inject panic") }}
-		client := newPublishClient(t, producer, WithObserver(rec), WithLogger(slog.New(slog.NewTextHandler(&buf, nil))))
-		parent := &Event{envelope: Envelope{ID: "cause-1", TraceParent: "00-parent-parent-01", TraceState: "parent=1"}}
-		for i := range 5 {
-			_, err := client.Publisher().Publish(context.Background(), "orders.created", "payload", WithCausedBy(parent))
-			require.NoError(t, err, "publish %d", i)
-		}
-		quiescePublishClient(t, client)
-		out := buf.String()
-		require.Equal(t, 1, strings.Count(out, "brokerkit observer panicked"), out)
-		require.Contains(t, out, "kind=message_built")
-		require.Contains(t, out, "phase=inject")
-		headers := messageHeaders(producer.messages[0])
-		require.Equal(t, "00-parent-parent-01", headers["traceparent"])
-		require.Equal(t, "parent=1", headers["tracestate"])
-	})
-}
-
-func TestObserverPublishResultsCarryIDAndClass(t *testing.T) {
-	t.Parallel()
-	fatal := &driver.Error{Driver: "test", Op: "publish", K: driver.KindFatal, Err: errors.New("broker refused")}
-	permission := &driver.Error{Driver: "test", Op: "publish", K: driver.KindPermission, Err: errors.New("permission denied")}
-	for _, tc := range []struct {
-		name       string
-		publishErr error
-		codecFail  bool
-		methodErr  bool
-		classes    []ErrorClass
-		published  []bool
-		topClass   ErrorClass
-	}{
-		{"partial", &driver.PublishError{Failed: map[int]error{1: fatal, 2: permission}}, false, false, []ErrorClass{"", ErrorClassDriverFatal, ErrorClassDriverPermission}, []bool{true, false, false}, ErrorClassDriverFatal},
-		{"transport", fatal, false, true, []ErrorClass{ErrorClassDriverFatal, ErrorClassDriverFatal, ErrorClassDriverFatal}, []bool{false, false, false}, ErrorClassDriverFatal},
-		{"missing partial cause", &driver.PublishError{Failed: map[int]error{1: nil}}, false, false, []ErrorClass{"", ErrorClassOther, ""}, []bool{true, false, true}, ErrorClassOther},
-		{"unattempted codec failure", nil, true, true, []ErrorClass{"", "", ""}, []bool{false, false, false}, ErrorClassOther},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			rec := &stubObserver{}
-			opts := []Option{WithObserver(rec)}
-			if tc.codecFail {
-				opts = append(opts, WithCodec(failEncodeCodec{}))
-			}
-			client := newPublishClient(t, &recordingProducer{publishErr: tc.publishErr}, opts...)
-			_, err := client.Publisher().PublishBatch(context.Background(), []Message{
-				{EventType: "orders.created", Payload: "one"},
-				{EventType: "orders.created", Payload: "two"},
-				{EventType: "orders.created", Payload: "three"},
-			})
-			require.Equal(t, tc.methodErr, err != nil)
-			pf := rec.finishesOf(ObserverPublish)
-			require.Len(t, pf, 1)
-			require.Equal(t, tc.topClass, pf[0].ErrorClass)
-			require.Len(t, pf[0].Results, len(tc.classes))
-			for i, r := range pf[0].Results {
-				require.Equal(t, tc.classes[i], r.ErrorClass, "index %d", i)
-				require.Equal(t, tc.published[i], r.ID != "", "index %d", i)
-			}
-		})
-	}
-}
-
-func TestObserverPublishBatchPreservesCallerErrors(t *testing.T) {
-	t.Parallel()
-	cause := errors.New("broker refused")
-	fatal := &driver.Error{Driver: "test", Op: "publish", K: driver.KindFatal, Err: cause}
-	for _, observed := range []bool{false, true} {
-		for _, transport := range []bool{false, true} {
-			t.Run(fmt.Sprintf("observed=%v/transport=%v", observed, transport), func(t *testing.T) {
-				t.Parallel()
-				var publishErr error = &driver.PublishError{Failed: map[int]error{1: fatal}}
-				if transport {
-					publishErr = fatal
-				}
-				rec := &stubObserver{}
-				var opts []Option
-				if observed {
-					opts = append(opts, WithObserver(rec))
-				}
-				client := newPublishClient(t, &recordingProducer{publishErr: publishErr}, opts...)
-				result, err := client.Publisher().PublishBatch(context.Background(), []Message{
-					{EventType: "orders.created", Payload: "one"},
-					{EventType: "orders.created", Payload: "two"},
-					{EventType: "orders.created", Payload: "three"},
-				})
-				if transport {
-					require.Same(t, fatal, err)
-					require.ErrorIs(t, err, cause)
-				} else {
-					require.NoError(t, err)
-				}
-				require.Len(t, result.Results, 3)
-				for i, m := range result.Results {
-					if transport || i == 1 {
-						require.Same(t, fatal, m.Err)
-						require.Empty(t, m.ID)
-						require.ErrorIs(t, m.Err, cause)
-					} else {
-						require.NotEmpty(t, m.ID)
-						require.NoError(t, m.Err)
-					}
-				}
-				if observed {
-					res := rec.finishesOf(ObserverPublish)[0].Results
-					require.Len(t, res, 3)
-					require.Equal(t, ErrorClassDriverFatal, res[1].ErrorClass)
-					for i, m := range result.Results {
-						require.Equal(t, m.ID, res[i].ID)
-					}
-				}
-			})
-		}
-	}
-}
-
-func TestObserverSettleAndPublishTopicPriority(t *testing.T) {
-	t.Run("settle carries topic and priority", func(t *testing.T) {
+	high := []PublishOption{WithPriority(PriorityHigh)}
+	for second, want := range map[string]string{"orders.created": "orders.created", "payments.created": ""} {
 		rec := &stubObserver{}
-		client := newConsumeObserverClient(t, rec)
-		sub := consumeTestSubscription("orders", func(context.Context, *Event) error { return nil })
-		sub.Priorities = []Priority{PriorityHigh}
-		ctx, _, _, _ := startConsumeRunner(t, client, sub)
-		publishConsumeOne(t, client, ctx, "payload", WithPriority(PriorityHigh))
-		rec.waitFor(t, 5*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
-			return len(rec.startsOf(ObserverSettle)) == 1 && len(rec.finishesOf(ObserverSettle)) == 1
+		client := newPublishClient(t, &recordingProducer{}, WithObserver(rec))
+		_, err := client.Publisher().PublishBatch(context.Background(), []Message{
+			{EventType: "orders.created", Payload: "one", Opts: high},
+			{EventType: second, Payload: "two", Opts: high},
 		})
-		s, f := rec.startsOf(ObserverSettle)[0], rec.finishesOf(ObserverSettle)[0]
-		require.Equal(t, PriorityHigh, s.Priority)
-		require.Equal(t, "orders.created", s.Topic)
-		require.Equal(t, PriorityHigh, f.Priority)
-		require.Equal(t, "orders.created", f.Topic)
-	})
-	for _, tc := range []struct {
-		name      string
-		msgs      []Message
-		wantTopic string
-	}{
-		{"single topic", []Message{{EventType: "orders.created", Payload: "one", Opts: []PublishOption{WithPriority(PriorityHigh)}}}, "orders.created"},
-		{"mixed topics", []Message{
-			{EventType: "orders.created", Payload: "one", Opts: []PublishOption{WithPriority(PriorityHigh)}},
-			{EventType: "payments.created", Payload: "two", Opts: []PublishOption{WithPriority(PriorityHigh)}},
-		}, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rec := &stubObserver{}
-			client := newPublishClient(t, &recordingProducer{}, WithObserver(rec))
-			_, err := client.Publisher().PublishBatch(context.Background(), tc.msgs)
-			require.NoError(t, err)
-			pf := rec.finishesOf(ObserverPublish)
-			require.NotEmpty(t, pf)
-			require.Equal(t, tc.wantTopic, pf[0].Topic)
-			require.Equal(t, PriorityHigh, pf[0].Priority)
-		})
+		require.NoError(t, err)
+		finish := rec.finishesOf(ObserverPublish)[0]
+		require.Equal(t, want, finish.Topic, "second topic %s", second)
+		require.Equal(t, PriorityHigh, finish.Priority)
 	}
 }
 
-func TestObserverDeliveryAndFinishesReportPriority(t *testing.T) {
+func TestObserverEventsCarryTopicAndPriority(t *testing.T) {
 	rec := &stubObserver{}
 	client := newConsumeObserverClient(t, rec)
-	var attempts atomic.Int32
+	attempts := 0
 	sub := consumeTestSubscription("orders", func(context.Context, *Event) error {
-		if attempts.Add(1) == 1 {
+		attempts++
+		if attempts == 1 {
 			return errors.New("retry once")
 		}
 		return nil
@@ -539,153 +377,378 @@ func TestObserverDeliveryAndFinishesReportPriority(t *testing.T) {
 	ctx, _, _, _ := startConsumeRunner(t, client, sub)
 	publishConsumeOne(t, client, ctx, "payload", WithPriority(PriorityHigh))
 	rec.waitFor(t, 5*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
-		return len(rec.pointsOf(ObserverDeliveryReceived)) >= 2 && len(rec.finishesOf(ObserverSettle)) == 2
+		return len(rec.finishesOf(ObserverSettle)) == 2
 	})
-	for i, d := range rec.pointsOf(ObserverDeliveryReceived)[:2] {
-		require.Equal(t, "orders.created", d.Topic, "delivery %d", i)
-		require.Equal(t, PriorityHigh, d.Priority, "delivery %d", i)
+	received := rec.pointsOf(ObserverDeliveryReceived)
+	require.Len(t, received, 2)
+	for i, point := range received {
+		require.Equal(t, "orders.created", point.Topic, "delivery %d", i)
+		require.Equal(t, PriorityHigh, point.Priority, "delivery %d", i)
 	}
-	_, finishes, _ := rec.snapshot()
-	seen := map[ObserverKind]int{}
-	for _, f := range finishes {
-		switch f.Kind {
-		case ObserverMessageBuilt, ObserverPublish, ObserverProcess, ObserverSettle:
-			seen[f.Kind]++
-			require.True(t, f.PriorityKnown && f.Priority == PriorityHigh, "%s: %+v", f.Kind, f)
+	for i, start := range rec.startsOf(ObserverSettle) {
+		require.Equal(t, "orders.created", start.Topic, "settle %d", i)
+		require.Equal(t, PriorityHigh, start.Priority, "settle %d", i)
+	}
+	for i, finish := range rec.finishesOf(ObserverSettle) {
+		require.Equal(t, "orders.created", finish.Topic, "settle %d", i)
+	}
+	for kind, atLeast := range map[ObserverKind]int{ObserverMessageBuilt: 1, ObserverPublish: 2, ObserverProcess: 2, ObserverSettle: 2} {
+		finishes := rec.finishesOf(kind)
+		require.GreaterOrEqual(t, len(finishes), atLeast, kind)
+		for _, finish := range finishes {
+			require.True(t, finish.PriorityKnown && finish.Priority == PriorityHigh, "%s: %+v", kind, finish)
 		}
 	}
-	require.Greater(t, seen[ObserverMessageBuilt], 0)
-	require.GreaterOrEqual(t, seen[ObserverPublish], 2)
-	require.GreaterOrEqual(t, seen[ObserverProcess], 2)
-	require.GreaterOrEqual(t, seen[ObserverSettle], 2)
 }
 
-func TestObserverEnqueueFields(t *testing.T) {
-	t.Run("inbound delivery and dead letter preserve broker enqueue fields", func(t *testing.T) {
-		for _, tc := range []struct {
-			name     string
-			terminal bool
-		}{
-			{"delivery and process", false},
-			{"dead letter", true},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				enqueuedAt := time.Unix(100, 0)
-				fake := clock.NewFake(enqueuedAt)
-				rec := &stubObserver{}
-				client, err := New(context.Background(), testClientConfig(t),
-					WithDriver(testhook.Driver(fake)), WithObserver(rec),
-					WithPublishTopics("orders.created"), WithBacklogPollInterval(-1), withClock(fake))
-				require.NoError(t, err)
-				t.Cleanup(func() { _ = client.Close(context.Background()) })
-				ctx, _, runner, _ := startConsumeRunner(t, client, consumeTestSubscription("orders", func(context.Context, *Event) error {
-					if tc.terminal {
-						return Terminal(errors.New("terminal"))
-					}
-					return nil
-				}))
-				waitOwnerReady(t, runner)
-				runner.mu.Lock()
-				consumer := runner.consumer
-				runner.mu.Unlock()
-				require.NoError(t, consumer.(driver.Pauser).Pause())
-				id := publishConsumeOne(t, client, ctx, map[string]string{"id": tc.name})
-				fake.Advance(3 * time.Second)
-				require.NoError(t, consumer.(driver.Pauser).Resume())
-				if !tc.terminal {
-					rec.waitFor(t, 5*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
-						for _, s := range rec.startsOf(ObserverProcess) {
-							if s.MessageID == id && len(rec.pointsOf(ObserverDeliveryReceived)) > 0 {
-								return true
-							}
-						}
-						return false
-					})
-					recv := rec.pointsOf(ObserverDeliveryReceived)[0]
-					require.True(t, recv.EnqueuedAt.Equal(enqueuedAt))
-					require.Equal(t, EnqueuedAtBroker, recv.EnqueuedAtSource)
-					var found bool
-					for _, s := range rec.startsOf(ObserverProcess) {
-						if s.MessageID == id {
-							require.True(t, s.EnqueuedAt.Equal(enqueuedAt))
-							require.Equal(t, EnqueuedAtBroker, s.EnqueuedAtSource)
-							found = true
-						}
-					}
-					require.True(t, found)
-					return
-				}
-				rec.waitFor(t, 5*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
-					var dec, pub bool
-					for _, p := range rec.pointsOf(ObserverDeadLetterDecided) {
-						if p.MessageID == id {
-							dec = true
-						}
-					}
-					for _, p := range rec.pointsOf(ObserverDeadLetterPublished) {
-						if p.MessageID == id {
-							pub = true
-						}
-					}
-					return dec && pub
-				})
-				for _, kind := range []ObserverKind{ObserverDeadLetterDecided, ObserverDeadLetterPublished} {
-					var found bool
-					for _, p := range rec.pointsOf(kind) {
-						if p.MessageID == id {
-							require.True(t, p.EnqueuedAt.Equal(enqueuedAt))
-							require.Equal(t, EnqueuedAtBroker, p.EnqueuedAtSource)
-							found = true
-						}
-					}
-					require.True(t, found, "missing %s", kind)
-				}
-			})
-		}
+func TestObserverEventsCarryEnqueueTime(t *testing.T) {
+	enqueuedAt := time.Unix(200, 123)
+	rec := &stubObserver{}
+	result := errors.New("retry")
+	_, runner, _ := successorObserverRunner(t, nil, rec, map[string]Handler{
+		"orders.created.v1": HandlerFunc(func(context.Context, *Event) error { return result }),
 	})
-	t.Run("successor preserves enqueue fields", func(t *testing.T) {
-		enqueuedAt := time.Unix(200, 123)
-		rec := &tracingStubObserver{}
-		_, runner, _ := successorObserverRunner(t, &dispatchProducer{}, rec, map[string]Handler{
-			"orders.created.v1": HandlerFunc(func(context.Context, *Event) error { return errors.New("retry") }),
+	msg := retryBridgeMessage(t, successorTestEnvelope("enqueue"), &dispatchSettler{})
+	msg.EnqueuedAt, msg.EnqueuedAtSource = enqueuedAt, driver.EnqueueSourceBroker
+	for _, tc := range []struct {
+		result error
+		points []ObserverKind
+	}{
+		{errors.New("retry"), []ObserverKind{ObserverRetryScheduled}},
+		{Terminal(errors.New("terminal")), []ObserverKind{ObserverDeadLetterDecided, ObserverDeadLetterPublished}},
+	} {
+		result = tc.result
+		require.True(t, dispatchMessage(runner, context.Background(), msg, &Envelope{}, new(bool), &deliveryState{}))
+		for _, kind := range tc.points {
+			points := rec.pointsOf(kind)
+			require.Len(t, points, 1, kind)
+			require.Equal(t, enqueuedAt, points[0].EnqueuedAt, kind)
+			require.Equal(t, EnqueuedAtBroker, points[0].EnqueuedAtSource, kind)
+		}
+	}
+	processed := rec.startsOf(ObserverProcess)
+	require.Len(t, processed, 2)
+	require.Equal(t, enqueuedAt, processed[0].EnqueuedAt)
+	require.Equal(t, EnqueuedAtBroker, processed[0].EnqueuedAtSource)
+}
+
+func TestObserverDeliveryReceivedFields(t *testing.T) {
+	stamp := time.Unix(300, 0)
+	ids := []driver.Header{{Key: "id", Value: []byte("id-1")}, {Key: "brokerkitcorrelationid", Value: []byte("corr-1")}}
+	for _, tc := range []struct {
+		name string
+		msg  driver.InboundMessage
+		want PointEvent
+	}{
+		{"nothing known", driver.InboundMessage{}, PointEvent{}},
+		{"IDs come from the headers", driver.InboundMessage{Headers: ids}, PointEvent{MessageID: "id-1", CorrelationID: "corr-1"}},
+		{"a source without a time", driver.InboundMessage{EnqueuedAtSource: driver.EnqueueSourceProducer}, PointEvent{}},
+		{"a time without a source", driver.InboundMessage{EnqueuedAt: stamp}, PointEvent{EnqueuedAt: stamp}},
+		{"producer time", driver.InboundMessage{EnqueuedAt: stamp, EnqueuedAtSource: driver.EnqueueSourceProducer}, PointEvent{EnqueuedAt: stamp, EnqueuedAtSource: EnqueuedAtProducer}},
+		{"broker time", driver.InboundMessage{EnqueuedAt: stamp, EnqueuedAtSource: driver.EnqueueSourceBroker}, PointEvent{EnqueuedAt: stamp, EnqueuedAtSource: EnqueuedAtBroker}},
+		{"unknown source", driver.InboundMessage{EnqueuedAt: stamp, EnqueuedAtSource: driver.EnqueueSource(99)}, PointEvent{EnqueuedAt: stamp}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &stubObserver{}
+			_, runner, _ := successorObserverRunner(t, nil, rec, nil)
+			ch := make(chan delivery, 1)
+			require.True(t, enqueueDelivery(runner, context.Background(), ch, tc.msg))
+			runner.inflight.Done()
+			received := rec.pointsOf(ObserverDeliveryReceived)
+			require.Len(t, received, 1)
+			require.Equal(t, tc.want.MessageID, received[0].MessageID)
+			require.Equal(t, tc.want.CorrelationID, received[0].CorrelationID)
+			require.Equal(t, tc.want.EnqueuedAt, received[0].EnqueuedAt)
+			require.Equal(t, tc.want.EnqueuedAtSource, received[0].EnqueuedAtSource)
 		})
-		msg := retryBridgeMessage(t, successorTestEnvelope("enqueue-retry"), &dispatchSettler{})
-		msg.EnqueuedAt, msg.EnqueuedAtSource = enqueuedAt, driver.EnqueueSourceBroker
-		var abandoned bool
-		var out Envelope
-		require.True(t, dispatchMessage(runner, context.Background(), msg, &out, &abandoned, &deliveryState{}))
-		retries := rec.pointsOf(ObserverRetryScheduled)
-		require.Len(t, retries, 1)
-		require.True(t, retries[0].EnqueuedAt.Equal(enqueuedAt))
-		require.Equal(t, EnqueuedAtBroker, retries[0].EnqueuedAtSource)
+	}
+}
+
+func TestObserverDriverSelected(t *testing.T) {
+	t.Parallel()
+	rec := &stubObserver{}
+	cfg := testClientConfig(t)
+	cfg.Broker.Endpoints = []string{"amqp://user:pw@h:5672/vh"}
+	client, err := New(context.Background(), cfg, WithDriver(&stubDriver{name: "test"}), WithObserver(rec))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close(context.Background()) })
+	selected := rec.pointsOf(ObserverDriverSelected)
+	require.Len(t, selected, 1)
+	require.Equal(t, "test", selected[0].DriverName)
+	require.Equal(t, "h", selected[0].ServerAddress)
+	require.Equal(t, 5672, selected[0].ServerPort)
+	require.NotEmpty(t, selected[0].SDKVersion)
+	require.Equal(t, version.SDK(), selected[0].SDKVersion)
+}
+
+// startObservedReconnect loses the first connection and lets the first rebuild attempt run.
+func startObservedReconnect(t *testing.T, maxAttempts, failOpens int, cause error) (*Client, *reconnectTestDriver, *stubObserver, error) {
+	t.Helper()
+	fake := &recordingClock{Fake: clock.NewFake(time.Unix(0, 0))}
+	d := &reconnectTestDriver{created: make(chan *reconnectTestConsumer, 8)}
+	rec := &stubObserver{}
+	cfg := testClientConfig(t)
+	cfg.Broker.Endpoints = []string{"amqp://user:pw@h:5672/vh"}
+	cfg.Broker.MaxReconnectAttempts = maxAttempts
+	client, err := New(context.Background(), cfg, WithDriver(d), WithObserver(rec), withClock(fake))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close(context.Background()) })
+	client.reconnectRandom = func() float64 { return 1 }
+	d.setFailOpens(failOpens)
+	require.NoError(t, client.requestReconnect(cause, 0))
+	advanceReconnect(t, fake, 500*time.Millisecond, 1)
+	return client, d, rec, client.awaitRebuild(context.Background(), nil, 0, nil)
+}
+
+func TestObserverReconnectLifecycle(t *testing.T) {
+	t.Parallel()
+	t.Run("one loss is reported once", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			cause := &driver.Error{Driver: "test", Op: "test", K: driver.KindTransient, Err: errors.New("boom")}
+			client, d, rec, err := startObservedReconnect(t, 0, 0, cause)
+			require.NoError(t, err)
+			synctest.Wait()
+			opens := d.OpenCount()
+			client.mu.Lock()
+			epoch := client.current.epoch
+			client.mu.Unlock()
+			// A late report about the connection that was already replaced.
+			client.reconnectRequests <- reconnectRequest{cause: errors.New("stale"), epoch: epoch - 1}
+			synctest.Wait()
+			require.Empty(t, client.reconnectRequests)
+			require.Equal(t, opens, d.OpenCount())
+			lost, restored := rec.pointsOf(ObserverConnectionLost), rec.pointsOf(ObserverConnectionRestored)
+			require.Len(t, lost, 1)
+			require.Len(t, restored, 1)
+			require.Equal(t, ErrorClassDriverTransient, lost[0].ErrorClass)
+			require.Equal(t, 500*time.Millisecond, restored[0].Downtime)
+			for _, point := range []PointEvent{lost[0], restored[0]} {
+				require.Equal(t, "h", point.ServerAddress, point.Kind)
+				require.Equal(t, 5672, point.ServerPort, point.Kind)
+			}
+		})
 	})
-	t.Run("enqueue field source mapping", func(t *testing.T) {
-		stamp := time.Unix(300, 0)
+	t.Run("a connection that stays lost is not restored", func(t *testing.T) {
+		t.Parallel()
+		_, _, rec, err := startObservedReconnect(t, 1, 1, errors.New("exhaust cause"))
+		require.Error(t, err)
+		require.Len(t, rec.pointsOf(ObserverConnectionLost), 1)
+		require.Empty(t, rec.pointsOf(ObserverConnectionRestored))
+	})
+}
+
+func newObservedDrainRunner(t *testing.T, rec Observer) *Runner {
+	t.Helper()
+	client, err := New(context.Background(), testClientConfig(t), WithDriver(&stubDriver{}), WithObserver(rec))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close(context.Background()) })
+	client.config.Lifecycle.DrainTimeout = 5 * time.Second
+	runner := &Runner{
+		client:       client,
+		subscription: Subscription{Name: "orders", Topics: []string{"orders.created"}, Priorities: []Priority{PriorityHigh}},
+		lifecycle:    lifecycle.New(),
+		done:         make(chan struct{}),
+		drainStarted: make(chan struct{}),
+		started:      true,
+	}
+	require.NoError(t, runner.lifecycle.Transition(lifecycle.Ready))
+	return runner
+}
+
+func TestObserverDrain(t *testing.T) {
+	t.Parallel()
+	t.Run("started runner", func(t *testing.T) {
+		t.Parallel()
+		rec := &stubObserver{}
+		runner := newObservedDrainRunner(t, rec)
+		runner.inflight.Add()
+		drainDone := make(chan error, 1)
+		go func() { drainDone <- runner.Drain(context.Background()) }()
+		rec.waitFor(t, 2*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
+			return len(rec.startsOf(ObserverDrain)) == 1
+		})
+		start := rec.startsOf(ObserverDrain)[0]
+		require.Equal(t, 1, start.Drain.InFlight)
+		require.Equal(t, 5*time.Second, start.Drain.Timeout)
+		runner.inflight.Done()
+		close(runner.done)
+		require.NoError(t, waitCh(t, drainDone, 2*time.Second, "Drain"))
+		finish := rec.finishesOf(ObserverDrain)[0]
+		require.Equal(t, ObserverOutcomeOK, finish.Outcome)
+		require.Equal(t, 1, finish.Drain.Drained)
+		require.Equal(t, 0, finish.Drain.Remaining)
+	})
+	t.Run("not started records nothing", func(t *testing.T) {
+		t.Parallel()
+		rec := &stubObserver{}
+		runner := newObservedDrainRunner(t, rec)
+		runner.started = false
+		require.NoError(t, runner.Drain(context.Background()))
+		require.Empty(t, rec.startsOf(ObserverDrain))
+		require.Empty(t, rec.finishesOf(ObserverDrain))
+	})
+	t.Run("context ends first", func(t *testing.T) {
+		t.Parallel()
+		rec := &stubObserver{}
+		runner := newObservedDrainRunner(t, rec)
+		runner.inflight.Add()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.ErrorIs(t, runner.Drain(ctx), context.Canceled)
+		finish := rec.finishesOf(ObserverDrain)[0]
+		require.Equal(t, ObserverOutcomeError, finish.Outcome)
+		require.Equal(t, errorClassOf(context.Canceled), finish.ErrorClass)
+	})
+}
+
+var errBindingObserverBound = errors.New("observer already bound")
+
+// bindingObserver counts every unbind and is deliberately not idempotent, so a double release shows
+// in unbinds.
+type bindingObserver struct {
+	stubObserver
+	bindErr               error
+	unbindStarted         chan struct{}
+	unbindRelease         chan struct{}
+	bindMu                sync.Mutex
+	bound                 bool
+	binds                 int
+	unbinds               int
+	boundAtDriverSelected []bool
+}
+
+func (o *bindingObserver) BindClient() (func(), error) {
+	o.bindMu.Lock()
+	defer o.bindMu.Unlock()
+	if o.bindErr != nil {
+		return nil, o.bindErr
+	}
+	if o.bound {
+		return nil, errBindingObserverBound
+	}
+	o.bound = true
+	o.binds++
+	return func() {
+		if o.unbindStarted != nil {
+			close(o.unbindStarted)
+			<-o.unbindRelease
+		}
+		o.bindMu.Lock()
+		defer o.bindMu.Unlock()
+		o.bound = false
+		o.unbinds++
+	}, nil
+}
+
+func (o *bindingObserver) Record(event PointEvent) {
+	if event.Kind == ObserverDriverSelected {
+		o.bindMu.Lock()
+		o.boundAtDriverSelected = append(o.boundAtDriverSelected, o.bound)
+		o.bindMu.Unlock()
+	}
+	o.stubObserver.Record(event)
+}
+
+func (o *bindingObserver) requireState(t *testing.T, wantBound bool, wantBinds, wantUnbinds int) {
+	t.Helper()
+	o.bindMu.Lock()
+	defer o.bindMu.Unlock()
+	require.Equal(t, wantBound, o.bound)
+	require.Equal(t, wantBinds, o.binds)
+	require.Equal(t, wantUnbinds, o.unbinds)
+}
+
+func TestObserverBinder(t *testing.T) {
+	t.Parallel()
+	open := func(t *testing.T, cfg Config, rec Observer, opts ...Option) (*Client, error) {
+		client, err := New(context.Background(), cfg, append([]Option{WithDriver(&stubDriver{}), WithObserver(rec)}, opts...)...)
+		if err == nil {
+			t.Cleanup(func() { _ = client.Close(context.Background()) })
+		}
+		return client, err
+	}
+	t.Run("refusal opens nothing", func(t *testing.T) {
+		t.Parallel()
+		errRefused := errors.New("observer refused")
+		rec := &bindingObserver{bindErr: errRefused}
+		d := &stubDriver{}
+		client, err := open(t, testClientConfig(t), rec, WithDriver(d))
+		require.Nil(t, client)
+		require.ErrorIs(t, err, errRefused)
+		require.ErrorContains(t, err, "brokerkit: bind observer: ")
+		require.Empty(t, d.opens())
+		require.Empty(t, rec.orders())
+	})
+	t.Run("not called on validation failure", func(t *testing.T) {
+		t.Parallel()
+		missingCodec := testClientConfig(t)
+		missingCodec.Codec.Default = "missing"
+		missingEnv := testClientConfig(t)
+		missingEnv.Env = ""
 		for _, tc := range []struct {
-			name       string
-			enqueuedAt time.Time
-			source     driver.EnqueueSource
-			wantAt     time.Time
-			wantSource EnqueuedAtSource
+			name string
+			cfg  Config
+			opts []Option
 		}{
-			{"zero producer", time.Time{}, driver.EnqueueSourceProducer, time.Time{}, EnqueuedAtUnknown},
-			{"unknown", stamp, driver.EnqueueSource(0), stamp, EnqueuedAtUnknown},
-			{"producer", stamp, driver.EnqueueSourceProducer, stamp, EnqueuedAtProducer},
-			{"broker", stamp, driver.EnqueueSourceBroker, stamp, EnqueuedAtBroker},
-			{"out of range", stamp, driver.EnqueueSource(99), stamp, EnqueuedAtUnknown},
+			{"option error", testClientConfig(t), []Option{WithLogger(nil)}},
+			{"invalid config", missingEnv, nil},
+			{"unregistered codec", missingCodec, nil},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				rec := &stubObserver{}
-				_, runner, _ := successorObserverRunner(t, &dispatchProducer{}, rec, nil)
-				ch := make(chan delivery, 1)
-				require.True(t, enqueueDelivery(runner, context.Background(), ch, driver.InboundMessage{EnqueuedAt: tc.enqueuedAt, EnqueuedAtSource: tc.source}))
-				<-ch
-				runner.inflight.Done()
-				recv := rec.pointsOf(ObserverDeliveryReceived)
-				require.Len(t, recv, 1)
-				require.True(t, recv[0].EnqueuedAt.Equal(tc.wantAt))
-				require.Equal(t, tc.wantSource, recv[0].EnqueuedAtSource)
+				rec := &bindingObserver{}
+				_, err := open(t, tc.cfg, rec, tc.opts...)
+				require.Error(t, err)
+				rec.requireState(t, false, 0, 0)
 			})
 		}
+	})
+	t.Run("rolls back failed New", func(t *testing.T) {
+		t.Parallel()
+		failAdmin := &stubAdmin{onEnsureTopology: func(context.Context, driver.TopologySpec) (driver.TopologyDiff, error) {
+			return driver.TopologyDiff{}, errors.New("topology boom")
+		}}
+		for _, tc := range []struct {
+			name string
+			drv  driver.Driver
+		}{
+			{"open error", &stubDriver{onOpen: func(context.Context, driver.Config) (driver.Conn, error) { return nil, errors.New("open boom") }}},
+			{"nil conn", &stubDriver{onOpen: func(context.Context, driver.Config) (driver.Conn, error) { return nil, nil }}},
+			{"topology without admin", &dispatchDriver{conn: &dispatchConn{}}},
+			{"topology error", &stubDriver{conn: &stubConn{admin: failAdmin}}},
+			{"topology and close error", &stubDriver{conn: &stubConn{admin: failAdmin, onClose: func(context.Context) error { return errors.New("close boom") }}}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := &bindingObserver{}
+				client, err := open(t, testClientConfig(t), rec, WithDriver(tc.drv), WithPublishTopics("orders.created"))
+				require.Error(t, err)
+				require.Nil(t, client)
+				rec.requireState(t, false, 1, 1)
+				require.Empty(t, rec.pointsOf(ObserverDriverSelected))
+			})
+		}
+	})
+	t.Run("bound from before driver_selected until close", func(t *testing.T) {
+		t.Parallel()
+		rec := &bindingObserver{}
+		client, err := open(t, testClientConfig(t), rec)
+		require.NoError(t, err)
+		require.Equal(t, []bool{true}, rec.boundAtDriverSelected)
+		_, err = open(t, testClientConfig(t), rec)
+		require.ErrorIs(t, err, errBindingObserverBound)
+		rec.requireState(t, true, 1, 0)
+		for range 2 {
+			require.NoError(t, client.Close(context.Background()))
+			rec.requireState(t, false, 1, 1)
+		}
+	})
+	t.Run("without binder is shareable", func(t *testing.T) {
+		t.Parallel()
+		rec := &stubObserver{}
+		for range 2 {
+			_, err := open(t, testClientConfig(t), rec)
+			require.NoError(t, err)
+		}
+		require.Len(t, rec.pointsOf(ObserverDriverSelected), 2)
 	})
 }

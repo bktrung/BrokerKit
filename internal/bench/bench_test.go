@@ -30,61 +30,23 @@ func (stubDriver) Open(context.Context, driver.Config) (driver.Conn, error) {
 	return nil, errors.New("bench: stub driver does not open")
 }
 
-// TestNewRefusesNegativePrefetch proves the harness refuses an in-flight budget
-// that cannot mean anything. A negative prefetch is not a shape any
-// subscription can have, so a caller who passes one has a defect, and
-// measuring a budget the caller did not configure would put a wrong shape
-// beside a real number.
-func TestNewRefusesNegativePrefetch(t *testing.T) {
-	t.Parallel()
-	_, err := New(stubDriver{}, Config{
-		Namespace:  "bench-prefetch-negative",
-		Messages:   1,
-		Publishers: 1,
-		Prefetch:   -1,
-		Timeout:    time.Second,
-	})
-	if err == nil {
-		t.Fatal("bench.New accepted a negative prefetch")
-	}
+// newStubHarness builds a harness over a driver that never opens.
+func newStubHarness(cfg Config) (*Harness, error) {
+	cfg.Namespace, cfg.Messages, cfg.Publishers, cfg.Timeout = "bench-config", 1, 1, time.Second
+	return New(stubDriver{}, cfg)
 }
 
-// TestSubscriptionCarriesConfiguredPrefetch proves the setting reaches the
-// subscription the harness builds, which is the only place it can act: the
-// core resolves the subscription's own budget, caps it by the subscription's
-// lane capacities, and hands the driver what it resolved.
-//
-// The zero case is the other half of the same claim. A harness that passed the
-// value the package ships with would keep measuring that value after it
-// changed, so a measurement that configures nothing has to pass nothing.
-func TestSubscriptionCarriesConfiguredPrefetch(t *testing.T) {
+// A shape no subscription can have must not reach a broker: its number would
+// describe something the caller did not ask for.
+func TestNewRefusesImpossibleShapes(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name     string
-		prefetch int
-		want     int
-	}{
-		{name: "configured", prefetch: 100, want: 100},
-		{name: "unset keeps the shipped default", prefetch: 0, want: 0},
+	for name, cfg := range map[string]Config{
+		"negative prefetch":  {Prefetch: -1},
+		"duplicate priority": {Priorities: []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityHigh}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			harness, err := New(stubDriver{}, Config{
-				Namespace:   "bench-prefetch-carry",
-				Messages:    1,
-				Publishers:  1,
-				Concurrency: 16,
-				Prefetch:    tc.prefetch,
-				Timeout:     time.Second,
-			})
-			if err != nil {
-				t.Fatalf("bench.New: %v", err)
-			}
-			sub := (&run{h: harness, m: modeConsume}).subscription()
-			if sub.Prefetch != tc.want {
-				t.Fatalf("subscription prefetch = %d, want %d", sub.Prefetch, tc.want)
-			}
-		})
+		if _, err := newStubHarness(cfg); err == nil {
+			t.Errorf("bench.New accepted a %s", name)
+		}
 	}
 }
 
@@ -505,68 +467,37 @@ func TestQueueTypeReachesTheDriver(t *testing.T) {
 	}
 }
 
-// TestSubscriptionCarriesConfiguredPriorities proves how many destinations a
-// measurement opens, which is what the priority set decides: the core derives
-// one destination per topic and priority, and the client config a measurement
-// runs on declares the same set, so the destinations it consumes are the ones
-// its topology covers.
-//
-// The zero case is the other half of the same claim, for the reason the
-// prefetch test gives: a harness that named a set of its own would keep
-// measuring it after the package's own default changed.
-func TestSubscriptionCarriesConfiguredPriorities(t *testing.T) {
+// The configured shape reaches the subscription and the declared topology. What
+// is left unset stays unset, so a run measures the package's current defaults.
+func TestSubscriptionCarriesTheConfiguredShape(t *testing.T) {
 	t.Parallel()
+	highLow := []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityLow}
 	for _, tc := range []struct {
-		name       string
-		priorities []brokerkit.Priority
-		want       []brokerkit.Priority
+		name           string
+		cfg            Config
+		wantPrefetch   int
+		wantPriorities []brokerkit.Priority
 	}{
-		{
-			name:       "configured",
-			priorities: []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityLow},
-			want:       []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityLow},
-		},
-		{name: "unset keeps one lane", want: []brokerkit.Priority{lane}},
+		{name: "configured", cfg: Config{Concurrency: 16, Prefetch: 100, Priorities: highLow}, wantPrefetch: 100, wantPriorities: highLow},
+		{name: "unset", wantPriorities: []brokerkit.Priority{lane}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			harness, err := New(stubDriver{}, Config{
-				Namespace:  "bench-priorities",
-				Messages:   1,
-				Publishers: 1,
-				Priorities: tc.priorities,
-				Timeout:    time.Second,
-			})
+			harness, err := newStubHarness(tc.cfg)
 			if err != nil {
 				t.Fatalf("bench.New: %v", err)
 			}
 			sub := (&run{h: harness, m: modeConsume}).subscription()
-			if !slices.Equal(sub.Priorities, tc.want) {
-				t.Fatalf("subscription priorities = %v, want %v", sub.Priorities, tc.want)
+			if sub.Prefetch != tc.wantPrefetch {
+				t.Fatalf("subscription prefetch = %d, want %d", sub.Prefetch, tc.wantPrefetch)
 			}
-			if got := harness.clientConfig().Topology.Priorities; !slices.Equal(got, tc.want) {
-				t.Fatalf("declared topology priorities = %v, want %v", got, tc.want)
+			if !slices.Equal(sub.Priorities, tc.wantPriorities) {
+				t.Fatalf("subscription priorities = %v, want %v", sub.Priorities, tc.wantPriorities)
+			}
+			if got := harness.clientConfig().Topology.Priorities; !slices.Equal(got, tc.wantPriorities) {
+				t.Fatalf("declared topology priorities = %v, want %v", got, tc.wantPriorities)
 			}
 		})
-	}
-}
-
-// TestNewRefusesDuplicatePriority proves the harness refuses a priority set
-// that would ask for one destination twice: the core derives a destination per
-// entry, and every adapter refuses a duplicate destination, so the shape is a
-// defect wherever it comes from and a measurement must not reach a broker with
-// it.
-func TestNewRefusesDuplicatePriority(t *testing.T) {
-	t.Parallel()
-	_, err := New(stubDriver{}, Config{
-		Namespace:  "bench-priorities-duplicate",
-		Messages:   1,
-		Publishers: 1,
-		Priorities: []brokerkit.Priority{brokerkit.PriorityHigh, brokerkit.PriorityHigh},
-		Timeout:    time.Second,
-	})
-	if err == nil {
-		t.Fatal("bench.New accepted a priority set naming one priority twice")
 	}
 }
 

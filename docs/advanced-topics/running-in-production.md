@@ -25,9 +25,13 @@ Set `topology.policy: verify` (or `none`) and provision destinations before star
 Use `Client.Ready` for readiness. It is nil only while `Client.Health` is nil and
 every registered subscription's runner has admitted a consumer, so a process that
 has not attached its consumer yet, or one rebuilding a connection, stays out of
-the traffic pool. `Client.Health` is the liveness-side check: it reports a client
+the traffic pool. It also fails while a subscription
+[waits to publish a retry or dead-letter copy](/advanced-topics/failure-handling#when-a-copy-cannot-be-published).
+Alert on that: the subscription handles nothing new until someone fixes the
+destination. `Client.Health` is the liveness-side check: it reports a client
 that no longer takes work and any subscription that stopped, and it pings the
-current broker connection.
+current broker connection. It stays nil during such a wait, because a restart
+would only repeat finished work.
 
 ```go
 func probeHandler(client *brokerkit.Client) http.Handler {

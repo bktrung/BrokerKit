@@ -12,6 +12,7 @@ import (
 )
 
 func TestConformance(t *testing.T) {
+	t.Parallel()
 	requireBroker(t)
 	conformance.Run(t, conformance.Suite{
 		Driver:           Driver{},

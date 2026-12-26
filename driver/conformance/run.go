@@ -39,17 +39,17 @@ func realTimer(duration time.Duration) *time.Timer {
 }
 
 // deliveryCeiling returns how many of want deliveries a driver may hold unsettled
-// at once when a check's traffic reaches the given number of partitions. Only
-// ScalingPartitionBound says one consumer holds one delivery per partition, and only
-// OrderedByKey lets a key count stand for a partition count, so a driver that lacks
-// either declaration keeps want.
+// at once when a check's traffic reaches the given number of partitions. Ordering by
+// partition allows one per partition, and so does a driver that declares
+// Suite.OnePerPartition. Otherwise the other orderings allow want, as long as the check's
+// records do not share a key under ordering by key.
 //
 // Checks derive their count here because the port does not expose a partition count.
 // Asking for more than the placement allows would fail on the placement, not on the
 // behavior under test. Some callers compare the result with the inspector for
 // equality, so partitions must be exact and at least one.
-func deliveryCeiling(capabilities driver.Capabilities, partitions, want int) int {
-	if capabilities.OrderedByKey && capabilities.ConsumerScaling == driver.ScalingPartitionBound {
+func (g *groupContext) deliveryCeiling(ordering driver.Ordering, partitions, want int) int {
+	if ordering == driver.OrderingPartition || g.onePerPartition {
 		return min(want, partitions)
 	}
 	return want
@@ -229,17 +229,17 @@ func runProfile(
 	if err != nil {
 		t.Fatalf("inspect baseline: %v", err)
 	}
-	// A partition-bound driver decides this destination's partition count, and one
-	// partition cannot admit a second record before the first settles. Such a driver is
-	// asked for one record. That loses coverage: only two records show that Ready and
-	// Unsettled are sums.
+	// Two records show that Ready and Unsettled are sums. They share a key, so that on a
+	// partitioned broker the second is finished behind the first. A driver that keeps one message per
+	// partition outstanding cannot hold the second, so it gets one record and that coverage is lost.
 	n := 2
-	if factoryCapabilities.ConsumerScaling == driver.ScalingPartitionBound {
+	if suite.OnePerPartition {
 		n = 1
 	}
 	for i := range n {
 		if err := producer.Publish(ctx, driver.OutboundMessage{
 			Destination: destination,
+			Key:         []byte("probe"),
 			Body:        []byte{byte(i)},
 		}); err != nil {
 			t.Fatalf("publish inspector probe %d: %v", i, err)
@@ -276,17 +276,26 @@ func runProfile(
 	if err != nil {
 		t.Fatalf("inspect after receive: %v", err)
 	}
-	for i := range messages {
-		if err := messages[i].Settle.Ack(ctx); err != nil {
-			t.Fatalf("settle inspector probe %d: %v", i, err)
+	afterSecond := afterReceive
+	if n == 2 {
+		if err := messages[1].Settle.Ack(ctx); err != nil {
+			t.Fatalf("settle the second inspector probe: %v", err)
 		}
+		messages = messages[:1]
+		afterSecond, err = inspect(ctx, destination)
+		if err != nil {
+			t.Fatalf("inspect after the second record settled: %v", err)
+		}
+	}
+	if err := messages[0].Settle.Ack(ctx); err != nil {
+		t.Fatalf("settle the first inspector probe: %v", err)
 	}
 	messages = messages[:0]
 	afterSettle, err := inspect(ctx, destination)
 	if err != nil {
 		t.Fatalf("inspect after settle: %v", err)
 	}
-	if validationErr := validateInspectorDelta(before, afterPublish, afterReceive, afterSettle, n); validationErr != nil {
+	if validationErr := validateInspectorDelta(before, afterPublish, afterReceive, afterSecond, afterSettle, n); validationErr != nil {
 		t.Fatalf("Inspect self-check: %v", validationErr)
 	}
 
@@ -321,6 +330,7 @@ func runProfile(
 				checkNames: make(map[string]struct{}),
 				skips:      make(map[string]string), deadline: deadline,
 				runID: runID, destinations: named, stabilityWindow: cmp.Or(suite.StabilityWindow, defaultStabilityWindow),
+				onePerPartition: suite.OnePerPartition,
 			}
 			entry.run(groupResult)
 		})

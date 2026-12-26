@@ -51,8 +51,10 @@ func (g *groupContext) optionalMaintenance() driver.Maintenance {
 	return maintenance
 }
 
+// waitTimeout is a variable so that this package's own tests of broken drivers do not wait it out.
+var waitTimeout = 5 * time.Second
+
 const (
-	waitTimeout  = 5 * time.Second
 	waitInterval = 5 * time.Millisecond
 
 	// The stability window only needs to outlast the next dispatch, which is the mechanism
@@ -287,6 +289,18 @@ func receiveMessage(t *testing.T, group *groupContext, consumer driver.Consumer)
 		}
 	})
 	return received
+}
+
+// receiveWithin returns a delivery that arrives within window, if any does.
+func receiveWithin(group *groupContext, consumer driver.Consumer, window time.Duration) (driver.InboundMessage, bool) {
+	ctx, cancel := context.WithTimeout(group.ctx, window)
+	defer cancel()
+	select {
+	case message, ok := <-consumer.Messages():
+		return message, ok
+	case <-ctx.Done():
+		return driver.InboundMessage{}, false
+	}
 }
 
 // waitFor retries condition until it holds or the deadline passes, and reports

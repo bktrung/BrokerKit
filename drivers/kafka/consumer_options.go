@@ -67,6 +67,10 @@ const (
 	defaultKafkaRebalanceTimeout            = 60 * time.Second
 	defaultKafkaRebalanceDrainTimeout       = 25 * time.Second
 	fetchMaxWaitOption                      = "kafka.fetchMaxWait"
+	// defaultKafkaMaxUncommittedSpan is how much finished work a crash may repeat per partition.
+	defaultKafkaMaxUncommittedSpan int64 = 2000
+	maxKafkaMaxUncommittedSpan     int64 = 1_000_000
+	maxUncommittedSpanOption             = "kafka.maxUncommittedSpan"
 )
 
 // resolveFetchMaxBytes refuses values above 32 bits because the wire field is an int32 and would
@@ -98,6 +102,21 @@ func resolveFetchMaxWait(options map[string]string) (time.Duration, error) {
 		)
 	}
 	return wait, nil
+}
+
+func resolveMaxUncommittedSpan(options map[string]string) (int64, error) {
+	value, ok := options[maxUncommittedSpanOption]
+	if !ok {
+		return defaultKafkaMaxUncommittedSpan, nil
+	}
+	span, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || span < 1 || span > maxKafkaMaxUncommittedSpan {
+		return 0, fmt.Errorf(
+			"kafka: invalid %s %q; must be a whole number from 1 to %d",
+			maxUncommittedSpanOption, value, maxKafkaMaxUncommittedSpan,
+		)
+	}
+	return span, nil
 }
 
 func resolveSessionTimeout(options map[string]string) (time.Duration, error) {

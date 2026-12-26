@@ -271,8 +271,8 @@ func runFailure(group *groupContext) {
 		mustPublish(t, group, producer, name)
 		first := receiveMessage(t, group, consumer)
 		injectFailure(t, group, FaultConnectionDrop)
-		if err := first.Settle.Nack(group.ctx, driver.NackOptions{Requeue: true}); !errors.Is(err, driver.ErrAlreadySettled) {
-			t.Fatalf("stale settlement error=%v, want ErrAlreadySettled", err)
+		if err := first.Settle.Nack(group.ctx, driver.NackOptions{Requeue: true}); !errors.Is(err, driver.ErrAlreadySettled) && !errors.Is(err, driver.ErrDeliveryLost) {
+			t.Fatalf("stale settlement error=%v, want ErrAlreadySettled or ErrDeliveryLost", err)
 		}
 		ackMessage(t, group, receiveMessage(t, group, consumer))
 		group.record(BehaviorEvent{ID: "failure-settlement-sentinel", Outcome: "wrapped", FinalDestination: name})

@@ -39,7 +39,7 @@ KAFKA_PORT ?= 19092
 KAFKA_PROJECT ?= docker
 KAFKA_COMPOSE := KAFKA_PORT=$(KAFKA_PORT) $(CONTAINER_CLI) compose --project-name "$(KAFKA_PROJECT)" -f docker/docker-compose.yml
 
-.PHONY: build format format-check test-fast coverage-split test lint vulncheck otlp-boundary verify-agnostic verify-self-contained check-fixture check-doc-source-links check-observer-events check-api-diff record-api-diff-baseline
+.PHONY: build format format-check test-fast coverage-split test lint vulncheck otlp-boundary kafka-stress test-tools verify-agnostic verify-self-contained check-fixture check-doc-source-links check-observer-events check-api-diff record-api-diff-baseline
 
 ## build: compile all packages with reproducible build flags.
 build:
@@ -80,6 +80,15 @@ test:
 ## otlp-boundary: run the OTLP metric export boundary test in its isolated tool module.
 otlp-boundary:
 	cd tools/otlpboundary && go test -count=1 -v ./...
+
+## kafka-stress: run the Kafka driver against an in-process fake broker while members join, leave
+## and crash. The tests mostly wait, so many run at once whatever the number of CPUs. Set
+## BROKERKIT_RATE=1 to measure throughput as well, on an idle machine.
+kafka-stress:
+	cd tools/kafkastress && go test -race -count=1 -parallel 32 -v ./...
+
+## test-tools: run the tests of the tools modules that CI requires.
+test-tools: otlp-boundary kafka-stress
 
 ## vulncheck: scan the root and tools modules for known vulnerabilities.
 vulncheck:
@@ -311,12 +320,9 @@ test-rabbitmq: broker-up broker-smoke
 	$(RABBITMQ_TEST_ENV) go test -race -count=1 -tags integration -timeout 20m ./drivers/rabbitmq/...
 
 ## test-rabbitmq-driver: run the RabbitMQ driver suite without the conformance
-## suite, which test-rabbitmq-conformance runs separately. The conformance suite
-## is not behind its own switch the way the Kafka one is, so CI selects the two
-## halves with -skip and -run rather than with an environment variable. An
-## explicit timeout keeps a stalled broker wait from reaching Go's default
-## deadline and emitting a misleading goroutine dump; broker-free tests do not
-## wait on a broker.
+## suite, which test-rabbitmq-conformance runs separately. An explicit timeout
+## keeps a stalled broker wait from reaching Go's default deadline and emitting a
+## misleading goroutine dump; broker-free tests do not wait on a broker.
 test-rabbitmq-driver: broker-up broker-smoke
 	$(RABBITMQ_TEST_ENV) go test -race -count=1 -tags integration -skip '^TestConformance$$' -timeout 20m ./drivers/rabbitmq/...
 
@@ -354,7 +360,7 @@ test-driver-flip: kafka-up broker-up broker-smoke
 	go test -v -count=1 -tags integration -run TestDriverFlipAcceptance -timeout 45m ./examples/acceptance/
 
 ## test-kafka-conformance: run both Kafka conformance profiles against the fixture.
-## This takes about 7 minutes and requires a live Kafka broker; the integration tag
+## This takes about 2 minutes and requires a live Kafka broker; the integration tag
 ## makes it required.
 test-kafka-conformance: kafka-up
 	BROKERKIT_KAFKA_ENDPOINT=$${BROKERKIT_KAFKA_ENDPOINT:-localhost:$(KAFKA_PORT)} go test -v -count=1 -tags integration -run TestConformance -timeout 20m ./drivers/kafka/...

@@ -665,7 +665,10 @@ func (c *conn) consumerAdmissionLocked(cfg driver.ConsumerConfig) error {
 	if c.closed || c.closing || c.amqp.IsClosed() {
 		return classify("consumer", driver.KindTransient, amqp.ErrClosed)
 	}
-	if cfg.Exclusive {
+	if cfg.Ordering == driver.OrderingPartition {
+		return classify("consumer", driver.KindFatal, fmt.Errorf("%w: a RabbitMQ queue has no partitions to order by", driver.ErrUnsupported))
+	}
+	if cfg.Ordering != driver.OrderingNone {
 		for _, destination := range cfg.Destinations {
 			for active := range c.active {
 				if active.byName[destination] != nil {
@@ -675,7 +678,7 @@ func (c *conn) consumerAdmissionLocked(cfg driver.ConsumerConfig) error {
 		}
 	}
 	for active := range c.active {
-		if !active.cfg.Exclusive {
+		if active.cfg.Ordering == driver.OrderingNone {
 			continue
 		}
 		for _, destination := range cfg.Destinations {

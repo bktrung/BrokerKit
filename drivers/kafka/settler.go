@@ -13,168 +13,163 @@ import (
 	"github.com/bktrung/brokerkit/driver"
 )
 
-// settler settles one delivery. It keeps the tracker the delivery was admitted under. A revoke
-// drops that tracker, so a settlement that arrives after the partition moved fails with
-// ErrRevoked, even if this consumer owns the partition again.
+// settler settles one hand-out of a record. It keeps the ownership the record was handed out under,
+// so a settlement that arrives after the partition moved fails with ErrRevoked, even if this
+// consumer owns the partition again.
 type settler struct {
-	owner   *consumer
-	record  *kgo.Record
-	tracker *ackTracker // guarded by owner.mu
-	key     partitionKey
-	mu      sync.Mutex
-	settled bool
+	owner *consumer
+	own   *ownership
+	entry *entry
+
+	mu   sync.Mutex // covers one whole call, and is taken before owner.mu
+	done bool       // the caller got a final result
+
+	// The fields below are guarded by owner.mu.
+	started  bool
+	lost     bool // Start failed
+	acked    bool // the record is finished; what remains is storing its position
+	released bool // the slot was given back
 }
 
-func (s *settler) completeRevocation() {
-	c := s.owner
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.settlers[s.key] == s {
-		c.completeSettlementLocked(s, false)
-		// The partition may be owned again with a delayed head whose hold this
-		// just cleared. No handOff follows a revoked settlement, so only the
-		// poll loop can look at that head again.
-		c.wakePollLocked()
-	}
-}
+var (
+	_ driver.Settler = (*settler)(nil)
+	_ driver.Starter = (*settler)(nil)
+)
 
-// commitRecord commits the offset after this record. Caller holds s.mu.
-func (s *settler) commitRecord(ctx context.Context, operation string) error {
-	err := s.tracker.Ack(s.record.Offset, func(point int64) error {
-		return s.owner.commitOffset(ctx, s.key, s.tracker, point)
-	})
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, ErrRevoked):
-		s.completeRevocation()
-		return classify(operation, driver.KindFatal, ErrRevoked)
-	case errors.Is(err, errAckTrackerAlreadySettled):
-		return classify(operation, driver.KindFatal, driver.ErrAlreadySettled)
-	default:
-		return classify(operation, kafkaErrorKind(err), err)
-	}
-}
-
-// Ack acknowledges this delivery and commits the offset after its record.
-func (s *settler) Ack(ctx context.Context) error {
-	return s.settle(ctx, "ack", false)
-}
-
-// Nack either commits and discards a record or requeues it at the head of its partition queue. A
-// requeue does not commit, so if this consumer loses the partition before the redelivery
-// settles, the next owner redelivers the record.
-func (s *settler) Nack(ctx context.Context, options driver.NackOptions) error {
-	return s.settle(ctx, "nack", options.Requeue)
-}
-
-func (s *settler) settle(ctx context.Context, operation string, requeue bool) error {
-	if err := ctx.Err(); err != nil {
-		return classify(operation, driver.KindTransient, err)
-	}
+// Start claims the delivery. It fails once a revoke has begun: the revoke waits for started
+// deliveries only, so one that starts later would run beside the partition's next owner.
+func (s *settler) Start() error {
 	c := s.owner
 	s.mu.Lock()
-	if s.settled {
-		s.mu.Unlock()
-		return classify(operation, driver.KindFatal, driver.ErrAlreadySettled)
-	}
-	if requeue {
-		contended := c.requeue(s)
-		s.mu.Unlock()
-		if !contended {
-			c.handOff(s.key)
-		}
+	defer s.mu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case s.started:
 		return nil
-	}
-	if err := s.commitRecord(ctx, operation); err != nil {
-		s.mu.Unlock()
-		return err
-	}
-	if operation == "nack" {
-		c.conn.log().Warn("discarding Kafka record", "topic", s.record.Topic, "partition", s.record.Partition, "offset", s.record.Offset)
-	}
-	contended := c.completeSettlement(s)
-	s.mu.Unlock()
-	// Hand off only after s.mu is released: handOff takes deliveryMu, and a settler's lock has
-	// no place in that lock order.
-	if !contended {
-		c.handOff(s.key)
+	case s.lost || s.own.revoking || s.own.closed:
+		s.lost = true
+		c.releaseLocked(s)
+		c.admitAfterLocked(s.own.key)
+		return classify("start", driver.KindFatal, ErrRevoked)
+	case !s.released:
+		s.started = true
+		s.own.running++
 	}
 	return nil
 }
 
-// requeue returns the record to its partition's head while this ownership still holds it. In
-// every other case the offset stays uncommitted and the ownership in force fetches the record
-// itself. A copy queued here would then be admitted as a requeue with no slot behind it, and a
-// slot kept for it would never be released.
-//
-// The requeue and the settlement share one critical section so a concurrent revoke sees either
-// both or neither.
-func (c *consumer) requeue(s *settler) (contended bool) {
+// Ack marks the record as finished. When that moves the commit point past the record, Ack waits until
+// the broker has stored it. Otherwise an earlier record is still unfinished, and Ack returns at once.
+func (s *settler) Ack(ctx context.Context) error {
+	return s.finish(ctx, "ack")
+}
+
+// Nack either discards the record, which commits like Ack, or puts it back ahead of every record
+// that was not handed out yet. A requeue does not commit, so if this consumer loses the partition
+// first, the next owner delivers the record.
+func (s *settler) Nack(ctx context.Context, options driver.NackOptions) error {
+	if options.Requeue {
+		return s.requeue(ctx)
+	}
+	return s.finish(ctx, "nack")
+}
+
+func (s *settler) finish(ctx context.Context, operation string) error {
+	if err := ctx.Err(); err != nil {
+		return classify(operation, driver.KindTransient, err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done {
+		return classify(operation, driver.KindFatal, driver.ErrAlreadySettled)
+	}
+	c, o := s.owner, s.own
 	c.mu.Lock()
-	keep := !c.draining && c.owned[s.key] && c.trackers[s.key] == s.tracker
-	if keep {
-		c.requeueLocked(s)
+	if !s.acked {
+		if s.lost || o.closed {
+			s.done = true
+			c.releaseLocked(s)
+			c.admitAfterLocked(o.key)
+			c.mu.Unlock()
+			return classify(operation, driver.KindFatal, ErrRevoked)
+		}
+		s.acked = true
+		o.settle(s.entry)
+		c.releaseLocked(s)
+		c.admitAfterLocked(o.key)
 	}
-	if c.beforeRequeueCompletion != nil {
-		c.beforeRequeueCompletion()
-	}
-	contended = c.completeSettlementLocked(s, keep)
+	stored := o.point().offset <= s.entry.offset
 	c.mu.Unlock()
-	return contended
+	if !stored {
+		err := c.await(ctx, o, s.entry.offset)
+		if errors.Is(err, ErrRevoked) {
+			s.done = true
+			return classify(operation, driver.KindFatal, ErrRevoked)
+		}
+		if err != nil {
+			return classify(operation, kafkaErrorKind(err), err)
+		}
+	}
+	s.done = true
+	if operation == "nack" {
+		c.conn.log().Warn("discarding Kafka record", "topic", o.key.destination, "partition", o.key.partition, "offset", s.entry.offset)
+	}
+	return nil
 }
 
-func (c *consumer) abortSettler(s *settler) {
+func (s *settler) requeue(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return classify("nack", driver.KindTransient, err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, o := s.owner, s.own
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.completeSettlementLocked(s, false)
+	if s.done || s.acked {
+		// The record is finished, and the next commit may already cover it.
+		return classify("nack", driver.KindFatal, driver.ErrAlreadySettled)
+	}
+	s.done = true
+	if !o.closed {
+		o.requeue(s.entry)
+	}
+	c.releaseLocked(s)
+	c.admitAfterLocked(o.key)
+	return nil
 }
 
-func (c *consumer) completeSettlement(s *settler) (contended bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.completeSettlementLocked(s, false)
-}
-
-func (c *consumer) completeSettlementLocked(s *settler, keepSlot bool) (contended bool) {
-	contended = c.finishSettlerLocked(s, keepSlot)
-	c.leaveWhenSettledLocked()
-	return contended
-}
-
-func (c *consumer) finishSettlerLocked(s *settler, keepSlot bool) (contended bool) {
-	s.settled = true
-	c.clearHeadHoldLocked(s.key)
-	if c.settlers[s.key] == s {
-		delete(c.settlers, s.key)
-		if !keepSlot {
-			contended = c.releaseSlotsLocked(s.record.Topic, 1)
+// releaseLocked gives back what a delivery holds, once per delivery.
+func (c *consumer) releaseLocked(s *settler) {
+	if s.released {
+		return
+	}
+	s.released = true
+	o := s.own
+	o.outstanding--
+	c.unsettled[o.key.destination]--
+	c.admitted--
+	if s.started {
+		o.running--
+		if o.closed {
+			if c.leftover[o.key]--; c.leftover[o.key] <= 0 {
+				delete(c.leftover, o.key)
+			}
 		}
 	}
 	c.signalSettlerDoneLocked()
-	return contended
-}
-
-func (c *consumer) requeueLocked(s *settler) {
-	c.requeued[s.key]++
-	if c.pending == nil {
-		c.pending = make(map[partitionKey][]*kgo.Record)
-	}
-	c.pending[s.key] = append([]*kgo.Record{s.record}, c.pending[s.key]...)
-}
-
-func (c *consumer) commitOffset(ctx context.Context, key partitionKey, tracker *ackTracker, commitPoint int64) error {
-	return c.committer.commit(ctx, key, tracker, commitPoint, c.commitFn)
+	c.leaveWhenSettledLocked()
 }
 
 // sendCommits sends one OffsetCommit. A partition the response omits fails.
-func (c *consumer) sendCommits(ctx context.Context, points map[partitionKey]int64) map[partitionKey]error {
+func (c *consumer) sendCommits(ctx context.Context, points map[partitionKey]commitPoint) map[partitionKey]error {
 	offsets := make(map[string]map[int32]kgo.EpochOffset, 1)
 	for key, point := range points {
 		if offsets[key.destination] == nil {
 			offsets[key.destination] = make(map[int32]kgo.EpochOffset)
 		}
-		offsets[key.destination][key.partition] = kgo.EpochOffset{Epoch: -1, Offset: point}
+		offsets[key.destination][key.partition] = kgo.EpochOffset{Epoch: point.epoch, Offset: point.offset}
 	}
 	results := failAll(points, errCommitResponseMissing)
 	c.client.CommitOffsetsSync(ctx, offsets, func(_ *kgo.Client, _ *kmsg.OffsetCommitRequest, response *kmsg.OffsetCommitResponse, err error) {
@@ -194,25 +189,28 @@ func (c *consumer) sendCommits(ctx context.Context, points map[partitionKey]int6
 var errCommitResponseMissing = errors.New("kafka: offset commit response omitted the partition")
 
 func (c *consumer) signalSettlerDoneLocked() {
-	if c.settlerCh != nil {
-		select {
-		case c.settlerCh <- struct{}{}:
-		default:
-		}
+	select {
+	case c.settlerCh <- struct{}{}:
+	default:
 	}
 }
 
-// waitForSettlers waits until none of keys has an unsettled delivery, or until timeout.
-// Settlements signal settlerCh inside the critical section that removes the settler, so the
-// check cannot miss one.
-func (c *consumer) waitForSettlers(keys map[partitionKey]struct{}, timeout time.Duration) {
+// waitForHandlers waits until no started delivery of the ownerships is left, until another path has
+// closed them, or until timeout. Settlements signal settlerCh inside the critical section that
+// lowers the count, so the check cannot miss one.
+func (c *consumer) waitForHandlers(revoked []*ownership, timeout time.Duration) {
 	timer := c.clock.Timer(timeout)
 	defer timer.Stop()
 	for {
 		c.mu.Lock()
-		has := c.hasSettlersForLocked(keys)
+		running := 0
+		for _, o := range revoked {
+			if !o.closed {
+				running += o.running
+			}
+		}
 		c.mu.Unlock()
-		if !has {
+		if running == 0 {
 			return
 		}
 		select {
@@ -221,13 +219,4 @@ func (c *consumer) waitForSettlers(keys map[partitionKey]struct{}, timeout time.
 			return
 		}
 	}
-}
-
-func (c *consumer) hasSettlersForLocked(keys map[partitionKey]struct{}) bool {
-	for key := range keys {
-		if c.settlers[key] != nil {
-			return true
-		}
-	}
-	return false
 }

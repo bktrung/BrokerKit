@@ -83,7 +83,7 @@ and
 brokerkit_messaging_backlog_messages > 10
 ```
 
-Start with a floor of 10 messages. Check membership, assigned work, concurrency, paused destinations, handler latency, retry or dead-letter rates, and broker lag.
+Start with a floor of 10 messages. Check membership, assigned work, concurrency, paused destinations, handler latency, retry or dead-letter rates, and broker lag. On Kafka, the backlog includes finished records above an unfinished one, so set the floor above the lag that your slowest normal handler causes.
 
 ## Oldest message age
 
@@ -93,7 +93,7 @@ The oldest-age signal is meaningful when a broker supplies a trusted head timest
 brokerkit_messaging_backlog_oldest_age_seconds{messaging_system="brokerkit.kafka"} > 300
 ```
 
-Start at five minutes and tune it to the destination latency objective. Verify the Kafka timestamp setting, then check backlog by destination and group, partition assignment, consumer health, and handler latency.
+Start at five minutes and tune it to the destination latency objective. On topics without `LogAppendTime` this alert cannot fire; alert on the driver's [stuck-partition report](/advanced-topics/troubleshooting#a-kafka-partition-does-not-move) instead. Verify the Kafka timestamp setting, then check backlog by destination and group, partition assignment, consumer health, and handler latency.
 
 ## Handler latency near its timeout
 

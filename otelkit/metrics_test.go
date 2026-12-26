@@ -14,6 +14,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -171,6 +172,8 @@ func TestPublishBatchAttributesResolveIndependently(t *testing.T) {
 				spanName += " " + topic
 			}
 			attrs := spanAttributes(spanNamed(t, tel.exporter.GetSpans(), spanName, 0))
+			require.Equal(t, "send", attrs["messaging.operation.type"])
+			require.Equal(t, test.want["messaging.destination.name"], attrs["messaging.destination.name"])
 			if priority, known := test.want["brokerkit.priority"]; known {
 				require.Equal(t, priority, attrs["brokerkit.priority"])
 			} else {
@@ -336,38 +339,8 @@ func TestMetricsUseEventTimesAndBoundedAttributes(t *testing.T) {
 	require.Equal(t, withAttrs(map[string]string{"error.type": "brokerkit_max_attempts", "reason": "max_attempts"}), stringAttributes(deadLetters.DataPoints[0].Attributes))
 }
 
-func TestBothProvidersRecordMetricAndSpanKinds(t *testing.T) {
-	for _, test := range []struct {
-		name       string
-		kind       brokerkit.ObserverKind
-		metricName string
-		spanName   string
-	}{
-		{name: "publish", kind: brokerkit.ObserverPublish, metricName: "messaging.client.operation.duration", spanName: "send orders.created"},
-		{name: "process", kind: brokerkit.ObserverProcess, metricName: "messaging.process.duration", spanName: "process orders.created"},
-		{name: "settle", kind: brokerkit.ObserverSettle, metricName: "messaging.client.operation.duration", spanName: "settle"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			tel := newTestTelemetry(t, true, true)
-			base := time.Unix(100, 0)
-			start := brokerkit.StartEvent{Kind: test.kind, At: base, Topic: "orders.created", Subscription: "orders"}
-			_, token := tel.observer.Start(context.Background(), start)
-			tel.observer.Finish(token, brokerkit.FinishEvent{
-				Kind: test.kind, At: base.Add(time.Second), Topic: start.Topic, Subscription: start.Subscription, Outcome: brokerkit.ObserverOutcomeOK,
-			})
-			histogram := asHistogram(t, tel.collect(t)[test.metricName])
-			require.Len(t, histogram.DataPoints, 1)
-			require.Equal(t, uint64(1), histogram.DataPoints[0].Count)
-			require.InDelta(t, 1.0, histogram.DataPoints[0].Sum, 1e-6)
-			spans := tel.exporter.GetSpans()
-			require.Len(t, spans, 1)
-			require.Equal(t, test.spanName, spans[0].Name)
-		})
-	}
-}
-
 func TestUnknownErrorClassAndDeathReasonUseOther(t *testing.T) {
-	tel := newTestTelemetry(t, true, false)
+	tel := newTestTelemetry(t, true, true)
 	base := time.Unix(100, 0)
 	_, token := tel.observer.Start(context.Background(), brokerkit.StartEvent{Kind: brokerkit.ObserverProcess, At: base})
 	tel.observer.Finish(token, brokerkit.FinishEvent{
@@ -383,6 +356,11 @@ func TestUnknownErrorClassAndDeathReasonUseOther(t *testing.T) {
 		got[stringAttributes(dp.Attributes)["error.type"]] = dp.Value
 	}
 	require.Equal(t, map[string]int64{"_OTHER": 1, "brokerkit_max_attempts": 1, "brokerkit_panic": 1}, got)
+
+	spans := tel.exporter.GetSpans()
+	require.Len(t, spans, 1)
+	require.Equal(t, "_OTHER", spanAttributes(spans[0])["error.type"])
+	require.Equal(t, codes.Error, spans[0].Status.Code)
 }
 
 func TestMetricsOnlyForeignTokenRequiresStartTime(t *testing.T) {

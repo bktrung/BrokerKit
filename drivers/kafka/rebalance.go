@@ -4,59 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/bktrung/brokerkit/driver"
 )
-
-func (c *consumer) detachAllTrackersLocked() []*ackTracker {
-	trackers := make([]*ackTracker, 0, len(c.trackers))
-	for key, tracker := range c.trackers {
-		trackers = append(trackers, tracker)
-		delete(c.trackers, key)
-	}
-	clear(c.settlers)
-	c.signalSettlerDoneLocked()
-	clear(c.requeued)
-	clear(c.unsettled)
-	c.admitted = 0
-	clear(c.partitionPauses)
-	clear(c.pending)
-	clear(c.heldUntil)
-	c.syncHeadTimerLocked()
-	clear(c.owned)
-	return trackers
-}
-
-// trackerForLocked returns the partition's tracker, building one on the first record of an
-// ownership. A revoke detaches the tracker, so a new assignment never inherits the commit point
-// of an ownership that ended.
-func (c *consumer) trackerForLocked(record *kgo.Record) *ackTracker {
-	key := partitionKey{destination: record.Topic, partition: record.Partition}
-	if tracker := c.trackers[key]; tracker != nil {
-		return tracker
-	}
-	if c.trackers == nil {
-		c.trackers = make(map[partitionKey]*ackTracker)
-	}
-	tracker := newAckTracker(c.trackerBaseLocked(key, record.Offset))
-	c.trackers[key] = tracker
-	return tracker
-}
-
-// trackerBaseLocked returns the lowest offset this consumer still owes a delivery for. A higher
-// base would mark a queued record as already settled: deliverHead would skip it, and later
-// commits would pass over it and lose it.
-func (c *consumer) trackerBaseLocked(key partitionKey, base int64) int64 {
-	for _, pending := range c.pending[key] {
-		if pending.Offset < base {
-			base = pending.Offset
-		}
-	}
-	return base
-}
 
 func (c *consumer) sendRebalanceError(event string, partitions map[string][]int32) {
 	if len(partitions) == 0 {
@@ -71,141 +25,35 @@ func (c *consumer) sendRebalanceError(event string, partitions map[string][]int3
 	c.sendError(classify("consumer", driver.KindNotification, fmt.Errorf("kafka partitions %s: %v", event, partitions)))
 }
 
-type revokedAssignment struct {
-	key     partitionKey
-	tracker *ackTracker
-}
-
-// dropTracker marks one partition not owned and detaches its tracker. It releases the slots
-// nothing here can settle any more: a queued requeue will not be redelivered by this consumer,
-// and a delivery still in messages never reached a caller. A delivery the caller holds keeps its
-// slot, because its settlement is what the revoke waits for.
-func (c *consumer) dropTracker(destination string, partition int32) *ackTracker {
-	c.deliveryMu.Lock()
-	defer c.deliveryMu.Unlock()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	key := partitionKey{destination: destination, partition: partition}
-	delete(c.owned, key)
-	tracker := c.trackers[key]
-	delete(c.trackers, key)
-	delete(c.pending, key)
-	delete(c.heldUntil, key)
-	delete(c.partitionPauses, key)
-	queuedRequeues := c.requeued[key]
-	delete(c.requeued, key)
+// closeLocked ends an ownership. Its started deliveries still run, and leftover keeps count of them:
+// with order by partition, a later assignment of the partition waits for them.
+func (c *consumer) closeLocked(o *ownership) {
+	if o.closed {
+		return
+	}
+	o.close()
+	delete(c.owned, o.key)
+	c.order = slices.DeleteFunc(c.order, func(other *ownership) bool { return other == o })
+	if o.running > 0 {
+		c.leftover[o.key] += o.running
+	}
 	c.syncHeadTimerLocked()
-	if queuedRequeues > 0 {
-		c.releaseSlotsLocked(destination, queuedRequeues)
-	}
-	buffered := c.discardBufferedLocked(key)
-	for _, s := range buffered {
-		// The caller leaves the group, after a revoke has committed.
-		c.finishSettlerLocked(s, false)
-	}
-	return tracker
+	c.signalSettlerDoneLocked()
 }
 
-// discardBufferedLocked removes key's unread deliveries from messages and puts the others back
-// in order. The caller holds deliveryMu, so no delivery is between its charge and its send.
-// Putting them back cannot block, because the channel held all of them a moment ago.
-func (c *consumer) discardBufferedLocked(key partitionKey) []*settler {
-	buffered := make([]*settler, 0, 1)
-	var kept []driver.InboundMessage
-drain:
-	for {
-		select {
-		case message, ok := <-c.messages:
-			if !ok {
-				break drain
-			}
-			if s, ok := message.Settle.(*settler); ok && s.key == key {
-				buffered = append(buffered, s)
-				continue
-			}
-			kept = append(kept, message)
-		default:
-			break drain
-		}
-	}
-	for _, message := range kept {
-		c.messages <- message
-	}
-	return buffered
-}
-
-func (c *consumer) unown(partitions map[string][]int32) []revokedAssignment {
-	revoked := make([]revokedAssignment, 0, len(partitions))
-	for topic, partitionList := range partitions {
-		for _, partition := range partitionList {
-			key := partitionKey{destination: topic, partition: partition}
-			revoked = append(revoked, revokedAssignment{key: key, tracker: c.dropTracker(topic, partition)})
-		}
-	}
-	return revoked
-}
-
-func (c *consumer) revokeTrackers(revoked []revokedAssignment) {
-	for _, assignment := range revoked {
-		if assignment.tracker != nil {
-			assignment.tracker.Drop()
-		}
-	}
-}
-
-var errRevokeCommitBound = errors.New("kafka: revoke commit bound expired")
-
-// commitSettledPrefix commits what each revoked ownership settled, so the next owner starts at
-// the first record this consumer did not finish. It reads the points after the wait and after
-// Drop, so settlements made during the wait are included.
-//
-// It has its own bound: rebalanceDrainTimeout is the handler wait, and a slow commit must not
-// push the callback past the rebalance timeout. A commit that fails or runs out of time is
-// reported and otherwise ignored, because the next owner redelivers from the offset the broker
-// has.
-func (c *consumer) commitSettledPrefix(ctx context.Context, revoked []revokedAssignment) {
-	points := make(map[partitionKey]int64, len(revoked))
-	for _, assignment := range revoked {
-		// A partition with no tracker delivered nothing. Sending it as offset 0 would move its
-		// committed offset back to the start.
-		if assignment.tracker != nil {
-			points[assignment.key] = assignment.tracker.CommitPoint()
-		}
-	}
-	if len(points) == 0 {
+// abandonLocked ends an ownership without committing, because the partition or the log it was for is
+// gone.
+func (c *consumer) abandonLocked(o *ownership) {
+	if o.answered {
 		return
 	}
-	bound := c.commitBound()
-	if bound <= 0 {
-		c.reportRevokeCommitExpired(points, bound)
-		return
+	if c.draining && o.last >= 0 && o.point().offset > o.committed {
+		// Finished work was never stored, and no later commit can cover it.
+		c.stopErr = errors.Join(c.stopErr, fmt.Errorf("%s[%d]: %w", o.key.destination, o.key.partition, ErrRevoked))
 	}
-	commitCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	timer := c.clock.Timer(bound)
-	defer timer.Stop()
-	done := make(chan map[partitionKey]error, 1)
-	go func() { done <- c.committer.sendDirect(commitCtx, points, c.commitFn) }()
-	select {
-	case results := <-done:
-		for key := range points {
-			if err := results[key]; err != nil {
-				c.sendError(classify("consumer.revoke", kafkaErrorKind(err), err))
-			}
-		}
-	case <-timer.C:
-		// Return on the timer without waiting for the sender. The abandoned request carries only
-		// settled offsets, so it cannot skip an unhandled record if it still lands.
-		cancel()
-		c.reportRevokeCommitExpired(points, bound)
-	}
-}
-
-func (c *consumer) reportRevokeCommitExpired(points map[partitionKey]int64, bound time.Duration) {
-	err := classify("consumer.revoke", driver.KindTransient, fmt.Errorf("%w after %s", errRevokeCommitBound, bound))
-	for range points {
-		c.sendError(err)
-	}
+	c.closeLocked(o)
+	o.answerAll()
+	c.leaveWhenSettledLocked()
 }
 
 func (c *consumer) settleBound() time.Duration {
@@ -227,8 +75,8 @@ type partitionWarning struct {
 }
 
 // assignmentWarningsLocked reports, once per destination, that this member owns fewer partitions
-// than the destination has slots. Each partition has one delivery outstanding, so the extra
-// slots stay idle.
+// than the destination has slots. With order by partition each partition has one delivery
+// outstanding, so the extra slots stay idle. The other orderings have no such limit.
 //
 // It counts c.owned, not the callback's partitions: a cooperative rebalance names only the
 // partitions that changed hands. A cooperative rebalance can also deliver an assignment over
@@ -237,8 +85,8 @@ type partitionWarning struct {
 // waiting for a round that may never come. warned is never cleared, so a group that churns does
 // not repeat the warning.
 func (c *consumer) assignmentWarningsLocked(assigned map[string][]int32) []partitionWarning {
-	if c.warned == nil {
-		c.warned = make(map[string]bool)
+	if c.cfg.Ordering != driver.OrderingPartition {
+		return nil
 	}
 	var warnings []partitionWarning
 	for destination := range assigned {
@@ -294,65 +142,77 @@ func (c *consumer) onPartitionsAssigned(_ context.Context, _ *kgo.Client, partit
 	if len(partitions) == 0 {
 		return
 	}
-	c.assignmentMu.Lock()
 	c.mu.Lock()
-	if c.owned == nil {
-		c.owned = make(map[partitionKey]bool)
-	}
 	for topic, partitionList := range partitions {
 		for _, partition := range partitionList {
 			key := partitionKey{destination: topic, partition: partition}
-			c.owned[key] = true
-			delete(c.heldUntil, key)
-			delete(c.partitionPauses, key)
-			c.resumePartitionIfFreeLocked(key)
+			if o := c.owned[key]; o != nil {
+				c.abandonLocked(o)
+			}
+			o := newOwnership(key, &c.rules)
+			c.owned[key] = o
+			i, _ := slices.BinarySearchFunc(c.order, key, compareOwnership)
+			c.order = slices.Insert(c.order, i, o)
 		}
 	}
+	if c.client != nil && !c.draining && !c.stopped {
+		c.client.ResumeFetchPartitions(partitions) // the client keeps a pause across assignments
+	}
 	warnings := c.assignmentWarningsLocked(partitions)
-	c.syncHeadTimerLocked()
 	c.mu.Unlock()
-	c.assignmentMu.Unlock()
 	// Log with no lock held: the log handler is the caller's and may block, and the poll loop
 	// and every settler need c.mu.
 	c.logPartitionWarnings(warnings)
 	c.sendRebalanceError("assigned", partitions)
 }
 
-// detachPartitions pauses and disowns partitions. The franz-go pause outlives the partition's
-// entry in partitionPauses; onPartitionsAssigned resumes the fetch if the partition comes back.
-func (c *consumer) detachPartitions(partitions map[string][]int32) []revokedAssignment {
-	c.assignmentMu.Lock()
-	defer c.assignmentMu.Unlock()
-	c.mu.Lock()
+func (c *consumer) openOwnershipsLocked(partitions map[string][]int32) []*ownership {
+	var open []*ownership
 	for topic, partitionList := range partitions {
 		for _, partition := range partitionList {
-			c.setPartitionPauseReasonLocked(partitionKey{destination: topic, partition: partition}, partitionPauseHeadHold, true)
+			if o := c.owned[partitionKey{destination: topic, partition: partition}]; o != nil {
+				open = append(open, o)
+			}
 		}
 	}
-	c.mu.Unlock()
-	return c.unown(partitions)
+	return open
 }
 
-// onPartitionsRevoked disowns the partitions, waits for the deliveries callers still hold, drops
-// the trackers and commits what was settled, in that order. A delivery the wait does not reach
-// is redelivered by the next owner: at-least-once permits that duplicate, but not a loss.
+// onPartitionsRevoked gives started deliveries time to finish, then stores what was finished. A
+// delivery that nobody started is not waited for, because its Start fails from now on. A delivery the
+// wait does not reach is delivered again by the next owner: at-least-once permits that duplicate, but
+// not a loss.
 func (c *consumer) onPartitionsRevoked(ctx context.Context, _ *kgo.Client, partitions map[string][]int32) {
 	if len(partitions) == 0 {
 		return
 	}
-	revoked := c.detachPartitions(partitions)
-	c.sendRebalanceError("revoked", partitions)
-	keys := make(map[partitionKey]struct{}, len(revoked))
-	for _, assignment := range revoked {
-		keys[assignment.key] = struct{}{}
-	}
-	c.waitForSettlers(keys, c.settleBound())
-	c.revokeTrackers(revoked)
-	c.commitSettledPrefix(ctx, revoked)
-	// Leave only after the commit: leaving ends the group session it runs in.
 	c.mu.Lock()
-	c.leaveWhenSettledLocked()
+	c.callbacks++
+	revoked := c.openOwnershipsLocked(partitions)
+	for _, o := range revoked {
+		o.revoking = true
+	}
 	c.mu.Unlock()
+	c.sendRebalanceError("revoked", partitions)
+	c.waitForHandlers(revoked, c.settleBound())
+
+	c.mu.Lock()
+	revoked = slices.DeleteFunc(revoked, func(o *ownership) bool { return o.closed })
+	for _, o := range revoked {
+		c.closeLocked(o)
+	}
+	c.mu.Unlock()
+	err := c.commitFinally(ctx, revoked)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, o := range revoked {
+		o.answerAll()
+	}
+	if err != nil && c.draining {
+		c.stopErr = errors.Join(c.stopErr, err)
+	}
+	c.endCallbackLocked()
 }
 
 // onPartitionsLost neither waits nor commits: the coordinator is unlikely to accept this
@@ -362,10 +222,21 @@ func (c *consumer) onPartitionsLost(_ context.Context, _ *kgo.Client, partitions
 	if len(partitions) == 0 {
 		return
 	}
-	revoked := c.detachPartitions(partitions)
-	c.revokeTrackers(revoked)
+	c.mu.Lock()
+	c.callbacks++
+	for _, o := range c.openOwnershipsLocked(partitions) {
+		c.abandonLocked(o)
+	}
+	c.mu.Unlock()
 	c.sendRebalanceError("lost", partitions)
 	c.mu.Lock()
-	c.leaveWhenSettledLocked()
+	c.endCallbackLocked()
 	c.mu.Unlock()
+}
+
+// endCallbackLocked lets the leave start, if a drain waits for this callback. Leaving earlier would
+// end the group session the final commit runs in.
+func (c *consumer) endCallbackLocked() {
+	c.callbacks--
+	c.leaveWhenSettledLocked()
 }

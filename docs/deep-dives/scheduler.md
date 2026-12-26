@@ -48,7 +48,7 @@ A larger buffer would not make handlers faster, and it costs in four places:
 - **Drain time.** A drain dispatches everything already in the lanes, so a deeper buffer needs more of `DrainTimeout`.
 - **Hidden backlog.** Messages age inside the process while the broker's queue depth looks healthy.
 
-On Kafka, one record per partition is outstanding at a time, so a larger lane mostly stays empty; the partition count is the parallelism lever.
+On Kafka with `OrderedByPartition`, one record per partition is outstanding at a time, so a larger lane mostly stays empty; the partition count is the parallelism lever there. The other modes fill their lanes from few partitions.
 
 Lane capacity is deliberately a destination ceiling, not a statically divided
 share of a smaller total budget. Keeping full destination windows avoids

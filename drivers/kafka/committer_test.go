@@ -3,311 +3,363 @@ package kafka
 import (
 	"context"
 	"errors"
-	"maps"
-	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/bktrung/brokerkit/internal/clock"
+	"github.com/stretchr/testify/require"
+	"github.com/twmb/franz-go/pkg/kerr"
+
+	"github.com/bktrung/brokerkit/driver"
 )
 
-// gatedSender holds the first request open until gate closes, so a test can line up the commits
-// that must share the next one. Later requests return at once.
-type gatedSender struct {
-	gate, started chan struct{}
-	once          sync.Once
-	mu            sync.Mutex
-	rounds        []map[partitionKey]int64
-	fail          map[partitionKey]error
-}
-
-func newGatedSender() *gatedSender {
-	return &gatedSender{gate: make(chan struct{}), started: make(chan struct{})}
-}
-
-func (g *gatedSender) send(ctx context.Context, points map[partitionKey]int64) map[partitionKey]error {
-	g.mu.Lock()
-	g.rounds = append(g.rounds, maps.Clone(points))
-	first := len(g.rounds) == 1
-	g.mu.Unlock()
-	res := make(map[partitionKey]error, len(points))
-	if first {
-		g.once.Do(func() { close(g.started) })
-		select {
-		case <-g.gate:
-		case <-ctx.Done():
-			for k := range points {
-				res[k] = ctx.Err()
-			}
-			return res
-		}
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	for k := range points {
-		res[k] = g.fail[k]
-	}
-	return res
-}
-
-func (g *gatedSender) sent() []map[partitionKey]int64 {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return append([]map[partitionKey]int64(nil), g.rounds...)
-}
-
-// waitRound waits until the queued points satisfy ready. Its bound turns a commit that never
-// queues into a failure instead of a hang.
-func waitRound(t *testing.T, o *offsetCommitter, ready func(map[partitionKey]int64) bool) {
+// newCommitWindow owns partitions 0 to 2 with a stored first position and hands out records records
+// of each, in the order of their partitions.
+func newCommitWindow(t *testing.T, records int) (*testWindow, map[int32][]driver.InboundMessage) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	for {
-		o.mu.Lock()
-		var pts map[partitionKey]int64
-		for _, w := range o.queue {
-			if pts == nil {
-				pts = map[partitionKey]int64{}
-			}
-			pts[w.key] = max(pts[w.key], w.point)
-		}
-		o.mu.Unlock()
-		if ready(pts) {
-			return
-		}
-		if err := clock.NewReal().Sleep(ctx, time.Millisecond); err != nil {
-			t.Fatalf("collecting round did not converge: %v", pts)
-		}
+	w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 100})
+	w.assign(0, 1, 2)
+	for partition := range int32(3) {
+		w.fetch(testPartition(partition), offsetRange(0, int64(records))...)
 	}
+	held := make(map[int32][]driver.InboundMessage)
+	for _, message := range w.started() {
+		held[message.Ref.Partition] = append(held[message.Ref.Partition], message)
+	}
+	w.commitTurn(context.Background())
+	w.log.rounds = nil
+	return w, held
 }
 
-type commitResult struct {
-	key partitionKey
-	err error
+func (w *testWindow) commitTurn(ctx context.Context) {
+	w.committer.turn <- struct{}{}
+	w.round(ctx)
+	<-w.committer.turn
 }
 
-func commitAsync(o *offsetCommitter, ctx context.Context, key partitionKey, point int64, send commitSender, out chan<- commitResult) {
-	go func() { out <- commitResult{key: key, err: o.commit(ctx, key, nil, point, send)} }()
+// holdFirst blocks the first request until the returned function runs.
+func (l *commitLog) holdFirst(rest func(points commitPoints) commitErrors) (release func()) {
+	gate := make(chan struct{})
+	l.respond(func(ctx context.Context, request int, points commitPoints) commitErrors {
+		if request == 1 {
+			select {
+			case <-gate:
+				return nil
+			case <-ctx.Done():
+				return failAll(points, ctx.Err())
+			}
+		}
+		if rest == nil {
+			return nil
+		}
+		return rest(points)
+	})
+	return func() { close(gate) }
 }
 
 func TestCommitter(t *testing.T) {
-	p0, p1, p2 := partitionKey{destination: "topic", partition: 0}, partitionKey{destination: "topic", partition: 1}, partitionKey{destination: "topic", partition: 2}
-	other := partitionKey{destination: "other", partition: 0}
-
-	t.Run("batches commits arriving during flight", func(t *testing.T) {
-		var o offsetCommitter
-		s := newGatedSender()
-		res := make(chan commitResult, 4)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		commitAsync(&o, ctx, p0, 10, s.send, res)
-		<-s.started
-		commitAsync(&o, ctx, p1, 5, s.send, res)
-		commitAsync(&o, ctx, other, 7, s.send, res)
-		waitRound(t, &o, func(p map[partitionKey]int64) bool { return len(p) == 2 })
-		commitAsync(&o, ctx, p1, 6, s.send, res)
-		waitRound(t, &o, func(p map[partitionKey]int64) bool { return p[p1] == 6 })
-		close(s.gate)
-		for range 4 {
-			if r := <-res; r.err != nil {
-				t.Fatalf("commit %v = %v", r.key, r.err)
-			}
+	acking := func(message driver.InboundMessage) <-chan error {
+		return inBackground(func() error { return ack(message) })
+	}
+	timed(t, "batches commits arriving during flight", func(t *testing.T) {
+		w, held := newCommitWindow(t, 2)
+		release := w.log.holdFirst(nil)
+		results := []<-chan error{acking(held[0][0])}
+		synctest.Wait()
+		for _, message := range []driver.InboundMessage{held[1][0], held[1][1], held[2][0]} {
+			results = append(results, acking(message))
+			synctest.Wait()
 		}
-		if rounds := s.sent(); len(rounds) != 2 || !maps.Equal(rounds[1], map[partitionKey]int64{p1: 6, other: 7}) {
-			t.Fatalf("rounds = %v", rounds)
+		release()
+		for _, result := range results {
+			require.NoError(t, <-result)
 		}
+		require.Equal(t, []commitPoints{
+			{testPartition(0): {1, 7}},
+			{testPartition(1): {2, 7}, testPartition(2): {1, 7}},
+		}, w.log.rounds)
 	})
-	t.Run("reports each partition its own result", func(t *testing.T) {
-		var o offsetCommitter
-		s := newGatedSender()
-		errRefused := errors.New("refused")
-		s.fail = map[partitionKey]error{p1: errRefused}
-		res := make(chan commitResult, 3)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		commitAsync(&o, ctx, p0, 1, s.send, res)
-		<-s.started
-		commitAsync(&o, ctx, p1, 1, s.send, res)
-		commitAsync(&o, ctx, p2, 1, s.send, res)
-		waitRound(t, &o, func(p map[partitionKey]int64) bool { return len(p) == 2 })
-		close(s.gate)
-		for range 3 {
-			r := <-res
-			if r.key == p1 && !errors.Is(r.err, errRefused) {
-				t.Fatalf("refused = %v", r.err)
-			} else if r.key != p1 && r.err != nil {
-				t.Fatalf("accepted %v = %v", r.key, r.err)
-			}
-		}
+	timed(t, "reports each partition its own result", func(t *testing.T) {
+		w, held := newCommitWindow(t, 1)
+		release := w.log.holdFirst(func(commitPoints) commitErrors {
+			return commitErrors{testPartition(1): kerr.NotCoordinator}
+		})
+		first := acking(held[0][0])
+		synctest.Wait()
+		refused, accepted := acking(held[1][0]), acking(held[2][0])
+		synctest.Wait()
+		release()
+		require.NoError(t, <-first)
+		require.ErrorIs(t, <-refused, kerr.NotCoordinator)
+		require.NoError(t, <-accepted)
 	})
-	// The caller that holds the turn sends the whole queue under its own context. If that
-	// context ends, only its own commit may fail: the others go back in the queue and are sent
-	// again.
-	t.Run("sender cancellation does not fail others", func(t *testing.T) {
-		var o offsetCommitter
-		s := newGatedSender()
-		turn := o.turnChan()
-		turn <- struct{}{}
-		done := make(chan error, 1)
-		go func() { done <- o.commit(context.Background(), p1, nil, 4, s.send) }()
-		waitRound(t, &o, func(p map[partitionKey]int64) bool { return len(p) == 1 })
+	// Whoever holds the turn sends for everybody. When that caller's context ends, the others must
+	// not see it as their error.
+	timed(t, "sender cancellation does not fail others", func(t *testing.T) {
+		w, held := newCommitWindow(t, 1)
+		w.log.holdFirst(nil)
+		w.committer.turn <- struct{}{}
+		other := acking(held[1][0])
+		synctest.Wait()
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		o.sendQueued(ctx, s.send)
-		<-turn
-		if err := <-done; err != nil {
-			t.Fatalf("follower = %v", err)
-		}
-		if rounds := s.sent(); len(rounds) != 2 || rounds[1][p1] != 4 {
-			t.Fatalf("rounds = %v", rounds)
-		}
+		w.round(ctx)
+		<-w.committer.turn
+		require.NoError(t, <-other)
+		require.Equal(t, []int64{1, 1}, w.log.offsets(testPartition(1)))
+		require.Empty(t, w.reported(), "a cancelled round is not an outage")
 	})
-	t.Run("withdrawn caller removed from round", func(t *testing.T) {
-		var o offsetCommitter
-		s := newGatedSender()
-		res := make(chan commitResult, 3)
-		commitAsync(&o, context.Background(), p0, 1, s.send, res)
-		<-s.started
-		cCtx, cancel := context.WithCancel(context.Background())
-		commitAsync(&o, cCtx, p1, 99, s.send, res)
-		waitRound(t, &o, func(p map[partitionKey]int64) bool { return len(p) == 1 })
-		commitAsync(&o, context.Background(), p2, 7, s.send, res)
-		waitRound(t, &o, func(p map[partitionKey]int64) bool { return len(p) == 2 })
+	// The record of a caller that gave up is finished all the same, so the next round stores it.
+	timed(t, "a caller that gives up leaves nothing behind", func(t *testing.T) {
+		w, held := newCommitWindow(t, 1)
+		release := w.log.holdFirst(nil)
+		first := acking(held[0][0])
+		synctest.Wait()
+		ctx, cancel := context.WithCancel(context.Background())
+		gone := inBackground(func() error { return held[1][0].Settle.Ack(ctx) })
+		synctest.Wait()
+		other := acking(held[2][0])
+		synctest.Wait()
 		cancel()
-		waitRound(t, &o, func(p map[partitionKey]int64) bool { return len(p) == 1 })
-		close(s.gate)
-		for range 3 {
-			r := <-res
-			if r.key == p1 && !errors.Is(r.err, context.Canceled) {
-				t.Fatalf("cancelled = %v", r.err)
-			} else if r.key != p1 && r.err != nil {
-				t.Fatalf("live %v = %v", r.key, r.err)
+		require.ErrorIs(t, <-gone, context.Canceled)
+		require.Empty(t, w.owned[testPartition(1)].waiters)
+		release()
+		require.NoError(t, <-first)
+		require.NoError(t, <-other)
+		require.NoError(t, ack(held[1][0]), "a repeated Ack finds the position stored")
+		require.Equal(t, []int64{1}, w.log.offsets(testPartition(1)))
+	})
+	timed(t, "a higher waiter that gives up does not hold back a lower one", func(t *testing.T) {
+		w, held := newCommitWindow(t, 2)
+		release := w.log.holdFirst(nil)
+		first := acking(held[0][0])
+		synctest.Wait()
+		low := acking(held[1][0])
+		synctest.Wait()
+		ctx, cancel := context.WithCancel(context.Background())
+		high := inBackground(func() error { return held[1][1].Settle.Ack(ctx) })
+		synctest.Wait()
+		cancel()
+		require.ErrorIs(t, <-high, context.Canceled)
+		release()
+		require.NoError(t, <-first)
+		require.NoError(t, <-low)
+		require.Equal(t, []int64{2}, w.log.offsets(testPartition(1)), "a round sends the current point")
+	})
+	// The old assignment finished record 0, and the new one has not. Committing the old point now
+	// would skip the record.
+	timed(t, "a lost partition is left out and its waiter gets ErrRevoked", func(t *testing.T) {
+		w, held := newCommitWindow(t, 1)
+		release := w.log.holdFirst(nil)
+		first := acking(held[0][0])
+		synctest.Wait()
+		lost, kept := acking(held[1][0]), acking(held[2][0])
+		synctest.Wait()
+		w.lose(1)
+		require.ErrorIs(t, <-lost, ErrRevoked)
+		w.assign(1)
+		release()
+		require.NoError(t, <-first)
+		require.NoError(t, <-kept)
+		require.Empty(t, w.log.offsets(testPartition(1)))
+		require.Equal(t, []int64{1}, w.log.offsets(testPartition(2)))
+	})
+	timed(t, "nothing is sent when every waiter lost its partition", func(t *testing.T) {
+		w, held := newCommitWindow(t, 1)
+		release := w.log.holdFirst(nil)
+		first := acking(held[0][0])
+		synctest.Wait()
+		lost := acking(held[1][0])
+		synctest.Wait()
+		w.lose(1)
+		require.ErrorIs(t, <-lost, ErrRevoked)
+		release()
+		require.NoError(t, <-first)
+		require.Equal(t, 1, w.log.requests())
+	})
+	timed(t, "a caller whose context ends stops waiting for the turn", func(t *testing.T) {
+		w, held := newCommitWindow(t, 1)
+		w.committer.turn <- struct{}{}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		within(t, 20*time.Millisecond, func() {
+			require.ErrorIs(t, held[0][0].Settle.Ack(ctx), context.DeadlineExceeded)
+		})
+		require.Zero(t, w.log.requests())
+	})
+	timed(t, "a round that hangs ends at its bound", func(t *testing.T) {
+		w, held := newCommitWindow(t, 1)
+		w.log.holdFirst(nil)
+		start := time.Now()
+		require.NoError(t, ack(held[0][0]))
+		require.Equal(t, w.commitBound(), time.Since(start))
+		require.Equal(t, 2, w.log.requests())
+		reported := w.reported()
+		require.Len(t, reported, 1)
+		requireKind(t, driver.KindNotification, reported[0])
+	})
+	timed(t, "a real error after a round that hangs reaches the caller", func(t *testing.T) {
+		w, held := newCommitWindow(t, 1)
+		w.log.holdFirst(func(points commitPoints) commitErrors { return failAll(points, kerr.NotCoordinator) })
+		require.ErrorIs(t, ack(held[0][0]), kerr.NotCoordinator)
+	})
+	timed(t, "a caller waits for rounds that hang until its context ends", func(t *testing.T) {
+		w, held := newCommitWindow(t, 1)
+		w.log.respond(hangCommits)
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		start := time.Now()
+		require.ErrorIs(t, held[0][0].Settle.Ack(ctx), context.DeadlineExceeded)
+		require.Equal(t, 20*time.Second, time.Since(start))
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		require.Empty(t, w.owned[testPartition(0)].waiters)
+	})
+	timed(t, "a tiny bound does not send without pause", func(t *testing.T) {
+		w, held := newCommitWindow(t, 1)
+		w.rebalanceDrainTimeout = 2 * time.Nanosecond
+		w.log.respond(hangCommits)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		require.ErrorIs(t, held[0][0].Settle.Ack(ctx), context.DeadlineExceeded)
+		require.LessOrEqual(t, w.log.requests(), 5)
+	})
+}
+
+// hangCommits never answers a request.
+func hangCommits(ctx context.Context, _ int, points commitPoints) commitErrors {
+	<-ctx.Done()
+	return failAll(points, ctx.Err())
+}
+
+// franz-go sends no commit while the group joins, which can take longer than one round may.
+func TestAckOutlastsAGroupJoin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 10, Ordering: driver.OrderingPartition})
+		w.runRecommitLoop()
+		w.assign(0, 1)
+		w.fetch(testPartition(0), 0, 1)
+		w.fetch(testPartition(1), 0, 1)
+		messages := w.started()
+		require.Len(t, messages, 2)
+		joined := make(chan struct{})
+		w.log.respond(func(ctx context.Context, _ int, points commitPoints) commitErrors {
+			select {
+			case <-joined:
+				return nil
+			case <-ctx.Done():
+				return failAll(points, ctx.Err())
 			}
-		}
-		if rounds := s.sent(); len(rounds) != 2 || !maps.Equal(rounds[1], map[partitionKey]int64{p2: 7}) {
-			t.Fatalf("rounds = %v", rounds)
-		}
+		})
+		first := inBackground(func() error { return ack(messages[0]) })
+		second := inBackground(func() error { return ack(messages[1]) })
+		synctest.Sleep(3*w.commitBound() + time.Second)
+		requireBlocked(t, first)
+		requireBlocked(t, second)
+		require.Empty(t, w.received())
+		close(joined)
+		within(t, 0, func() {
+			require.NoError(t, <-first)
+			require.NoError(t, <-second)
+		})
+		require.Equal(t, []int64{1, 1}, refOffsets(w.received()))
+		require.Len(t, w.reported(), 1, "one report per outage")
 	})
-	t.Run("withdrawn highest falls back to lower waiter", func(t *testing.T) {
-		var o offsetCommitter
-		s := newGatedSender()
-		res := make(chan commitResult, 3)
-		commitAsync(&o, context.Background(), p0, 1, s.send, res)
-		<-s.started
-		commitAsync(&o, context.Background(), p1, 5, s.send, res)
-		waitRound(t, &o, func(p map[partitionKey]int64) bool { return p[p1] == 5 })
-		hCtx, cancel := context.WithCancel(context.Background())
-		commitAsync(&o, hCtx, p1, 9, s.send, res)
-		waitRound(t, &o, func(p map[partitionKey]int64) bool { return p[p1] == 9 })
-		cancel()
-		waitRound(t, &o, func(p map[partitionKey]int64) bool { return p[p1] == 5 })
-		close(s.gate)
-		for range 3 {
-			<-res
-		}
-		if rounds := s.sent(); len(rounds) != 2 || rounds[1][p1] != 5 {
-			t.Fatalf("rounds = %v", rounds)
-		}
+}
+
+func TestAckDuringAnOutageEndsWithItsAssignment(t *testing.T) {
+	for name, end := range map[string]func(w *testWindow){
+		"lost":    func(w *testWindow) { w.lose(0) },
+		"revoke":  func(w *testWindow) { w.revoke(0) },
+		"release": func(w *testWindow) { _ = w.Release(context.Background()) },
+		"stop":    func(w *testWindow) { _ = w.Stop(context.Background()) },
+	} {
+		timed(t, name, func(t *testing.T) {
+			w, held := newCommitWindow(t, 1)
+			w.log.respond(hangCommits)
+			result := inBackground(func() error { return ack(held[0][0]) })
+			requireBlocked(t, result)
+			if name == "release" || name == "stop" {
+				// The other partitions' deliveries would hold up a Stop.
+				w.lose(1, 2)
+			}
+			go end(w)
+			within(t, w.commitBound(), func() { require.ErrorIs(t, <-result, ErrRevoked) })
+		})
+	}
+}
+
+func TestQuietPartitionIsCommittedByTheRetryLoop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 10})
+		w.runRecommitLoop()
+		w.log.respond(func(_ context.Context, request int, points commitPoints) commitErrors {
+			if request <= 2 {
+				return failAll(points, kerr.NotCoordinator)
+			}
+			return nil
+		})
+		w.assign(0)
+		w.fetch(testPartition(0), 5)
+		require.ErrorIs(t, ack(w.started()[0]), kerr.NotCoordinator)
+		synctest.Sleep(2*recommitInterval + time.Millisecond)
+		require.Equal(t, []int64{6, 6, 6}, w.log.offsets(testPartition(0)))
+		_, all := w.storedPosition(testPartition(0))
+		require.True(t, all)
+		synctest.Sleep(10 * recommitInterval)
+		require.Equal(t, 3, w.log.requests(), "nothing is left to store")
+		require.Len(t, w.reported(), 1, "one report per outage")
 	})
-	t.Run("withdraw only waiter drops round", func(t *testing.T) {
-		var o offsetCommitter
-		s := newGatedSender()
-		res := make(chan commitResult, 2)
-		commitAsync(&o, context.Background(), p0, 1, s.send, res)
-		<-s.started
-		cCtx, cancel := context.WithCancel(context.Background())
-		commitAsync(&o, cCtx, p1, 4, s.send, res)
-		waitRound(t, &o, func(p map[partitionKey]int64) bool { return len(p) == 1 })
-		cancel()
-		waitRound(t, &o, func(p map[partitionKey]int64) bool { return len(p) == 0 })
-		close(s.gate)
-		for range 2 {
-			<-res
-		}
-		if rounds := s.sent(); len(rounds) != 1 {
-			t.Fatalf("rounds = %v, want 1", rounds)
-		}
-	})
-	// Both p1 waiters are queued when the old ownership is revoked. The batch takes the highest
-	// point per partition, so without the revocation check it would send 99 and move the new
-	// ownership past records it never handled.
-	t.Run("revoked waiter excluded and fails with ErrRevoked", func(t *testing.T) {
-		var o offsetCommitter
-		s := newGatedSender()
-		res := make(chan commitResult, 4)
-		liveT0 := newAckTracker(0)
-		revokedT1 := newAckTracker(0)
-		liveT1 := newAckTracker(0)
+}
 
-		commitAsync(&o, context.Background(), p0, 1, s.send, res)
-		<-s.started
-
-		go func() {
-			res <- commitResult{key: p1, err: o.commit(context.Background(), p1, revokedT1, 99, s.send)}
-		}()
-		waitRound(t, &o, func(p map[partitionKey]int64) bool { return p[p1] == 99 })
-
-		go func() {
-			res <- commitResult{key: p1, err: o.commit(context.Background(), p1, liveT1, 5, s.send)}
-		}()
-		go func() {
-			res <- commitResult{key: p2, err: o.commit(context.Background(), p2, liveT0, 7, s.send)}
-		}()
-		waitRound(t, &o, func(p map[partitionKey]int64) bool { return len(p) == 2 })
-
-		revokedT1.Drop()
-		close(s.gate)
-
-		var gotRevoked, gotLive int
-		for range 4 {
-			r := <-res
-			if errors.Is(r.err, ErrRevoked) {
-				gotRevoked++
-				if r.key != p1 {
-					t.Fatalf("unexpected ErrRevoked for %v", r.key)
+func TestCommitErrorKinds(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want driver.Kind
+	}{
+		{kerr.NotCoordinator, driver.KindNotification},
+		{kerr.UnknownTopicOrPartition, driver.KindNotification},
+		{errors.New("connection reset"), driver.KindNotification},
+		{kerr.GroupAuthorizationFailed, driver.KindPermission},
+		{kerr.FencedInstanceID, driver.KindFatal},
+	} {
+		timed(t, tc.err.Error(), func(t *testing.T) {
+			w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 10})
+			w.assign(0)
+			w.fetch(testPartition(0), 0, 1)
+			w.log.respond(func(_ context.Context, request int, points commitPoints) commitErrors {
+				if request == 1 {
+					return failAll(points, tc.err)
 				}
-				continue
-			}
-			if r.err != nil {
-				t.Fatalf("live %v = %v", r.key, r.err)
-			}
-			gotLive++
-		}
-		if gotRevoked != 1 || gotLive != 3 {
-			t.Fatalf("gotRevoked=%d gotLive=%d, want 1/3", gotRevoked, gotLive)
-		}
-		if rounds := s.sent(); len(rounds) != 2 || !maps.Equal(rounds[1], map[partitionKey]int64{p1: 5, p2: 7}) {
-			t.Fatalf("rounds = %v, want second round {p1:5 p2:7}", rounds)
-		}
-	})
-	t.Run("all waiters revoked skips send RPC", func(t *testing.T) {
-		var o offsetCommitter
-		s := newGatedSender()
-		res := make(chan commitResult, 2)
-		revoked := newAckTracker(0)
+				return nil
+			})
+			messages := w.started()
+			require.ErrorIs(t, ack(messages[0]), tc.err)
+			reported := w.reported()
+			require.Len(t, reported, 1)
+			requireKind(t, tc.want, reported[0])
+			require.NoError(t, ack(messages[1]), "the consumer goes on")
+			require.NoError(t, ack(messages[0]))
+		})
+	}
+}
 
-		commitAsync(&o, context.Background(), p0, 1, s.send, res)
-		<-s.started
-
-		go func() {
-			res <- commitResult{key: p1, err: o.commit(context.Background(), p1, revoked, 42, s.send)}
-		}()
-		waitRound(t, &o, func(p map[partitionKey]int64) bool { return p[p1] == 42 })
-
-		revoked.Drop()
-		close(s.gate)
-
-		for range 2 {
-			r := <-res
-			if r.key == p1 && !errors.Is(r.err, ErrRevoked) {
-				t.Fatalf("revoked = %v, want ErrRevoked", r.err)
-			}
-			if r.key == p0 && r.err != nil {
-				t.Fatalf("live p0 = %v", r.err)
-			}
-		}
-		if rounds := s.sent(); len(rounds) != 1 {
-			t.Fatalf("rounds = %v, want 1 (revoked round skipped)", rounds)
-		}
+// Once a second kind of failure is one that a retry cannot fix, it must still get through.
+func TestPermissionErrorIsReportedDuringAnOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newTestWindow(t, driver.ConsumerConfig{Prefetch: 10})
+		w.assign(0)
+		w.fetch(testPartition(0), 0)
+		failure := error(kerr.NotCoordinator)
+		w.log.respond(func(_ context.Context, _ int, points commitPoints) commitErrors { return failAll(points, failure) })
+		message := w.started()[0]
+		require.Error(t, ack(message))
+		failure = kerr.GroupAuthorizationFailed
+		require.Error(t, ack(message))
+		require.Error(t, ack(message))
+		reported := w.reported()
+		require.Len(t, reported, 2)
+		requireKind(t, driver.KindNotification, reported[0])
+		requireKind(t, driver.KindPermission, reported[1])
 	})
 }

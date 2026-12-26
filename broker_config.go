@@ -95,7 +95,7 @@ func driverReadsOption(driver, name string) bool {
 
 func validKafkaOption(key string) bool {
 	switch key {
-	case "compression", "batchLinger", "fetchMaxBytes", "fetchMaxWait", "sessionTimeout", "rebalanceTimeout", "staticMembership", "balancer", "maxExpectedInstances":
+	case "compression", "batchLinger", "fetchMaxBytes", "fetchMaxWait", "maxUncommittedSpan", "sessionTimeout", "rebalanceTimeout", "staticMembership", "balancer", "maxExpectedInstances":
 		return true
 	}
 	return false

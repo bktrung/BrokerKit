@@ -27,6 +27,14 @@ const (
 )
 
 func processDelivery(r *Runner, ctx context.Context, item delivery) {
+	if starter, ok := item.message.Settle.(driver.Starter); ok && starter.Start() != nil {
+		// The message is someone else's now, and there is nothing to settle.
+		if r.observed() {
+			observeDelivery(r, ObserverDeliveryLost, item.message)
+		}
+		r.inflight.Done()
+		return
+	}
 	abandoned := false
 	state := &deliveryState{}
 	var envelope Envelope

@@ -2015,6 +2015,14 @@ type countingSettler struct {
 	deliveredAt time.Time
 }
 
+// Start passes the claim on, because the core finds it by type assertion.
+func (s countingSettler) Start() error {
+	if starter, ok := s.inner.(driver.Starter); ok {
+		return starter.Start()
+	}
+	return nil
+}
+
 func (s countingSettler) Ack(ctx context.Context) error {
 	latency := s.tr.clk.Since(s.deliveredAt)
 	err := s.inner.Ack(ctx)

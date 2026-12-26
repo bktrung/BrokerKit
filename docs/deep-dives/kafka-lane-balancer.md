@@ -25,7 +25,7 @@ stateDiagram-v2
     NewOwner --> [*]
 ```
 
-Stopping new deliveries before waiting makes the wait finite: otherwise another record could replace each one that finishes. Ending the old trackers after the wait prevents late acks through that ownership. The final commit represents the finished prefix of delivered records, not a promise that every numeric offset existed.
+Stopping new deliveries before waiting makes the wait finite: otherwise another record could replace each one that finishes. Ending the old trackers after the wait prevents late acks through that ownership. The wait covers only handlers that have started: a delivery still waiting for a worker is skipped, and the next owner handles it. The final commit goes up to the first unfinished record, so finished records behind it are handled again.
 
 A consumer that is shutting down leaves the group once, and only after that final commit. Leaving earlier would end the group session the commit needs.
 
@@ -39,7 +39,7 @@ The revoke wait must leave room for the final commit and rejoin in both the sess
 
 ## A warning can precede the final assignment
 
-Partition-shortfall warnings compare the member's accumulated assignment with the resolved destination budget, not just the partitions named by one callback. That avoids treating retained cooperative partitions as missing. It cannot tell whether more partitions will arrive in a later round.
+With `OrderedByPartition`, each partition runs one delivery, so a member with fewer partitions than slots leaves slots idle. Partition-shortfall warnings report that; the other modes never send them. They compare the member's accumulated assignment with the resolved destination budget, not just the partitions named by one callback. That avoids treating retained cooperative partitions as missing. It cannot tell whether more partitions will arrive in a later round.
 
 For example, a destination budget of three can see one partition in the first callback and two more in the next. The first callback warns; the completed assignment no longer has a shortfall, but the warning is not retracted. Waiting for another round instead would miss a real shortfall when no later callback comes. This accepted false positive is a diagnostic trade-off, not a consumer failure or a measured throughput result.
 

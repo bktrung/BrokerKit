@@ -20,6 +20,7 @@ var groupManifest = []manifestEntry{
 	{name: "consume", declared: 23, run: runConsume},
 	{name: "settle", declared: 16, run: runSettle},
 	{name: "ordering", declared: 8, run: runOrdering},
+	{name: "window", declared: 8, run: runWindow},
 	{name: "deferred", declared: 8, run: runDeferred},
 	{name: "drain", declared: 16, run: runDrain},
 	{name: "rebalance", declared: 11, run: runRebalance},
@@ -53,6 +54,7 @@ type groupContext struct {
 	checkFilter         func(string) bool
 	destinations        map[string]struct{} // every name dest returned under this profile
 	stabilityWindow     time.Duration
+	onePerPartition     bool
 }
 
 func (g *groupContext) capability(capability, declared, status, evidence string) {

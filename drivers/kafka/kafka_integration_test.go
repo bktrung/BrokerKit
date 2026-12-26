@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 )
 
 func TestOpenPingClose(t *testing.T) {
+	t.Parallel()
 	requireBroker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -50,147 +53,21 @@ func TestOpenPingClose(t *testing.T) {
 	}
 }
 
+// The conformance suite publishes at this limit and one byte above it.
 func TestCapabilitiesReadBrokerLimits(t *testing.T) {
-	requireBroker(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	raw, err := kgo.NewClient(kgo.SeedBrokers(kafkaEndpoint))
+	t.Parallel()
+	ctx, c, admin := openKafkaAdminTest(t)
+	limit, err := strconv.Atoi(brokerConfigValue(t, ctx, admin, "message.max.bytes"))
 	if err != nil {
-		t.Fatalf("NewClient: %v", err)
+		t.Fatalf("message.max.bytes: %v", err)
 	}
-	t.Cleanup(raw.Close)
-	admin := kadm.NewClient(raw)
-	wantBytes, err := strconv.Atoi(brokerConfigValue(t, ctx, admin, "message.max.bytes"))
-	if err != nil || wantBytes <= 0 {
-		t.Fatalf("message.max.bytes parse err=%v val=%d", err, wantBytes)
+	if got, want := c.Capabilities().MaxMessageBytes, maxKafkaBodyBytes(limit); got <= 0 || got != want {
+		t.Fatalf("MaxMessageBytes = %d, want %d for message.max.bytes %d", got, want, limit)
 	}
-
-	opened, err := (Driver{}).Open(ctx, driver.Config{Endpoints: []string{kafkaEndpoint}})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() { _ = opened.Close(context.Background()) })
-	caps := opened.Capabilities()
-	if caps.MaxMessageBytes <= 0 || caps.MaxMessageBytes >= wantBytes {
-		t.Fatalf("MaxMessageBytes = %d, want in (0, %d)", caps.MaxMessageBytes, wantBytes)
-	}
-	topic := kafkaTestTopic(t, "capability-boundary")
-	cleanupKafkaTopics(t, admin, topic)
-	createKafkaTopic(t, admin, ctx, topic, 1)
-	p := openTestProducer(t, ctx, opened.(*conn), caps)
-
-	if err := p.Publish(ctx, driver.OutboundMessage{Destination: topic, Body: make([]byte, caps.MaxMessageBytes)}); err != nil {
-		t.Fatalf("Publish(exact limit): %v", err)
-	}
-	requireClassified(t, p.Publish(ctx, driver.OutboundMessage{Destination: topic, Body: make([]byte, caps.MaxMessageBytes+1)}), driver.KindTooLarge)
-	assertKafkaTopicDepth(t, admin, ctx, topic, 1)
-}
-
-func TestOpenRefusesInvalidEndpointsAndSASL(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		cfg  driver.Config
-		want string
-	}{
-		{name: "nil endpoints", cfg: driver.Config{}, want: "broker endpoints must not be empty"},
-		{name: "empty endpoints", cfg: driver.Config{Endpoints: []string{}}, want: "broker endpoints must not be empty"},
-		{name: "plain/no user", cfg: driver.Config{Endpoints: []string{"127.0.0.1:1"}, ConnectTimeout: 100 * time.Millisecond, SASL: &driver.SASLConfig{Mechanism: "plain", Password: "p"}}, want: "SASL username and password must be non-empty"},
-		{name: "scram256/no pass", cfg: driver.Config{Endpoints: []string{"127.0.0.1:1"}, ConnectTimeout: 100 * time.Millisecond, SASL: &driver.SASLConfig{Mechanism: "scram-sha-256", Username: "u"}}, want: "SASL username and password must be non-empty"},
-		{name: "scram512/no user", cfg: driver.Config{Endpoints: []string{"127.0.0.1:1"}, ConnectTimeout: 100 * time.Millisecond, SASL: &driver.SASLConfig{Mechanism: "scram-sha-512", Password: "p"}}, want: "SASL username and password must be non-empty"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := (Driver{}).Open(context.Background(), tc.cfg)
-			assertFatalOpenError(t, err, tc.want)
-		})
-	}
-}
-
-// kafkaOptionCases sets every option to a value other than its default, so an option that is
-// parsed but never passed to the client fails.
-var kafkaOptionCases = []struct {
-	name  string
-	key   string
-	value string
-	opt   any
-	want  []any
-	def   []any
-	bad   string
-}{
-	{
-		name: "compression", key: "kafka.compression", value: "lz4", opt: kgo.ProducerBatchCompression,
-		want: []any{[]kgo.CompressionCodec{kgo.Lz4Compression()}},
-		def:  []any{[]kgo.CompressionCodec{kgo.SnappyCompression(), kgo.NoCompression()}},
-		bad:  "brotli",
-	},
-	{
-		name: "batchLinger", key: "kafka.batchLinger", value: "250ms", opt: kgo.ProducerLinger,
-		want: []any{250 * time.Millisecond}, def: []any{10 * time.Millisecond}, bad: "250",
-	},
-	{
-		name: "fetchMaxBytes", key: "kafka.fetchMaxBytes", value: "1048576", opt: kgo.FetchMaxBytes,
-		want: []any{int32(1048576)}, def: []any{int32(50 << 20)}, bad: "0",
-	},
-	{
-		name: "sessionTimeout", key: "kafka.sessionTimeout", value: "96s", opt: kgo.SessionTimeout,
-		want: []any{96 * time.Second}, def: []any{45 * time.Second}, bad: "garbage",
-	},
-	{
-		name: "rebalanceTimeout", key: "kafka.rebalanceTimeout", value: "180s", opt: kgo.RebalanceTimeout,
-		want: []any{180 * time.Second}, def: []any{60 * time.Second}, bad: "-1s",
-	},
-}
-
-func newKafkaOptionClient(t *testing.T, options map[string]string) *kgo.Client {
-	t.Helper()
-	parsed, err := parseOptions(options)
-	if err != nil {
-		t.Fatalf("parseOptions(%v): %v", options, err)
-	}
-	opts := append([]kgo.Opt{noDialKafkaOption()}, append(parsed.producerOpts(), parsed.consumerOpts()...)...)
-	cl, err := kgo.NewClient(opts...)
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
-	t.Cleanup(cl.Close)
-	return cl
-}
-
-func TestKafkaOptionsValidationAndDefaults(t *testing.T) {
-	defClient := newKafkaOptionClient(t, nil)
-	for _, tc := range kafkaOptionCases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := newKafkaOptionClient(t, map[string]string{tc.key: tc.value}).OptValues(tc.opt); !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("%s=%s got %v, want %v", tc.key, tc.value, got, tc.want)
-			}
-			if got := defClient.OptValues(tc.opt); !reflect.DeepEqual(got, tc.def) {
-				t.Fatalf("default %s got %v, want %v", tc.key, got, tc.def)
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			// Nothing listens on this port, so an error that names the option shows that Open
-			// refused it before it dialed.
-			_, err := (Driver{}).Open(ctx, driver.Config{
-				Endpoints: []string{"localhost:1"}, ClientID: "brokerkit-kafka-options-test",
-				DriverOptions: map[string]string{tc.key: tc.bad},
-			})
-			if err == nil || !strings.Contains(err.Error(), tc.key) {
-				t.Fatalf("Open(%s=%s) = %v, want refusal naming key", tc.key, tc.bad, err)
-			}
-			requireClassified(t, err, driver.KindFatal)
-		})
-	}
-	// Zero is a valid linger: it sends each batch at once.
-	t.Run("batchLinger zero and negative", func(t *testing.T) {
-		if got := newKafkaOptionClient(t, map[string]string{"kafka.batchLinger": "0s"}).OptValues(kgo.ProducerLinger); !reflect.DeepEqual(got, []any{time.Duration(0)}) {
-			t.Fatalf("batchLinger=0s got %v, want 0", got)
-		}
-		if _, err := parseOptions(map[string]string{"kafka.batchLinger": "-1ms"}); err == nil || !strings.Contains(err.Error(), "kafka.batchLinger") {
-			t.Fatalf("batchLinger=-1ms = %v, want key-named refusal", err)
-		}
-	})
 }
 
 func TestKafkaOptionsReachOpenedClients(t *testing.T) {
+	t.Parallel()
 	values := make(map[string]string, len(kafkaOptionCases))
 	for _, tc := range kafkaOptionCases {
 		values[tc.key] = tc.value
@@ -204,6 +81,7 @@ func TestKafkaOptionsReachOpenedClients(t *testing.T) {
 }
 
 func TestKafkaGroupTimeoutsReachBrokerGroupMetadata(t *testing.T) {
+	t.Parallel()
 	ctx, c, admin := openKafkaConsumerTest(t, map[string]string{
 		"kafka.fetchMaxBytes": "1048576", "kafka.sessionTimeout": "96s", "kafka.rebalanceTimeout": "180s",
 	})
@@ -238,6 +116,16 @@ func TestKafkaGroupTimeoutsReachBrokerGroupMetadata(t *testing.T) {
 	}
 }
 
+// groupPartition returns the partition of __consumer_offsets that holds a group. Kafka takes it from
+// Java's String.hashCode. Reading only that one saves seconds over reading all 50.
+func groupPartition(group string, partitions int) int32 {
+	var hash int32
+	for _, char := range []byte(group) {
+		hash = 31*hash + int32(char)
+	}
+	return int32(max(hash, -hash) % int32(partitions)) //nolint:gosec // the broker has 50 partitions
+}
+
 // kafkaGroupMetadata reads the group's stored state from __consumer_offsets, because describing
 // a group does not return its members' timeouts.
 func kafkaGroupMetadata(t *testing.T, parent context.Context, admin *kadm.Client, group string) kmsg.GroupMetadataValue {
@@ -252,10 +140,7 @@ func kafkaGroupMetadata(t *testing.T, parent context.Context, admin *kadm.Client
 	if !ok {
 		t.Fatal("missing __consumer_offsets topic")
 	}
-	parts := make(map[int32]kgo.Offset, len(offsets.Partitions))
-	for p := range offsets.Partitions {
-		parts[p] = kgo.NewOffset().AtStart()
-	}
+	parts := map[int32]kgo.Offset{groupPartition(group, len(offsets.Partitions)): kgo.NewOffset().AtStart()}
 	cl, err := kgo.NewClient(
 		kgo.SeedBrokers(kafkaEndpoint),
 		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{"__consumer_offsets": parts}),
@@ -289,4 +174,287 @@ func kafkaGroupMetadata(t *testing.T, parent context.Context, admin *kadm.Client
 		})
 	}
 	return latest
+}
+
+func brokerConfigValue(t *testing.T, ctx context.Context, admin *kadm.Client, key string) string {
+	t.Helper()
+	meta, err := admin.Metadata(ctx)
+	if err != nil {
+		t.Fatalf("Metadata: %v", err)
+	}
+	configs, err := admin.DescribeBrokerConfigs(ctx, meta.Controller)
+	if err != nil {
+		t.Fatalf("DescribeBrokerConfigs: %v", err)
+	}
+	for _, res := range configs {
+		if res.Err != nil {
+			t.Fatalf("broker config resource: %v", res.Err)
+		}
+		for _, cfg := range res.Configs {
+			if cfg.Key == key {
+				return cfg.MaybeValue()
+			}
+		}
+	}
+	t.Fatalf("broker config missing %s", key)
+	return ""
+}
+
+func TestOpenRejectsSessionTimeoutBelowBrokerMinimum(t *testing.T) {
+	t.Parallel()
+	ctx, _, admin := openKafkaAdminTest(t)
+	raw := brokerConfigValue(t, ctx, admin, "group.min.session.timeout.ms")
+	minMS, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || minMS <= 0 {
+		t.Fatalf("group.min.session.timeout.ms = %q: %v", raw, err)
+	}
+	minimum := time.Duration(minMS) * time.Millisecond
+	configured := minimum - time.Millisecond
+
+	opened, err := (Driver{}).Open(ctx, driver.Config{
+		Endpoints:     []string{kafkaEndpoint},
+		DriverOptions: map[string]string{"kafka.sessionTimeout": configured.String()},
+	})
+	if err == nil {
+		_ = opened.Close(context.Background())
+		t.Fatalf("Open accepted %s below broker minimum %s", configured, minimum)
+	}
+	requireClassified(t, err, driver.KindFatal)
+	for _, want := range []string{"kafka.sessionTimeout", configured.String(), "group.min.session.timeout.ms", minimum.String()} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("Open error = %v, want %q", err, want)
+		}
+	}
+}
+
+// kafkaResetProxy is a TCP proxy in front of the broker. It can reset every connection, or keep them
+// open and forward nothing.
+//
+// A client goes to the broker's advertised address once it has the metadata, so only the first dial,
+// the metadata fetch and requests bound to the seed pass through here.
+type kafkaResetProxy struct {
+	listener  net.Listener
+	target    string
+	blackhole atomic.Bool
+	mu        sync.Mutex
+	pairs     [][2]net.Conn
+}
+
+func newKafkaResetProxy(t *testing.T, target string) *kafkaResetProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &kafkaResetProxy{listener: ln, target: target}
+	t.Cleanup(p.stop)
+	go func() {
+		for {
+			cli, err := p.listener.Accept()
+			if err != nil {
+				return
+			}
+			if p.blackhole.Load() {
+				// Keep the socket open without forwarding so client timeouts fire.
+				p.mu.Lock()
+				p.pairs = append(p.pairs, [2]net.Conn{cli, nil})
+				p.mu.Unlock()
+				continue
+			}
+			up, err := net.Dial("tcp", p.target)
+			if err != nil {
+				_ = cli.Close()
+				continue
+			}
+			p.mu.Lock()
+			p.pairs = append(p.pairs, [2]net.Conn{cli, up})
+			p.mu.Unlock()
+			go p.relay(up, cli)
+			go p.relay(cli, up)
+		}
+	}()
+	return p
+}
+
+func (p *kafkaResetProxy) relay(dst, src net.Conn) {
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := src.Read(buf)
+		if n > 0 && !p.blackhole.Load() {
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (p *kafkaResetProxy) addr() string {
+	return p.listener.Addr().String()
+}
+
+func (p *kafkaResetProxy) setBlackhole(on bool) {
+	p.blackhole.Store(on)
+}
+
+func (p *kafkaResetProxy) reset() {
+	p.mu.Lock()
+	pairs := append([][2]net.Conn(nil), p.pairs...)
+	p.pairs = nil
+	p.mu.Unlock()
+	for _, pair := range pairs {
+		for _, s := range pair {
+			if s == nil {
+				continue
+			}
+			if tcp, ok := s.(*net.TCPConn); ok {
+				_ = tcp.SetLinger(0)
+			}
+			_ = s.Close()
+		}
+	}
+}
+
+func (p *kafkaResetProxy) stop() {
+	_ = p.listener.Close()
+	p.reset()
+}
+
+func TestKafkaTransportDropBlackholeFailsOpenBoundedAndClassified(t *testing.T) {
+	t.Parallel()
+	requireBroker(t)
+	proxy := newKafkaResetProxy(t, kafkaEndpoint)
+	proxy.setBlackhole(true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	opened, err := (Driver{}).Open(ctx, driver.Config{
+		Endpoints:      []string{proxy.addr()},
+		ClientID:       "brokerkit-kafka-blackhole-open",
+		ConnectTimeout: 500 * time.Millisecond,
+	})
+	if opened != nil {
+		_ = opened.Close(context.Background())
+		t.Fatal("Open succeeded through blackholed TCP proxy")
+	}
+	if err == nil {
+		t.Fatal("Open error = nil through blackholed TCP proxy")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("Open took %s through blackholed proxy, want bounded shutdown", elapsed)
+	}
+	kind, ok := driver.Classify(err)
+	if !ok || kind != driver.KindTransient {
+		t.Fatalf("Open error = %v (kind=%v, ok=%t), want (KindTransient, true)", err, kind, ok)
+	}
+}
+
+func TestKafkaTransportDropResetRecoversPublishConsumeCommitAndShutsDown(t *testing.T) {
+	t.Parallel()
+	requireBroker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	_, _, admin := openKafkaAdminTest(t)
+	topic := kafkaTestTopic(t, "transport-drop-reset")
+	group := "brokerkit-kafka-transport-drop-" + topic
+	cleanupKafkaTopics(t, admin, topic)
+	createKafkaTopic(t, admin, ctx, topic, 1)
+
+	proxy := newKafkaResetProxy(t, kafkaEndpoint)
+	opened, err := (Driver{}).Open(ctx, driver.Config{
+		Endpoints:             []string{proxy.addr()},
+		ClientID:              "brokerkit-kafka-transport-drop",
+		RebalanceDrainTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Open via proxy: %v", err)
+	}
+	t.Cleanup(func() { _ = opened.Close(context.Background()) })
+
+	c := opened.(*conn)
+	caps := c.Capabilities()
+	producer, err := c.Producer(ctx, driver.ProducerConfig{Effective: &caps})
+	if err != nil {
+		t.Fatalf("Producer: %v", err)
+	}
+	consumer, err := c.Consumer(ctx, driver.ConsumerConfig{
+		Group:        group,
+		Destinations: []string{topic},
+		Prefetch:     1,
+		StartAt:      driver.StartEarliest,
+		Effective:    &caps,
+	})
+	if err != nil {
+		_ = producer.Close(context.Background())
+		t.Fatalf("Consumer: %v", err)
+	}
+
+	deadline, _ := ctx.Deadline()
+	// Phase 1: publish, consume, and commit before TCP reset.
+	if err := producer.Publish(ctx, driver.OutboundMessage{Destination: topic, Body: []byte("before-reset")}); err != nil {
+		t.Fatalf("Publish(before): %v", err)
+	}
+	before := receiveKafkaMessageBefore(t, consumer, deadline)
+	if string(before.Body) != "before-reset" {
+		t.Fatalf("before body = %q, want before-reset", before.Body)
+	}
+	if err := before.Settle.Ack(ctx); err != nil {
+		t.Fatalf("Ack(before): %v", err)
+	}
+
+	// Sever active proxied sockets with TCP RST.
+	proxy.reset()
+
+	// Phase 2: publish, consume, and commit recover after TCP reset.
+	if err := producer.Publish(ctx, driver.OutboundMessage{Destination: topic, Body: []byte("after-reset")}); err != nil {
+		t.Fatalf("Publish(after): %v", err)
+	}
+	after := receiveKafkaMessageBefore(t, consumer, deadline)
+	if string(after.Body) != "after-reset" {
+		t.Fatalf("after body = %q, want after-reset", after.Body)
+	}
+	if err := after.Settle.Ack(ctx); err != nil {
+		t.Fatalf("Ack(after): %v", err)
+	}
+
+	// Phase 3: bounded clean shutdown with no hung goroutines or leaked settlements.
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stopCancel()
+	if err := consumer.Stop(stopCtx); err != nil {
+		t.Fatalf("consumer.Stop: %v", err)
+	}
+	if err := producer.Close(stopCtx); err != nil {
+		t.Fatalf("producer.Close: %v", err)
+	}
+	if err := opened.Close(stopCtx); err != nil {
+		t.Fatalf("conn.Close: %v", err)
+	}
+}
+
+func TestKafkaTransportDropBlackholeDuringActiveConnectionBoundsClose(t *testing.T) {
+	t.Parallel()
+	requireBroker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	proxy := newKafkaResetProxy(t, kafkaEndpoint)
+	opened, err := (Driver{}).Open(ctx, driver.Config{
+		Endpoints:      []string{proxy.addr()},
+		ClientID:       "brokerkit-kafka-blackhole-close",
+		ConnectTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Open via proxy: %v", err)
+	}
+
+	proxy.setBlackhole(true)
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer closeCancel()
+	if err := opened.Close(closeCtx); err != nil {
+		t.Fatalf("Close with blackholed proxy: %v", err)
+	}
 }

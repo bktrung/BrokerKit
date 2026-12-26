@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/bktrung/brokerkit"
-	"github.com/bktrung/brokerkit/drivers/inmem"
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/codes"
@@ -159,26 +158,6 @@ func TestSettleSpanUsesSemConvAttributes(t *testing.T) {
 	}
 }
 
-func TestPrimaryPublishSpanSetsDestinationNameViaPublisher(t *testing.T) {
-	ctx := context.Background()
-	tel := newTestTelemetry(t, false, true)
-	client, err := brokerkit.New(ctx, brokerkit.Config{
-		Env: "test", Service: "span-destination",
-		Broker:   brokerkit.BrokerConfig{Driver: "inmem"},
-		Topology: brokerkit.TopologyConfig{Policy: brokerkit.TopologyDeclare},
-	}, brokerkit.WithDriver(inmem.New()), brokerkit.WithPublishTopics("orders.created"), brokerkit.WithObserver(tel.observer))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, client.Close(ctx)) })
-
-	_, err = client.Publisher().Publish(ctx, "orders.created.v1", map[string]string{"id": "1"}, brokerkit.WithTopic("orders.created"))
-	require.NoError(t, err)
-
-	publish := spanNamed(t, tel.exporter.GetSpans(), "send orders.created", 0)
-	attrs := spanAttributes(publish)
-	require.Equal(t, "orders.created", attrs["messaging.destination.name"])
-	require.Equal(t, "send", attrs["messaging.operation.type"])
-}
-
 func TestPrimaryPublishSpanNameFollowsBatchTopics(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -220,28 +199,6 @@ func TestPrimaryPublishSpanNameFollowsBatchTopics(t *testing.T) {
 	}
 }
 
-func TestSpanAttributesUseOneConsumerGroup(t *testing.T) {
-	tel := newTestTelemetry(t, false, true)
-	_, token := tel.observer.Start(context.Background(), brokerkit.StartEvent{
-		Kind: brokerkit.ObserverProcess, At: time.Unix(100, 0),
-		Topic: "orders.created", Subscription: "orders", ConsumerGroup: "orders-workers",
-	})
-	tel.observer.Finish(token, brokerkit.FinishEvent{
-		Kind: brokerkit.ObserverProcess, At: time.Unix(101, 0),
-		Topic: "orders.created", Subscription: "orders", ConsumerGroup: "orders-workers", Outcome: brokerkit.ObserverOutcomeOK,
-	})
-	spans := tel.exporter.GetSpans()
-	require.Len(t, spans, 1)
-	count := 0
-	for _, attr := range spans[0].Attributes {
-		if string(attr.Key) == "messaging.consumer.group.name" {
-			count++
-		}
-	}
-	require.Equal(t, 1, count)
-	require.Equal(t, "orders-workers", spanAttributes(spans[0])["messaging.consumer.group.name"])
-}
-
 func TestCreateSpansCanBeDisabledAndOrphanFinishDoesNotLeak(t *testing.T) {
 	tel := newTestTelemetry(t, false, true, WithCreateSpans(false))
 	ctx := context.Background()
@@ -255,21 +212,6 @@ func TestCreateSpansCanBeDisabledAndOrphanFinishDoesNotLeak(t *testing.T) {
 		Kind: brokerkit.ObserverPublish, At: time.Unix(101, 0), Outcome: brokerkit.ObserverOutcomeOK,
 	})
 	require.Empty(t, tel.exporter.GetSpans())
-}
-
-func TestUnknownSpanErrorClassUsesOther(t *testing.T) {
-	tel := newTestTelemetry(t, false, true)
-	_, token := tel.observer.Start(context.Background(), brokerkit.StartEvent{
-		Kind: brokerkit.ObserverProcess, At: time.Unix(100, 0), Topic: "orders.created",
-	})
-	tel.observer.Finish(token, brokerkit.FinishEvent{
-		Kind: brokerkit.ObserverProcess, At: time.Unix(101, 0),
-		Outcome: brokerkit.ObserverOutcomeError, ErrorClass: brokerkit.ErrorClass("future_error"),
-	})
-	spans := tel.exporter.GetSpans()
-	require.Len(t, spans, 1)
-	require.Equal(t, "_OTHER", spanAttributes(spans[0])["error.type"])
-	require.Equal(t, codes.Error, spans[0].Status.Code)
 }
 
 func TestTraceOnlyObserverPutsTheEndpointOnSpans(t *testing.T) {
@@ -301,9 +243,13 @@ func spanNamed(t *testing.T, spans tracetest.SpanStubs, name string, occurrence 
 	return tracetest.SpanStub{}
 }
 
+// spanAttributes panics on a repeated key: a span must set each attribute once.
 func spanAttributes(span tracetest.SpanStub) map[string]string {
 	attrs := make(map[string]string, len(span.Attributes))
 	for _, kv := range span.Attributes {
+		if _, repeated := attrs[string(kv.Key)]; repeated {
+			panic(fmt.Sprintf("span %q repeats attribute %q", span.Name, kv.Key))
+		}
 		attrs[string(kv.Key)] = fmt.Sprint(kv.Value.AsInterface())
 	}
 	return attrs

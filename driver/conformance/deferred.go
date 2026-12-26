@@ -10,7 +10,10 @@ import (
 )
 
 const (
-	deferredDelay          = 500 * time.Millisecond
+	deferredDelay = 500 * time.Millisecond
+	// countedDelay outlasts a check that only looks at a waiting message, so that a slow machine
+	// cannot make the message due before the first look. No check waits for it.
+	countedDelay           = time.Minute
 	deferredMargin         = 500 * time.Millisecond
 	deferredLateBound      = deferredDelay*2/5 + deferredMargin
 	publishOrderCount      = 20
@@ -21,13 +24,14 @@ const (
 func deferredDestinations(group *groupContext) []driver.DestinationSpec {
 	destinations := []driver.DestinationSpec{
 		{Name: group.dest("deferred.bounded-late"), Delay: deferredDelay},
+		{Name: group.dest("deferred.bounded-late.control")},
 		{Name: group.dest(publishOrderName), Partitions: publishOrderPartitions, Delay: deferredDelay},
 		{Name: group.dest("deferred.destination-delay"), Delay: deferredDelay},
 		{Name: group.dest("deferred.destination-delay.control")},
 		{Name: group.dest("deferred.zero")},
-		{Name: group.dest("deferred.auxiliary"), Delay: deferredDelay},
+		{Name: group.dest("deferred.auxiliary"), Delay: countedDelay},
 		{Name: group.dest("deferred.auxiliary.control")},
-		{Name: group.dest("deferred.ready"), Delay: deferredDelay},
+		{Name: group.dest("deferred.ready"), Delay: countedDelay},
 		{Name: group.dest("deferred.ready.control")},
 		{Name: group.dest("deferred.release"), Delay: deferredDelay},
 		{Name: group.dest("deferred.release.control")},
@@ -54,7 +58,9 @@ func runDeferred(group *groupContext) {
 	group.Check("deferred delivery is bounded in lateness", func(t *testing.T) {
 		name := group.dest("deferred.bounded-late")
 		producer := newDeferredProducer(t, group, name, deferredDelay)
-		consumer := deferredConsumer(t, group, []string{name}, map[string]time.Duration{name: deferredDelay}, 1)
+		control := group.dest("deferred.bounded-late.control")
+		consumer := deferredConsumer(t, group, []string{name, control}, map[string]time.Duration{name: deferredDelay}, 2)
+		awaitDelivering(t, group, consumer, control)
 		earliestDue := deferredNow(group).Add(deferredDelay)
 		mustPublish(t, group, producer, name, []byte("bounded")...)
 		// Acceptance can happen anywhere inside Publish. Bracket it, so publication
@@ -105,20 +111,24 @@ func runDeferred(group *groupContext) {
 		producer := newDeferredProducer(t, group, name, deferredDelay)
 		controlProducer := openProducer(t, group, control)
 		consumer := deferredConsumer(t, group, []string{name, control}, map[string]time.Duration{name: deferredDelay}, 2)
+		awaitDelivering(t, group, consumer, control)
 		publishedAt := deferredNow(group)
 		mustPublish(t, group, producer, name, []byte("destination-delay")...)
 		mustPublish(t, group, controlProducer, control, []byte("control")...)
-		controlMessage := receiveMessage(t, group, consumer)
-		if controlMessage.Destination != control {
-			t.Fatalf("first delivery destination=%q, want control %q", controlMessage.Destination, control)
-		}
-		ackMessage(t, group, controlMessage)
 		due := publishedAt.Add(deferredDelay)
-		assertNoDeliveryBefore(t, group, consumer, due, "message before its destination delay")
-		advanceDeferredTo(group, due)
-		message := receiveBefore(t, group, consumer, due.Add(deferredLateBound), "destination-delay delivery")
-		if message.ReceivedAt.Before(due) {
-			t.Fatalf("ReceivedAt=%s, want at or after %s", message.ReceivedAt, due)
+		message := receiveMessage(t, group, consumer)
+		if message.Destination == control {
+			ackMessage(t, group, message)
+			assertNoDeliveryBefore(t, group, consumer, due, "message before its destination delay")
+			advanceDeferredTo(group, due)
+			message = receiveBefore(t, group, consumer, due.Add(deferredLateBound), "destination-delay delivery")
+		} else {
+			// Only a machine that spends the whole delay on the two publishes gets here. The
+			// ReceivedAt check below still rejects an early delivery.
+			ackMessage(t, group, receiveMessage(t, group, consumer))
+		}
+		if message.Destination != name || message.ReceivedAt.Before(due) {
+			t.Fatalf("delivery from %q at %s, want %q at or after %s", message.Destination, message.ReceivedAt, name, due)
 		}
 		ackMessage(t, group, message)
 		group.record(BehaviorEvent{ID: "deferred-destination-delay", Outcome: "nominal-delay", FinalDestination: name})
@@ -128,6 +138,7 @@ func runDeferred(group *groupContext) {
 		name := group.dest("deferred.zero")
 		producer := openProducer(t, group, name)
 		consumer := deferredConsumer(t, group, []string{name}, nil, 1)
+		awaitDelivering(t, group, consumer, name)
 		publishedAt := deferredNow(group)
 		mustPublish(t, group, producer, name, []byte("zero")...)
 		// Only a broker suite reads this deadline. With a fixture clock receiveBefore
@@ -159,12 +170,13 @@ func runDeferred(group *groupContext) {
 		name, control := group.dest("deferred.release"), group.dest("deferred.release.control")
 		producer := newDeferredProducer(t, group, name, deferredDelay)
 		controlProducer := openProducer(t, group, control)
-		due := deferredNow(group).Add(deferredDelay)
-		mustPublish(t, group, producer, name, []byte("release")...)
 		mustPublish(t, group, controlProducer, control)
 		if controlView := inspectDestination(t, group, control); controlView.Ready != 1 {
 			t.Fatalf("control view=%+v, want one ready message", controlView)
 		}
+		// Publish this one last. Only the next inspection has to finish before it is due.
+		due := deferredNow(group).Add(deferredDelay)
+		mustPublish(t, group, producer, name, []byte("release")...)
 		if initial := inspectDestination(t, group, name); initial.Ready != 0 || initial.Auxiliary != 1 {
 			t.Fatalf("initial deferred view=%+v, want ready=0 auxiliary=1", initial)
 		}
@@ -231,7 +243,7 @@ func runDeferred(group *groupContext) {
 func checkDeferredCountView(t *testing.T, group *groupContext, name, eventID, outcome, what string, pred func(BrokerView) bool) {
 	t.Helper()
 	control := name + ".control"
-	mustPublish(t, group, newDeferredProducer(t, group, name, deferredDelay), name)
+	mustPublish(t, group, newDeferredProducer(t, group, name, countedDelay), name)
 	mustPublish(t, group, openProducer(t, group, control), control)
 	waitFor(t, group, what, func() (bool, string) {
 		view := inspectDestination(t, group, name)
@@ -239,6 +251,18 @@ func checkDeferredCountView(t *testing.T, group *groupContext, name, eventID, ou
 		return pred(view) && controlView.Ready == 1, fmt.Sprintf("deferred=%+v control=%+v", view, controlView)
 	})
 	group.record(BehaviorEvent{ID: eventID, Outcome: outcome, FinalDestination: name})
+}
+
+// awaitDelivering returns once the consumer delivers from destination, which has no delay. A
+// consumer that is still joining its group could otherwise use up the time a check measures.
+func awaitDelivering(t *testing.T, group *groupContext, consumer driver.Consumer, destination string) {
+	t.Helper()
+	mustPublish(t, group, openProducer(t, group, destination), destination, []byte("ready")...)
+	message := receiveMessage(t, group, consumer)
+	if message.Destination != destination {
+		t.Fatalf("first delivery destination=%q, want %q", message.Destination, destination)
+	}
+	ackMessage(t, group, message)
 }
 
 func newDeferredProducer(t *testing.T, group *groupContext, destination string, delay time.Duration) driver.Producer {

@@ -56,8 +56,9 @@ func deadLetterAndSettle(r *Runner, ctx context.Context, message driver.InboundM
 	topic := resolveDeliveryTopic(r, envelope, message)
 	observeDeadLetter(r, ObserverDeadLetterDecided, message, envelope, reason, topic, nil)
 	if err := deadLetter(r, ctx, message, envelope, reason, lastErr, topic, state); err != nil {
-		observeDeadLetter(r, ObserverDeadLetterFailed, message, envelope, reason, topic, err)
 		switch {
+		case errors.Is(err, errCopyRequeued):
+			return false
 		case reason == ReasonPoison && isMissingDeadLetterRoute(err):
 			state.poisonDrop = &poisonDropReport{
 				envelope:    envelope,
@@ -69,7 +70,7 @@ func deadLetterAndSettle(r *Runner, ctx context.Context, message driver.InboundM
 				logMessage:  "no dead-letter route",
 				cause:       err,
 			}
-		case successorNeverPublishable(err):
+		default:
 			dropped := successorDropDescription(reason, err)
 			state.poisonDrop = &poisonDropReport{
 				envelope:    envelope,
@@ -81,9 +82,6 @@ func deadLetterAndSettle(r *Runner, ctx context.Context, message driver.InboundM
 				logMessage:  dropped,
 				cause:       err,
 			}
-		default:
-			failSuccessorHandoff(r, runnerSettlementContext(r, ctx), "dead_letter", eventFromDelivery(r, message, envelope, state.headers), err)
-			return false
 		}
 		return ackDeliveryAs(r, runnerSettlementContext(r, ctx), message, true, state)
 	}
@@ -122,7 +120,11 @@ func successorDropDescription(reason DeathReason, err error) string {
 	return fmt.Sprintf("%s (death reason %s)", shape, reason)
 }
 
-func reportPoisonDrop(r *Runner, ctx context.Context, message driver.InboundMessage, report poisonDropReport) {
+func reportPoisonDrop(r *Runner, ctx context.Context, message driver.InboundMessage, report poisonDropReport, confirmed bool) {
+	if !confirmed {
+		report.description += "; the acknowledgement is not confirmed"
+		report.logMessage += "; the acknowledgement is not confirmed"
+	}
 	if r.observed() {
 		event := successorPoint(r, ObserverPoisonRejected, message, report.envelope, report.topic)
 		event.ErrorClass = deathReasonClass(report.reason)
@@ -154,8 +156,14 @@ type successorPublishSpec struct {
 	priority    Priority
 	attempt     int
 	encode      func(injectCtx context.Context) (*headerList, error)
+
+	op               string           // names the copy in the error handler's error
+	event            func() *Event    // the message the copy belongs to, for the error handler
+	neverPublishable func(error) bool // the error ends the attempts, and the caller drops the copy
+	onFailed         func(error)      // optional; called once, when the copy is first held or dropped
 }
 
+// publishObservedSuccessor runs one publish round of a copy on ctx.
 func publishObservedSuccessor(r *Runner, ctx context.Context, message driver.InboundMessage, state *deliveryState, spec successorPublishSpec) error {
 	var injectCtx context.Context
 	var guard observerFinishGuard
@@ -172,7 +180,7 @@ func publishObservedSuccessor(r *Runner, ctx context.Context, message driver.Inb
 	if err != nil {
 		err = fmt.Errorf("%w: %w", errSuccessorCopyUnencodable, err)
 	} else {
-		err = publishSuccessor(r, runnerSettlementContext(r, ctx), driver.OutboundMessage{
+		err = publishSuccessor(r, ctx, driver.OutboundMessage{
 			Destination: spec.destination,
 			Key:         append([]byte(nil), message.Key...),
 			Headers:     headers.driverHeaders(),
@@ -211,6 +219,14 @@ func deadLetter(r *Runner, ctx context.Context, message driver.InboundMessage, e
 		eventType:   envelope.Type,
 		priority:    envelope.Priority,
 		attempt:     inboundAttempt,
+		op:          "dead_letter",
+		event:       func() *Event { return eventFromDelivery(r, message, envelope, state.headers) },
+		neverPublishable: func(err error) bool {
+			return (reason == ReasonPoison && isMissingDeadLetterRoute(err)) || successorNeverPublishable(err)
+		},
+		onFailed: func(err error) {
+			observeDeadLetter(r, ObserverDeadLetterFailed, message, envelope, reason, topic, err)
+		},
 	}
 	if reason == ReasonDecode && envelope.ID == "" {
 		// Preserve raw headers when the envelope itself failed to decode. They
@@ -266,7 +282,7 @@ func deadLetter(r *Runner, ctx context.Context, message driver.InboundMessage, e
 		}
 	}
 
-	if err := publishObservedSuccessor(r, ctx, message, state, spec); err != nil {
+	if err := publishSuccessorCopy(r, ctx, message, state, spec); err != nil {
 		return err
 	}
 	observeDeadLetter(r, ObserverDeadLetterPublished, message, envelope, reason, topic, nil)
@@ -305,8 +321,8 @@ func observeDeadLetter(r *Runner, kind ObserverKind, message driver.InboundMessa
 	r.client.observeRecord(event)
 }
 
-// maxSuccessorPublishAttempts bounds retry/DLQ republish attempts so the
-// handoff fits within the broker's consumer-liveness window.
+// maxSuccessorPublishAttempts bounds one publish round of a retry or dead-letter
+// copy. A short disturbance ends within a round and does not hold the subscription.
 const (
 	maxSuccessorPublishAttempts = 3
 	successorPublishBackoff     = 100 * time.Millisecond
@@ -336,8 +352,8 @@ func publishSuccessor(r *Runner, ctx context.Context, messages ...driver.Outboun
 	return lastErr
 }
 
-// successorHandoffError reports a successor copy that exhausted its republish
-// budget while preserving the underlying cause for errors.Is/As and Classify.
+// successorHandoffError reports a successor copy that a subscription waits to publish.
+// It preserves the underlying cause for errors.Is/As and Classify.
 type successorHandoffError struct {
 	op    string
 	cause error
@@ -349,36 +365,6 @@ func (e *successorHandoffError) Error() string {
 
 func (e *successorHandoffError) Unwrap() error {
 	return e.cause
-}
-
-// failSuccessorHandoff leaves the delivery unsettled and releases the consumer
-// so the broker redelivers it instead of risking message loss. The original may be
-// settled only once its successor is confirmed durable, so this takes the path a
-// crash would take.
-func failSuccessorHandoff(r *Runner, ctx context.Context, op string, event *Event, cause error) {
-	failed := &successorHandoffError{op: op, cause: cause}
-	reportGenerationError(r, failed)
-	runnerNotifyError(r, ctx, event, failed)
-	if err := releaseRunnerConsumer(r, ctx); err != nil {
-		if r.client.options.errorHandler == nil {
-			lastResortRunnerLogger(r).LogAttrs(ctx, slog.LevelError, "brokerkit failed to release consumer after a successor publish exhausted its republish budget",
-				slog.String("op", op),
-				slog.Any("cause", failed),
-				slog.Any("release_error", err))
-		}
-		// A released consumer closes its stream, which ends the generation.
-		// This one is still open and still holds the delivery, so the
-		// generation is ended here instead: the runner stops with the hand-off
-		// failure it would have stopped with, and the client keeps the consumer
-		// to release again.
-		r.cancelGeneration()
-		return
-	}
-	if r.client.options.errorHandler == nil {
-		lastResortRunnerLogger(r).LogAttrs(ctx, slog.LevelError, "brokerkit successor publish exhausted its republish budget; consumer released",
-			slog.String("op", op),
-			slog.Any("cause", failed))
-	}
 }
 
 // successorCorrelationID returns the correlation ID for successor events,
@@ -422,7 +408,7 @@ func retryAndSettle(r *Runner, ctx context.Context, message driver.InboundMessag
 	topic := resolveDeliveryTopic(r, envelope, message)
 	priority := resolveDeliveryPriority(r, copyEnvelope, message)
 	copyEnvelope.Priority = priority
-	err := publishObservedSuccessor(r, ctx, message, state, successorPublishSpec{
+	err := publishSuccessorCopy(r, ctx, message, state, successorPublishSpec{
 		route:       PublishRouteRetry,
 		topic:       topic,
 		destination: retryDestination(r, topic, priority, tier),
@@ -435,18 +421,20 @@ func retryAndSettle(r *Runner, ctx context.Context, message driver.InboundMessag
 			r.injectTrace(injectCtx, &copyEnvelope)
 			return copyEnvelope.encode(state.headerMaxBytes)
 		},
+		op:               "retry",
+		event:            func() *Event { return eventFromDelivery(r, message, envelope, state.headers) },
+		neverPublishable: successorNeverPublishable,
 	})
 	if err != nil {
+		if errors.Is(err, errCopyRequeued) {
+			return false
+		}
 		if errors.Is(err, errSuccessorCopyUnencodable) {
 			return deadLetterAndSettle(r, ctx, message, envelope, ReasonTerminal,
 				errors.Join(lastErr, fmt.Errorf("brokerkit: retry copy cannot be encoded: %w", errors.Unwrap(err))), state)
 		}
-		if successorNeverPublishable(err) {
-			return deadLetterAndSettle(r, ctx, message, envelope, ReasonTerminal,
-				errors.Join(lastErr, fmt.Errorf("brokerkit: retry copy cannot be published: %w", err)), state)
-		}
-		failSuccessorHandoff(r, runnerSettlementContext(r, ctx), "retry", eventFromDelivery(r, message, envelope, state.headers), err)
-		return false
+		return deadLetterAndSettle(r, ctx, message, envelope, ReasonTerminal,
+			errors.Join(lastErr, fmt.Errorf("brokerkit: retry copy cannot be published: %w", err)), state)
 	}
 	if r.observed() {
 		event := successorPoint(r, ObserverRetryScheduled, message, envelope, topic)

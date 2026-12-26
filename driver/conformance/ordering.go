@@ -18,9 +18,9 @@ func runOrdering(group *groupContext) {
 	group.Check("initial same-key prefetch retains receipt order", func(t *testing.T) {
 		dest := group.dest("ordering.initial")
 		producer := openProducer(t, group, dest)
-		consumer := orderingConsumer(t, group, dest, 3, false)
+		consumer := orderingConsumer(t, group, dest, 3, driver.OrderingNone)
 		publishKeyed(t, group, producer, dest, "k", "one", "two", "three")
-		outstanding := deliveryCeiling(group.factoryCapabilities, 1, 3)
+		outstanding := group.deliveryCeiling(driver.OrderingNone, 1, 3)
 		waitForSaturation(t, group, dest, outstanding, 3-outstanding)
 		assertOrderedBodies(t, group, consumer, outstanding, "one", "two", "three")
 		addOrderingEvent(group, "ordering-initial", "one,two,three", dest)
@@ -29,10 +29,10 @@ func runOrdering(group *groupContext) {
 	group.Check("same-key receipt order survives irregular prefetch refills", func(t *testing.T) {
 		dest := group.dest("ordering.refill")
 		producer := openProducer(t, group, dest)
-		consumer := orderingConsumer(t, group, dest, 3, false)
+		consumer := orderingConsumer(t, group, dest, 3, driver.OrderingNone)
 		bodies := []string{"one", "two", "three", "four", "five", "six"}
 		publishKeyed(t, group, producer, dest, "k", bodies...)
-		outstanding := deliveryCeiling(group.factoryCapabilities, 1, 3)
+		outstanding := group.deliveryCeiling(driver.OrderingNone, 1, 3)
 		waitForSaturation(t, group, dest, outstanding, len(bodies)-outstanding)
 		first := receiveMessages(t, group, consumer, outstanding)
 		// Settle the newest delivery first and the rest in receipt order, so the window
@@ -48,10 +48,10 @@ func runOrdering(group *groupContext) {
 	group.Check("independent keys retain independent receipt sequences", func(t *testing.T) {
 		dest := group.dest("ordering.keys")
 		producer := openProducer(t, group, dest)
-		consumer := orderingConsumer(t, group, dest, 4, false)
+		consumer := orderingConsumer(t, group, dest, 4, driver.OrderingNone)
 		publishKeyed(t, group, producer, dest, "a", "a1", "a2")
 		publishKeyed(t, group, producer, dest, "b", "b1", "b2")
-		outstanding := deliveryCeiling(group.factoryCapabilities, 2, 4)
+		outstanding := group.deliveryCeiling(driver.OrderingNone, 2, 4)
 		messages := receiveMessagesWithin(t, group, consumer, 4, outstanding)
 		sequences := map[string][]string{}
 		for _, message := range messages {
@@ -66,7 +66,7 @@ func runOrdering(group *groupContext) {
 	group.Check("distinct keys progress while another key is unsettled", func(t *testing.T) {
 		dest := group.dest("ordering.progress")
 		producer := openProducer(t, group, dest)
-		consumer := orderingConsumer(t, group, dest, 2, false)
+		consumer := orderingConsumer(t, group, dest, 2, driver.OrderingNone)
 		publishKeyed(t, group, producer, dest, "held", "held")
 		held := receiveMessage(t, group, consumer)
 		publishKeyed(t, group, producer, dest, "free", "free")
@@ -82,7 +82,7 @@ func runOrdering(group *groupContext) {
 	group.Check("requeued key returns before an undelivered successor", func(t *testing.T) {
 		dest := group.dest("ordering.requeue")
 		producer := openProducer(t, group, dest)
-		consumer := orderingConsumer(t, group, dest, 1, false)
+		consumer := orderingConsumer(t, group, dest, 1, driver.OrderingNone)
 		publishKeyed(t, group, producer, dest, "k", "one", "two")
 		mustNack(t, group, receiveMessage(t, group, consumer), driver.NackOptions{Requeue: true})
 		ackMessage(t, group, receiveBody(t, group, consumer, "one"))
@@ -93,7 +93,7 @@ func runOrdering(group *groupContext) {
 	group.Check("nil-key messages deliver exactly once", func(t *testing.T) {
 		dest := group.dest("ordering.nil")
 		producer := openProducer(t, group, dest)
-		consumer := orderingConsumer(t, group, dest, 1, false)
+		consumer := orderingConsumer(t, group, dest, 1, driver.OrderingNone)
 		mustPublish(t, group, producer, dest, []byte("nil")...)
 		message := receiveMessage(t, group, consumer)
 		if message.Key != nil || string(message.Body) != "nil" {
@@ -110,28 +110,37 @@ func runOrdering(group *groupContext) {
 	group.Check("exclusive ordering request creates a usable consumer", func(t *testing.T) {
 		dest := group.dest("ordering.exclusive")
 		producer := openProducer(t, group, dest)
-		consumer := orderingConsumer(t, group, dest, 2, true)
+		ordering := strongestKeyOrdering(group)
+		consumer := orderingConsumer(t, group, dest, 2, ordering)
 		publishKeyed(t, group, producer, dest, "k", "one", "two")
-		outstanding := deliveryCeiling(group.factoryCapabilities, 1, 2)
-		assertOrderedBodies(t, group, consumer, outstanding, "one", "two")
+		// The records share a key, and a driver may hold back a busy key.
+		assertOrderedBodies(t, group, consumer, 1, "one", "two")
 		addOrderingEvent(group, "ordering-exclusive", "usable", dest)
 	})
 
 	group.Check("zero-value producer configuration preserves ordered receipt", func(t *testing.T) {
 		dest := group.dest("ordering.zero")
 		producer := newProducer(t, group, dest, driver.ProducerConfig{})
-		consumer := orderingConsumer(t, group, dest, 1, true)
+		consumer := orderingConsumer(t, group, dest, 1, strongestKeyOrdering(group))
 		publishKeyed(t, group, producer, dest, "k", "one", "two")
 		assertOrderedBodies(t, group, consumer, 1, "one", "two")
 		addOrderingEvent(group, "ordering-zero", "one,two", dest)
 	})
 }
 
-func orderingConsumer(t *testing.T, group *groupContext, destination string, prefetch int, exclusive bool) driver.Consumer {
+// strongestKeyOrdering asks for ordering by key only from a driver that offers it.
+func strongestKeyOrdering(group *groupContext) driver.Ordering {
+	if group.effective.OrderedByKey {
+		return driver.OrderingKey
+	}
+	return driver.OrderingNone
+}
+
+func orderingConsumer(t *testing.T, group *groupContext, destination string, prefetch int, ordering driver.Ordering) driver.Consumer {
 	t.Helper()
 	warmTopology(t, group, driver.TopologySpec{Destinations: []driver.DestinationSpec{{Name: destination}}, Effective: group.effective})
 	return newConsumerFor(t, group, driver.ConsumerConfig{
-		Destinations: []string{destination}, Prefetch: prefetch, Exclusive: exclusive, Effective: &group.effective,
+		Destinations: []string{destination}, Prefetch: prefetch, Ordering: ordering, Effective: &group.effective,
 	})
 }
 

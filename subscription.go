@@ -56,8 +56,10 @@ type Subscription struct {
 	// own one-second deadline passes. After failure is latched no new callback
 	// is admitted; Drain and Close never wait for it.
 	OnDeadLetter func(context.Context, DeadLettered)
-	// OnDiscarded runs asynchronously only after acknowledging a discarded
-	// delivery succeeds. Its context has a one-second deadline and inherits
+	// OnDiscarded runs asynchronously after the attempts to acknowledge a
+	// discarded delivery. When none of them succeeded, the acknowledgement is
+	// not confirmed, and the same message can be delivered and reported again.
+	// Its context has a one-second deadline and inherits
 	// parent cancellation. A callback still running when that deadline passes
 	// counts toward the shared HandlerTimeout leftover threshold until it
 	// returns, except on a runner that is already draining or has stopped. A
@@ -84,8 +86,10 @@ type DeadLettered struct {
 
 // Discarded carries the message data passed to OnDiscarded when a message is
 // acknowledged without applying its effect or retaining a copy. The callback
-// is scheduled at most once per delivery, only after an inline or deferred Ack
-// returns success. A requeue fallback or unsettled delivery never schedules it.
+// is scheduled once per delivery, after the attempts to acknowledge it, even if
+// none of them was confirmed: the message can then be delivered and reported
+// again. A delivery that moved to another consumer is not reported here, because
+// its new owner reports it.
 type Discarded struct {
 	Envelope Envelope
 	// Body is an independent copy of the message payload, safe to read after
@@ -151,6 +155,7 @@ type Runner struct {
 	// recordedFailure is guarded by client.mu; a runner records at most once.
 	recordedFailure bool
 	inflight        dispatch.Registry
+	holds           successorHolds
 	// handled records that this generation settled at least one handled delivery.
 	handled   atomic.Bool
 	plan      atomic.Pointer[consumePlan]
@@ -425,8 +430,8 @@ func (c *Client) Subscribe(ctx context.Context, sub Subscription) (*Runner, erro
 	c.mu.Lock()
 	effectiveCapabilities := c.effective
 	c.mu.Unlock()
-	if resolved.Mode == OrderedByKey && !effectiveCapabilities.OrderedByKey {
-		return nil, fmt.Errorf("brokerkit: subscription %s requests ordered_by_key, but feature is unavailable", sub.Name)
+	if err := requireMode(sub.Name, resolved.Mode, effectiveCapabilities); err != nil {
+		return nil, err
 	}
 	effective := sub
 	effective.Topics = append([]string(nil), resolved.Topics...)
@@ -601,11 +606,21 @@ func validateSubscription(cfg Config, driverName, name string, sub SubscriptionC
 }
 
 func validateSubscriptionModeAndPolicy(name string, mode Mode, policy UnmatchedPolicy) error {
-	if mode != Unordered && mode != OrderedByKey {
+	if mode < Unordered || mode > OrderedByPartition {
 		return fmt.Errorf("brokerkit: subscriptions.%s.mode is unsupported", name)
 	}
 	if policy != Ignore && policy != DeadLetter {
 		return fmt.Errorf("brokerkit: subscriptions.%s.unmatchedPolicy is unsupported", name)
+	}
+	return nil
+}
+
+// requireMode refuses an ordered mode the connected driver cannot provide.
+func requireMode(name string, mode Mode, capabilities driver.Capabilities) error {
+	feature, required := modeCapability(mode)
+	available := (mode == OrderedByKey && capabilities.OrderedByKey) || (mode == OrderedByPartition && capabilities.OrderedByPartition)
+	if required && !available {
+		return fmt.Errorf("brokerkit: subscription %s requests %s, but feature is unavailable", name, feature)
 	}
 	return nil
 }

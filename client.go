@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bktrung/brokerkit/codec"
@@ -94,6 +95,7 @@ type Client struct {
 	reconnectErr      error
 	reconnectRequests chan reconnectRequest
 	reconnectRandom   func() float64
+	pinging           atomic.Bool // a failed publish has a ping in progress
 	supervisorCtx     context.Context
 	supervisorCancel  context.CancelFunc
 	supervisorDone    chan struct{}
@@ -411,6 +413,11 @@ func failedRunnerHealthLocked(c *Client) error {
 // error names the subscriptions that are not consuming, joined with Health's
 // error.
 //
+// Ready also fails while a subscription waits to publish a retry or dead-letter
+// copy, because it starts no new message until then. The error gives the cause.
+// Health stays nil: restarting the process would not help, and would repeat
+// finished work.
+//
 // Ready is stricter than Health. Health does not wait for a runner to open its
 // first consumer, so it can pass while Ready fails. Ready fails again while a
 // runner waits for a reconnect. With no registered subscriptions, Ready and
@@ -427,21 +434,27 @@ func (c *Client) Ready(ctx context.Context) error {
 }
 
 // notConsuming returns one error per registered subscription whose runner has
-// not admitted a consumer. Names are ordered so the text does not depend on map
-// order. A runner that has not started Run has no lifecycle yet, and it is
-// reported as not started rather than as a state it never entered.
+// not admitted a consumer, or waits to publish a copy. Names are ordered so the
+// text does not depend on map order. A runner that has not started Run has no
+// lifecycle yet, and it is reported as not started rather than as a state it
+// never entered.
 func (c *Client) notConsuming() error {
-	type subscriptionState struct {
-		name  string
-		state string
+	type pendingSubscription struct {
+		name string
+		err  error
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	pending := make([]subscriptionState, 0, len(c.runners))
+	pending := make([]pendingSubscription, 0, len(c.runners))
 	for runner := range c.runners {
+		name := runner.subscription.Name
 		runner.mu.Lock()
 		life := runner.lifecycle
 		runner.mu.Unlock()
+		if cause := runner.holds.waiting(); cause != nil {
+			pending = append(pending, pendingSubscription{name, fmt.Errorf("brokerkit: subscription %s waits to publish a retry or dead-letter copy: %w", name, cause)})
+			continue
+		}
 		if life != nil && life.State() == lifecycle.Ready {
 			continue
 		}
@@ -449,15 +462,12 @@ func (c *Client) notConsuming() error {
 		if life != nil {
 			state = life.State().String()
 		}
-		pending = append(pending, subscriptionState{name: runner.subscription.Name, state: state})
+		pending = append(pending, pendingSubscription{name, fmt.Errorf("brokerkit: subscription %s is not consuming (lifecycle %s)", name, state)})
 	}
-	if len(pending) == 0 {
-		return nil
-	}
-	slices.SortFunc(pending, func(a, b subscriptionState) int { return strings.Compare(a.name, b.name) })
-	errs := make([]error, 0, len(pending))
-	for _, subscription := range pending {
-		errs = append(errs, fmt.Errorf("brokerkit: subscription %s is not consuming (lifecycle %s)", subscription.name, subscription.state))
+	slices.SortFunc(pending, func(a, b pendingSubscription) int { return strings.Compare(a.name, b.name) })
+	errs := make([]error, len(pending))
+	for i, subscription := range pending {
+		errs[i] = subscription.err
 	}
 	return errors.Join(errs...)
 }
@@ -941,13 +951,45 @@ func publishMessages(c *Client, ctx context.Context, messages ...driver.Outbound
 		return result.refused
 	}
 	if result.buildErr != nil {
-		requestReconnectOnTransient(ctx, c, result.buildErr, result.epoch)
+		requestReconnectIfDown(ctx, c, result.buildErr, result.epoch)
 		return result.buildErr
 	}
 	defer endPublish(c)
 	err := result.producer.Publish(ctx, messages...)
-	requestReconnectOnTransient(ctx, c, err, result.epoch)
+	requestReconnectIfDown(ctx, c, err, result.epoch)
 	return err
+}
+
+// requestReconnectIfDown triggers a reconnect when a publish failed as if the connection at epoch were
+// broken and the connection does not answer a ping either. A reconnect replaces every consumer, so
+// finished messages can be delivered again. A slow broker, a short deadline or one broken destination is
+// no reason for that.
+//
+// The caller does not wait for the ping: an application's publish has to return at its deadline, and a
+// copy must not hold up a drain. One ping at a time answers for every publish that failed meanwhile.
+func requestReconnectIfDown(ctx context.Context, c *Client, err error, epoch uint64) {
+	if c == nil || !impliesBrokenConnection(ctx, err) || !c.pinging.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer c.pinging.Store(false)
+		c.reconnectUnlessPingAnswers(c.supervisorCtx, err, epoch)
+	}()
+}
+
+// reconnectUnlessPingAnswers must not get the context of the failed publish: that may have ended, and a
+// ping on it would fail on a healthy connection.
+func (c *Client) reconnectUnlessPingAnswers(ctx context.Context, cause error, epoch uint64) {
+	c.mu.Lock()
+	conn, current := c.current.conn, c.current.epoch
+	c.mu.Unlock()
+	if conn == nil || current != epoch {
+		return
+	}
+	if runWithClockTimeout(ctx, c.options.clock, c.config.Lifecycle.CloseTimeout, "ping", conn.Ping) == nil {
+		return
+	}
+	_ = c.requestReconnect(cause, epoch)
 }
 
 func closeDiscardedProducer(c *Client, producer driver.Producer, epoch uint64, ctx context.Context) {
@@ -977,8 +1019,7 @@ func closeDiscardedProducer(c *Client, producer driver.Producer, epoch uint64, c
 	}
 }
 
-// requestReconnectOnTransient triggers a reconnect when err signals an
-// unhealthy connection at epoch.
+// impliesBrokenConnection reports whether a failed publish is a reason to doubt the connection.
 //
 // A PublishError counts only when a failed message carries a cause the driver
 // itself classified transient. PublishError.Kind cannot decide this: it counts an
@@ -990,20 +1031,15 @@ func closeDiscardedProducer(c *Client, producer driver.Producer, epoch uint64, c
 // canceled call still counts, because the connection may have been broken before
 // the caller gave up. So does an expired deadline the driver classified transient:
 // a broker that stopped confirming is what runs a publish out of time.
-func requestReconnectOnTransient(ctx context.Context, c *Client, err error, epoch uint64) {
-	if c == nil || err == nil {
-		return
-	}
-	if errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled) {
-		return
+func impliesBrokenConnection(ctx context.Context, err error) bool {
+	if err == nil || (errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled)) {
+		return false
 	}
 	if kind, classified := driver.Classify(err); !classified || kind != driver.KindTransient {
-		return
+		return false
 	}
-	if partial, ok := errors.AsType[*driver.PublishError](err); ok && !carriesTransientCause(partial) {
-		return
-	}
-	_ = c.requestReconnect(err, epoch)
+	partial, ok := errors.AsType[*driver.PublishError](err)
+	return !ok || carriesTransientCause(partial)
 }
 
 // carriesTransientCause reports whether any failed message in a batch carries

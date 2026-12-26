@@ -120,7 +120,7 @@ import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 
 // edge names the arc a step uses; tone colours the token: ok for an
 // acknowledgement, back for a delivery going back to the broker without an ack.
-type Edge = 'ack' | 'publish' | 'release' | 'requeue'
+type Edge = 'ack' | 'publish' | 'requeue'
 type Step = { station: string; caption: string; edge?: Edge; tone?: 'ok' | 'back' }
 
 // The seven stations of the map in the page above, in the order o-42 meets them.
@@ -138,8 +138,8 @@ const boxHalf = 42
 const boxHalfHeight = 22
 
 // The arcs back to the broker, from the map: a requeue from intake, a nack
-// with requeue from a worker, and the settle arc that carries the ack, the
-// successor publish, or the consumer release.
+// with requeue from a worker, and the settle arc that carries the ack or the
+// successor publish.
 const edges: { id: 'requeue' | 'nack' | 'settle'; from: string; depth: number }[] = [
   { id: 'requeue', from: 'intake', depth: 44 },
   { id: 'nack', from: 'worker', depth: 94 },
@@ -178,11 +178,13 @@ const scenarios: { id: string; label: string; outcome: string; steps: Step[] }[]
   {
     id: 'publish-fails',
     label: 'Retry publish fails',
-    outcome: 'The original stays unacked and the broker can deliver it again.',
+    outcome: 'The subscription waits until the retry copy is published, and only then acks the original.',
     steps: [
       { station: 'settle', caption: 'Publishing the retry copy gets a few quick retries.', edge: 'publish' },
-      { station: 'settle', caption: 'When it still fails transiently, BrokerKit does not ack the original.' },
-      { station: 'broker', caption: 'BrokerKit releases the consumer and the broker redelivers the original, the same as after a crash.', edge: 'release', tone: 'back' },
+      { station: 'settle', caption: 'When it still fails, BrokerKit keeps the original unacked and tries again, up to 30 seconds apart.' },
+      { station: 'lanes', caption: 'Until the copy is published, the subscription starts no new message, and Ready reports why.' },
+      { station: 'broker', caption: 'Once the destination works again, the broker confirms the copy.', edge: 'publish' },
+      { station: 'settle', caption: 'BrokerKit acks the original and the subscription continues.', edge: 'ack', tone: 'ok' },
     ],
   },
   {
@@ -250,8 +252,7 @@ function edgeLabel(id: string): string {
   const edge = activeEdge.value === 'settle' ? currentStep.value.edge : undefined
   if (edge === 'ack') return 'ack original'
   if (edge === 'publish') return 'publish copy'
-  if (edge === 'release') return 'release'
-  return 'ack, publish or release'
+  return 'ack or publish'
 }
 
 // A U-shaped arc under the stations, from a station's bottom back to the broker.
@@ -471,7 +472,6 @@ onBeforeUnmount(() => {
   fill: var(--brokerkit-ok);
 }
 
-.arrowhead--release,
 .arrowhead--requeue {
   fill: var(--brokerkit-back);
 }
@@ -511,9 +511,7 @@ onBeforeUnmount(() => {
 .edge--ack .edge__label { fill: var(--brokerkit-ok); }
 .edge--publish .edge__path { stroke: var(--vp-c-brand-1); }
 .edge--publish .edge__label { fill: var(--vp-c-brand-1); }
-.edge--release .edge__path,
 .edge--requeue .edge__path { stroke: var(--brokerkit-back); }
-.edge--release .edge__label,
 .edge--requeue .edge__label { fill: var(--brokerkit-back); }
 
 .box,

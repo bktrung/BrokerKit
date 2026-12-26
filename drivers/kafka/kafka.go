@@ -63,6 +63,7 @@ type parsedOptions struct {
 	batchLinger          time.Duration
 	fetchMaxBytes        int32
 	fetchMaxWait         time.Duration
+	maxUncommittedSpan   int64
 	sessionTimeout       time.Duration
 	rebalanceTimeout     time.Duration
 	maxExpectedInstances int32
@@ -70,14 +71,15 @@ type parsedOptions struct {
 
 func defaultParsedOptions() parsedOptions {
 	return parsedOptions{
-		staticMembership: true,
-		balancer:         kgo.CooperativeStickyBalancer(),
-		compression:      []kgo.CompressionCodec{kgo.SnappyCompression(), kgo.NoCompression()},
-		batchLinger:      defaultKafkaBatchLinger,
-		fetchMaxBytes:    defaultKafkaFetchMaxBytes,
-		fetchMaxWait:     defaultKafkaFetchMaxWait,
-		sessionTimeout:   defaultKafkaSessionTimeout,
-		rebalanceTimeout: defaultKafkaRebalanceTimeout,
+		staticMembership:   true,
+		balancer:           kgo.CooperativeStickyBalancer(),
+		compression:        []kgo.CompressionCodec{kgo.SnappyCompression(), kgo.NoCompression()},
+		batchLinger:        defaultKafkaBatchLinger,
+		fetchMaxBytes:      defaultKafkaFetchMaxBytes,
+		fetchMaxWait:       defaultKafkaFetchMaxWait,
+		maxUncommittedSpan: defaultKafkaMaxUncommittedSpan,
+		sessionTimeout:     defaultKafkaSessionTimeout,
+		rebalanceTimeout:   defaultKafkaRebalanceTimeout,
 	}
 }
 
@@ -106,6 +108,10 @@ func parseOptions(options map[string]string) (parsedOptions, error) {
 	if err != nil {
 		return parsedOptions{}, err
 	}
+	maxUncommittedSpan, err := resolveMaxUncommittedSpan(options)
+	if err != nil {
+		return parsedOptions{}, err
+	}
 	sessionTimeout, err := resolveSessionTimeout(options)
 	if err != nil {
 		return parsedOptions{}, err
@@ -126,6 +132,7 @@ func parseOptions(options map[string]string) (parsedOptions, error) {
 		batchLinger:          batchLinger,
 		fetchMaxBytes:        fetchMaxBytes,
 		fetchMaxWait:         fetchMaxWait,
+		maxUncommittedSpan:   maxUncommittedSpan,
 		sessionTimeout:       sessionTimeout,
 		rebalanceTimeout:     rebalanceTimeout,
 		maxExpectedInstances: maxExpectedInstances,
@@ -136,6 +143,10 @@ func (o parsedOptions) producerOpts() []kgo.Opt {
 	return []kgo.Opt{
 		kgo.ProducerBatchCompression(o.compression...),
 		kgo.ProducerLinger(o.batchLinger),
+		// Without this, franz-go keeps a record that may already be written until the broker
+		// answers, however long that takes, and Publish outlasts its context. The price is a
+		// possible duplicate when the caller publishes it again.
+		kgo.AllowIdempotentProduceCancellation(),
 	}
 }
 
@@ -147,10 +158,12 @@ func (o parsedOptions) consumerOpts() []kgo.Opt {
 	}
 }
 
-// conn owns the client used for connection, producer, and metadata operations.
+// conn owns the client used for connection and metadata operations, and the one used for publishing.
+// They are the same client until the publishing one has to be replaced.
 // Consumer instances clone clientOpts so each can own its consumer group.
 type conn struct {
 	client                *kgo.Client
+	publishing            *publishing
 	clientOpts            []kgo.Opt
 	opts                  parsedOptions
 	driverOptions         map[string]string
@@ -204,6 +217,7 @@ func (Driver) Capabilities() driver.Capabilities {
 	return driver.Capabilities{
 		PerMessageAck:       false,
 		OrderedByKey:        true,
+		OrderedByPartition:  true,
 		NativeDeliveryCount: false,
 		NativeDLQ:           false,
 		ConsumerScaling:     driver.ScalingPartitionBound,
@@ -344,7 +358,10 @@ func (Driver) Open(ctx context.Context, cfg driver.Config) (driver.Conn, error) 
 	}
 	keepClient = true
 	return &conn{
-		client:                client,
+		client: client,
+		publishing: newPublishing(client, func() (*kgo.Client, error) {
+			return kgo.NewClient(append(append([]kgo.Opt(nil), opts...), parsedOpts.producerOpts()...)...)
+		}),
 		clientOpts:            append([]kgo.Opt(nil), opts...),
 		opts:                  parsedOpts,
 		instanceID:            cfg.InstanceID,
@@ -605,7 +622,7 @@ func (c *conn) Producer(ctx context.Context, cfg driver.ProducerConfig) (driver.
 	if c.closing || c.closed {
 		return nil, classify("producer", driver.KindTransient, errConnClosing)
 	}
-	p := &producer{client: c.client, conn: c, cfg: cfg, clock: clock.NewReal()}
+	p := &producer{conn: c, cfg: cfg, clock: clock.NewReal()}
 	if c.producers == nil {
 		c.producers = make(map[*producer]struct{})
 	}
@@ -663,7 +680,7 @@ func (c *conn) log() *slog.Logger {
 	return c.logger
 }
 
-// Ping checks whether the Kafka cluster is reachable.
+// Ping checks whether the Kafka cluster is reachable. It says nothing about the right to publish.
 func (c *conn) Ping(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return classify("ping", driver.KindTransient, err)
@@ -707,7 +724,12 @@ func (c *conn) Close(ctx context.Context) error {
 		return classify("close", driver.KindTransient, errors.New("injected close failure"))
 	}
 
-	c.closeOnce.Do(c.client.Close)
+	c.closeOnce.Do(func() {
+		if c.publishing != nil {
+			c.publishing.close()
+		}
+		c.client.Close()
+	})
 	c.mu.Lock()
 	c.closed = true
 	c.mu.Unlock()

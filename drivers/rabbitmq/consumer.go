@@ -233,7 +233,7 @@ func nextConsumerTag() string {
 }
 
 func (c *consumer) consumeExclusive(destination string) bool {
-	return c.cfg.Exclusive && (c.conn == nil || !c.conn.isSingleActiveConsumer(destination))
+	return c.cfg.Ordering != driver.OrderingNone && (c.conn == nil || !c.conn.isSingleActiveConsumer(destination))
 }
 
 func isExclusiveUseRefusal(err error) bool {

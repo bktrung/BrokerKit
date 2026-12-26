@@ -17,7 +17,7 @@ first. A fatal, not-found, or permission error ends the runner. Other classified
 errors can be reported without recovery: not every error says the transport is
 broken.
 
-A publish is stricter: only a transient error counts as evidence of a bad connection, because one bad message should not tear down the connection for everyone. In a batch where some messages failed, at least one failed message must itself be transient; a transient label on the batch as a whole is only a hint to the caller that trying the batch again may work.
+A publish is stricter: only a transient error counts as evidence of a bad connection, because one bad message should not tear down the connection for everyone. In a batch where some messages failed, at least one failed message must itself be transient; a transient label on the batch as a whole is only a hint to the caller that trying the batch again may work. BrokerKit then pings the broker, and reconnects only if the ping fails too. A slow broker or a short deadline therefore does not replace the consumers.
 
 ## The replacement path
 
@@ -68,7 +68,7 @@ This table shows one possible order of events. The publish error, the consumer e
 | ---: | --- | --- | --- |
 | 1 | `PublishBatch` is let in and records number 1. | A consumer on connection 1 holds one message that is not yet acked. | Connection 1, live |
 | 2 | The producer call is still running when the connection drops. | The consumer's error stream reports a transient loss. | Connection 1, live |
-| 3 | The producer returns an error and asks to reconnect connection 1. | The supervisor marks the runner reconnecting, stops it, and releases its consumer. | Connection 1, reconnecting |
+| 3 | The producer returns an error, a ping on connection 1 fails, and the client asks to reconnect it. | The supervisor marks the runner reconnecting, stops it, and releases its consumer. | Connection 1, reconnecting |
 | 4 | The publish returns its own error; BrokerKit does not resend it. | The released message can be delivered again by the broker; the runner waits for the new connection. | Connection 1, attempt running |
 | 5 | Reconnect waits until no publish is running. | A consumer open begun earlier can return on connection 1 now; the reconnect gate refuses it. If it returns after the swap, the connection-number check rejects it as stale. | Connection 1, attempt running |
 | 6 | The replacement opens and its queues and topics are declared. | Waiters stay on the old wake-up channel until the swap. | Connection 1, attempt running |

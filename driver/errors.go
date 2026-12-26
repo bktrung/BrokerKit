@@ -14,6 +14,10 @@ var (
 	// after it had already been settled.
 	ErrAlreadySettled = errors.New("brokerkit/driver: message already settled")
 
+	// ErrDeliveryLost reports that a delivery no longer belongs to this consumer,
+	// because the broker took the message back or gave it to another one.
+	ErrDeliveryLost = errors.New("brokerkit/driver: delivery lost")
+
 	// ErrDrainTimeout reports that consumer draining or finalization exceeded its
 	// context deadline.
 	ErrDrainTimeout = errors.New("brokerkit/driver: drain did not complete in time")

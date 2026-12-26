@@ -25,7 +25,10 @@ runner, err := client.Subscribe(ctx, brokerkit.Subscription{
 Deliveries with the same key run one at a time, in the order they reach the
 subscription. That is not always the order they were published: each priority
 is a separate broker queue or topic, so a newer high-priority message can arrive
-before an older low-priority one with the same key. BrokerKit does not provide one
+before an older low-priority one with the same key. On Kafka, the partitions of
+different topics can belong to different instances. Two instances can therefore
+handle the same key at once when one message comes from the main topic and the other
+from a retry topic or another priority. BrokerKit does not provide one
 global order across topics, priorities, keys, or consumer instances.
 
 A delayed retry can run after a later same-key message. Setting
@@ -34,7 +37,18 @@ publish ordering across priorities or prevent transport redelivery. Use
 application-owned sequence checks when the business rule requires those
 stronger guarantees.
 
-The connected driver must advertise [`ordered_by_key`](/drivers-and-capabilities#capability-report). BrokerKit rejects an ordered subscription when the capability is unavailable. Check `client.Limits()` during startup when deployment portability matters.
+On Kafka, one consumer handles many records of a partition at once in both of these modes. Kafka
+stores only one position per partition, so finished records behind an unfinished one can be
+delivered again after a crash, a stop, or a rebalance. Handlers must be safe to repeat and safe to
+run in parallel. Slow records of one partition can also occupy every worker.
+
+Use `brokerkit.OrderedByPartition` when the partition itself is the unit of order, for
+example when another system chose the partition for each record. Each partition runs one
+delivery at a time, so one slow handler holds back every key in its partition. RabbitMQ
+queues have no partitions, and BrokerKit rejects the mode there. The in-memory driver treats
+each destination as one partition.
+
+The connected driver must advertise [`ordered_by_key` or `ordered_by_partition`](/drivers-and-capabilities#capability-report). BrokerKit rejects an ordered subscription when the capability is unavailable. Check `client.Limits()` during startup when deployment portability matters.
 
 ## Publish a stable key
 
@@ -94,21 +108,21 @@ The diagram shows why `OrderedByKey` is a per-attempt execution guarantee, not a
 
 ## Configure execution capacity
 
-`Concurrency`, `Prefetch`, [lane](/learn/glossary#lane) capacity, the Kafka partition ceiling, and the handler workers form one bounded path. Raising one knob cannot exceed a lower ceiling later in the path.
+`Concurrency`, `Prefetch`, [lane](/learn/glossary#lane) capacity, the partition ceiling of `OrderedByPartition` on Kafka, and the handler workers form one bounded path. Raising one knob cannot exceed a lower ceiling later in the path.
 
 ```mermaid
 flowchart TB
     B[(broker)] --> P[Prefetch]
     C[Concurrency] --> W[handler workers]
     P --> L[lane capacity]
-    K[Kafka ceiling] --> L
+    K[partitions, OrderedByPartition only] --> L
     L --> W
     W --> H([handler])
 ```
 
 `Concurrency` is the number of handler workers. `Prefetch` is the SDK-admitted unsettled limit, not a transport-buffer or broker-credit limit. Choose automatic sizing unless the application needs a smaller total backlog budget; see [prefetch resolution](/advanced-topics/configuration#prefetch-resolution) for precedence and validation.
 
-On a driver whose [parallelism is limited by partition count](/learn/glossary#partition-bound-scaling), BrokerKit lets in one delivery per partition owned by a consumer. Its effective parallelism is the smaller of `Concurrency` and the assigned partition count. Raising `Prefetch` or priority weights above that count does not raise the ceiling. See [Kafka driver](/drivers/kafka#kafka-parallelism-and-partitions) for the warning and the `broker.kafka.maxExpectedInstances` setting.
+With `OrderedByPartition`, BrokerKit lets in one delivery per partition owned by a consumer. Its effective parallelism is the smaller of `Concurrency` and the assigned partition count. Raising `Prefetch` or priority weights above that count does not raise the ceiling. The other modes have no such ceiling, but on a driver whose [scaling is bound to partitions](/learn/glossary#partition-bound-scaling), a consumer without a partition stays idle. See [Kafka driver](/drivers/kafka#kafka-parallelism-and-partitions) for the warning and the `broker.kafka.maxExpectedInstances` setting.
 The same total admission contract applies to every driver. Destination lane windows remain independent ceilings; a larger total does not let a hot lane borrow unused capacity from another lane.
 
 Use `Concurrency` that matches safe handler parallelism and downstream capacity. Set `Prefetch` high enough to keep those workers supplied, but not so high that a slow dependency creates an unnecessarily large in-flight backlog. Tune one setting at a time while watching handler latency, dependency saturation, redelivery, and drain time. [Why lane capacity stays small](/deep-dives/scheduler#why-lane-capacity-stays-small) explains what a deeper buffer costs.

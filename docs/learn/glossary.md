@@ -192,7 +192,7 @@ See [Read the connected feature list](/advanced-topics/topology-and-capabilities
 
 ### Ordered-by-key mode
 
-Ordered-by-key mode handles equal keys one at a time while allowing different keys to run concurrently; unlike global ordering, it does not serialize unrelated keys.
+Ordered-by-key mode handles equal keys one at a time while allowing different keys to run concurrently; unlike global ordering, it does not serialize unrelated keys. With several Kafka instances, the guarantee holds within one topic: a retry or another priority is a separate topic.
 
 See [Choose the ordering guarantee](/advanced-topics/ordering-and-scheduling#choose-the-ordering-guarantee).
 
@@ -204,7 +204,7 @@ See [RabbitMQ retry parking](/deep-dives/rabbitmq-delay-ladder).
 
 ### Partition-bound scaling
 
-Partition-bound scaling limits a member's parallelism by its assigned partitions; unlike free scaling, raising concurrency or prefetch cannot create another delivery without another partition.
+Partition-bound scaling limits how many instances can share a topic: each partition belongs to one member, so a member without a partition stays idle. Within a member, partitions limit parallelism only with `OrderedByPartition`.
 
 See [Kafka parallelism and partitions](/drivers/kafka#kafka-parallelism-and-partitions).
 

@@ -3,7 +3,6 @@ package rabbitmq
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -31,12 +30,27 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
-func jsonResponse(status int, body string) *http.Response {
-	return &http.Response{
-		StatusCode: status,
-		Status:     http.StatusText(status),
-		Header:     http.Header{"Content-Type": []string{"application/json"}},
-		Body:       io.NopCloser(strings.NewReader(body)),
+// fakeManagement is a client of vhost "/" whose requests handler answers in memory.
+func fakeManagement(handler http.HandlerFunc) *managementClient {
+	return &managementClient{baseURL: "http://localhost:15672", vhost: "/", client: http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			handler(w, r)
+			return w.Result(), nil
+		}),
+	}}
+}
+
+// managementReplies answers "METHOD path" below /api with a body, and anything else with 404.
+func managementReplies(bodies map[string]string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, known := bodies[r.Method+" "+strings.TrimPrefix(r.URL.EscapedPath(), "/api")]
+		if !known {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
 	}
 }
 
@@ -64,65 +78,48 @@ func TestManagementTransportToleratesAReplacedDefaultTransport(t *testing.T) {
 }
 
 func TestManagementClientListsAndDeletesExchanges(t *testing.T) {
-	const username, password, exchange = "management-user", "management-password", "orders/fanout"
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if u, p, ok := r.BasicAuth(); !ok || u != username || p != password {
+	replies := managementReplies(map[string]string{
+		"GET /exchanges/%2F":                    `[{"name":"orders/fanout"}]`,
+		"DELETE /exchanges/%2F/orders%2Ffanout": "",
+	})
+	c := fakeManagement(func(w http.ResponseWriter, r *http.Request) {
+		if u, p, ok := r.BasicAuth(); !ok || u != "management-user" || p != "management-password" {
 			t.Errorf("BasicAuth() = (%q, %q, %t)", u, p, ok)
 		}
-		switch {
-		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/exchanges/%2F":
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode([]managementExchange{{Name: exchange}})
-		case r.Method == http.MethodDelete && r.URL.EscapedPath() == "/api/exchanges/%2F/orders%2Ffanout":
-			if got := r.URL.Query().Get("if-unused"); got != "true" {
-				t.Errorf("if-unused = %q, want true", got)
-			}
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			http.NotFound(w, r)
+		if got := r.URL.Query().Get("if-unused"); r.Method == http.MethodDelete && got != "true" {
+			t.Errorf("if-unused = %q, want true", got)
 		}
-	}))
-	defer server.Close()
-	c := &managementClient{baseURL: server.URL, username: username, password: password, vhost: "/", client: *server.Client()}
+		replies(w, r)
+	})
+	c.username, c.password = "management-user", "management-password"
 	exchanges, err := c.listExchanges(t.Context())
-	if err != nil || len(exchanges) != 1 || exchanges[0].Name != exchange {
+	if err != nil || len(exchanges) != 1 || exchanges[0].Name != "orders/fanout" {
 		t.Fatalf("listExchanges() = (%+v, %v)", exchanges, err)
 	}
-	if deleted, err := c.deleteExchange(t.Context(), exchange); err != nil || !deleted {
-		t.Fatalf("deleteExchange() = (%t, %v)", deleted, err)
-	}
-}
-
-func TestManagementClientDeleteExchangeTreatsNotFoundAsAbsent(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodDelete {
-			t.Errorf("method = %s, want DELETE", r.Method)
+	for exchange, want := range map[string]bool{"orders/fanout": true, "missing": false} {
+		if deleted, err := c.deleteExchange(t.Context(), exchange); err != nil || deleted != want {
+			t.Fatalf("deleteExchange(%q) = (%t, %v), want (%t, nil)", exchange, deleted, err, want)
 		}
-		http.NotFound(w, r)
-	}))
-	defer server.Close()
-	c := &managementClient{baseURL: server.URL, vhost: "/", client: *server.Client()}
-	if deleted, err := c.deleteExchange(t.Context(), "missing"); err != nil || deleted {
-		t.Fatalf("deleteExchange(missing) = (%t, %v), want (false, nil)", deleted, err)
 	}
 }
 
 func TestManagementClientHasExplicitTimeout(t *testing.T) {
 	for _, tc := range []struct {
-		name                             string
-		connectTimeout, wantDial, wantCe time.Duration
+		name                                  string
+		connectTimeout, wantDial, wantRequest time.Duration
 	}{
 		{"short connect", 7 * time.Second, 7 * time.Second, defaultManagementTimeout},
 		{"long connect", 45 * time.Second, 45 * time.Second, 45 * time.Second},
 		{"zero connect", 0, defaultConnectTimeout, defaultManagementTimeout},
+		{"negative connect", -time.Second, defaultConnectTimeout, defaultManagementTimeout},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c, err := newManagementClient(defaultEndpoint, driver.Config{ConnectTimeout: tc.connectTimeout})
+			c, err := newManagementClient("amqp://localhost:5672/", driver.Config{ConnectTimeout: tc.connectTimeout})
 			if err != nil {
 				t.Fatal(err)
 			}
 			tr, ok := c.client.Transport.(*http.Transport)
-			if !ok || c.client.Timeout != 0 || tr.TLSHandshakeTimeout != tc.wantDial || tr.DialContext == nil || c.requestTimeout != tc.wantCe {
+			if !ok || c.client.Timeout != 0 || tr.TLSHandshakeTimeout != tc.wantDial || tr.DialContext == nil || c.requestTimeout != tc.wantRequest {
 				t.Fatalf("client timeout/transport mismatch: timeout=%s reqTimeout=%s tr=%#v", c.client.Timeout, c.requestTimeout, c.client.Transport)
 			}
 		})
@@ -130,49 +127,33 @@ func TestManagementClientHasExplicitTimeout(t *testing.T) {
 }
 
 func TestManagementDoRespectsCallerDeadlineAndFallbackCeiling(t *testing.T) {
-	t.Run("caller deadline preserved", func(t *testing.T) {
-		want := time.Now().Add(2 * time.Minute)
-		var got time.Time
-		var has bool
-		m := &managementClient{
-			baseURL: "http://localhost:15672", requestTimeout: 50 * time.Millisecond,
-			client: http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				got, has = req.Context().Deadline()
-				return jsonResponse(http.StatusOK, "ok"), nil
-			})},
-		}
-		ctx, cancel := context.WithDeadline(t.Context(), want)
-		defer cancel()
-		resp, err := m.do(ctx, http.MethodGet, m.queuesPath())
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = resp.Body.Close()
-		if !has || !got.Equal(want) {
-			t.Fatalf("deadline = (%v, %t), want (%v, true)", got, has, want)
-		}
-	})
-	t.Run("fallback ceiling cancels on body close", func(t *testing.T) {
-		var reqCtx context.Context
-		m := &managementClient{
-			baseURL: "http://localhost:15672", requestTimeout: 5 * time.Second,
-			client: http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				reqCtx = req.Context()
-				return jsonResponse(http.StatusOK, "ok"), nil
-			})},
-		}
-		resp, err := m.do(context.Background(), http.MethodGet, m.queuesPath())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, has := reqCtx.Deadline(); !has || reqCtx.Err() != nil {
-			t.Fatalf("request context before close: hasDeadline=%t err=%v", has, reqCtx.Err())
-		}
-		_ = resp.Body.Close()
-		if !errors.Is(reqCtx.Err(), context.Canceled) {
-			t.Fatalf("request context after close = %v, want context.Canceled", reqCtx.Err())
-		}
-	})
+	var request context.Context
+	m := fakeManagement(func(_ http.ResponseWriter, r *http.Request) { request = r.Context() })
+	m.requestTimeout = giveUp
+
+	want := time.Now().Add(2 * time.Minute)
+	ctx, cancel := context.WithDeadline(t.Context(), want)
+	defer cancel()
+	resp, err := m.do(ctx, http.MethodGet, m.queuesPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if got, has := request.Deadline(); !has || !got.Equal(want) {
+		t.Fatalf("deadline = (%v, %t), want the caller's %v", got, has, want)
+	}
+
+	resp, err = m.do(t.Context(), http.MethodGet, m.queuesPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, has := request.Deadline(); !has || request.Err() != nil {
+		t.Fatalf("request context before close: hasDeadline=%t err=%v", has, request.Err())
+	}
+	_ = resp.Body.Close()
+	if !errors.Is(request.Err(), context.Canceled) {
+		t.Fatalf("request context after close = %v, want context.Canceled", request.Err())
+	}
 }
 
 func TestManagementClientPort(t *testing.T) {
@@ -207,99 +188,61 @@ func TestManagementClientPort(t *testing.T) {
 
 // The expected vhosts are written out, so an upgrade that changes how the AMQP library parses an
 // endpoint fails here and names the spelling that moved. The management client must always address
-// the vhost the AMQP connection itself uses.
+// the vhost the AMQP connection itself uses, and a refusal must not repeat the endpoint's credentials.
 func TestManagementClientVhostDerivationAndValidation(t *testing.T) {
-	cases := []struct {
-		name, endpoint, want, wantErr string
-		options                       map[string]string
+	const (
+		plaintext = "plaintext connection to non-loopback host requires an amqps:// endpoint"
+		invalid   = "invalid management endpoint"
+		hostless  = "without a host is unsupported"
+	)
+	withTLS := &driver.TLSConfig{Enabled: true}
+	for _, tc := range []struct {
+		name, endpoint, configured string
+		tls                        *driver.TLSConfig
+		want, refusal              string
 	}{
-		{"trailing slash", "amqp://localhost:5672/", "/", "", nil},
-		{"named vhost", "amqp://localhost:5672/orders", "orders", "", nil},
-		{"encoded leading slash", "amqp://localhost:5672/%2Forders", "/orders", "", nil},
-		{"empty path", "amqp://localhost:5672", "/", "", nil},
-		{"encoded inner slash", "amqps://localhost:5671/orders%2Fsub", "orders/sub", "", nil},
-		{"configured mismatch", "amqp://localhost:5672/orders", "", `"configured-vhost" does not match endpoint vhost "orders"`, map[string]string{"rabbitmq.vhost": "configured-vhost"}},
-		{"configured match", "amqp://localhost:5672/orders", "orders", "", map[string]string{"rabbitmq.vhost": "orders"}},
-		{"authority-less", "amqp:///orders", "", "without a host is unsupported", nil},
-	}
-	for _, tc := range cases {
+		{"trailing slash", "amqp://localhost:5672/", "", nil, "/", ""},
+		{"empty path", "amqp://localhost:5672", "", nil, "/", ""},
+		{"loopback address", "amqp://127.0.0.1:5672/", "", nil, "/", ""},
+		{"named vhost", "amqp://localhost:5672/orders", "", nil, "orders", ""},
+		{"encoded leading slash", "amqp://localhost:5672/%2Forders", "", nil, "/orders", ""},
+		{"encoded inner slash", "amqps://localhost:5671/orders%2Fsub", "", nil, "orders/sub", ""},
+		{"configured match", "amqp://localhost:5672/orders", "orders", nil, "orders", ""},
+
+		{"configured mismatch", "amqp://localhost:5672/orders", "configured-vhost", nil, "", `"configured-vhost" does not match endpoint vhost "orders"`},
+		{"authority-less", "amqp:///orders", "", nil, "", hostless},
+		{"authority-less, configured vhost", "amqp:///orders", "orders", nil, "", hostless},
+		{"invalid syntax", "://invalid", "", nil, "", invalid},
+		// net/url accepts this one and the AMQP parser does not.
+		{"space in vhost", "amqp://fake-user:fake-pass@localhost:5672/order s", "", nil, "", invalid},
+		{"space in vhost, configured vhost", "amqp://fake-user:fake-pass@localhost:5672/order s", "orders", nil, "", invalid},
+		{"missing host", "amqp://fake-user:fake-pass@", "", nil, "", invalid},
+		{"opaque", "amqp:fake-user:fake-pass@", "", nil, "", invalid},
+		{"parse failure", "amqp://fake-user:fake-pass@%zz", "", nil, "", invalid},
+		{"plaintext remote", "amqp://broker.example:5672/", "", nil, "", plaintext},
+		{"plaintext remote with a TLS block", "amqp://broker.example:5672/", "", withTLS, "", plaintext},
+		{"plaintext to a localhost lookalike", "amqp://fake-user:fake-pass@evil-localhost.example.com:5672/", "", nil, "", plaintext},
+		{"plaintext to a loopback lookalike", "amqp://fake-user:fake-pass@127.0.0.1.example.com:5672/", "", nil, "", plaintext},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c, err := newManagementClient(tc.endpoint, driver.Config{DriverOptions: tc.options})
-			if tc.wantErr != "" {
-				if err == nil || c != nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("newManagementClient(%q) = (%v, %v), want %q", tc.endpoint, c, err, tc.wantErr)
+			c, err := newManagementClient(tc.endpoint, driver.Config{TLS: tc.tls, DriverOptions: map[string]string{"rabbitmq.vhost": tc.configured}})
+			if tc.refusal != "" {
+				if err == nil || c != nil || !strings.Contains(err.Error(), tc.refusal) {
+					t.Fatalf("newManagementClient() = (%v, %v), want %q", c, err, tc.refusal)
+				}
+				if strings.Contains(err.Error(), "fake-user") || strings.Contains(err.Error(), "fake-pass") {
+					t.Fatalf("error disclosed credentials: %v", err)
 				}
 				return
 			}
 			if err != nil || c.vhost != tc.want {
-				t.Fatalf("newManagementClient(%q) = (%v, %v), want vhost %q", tc.endpoint, c, err, tc.want)
+				t.Fatalf("newManagementClient() = (%v, %v), want vhost %q", c, err, tc.want)
 			}
-			parsed, err := amqp.ParseURI(tc.endpoint)
-			if err != nil || c.vhost != parsed.Vhost {
+			if parsed, err := amqp.ParseURI(tc.endpoint); err != nil || c.vhost != parsed.Vhost {
 				t.Fatalf("management vhost %q != AMQP vhost %q (err=%v)", c.vhost, parsed.Vhost, err)
 			}
 		})
 	}
-	for _, bad := range []struct{ name, endpoint string }{
-		{"invalid syntax", "://invalid"},
-		// net/url accepts this one and the AMQP parser does not.
-		{"whitespace rejected by AMQP parser", "amqp://fake-user:fake-pass@localhost:5672/order s"},
-		{"missing host", "amqp://fake-user:fake-pass@"},
-		{"opaque", "amqp:fake-user:fake-pass@"},
-		{"parse failure", "amqp://fake-user:fake-pass@%zz"},
-	} {
-		t.Run(bad.name, func(t *testing.T) {
-			c, err := newManagementClient(bad.endpoint, driver.Config{})
-			if err == nil || c != nil || !strings.Contains(err.Error(), "invalid management endpoint") {
-				t.Fatalf("newManagementClient(%q) = (%v, %v)", bad.endpoint, c, err)
-			}
-			if strings.Contains(err.Error(), "fake-user") || strings.Contains(err.Error(), "fake-pass") {
-				t.Fatalf("error disclosed credentials: %v", err)
-			}
-		})
-	}
-	for _, tc := range []struct {
-		endpoint string
-		cfg      driver.Config
-		reject   bool
-	}{
-		{"amqp://broker.example:5672/", driver.Config{}, true},
-		{"amqp://broker.example:5672/", driver.Config{TLS: &driver.TLSConfig{Enabled: true}}, true},
-		{"amqp://fake-user:fake-pass@evil-localhost.example.com:5672/", driver.Config{}, true},
-		{"amqp://fake-user:fake-pass@127.0.0.1.example.com:5672/", driver.Config{}, true},
-		{"amqp://localhost:5672/", driver.Config{}, false},
-		{"amqp://127.0.0.1:5672/", driver.Config{}, false},
-	} {
-		c, err := newManagementClient(tc.endpoint, tc.cfg)
-		if tc.reject {
-			if err == nil || c != nil || !strings.Contains(err.Error(), "plaintext") || !strings.Contains(err.Error(), "amqps://") || strings.Contains(err.Error(), "fake-user") {
-				t.Fatalf("newManagementClient(%q) = (%v, %v), want plaintext refusal", tc.endpoint, c, err)
-			}
-		} else if err != nil || c == nil {
-			t.Fatalf("newManagementClient(%q) = (%v, %v), want success", tc.endpoint, c, err)
-		}
-	}
-	t.Run("endpoint validity independent of configured vhost", func(t *testing.T) {
-		for _, tc := range []struct {
-			endpoint string
-			accepted bool
-		}{
-			{"amqp://localhost:5672/orders", true},
-			{"amqp://localhost:5672/order s", false},
-			{"amqp:///orders", false},
-		} {
-			for _, configured := range []bool{false, true} {
-				var opts map[string]string
-				if configured {
-					opts = map[string]string{"rabbitmq.vhost": "orders"}
-				}
-				_, err := newManagementClient(tc.endpoint, driver.Config{DriverOptions: opts})
-				if (err == nil) != tc.accepted {
-					t.Fatalf("newManagementClient(%q, configured=%t) err=%v, want accepted=%t", tc.endpoint, configured, err, tc.accepted)
-				}
-			}
-		}
-	})
 }
 
 func TestManagementClientTLSAndCredentials(t *testing.T) {
@@ -318,27 +261,64 @@ func TestManagementClientTLSAndCredentials(t *testing.T) {
 	}
 }
 
+// The management API and the AMQP connection must log in as the same user. EXTERNAL has no password
+// to give the management API, so that one keeps the endpoint's user.
+func TestManagementAndAMQPIdentity(t *testing.T) {
+	const withUser = "amqp://uri-user:uri-secret@localhost:5672/" //nolint:gosec // test fixture endpoint
+	for _, tc := range []struct {
+		name, endpoint     string
+		sasl               *driver.SASLConfig
+		username, password string
+	}{
+		{"default", "amqp://localhost:5672/", nil, "guest", "guest"},
+		{"empty SASL block", "amqp://localhost:5672/", &driver.SASLConfig{}, "guest", "guest"},
+		{"endpoint without a password", "amqp://orders-user@localhost:5672/", nil, "orders-user", "guest"},
+		{"PLAIN", withUser, &driver.SASLConfig{Mechanism: "PLAIN", Username: "sasl-user", Password: "sasl-secret"}, "sasl-user", "sasl-secret"},
+		{"AMQPLAIN", withUser, &driver.SASLConfig{Mechanism: "AMQPLAIN", Username: "sasl-user", Password: "sasl-secret"}, "sasl-user", "sasl-secret"},
+		{"EXTERNAL", withUser, &driver.SASLConfig{Mechanism: "EXTERNAL", Username: "ignored-user", Password: "ignored-secret"}, "uri-user", "uri-secret"},
+		{"empty PLAIN identity", withUser, &driver.SASLConfig{Mechanism: "plain"}, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if u, p, ok := r.BasicAuth(); !ok || u != tc.username || p != tc.password {
+					t.Error("management BasicAuth mismatch")
+				}
+				_, _ = io.WriteString(w, "[]")
+			}))
+			defer server.Close()
+			port := server.URL[strings.LastIndex(server.URL, ":")+1:]
+			c, err := newManagementClient(tc.endpoint, driver.Config{SASL: tc.sasl, DriverOptions: map[string]string{managementPortOption: port}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.listQueues(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if tc.sasl != nil && tc.sasl.Mechanism != "" {
+				assertOpenSASL(t, tc.sasl)
+			}
+		})
+	}
+}
+
 // An unreachable management API is a likely reason for a first deployment to fail, and this message
 // is all the operator gets. The endpoint is built from a URL with credentials, which must not leak.
 func TestManagementUnavailableNamesPurposeEndpointAndAction(t *testing.T) {
+	const purpose = `argument drift verification for destination "orders"`
 	cause := errors.New("management endpoint is unreachable")
-	for _, cfg := range []driver.Config{{}, {DriverOptions: map[string]string{managementPortOption: "18080"}}} {
-		c, err := newManagementClient("amqp://fake-user:fake-pass@localhost:5672/", cfg)
+	for _, port := range []string{"15672", "18080"} {
+		c, err := newManagementClient("amqp://fake-user:fake-pass@localhost:5672/", driver.Config{DriverOptions: map[string]string{managementPortOption: port}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		adm := &admin{conn: &conn{management: c}}
-		for _, purpose := range []string{"binding verification", `argument drift verification for destination "orders"`, `argument drift verification for parking destination "orders.park"`} {
-			failure := adm.managementUnavailable(purpose, cause)
-			msg := failure.Error()
-			for _, want := range []string{purpose, c.baseURL, "RabbitMQ management plugin", managementPortOption} {
-				if !strings.Contains(msg, want) {
-					t.Fatalf("message %q missing %q", msg, want)
-				}
+		failure := (&admin{conn: &conn{management: c}}).managementUnavailable(purpose, cause)
+		for _, want := range []string{purpose, "http://localhost:" + port, "RabbitMQ management plugin", managementPortOption} {
+			if !strings.Contains(failure.Error(), want) {
+				t.Errorf("message %q missing %q", failure, want)
 			}
-			if !errors.Is(failure, cause) || strings.Contains(msg, "fake-user") || strings.Contains(msg, "fake-pass") {
-				t.Fatalf("bad managementUnavailable error: %v", failure)
-			}
+		}
+		if !errors.Is(failure, cause) || strings.Contains(failure.Error(), "fake-user") || strings.Contains(failure.Error(), "fake-pass") {
+			t.Fatalf("bad managementUnavailable error: %v", failure)
 		}
 	}
 }
@@ -366,6 +346,13 @@ func requireManagementStatus(t *testing.T, err error, status int, method, resour
 }
 
 func TestManagementHTTPErrorPreservesStatus(t *testing.T) {
+	respond := func(status int, body *managementResponseBody) *managementClient {
+		return &managementClient{baseURL: "http://localhost", vhost: "/", client: http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: status, Status: fmt.Sprintf("%d %s", status, http.StatusText(status)), Body: body, Header: make(http.Header)}, nil
+			}),
+		}}
+	}
 	for _, call := range []struct {
 		resource, method string
 		fn               func(*managementClient) error
@@ -379,11 +366,7 @@ func TestManagementHTTPErrorPreservesStatus(t *testing.T) {
 		for _, status := range []int{401, 403, 503} {
 			for _, bodyText := range []string{" denied\n", " " + strings.Repeat("x", 5000)} {
 				body := &managementResponseBody{Reader: strings.NewReader(bodyText)}
-				m := &managementClient{baseURL: "http://localhost", vhost: "/", client: http.Client{
-					Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-						return &http.Response{StatusCode: status, Status: fmt.Sprintf("%d %s", status, http.StatusText(status)), Body: body, Header: make(http.Header)}, nil
-					}),
-				}}
+				m := respond(status, body)
 				err := call.fn(m)
 				if !body.closed || body.read > 4096 {
 					t.Fatalf("body closed=%t read=%d", body.closed, body.read)
@@ -397,242 +380,149 @@ func TestManagementHTTPErrorPreservesStatus(t *testing.T) {
 		}
 	}
 	body := &managementResponseBody{Reader: strings.NewReader("missing")}
-	m := &managementClient{baseURL: "http://localhost", client: http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: http.StatusNotFound, Status: "404 Not Found", Body: body, Header: make(http.Header)}, nil
-	})}}
-	_, err := m.getQueue(t.Context(), "missing")
+	_, err := respond(http.StatusNotFound, body).getQueue(t.Context(), "missing")
 	if !body.closed {
 		t.Fatal("getQueue 404 body was not closed")
 	}
 	requireManagementStatus(t, err, http.StatusNotFound, http.MethodGet, `queue "missing"`)
 }
 
-func TestPruneManagementAuthorizationErrors(t *testing.T) {
-	for _, stage := range []string{"queues", "exchanges", "bindings", "delete"} {
-		for _, status := range []int{401, 403, 503} {
-			t.Run(fmt.Sprintf("%s/%d", stage, status), func(t *testing.T) {
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					resource := strings.Split(r.URL.Path, "/")[2]
-					if (stage == resource && r.Method == http.MethodGet) || (stage == "delete" && r.Method == http.MethodDelete) {
-						w.WriteHeader(status)
-						_, _ = io.WriteString(w, "denied\n")
+func TestManagementAuthorizationErrorsReachTheCaller(t *testing.T) {
+	prune := func(a *admin) error { _, err := a.Prune(t.Context(), []string{"orders-exchange"}); return err }
+	ensure := func(policy driver.TopologyPolicy) func(*admin) error {
+		return func(a *admin) error {
+			_, err := a.EnsureTopology(t.Context(), driver.TopologySpec{Policy: policy, Bindings: []driver.BindingSpec{{Source: "source", Destination: "destination"}}})
+			return err
+		}
+	}
+	replies := managementReplies(map[string]string{
+		"GET /queues/%2F": `[]`, "GET /exchanges/%2F": `[{"name":"orders-exchange"}]`, "GET /bindings/%2F": `[]`,
+	})
+	for _, call := range []struct {
+		name, op, method, path, resource string
+		run                              func(*admin) error
+	}{
+		{"prune lists queues", "prune", http.MethodGet, "/queues/%2F", "queues", prune},
+		{"prune lists exchanges", "prune", http.MethodGet, "/exchanges/%2F", "exchanges", prune},
+		{"prune lists bindings", "prune", http.MethodGet, "/bindings/%2F", "bindings", prune},
+		{"prune deletes", "prune", http.MethodDelete, "/exchanges/%2F/orders-exchange", `exchange "orders-exchange"`, prune},
+		{"declare topology", "ensure_topology", http.MethodGet, "/bindings/%2F", "bindings", ensure(driver.TopologyDeclare)},
+		{"verify topology", "ensure_topology", http.MethodGet, "/bindings/%2F", "bindings", ensure(driver.TopologyVerify)},
+	} {
+		for status, want := range map[int]driver.Kind{401: driver.KindPermission, 403: driver.KindPermission, 503: driver.KindTransient} {
+			t.Run(fmt.Sprintf("%s/%d", call.name, status), func(t *testing.T) {
+				management := fakeManagement(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == call.method && r.URL.EscapedPath() == "/api"+call.path {
+						http.Error(w, "denied", status)
 						return
 					}
-					if resource == "exchanges" {
-						_, _ = io.WriteString(w, `[{"name":"orders-exchange"}]`)
-					} else {
-						_, _ = io.WriteString(w, `[]`)
-					}
-				}))
-				defer server.Close()
-				adm := &admin{conn: &conn{amqp: &amqp.Connection{}, management: &managementClient{baseURL: server.URL, vhost: "/", client: *server.Client()}}}
-				_, err := adm.Prune(t.Context(), []string{"orders-exchange"})
-				want := driver.KindPermission
-				if status == 503 {
-					want = driver.KindTransient
+					replies(w, r)
+				})
+				err := call.run(&admin{conn: &conn{amqp: &amqp.Connection{}, management: management, deferred: make(map[string]time.Duration)}})
+				if refusal, ok := errors.AsType[*driver.Error](err); !ok || refusal.K != want || refusal.Driver != "rabbitmq" || refusal.Op != call.op {
+					t.Fatalf("error = %v, want %v rabbitmq/%s", err, want, call.op)
 				}
-				var portErr *driver.Error
-				if kind, ok := driver.Classify(err); !ok || kind != want || !errors.As(err, &portErr) || portErr.Driver != "rabbitmq" || portErr.Op != "prune" {
-					t.Fatalf("Prune = %v, want %v rabbitmq/prune", err, want)
-				}
-				resource, method := stage, http.MethodGet
-				if stage == "delete" {
-					resource, method = `exchange "orders-exchange"`, http.MethodDelete
-				}
-				requireManagementStatus(t, err, status, method, resource)
+				requireManagementStatus(t, err, status, call.method, call.resource)
 			})
 		}
-	}
-}
-
-func TestTopologyManagementAuthorizationErrors(t *testing.T) {
-	for _, policy := range []driver.TopologyPolicy{driver.TopologyDeclare, driver.TopologyVerify} {
-		for _, status := range []int{401, 403, 503} {
-			t.Run(fmt.Sprintf("%v/%d", policy, status), func(t *testing.T) {
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-					w.WriteHeader(status)
-					_, _ = io.WriteString(w, "denied\n")
-				}))
-				defer server.Close()
-				adm := &admin{conn: &conn{management: &managementClient{baseURL: server.URL, vhost: "/", client: *server.Client()}, deferred: make(map[string]time.Duration)}}
-				_, err := adm.ensureTopology(context.Background(), driver.TopologySpec{Policy: policy, Bindings: []driver.BindingSpec{{Source: "source", Destination: "destination"}}})
-				want := driver.KindPermission
-				if status == 503 {
-					want = driver.KindTransient
-				}
-				if kind, ok := driver.Classify(err); !ok || kind != want {
-					t.Fatalf("topology = %v, want %v", err, want)
-				}
-				requireManagementStatus(t, err, status, http.MethodGet, "bindings")
-			})
-		}
-	}
-}
-
-func TestManagementClientUsesDefaultURIIdentity(t *testing.T) {
-	for _, settings := range []*driver.SASLConfig{nil, {}} {
-		assertManagementLogin(t, "amqp://localhost:5672/", settings, "guest", "guest")
-	}
-}
-
-func TestManagementClientUsesURIIdentityWithoutPassword(t *testing.T) {
-	assertManagementLogin(t, "amqp://orders-user@localhost:5672/", nil, "orders-user", "guest")
-}
-
-func TestManagementClientUsesSelectedSASLIdentity(t *testing.T) {
-	for _, tc := range []struct {
-		name               string
-		settings           driver.SASLConfig
-		username, password string
-	}{
-		{"PLAIN", driver.SASLConfig{Mechanism: "PLAIN", Username: "sasl-user", Password: "sasl-secret"}, "sasl-user", "sasl-secret"},
-		{"AMQPLAIN", driver.SASLConfig{Mechanism: "AMQPLAIN", Username: "sasl-user", Password: "sasl-secret"}, "sasl-user", "sasl-secret"},
-		{"EXTERNAL", driver.SASLConfig{Mechanism: "EXTERNAL", Username: "ignored-user", Password: "ignored-secret"}, "uri-user", "uri-secret"},
-		{"empty PLAIN identity", driver.SASLConfig{Mechanism: "plain"}, "", ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			assertManagementLogin(t, "amqp://uri-user:uri-secret@localhost:5672/", &tc.settings, tc.username, tc.password)
-			assertOpenSASL(t, &tc.settings)
-		})
-	}
-}
-
-func assertManagementLogin(t *testing.T, endpoint string, settings *driver.SASLConfig, username, password string) {
-	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if u, p, ok := r.BasicAuth(); !ok || u != username || p != password {
-			t.Error("management BasicAuth mismatch")
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, "[]")
-	}))
-	defer server.Close()
-	port := server.URL[strings.LastIndex(server.URL, ":")+1:]
-	c, err := newManagementClient(endpoint, driver.Config{SASL: settings, DriverOptions: map[string]string{managementPortOption: port}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.listQueues(t.Context()); err != nil {
-		t.Fatal(err)
 	}
 }
 
 func TestScanOrphansKeepsAParkingQueueInsideItsScope(t *testing.T) {
+	a := &admin{conn: &conn{management: fakeManagement(managementReplies(map[string]string{
+		"GET /queues/%2F": `[{"name":"orders.old","messages":2,"messages_ready":2},{"name":"orders.old.park","messages":3,"messages_ready":3}]`,
+	}))}}
+	for scope, want := range map[string]driver.OrphanedDestination{
+		"orders.old.park": {Name: "orders.old.park", Messages: 3}, // its parent is out of scope
+		"orders.old":      {Name: "orders.old", Messages: 5},
+	} {
+		var diff driver.TopologyDiff
+		a.scanOrphans(t.Context(), driver.TopologySpec{Scope: []string{scope}}, &diff)
+		if diff.OrphanScanError != "" || len(diff.Orphaned) != 1 || diff.Orphaned[0] != want {
+			t.Errorf("scope %q: diff = %+v, want %+v", scope, diff, want)
+		}
+	}
+}
+
+func queueExists(exists bool) func(context.Context, string, bool, amqp.Table) (bool, error) {
+	return func(context.Context, string, bool, amqp.Table) (bool, error) { return exists, nil }
+}
+
+// The recorded delay routes messages, so it may change only when the broker's topology has.
+func TestEnsureTopologyDefersRecordingUntilSuccess(t *testing.T) {
+	const before, after = 5 * time.Second, 30 * time.Second
+	refused := classify("ensure_topology", driver.KindTransient, errors.New("refused"))
 	for _, tc := range []struct {
-		name  string
-		scope []string
-		want  []driver.OrphanedDestination
+		name                string
+		policy              driver.TopologyPolicy
+		exists              bool
+		declareErr, bindErr error
+		want                time.Duration
 	}{
-		{"parent out of scope", []string{"orders.old.park"}, []driver.OrphanedDestination{{Name: "orders.old.park", Messages: 3}}},
-		{"parent in scope", []string{"orders.old"}, []driver.OrphanedDestination{{Name: "orders.old", Messages: 5}}},
+		{"verify", driver.TopologyVerify, true, nil, nil, before},
+		{"declare fails", driver.TopologyDeclare, false, refused, nil, before},
+		{"bind fails", driver.TopologyDeclare, true, nil, refused, before},
+		{"declare succeeds", driver.TopologyDeclare, true, nil, nil, after},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.EscapedPath() != "/api/queues/%2F" {
-					http.NotFound(w, r)
-					return
-				}
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode([]managementQueue{
-					{Name: "orders.old", Messages: 2, MessagesReady: 2},
-					{Name: "orders.old.park", Messages: 3, MessagesReady: 3},
-				})
-			}))
-			defer server.Close()
-			adm := &admin{conn: &conn{management: &managementClient{baseURL: server.URL, vhost: "/", client: *server.Client()}}}
-			var diff driver.TopologyDiff
-			adm.scanOrphans(t.Context(), driver.TopologySpec{Scope: tc.scope}, &diff)
-			if diff.OrphanScanError != "" || len(diff.Orphaned) != len(tc.want) || diff.Orphaned[0] != tc.want[0] {
-				t.Fatalf("diff = %+v, want %+v", diff, tc.want)
+			bindings := `[]`
+			if tc.policy == driver.TopologyVerify {
+				bindings = `[{"source":"orders.ex","destination":"orders","destination_type":"queue","routing_key":""}]`
+			}
+			c := &conn{
+				queueKind: queueKindQuorum, deferred: map[string]time.Duration{"orders": before},
+				management: fakeManagement(managementReplies(map[string]string{
+					"GET /queues/%2F/orders":      `{"name":"orders","arguments":{"x-queue-type":"quorum"}}`,
+					"GET /queues/%2F/orders.park": `{"name":"orders.park","arguments":{"x-queue-type":"quorum"}}`,
+					"GET /bindings/%2F":           bindings,
+				})),
+			}
+			a := &admin{
+				conn:               c,
+				exchangeExistsHook: func(context.Context, driver.ExchangeSpec) (bool, error) { return true, nil },
+				queueExistsHook:    queueExists(tc.exists),
+				declareQueueHook:   func(context.Context, string, bool, amqp.Table) error { return tc.declareErr },
+				bindQueueHook:      func(context.Context, driver.BindingSpec) error { return tc.bindErr },
+			}
+			_, err := a.ensureTopology(t.Context(), driver.TopologySpec{
+				Policy:       tc.policy,
+				Destinations: []driver.DestinationSpec{{Name: "orders", Durable: true, Delay: after}},
+				Exchanges:    []driver.ExchangeSpec{{Name: "orders.ex", Kind: "fanout", Durable: true}},
+				Bindings:     []driver.BindingSpec{{Source: "orders.ex", Destination: "orders"}},
+			})
+			failing := tc.declareErr != nil || tc.bindErr != nil
+			if (err != nil) != failing || failing && !errors.Is(err, refused) || c.deferred["orders"] != tc.want {
+				t.Fatalf("ensureTopology() = %v, recorded delay %s, want %s", err, c.deferred["orders"], tc.want)
 			}
 		})
 	}
 }
 
-func TestEnsureTopologyDefersRecordingUntilSuccess(t *testing.T) {
-	spec := driver.TopologySpec{Policy: driver.TopologyDeclare, Destinations: []driver.DestinationSpec{{Name: "orders", Durable: true, Delay: 30 * time.Second}}}
-	t.Run("verify unchanged", func(t *testing.T) {
-		c := &conn{
-			queueKind: queueKindQuorum, deferred: map[string]time.Duration{"orders": 5 * time.Second},
-			management: &managementClient{baseURL: "http://localhost:15672", vhost: "/", client: http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-				return jsonResponse(http.StatusOK, `{"name":"orders","arguments":{"x-queue-type":"quorum"}}`), nil
-			})}},
-		}
-		adm := &admin{conn: c, queueExistsHook: func(context.Context, string, bool, amqp.Table) (bool, error) { return true, nil }}
-		verify := spec
-		verify.Policy = driver.TopologyVerify
-		if _, err := adm.ensureTopology(t.Context(), verify); err != nil || c.deferred["orders"] != 5*time.Second {
-			t.Fatalf("verify err=%v deferred=%s", err, c.deferred["orders"])
-		}
-	})
-	t.Run("declare failure unchanged", func(t *testing.T) {
-		c := &conn{queueKind: queueKindQuorum, deferred: map[string]time.Duration{"orders": 5 * time.Second}}
-		adm := &admin{
-			conn:            c,
-			queueExistsHook: func(context.Context, string, bool, amqp.Table) (bool, error) { return false, nil },
-			declareQueueHook: func(context.Context, string, bool, amqp.Table) error {
-				return classify("ensure_topology", driver.KindTransient, errors.New("declare failed"))
-			},
-		}
-		if _, err := adm.ensureTopology(t.Context(), spec); err == nil || c.deferred["orders"] != 5*time.Second {
-			t.Fatalf("declare failure err=%v deferred=%s", err, c.deferred["orders"])
-		}
-	})
-	t.Run("bind failure unchanged", func(t *testing.T) {
-		c := &conn{
-			queueKind: queueKindQuorum, deferred: map[string]time.Duration{"orders": 5 * time.Second},
-			management: &managementClient{baseURL: "http://localhost:15672", vhost: "/", client: http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-				return jsonResponse(http.StatusOK, `[]`), nil
-			})}},
-		}
-		adm := &admin{
-			conn:               c,
-			exchangeExistsHook: func(context.Context, driver.ExchangeSpec) (bool, error) { return true, nil },
-			queueExistsHook:    func(context.Context, string, bool, amqp.Table) (bool, error) { return true, nil },
-			bindQueueHook: func(context.Context, driver.BindingSpec) error {
-				return classify("ensure_topology", driver.KindTransient, errors.New("bind failed"))
-			},
-		}
-		withBind := spec
-		withBind.Exchanges = []driver.ExchangeSpec{{Name: "orders.ex", Kind: "fanout", Durable: true}}
-		withBind.Bindings = []driver.BindingSpec{{Source: "orders.ex", Destination: "orders"}}
-		if _, err := adm.ensureTopology(t.Context(), withBind); err == nil || c.deferred["orders"] != 5*time.Second {
-			t.Fatalf("bind failure err=%v deferred=%s", err, c.deferred["orders"])
-		}
-	})
-	t.Run("declare success updates", func(t *testing.T) {
-		c := &conn{queueKind: queueKindQuorum, deferred: map[string]time.Duration{"orders": 5 * time.Second}}
-		adm := &admin{conn: c, queueExistsHook: func(context.Context, string, bool, amqp.Table) (bool, error) { return true, nil }}
-		if _, err := adm.ensureTopology(t.Context(), spec); err != nil || c.deferred["orders"] != 30*time.Second {
-			t.Fatalf("declare success err=%v deferred=%s", err, c.deferred["orders"])
-		}
-	})
-}
-
 func TestVerifyTopologyDeduplicatesExchangesAndDestinations(t *testing.T) {
-	mgmtCalls, exchangeCalls, queueCalls := make(map[string]int), make(map[string]int), make(map[string]int)
-	c := &conn{
-		queueKind: queueKindQuorum, deferred: make(map[string]time.Duration),
-		management: &managementClient{baseURL: "http://localhost:15672", vhost: "/", client: http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			mgmtCalls[req.URL.EscapedPath()]++
-			if strings.HasPrefix(req.URL.EscapedPath(), "/api/bindings/") {
-				return jsonResponse(http.StatusOK, `[{"source":"orders.ex","destination":"orders","destination_type":"queue","routing_key":""}]`), nil
-			}
-			return jsonResponse(http.StatusOK, `{"name":"orders","arguments":{"x-queue-type":"classic"}}`), nil
-		})}},
-	}
-	adm := &admin{
-		conn: c,
+	calls := make(map[string]int)
+	replies := managementReplies(map[string]string{
+		"GET /bindings/%2F":           `[{"source":"orders.ex","destination":"orders","destination_type":"queue","routing_key":""}]`,
+		"GET /queues/%2F/orders":      `{"name":"orders","arguments":{"x-queue-type":"classic"}}`,
+		"GET /queues/%2F/orders.park": `{"name":"orders.park","arguments":{"x-queue-type":"classic"}}`,
+	})
+	a := &admin{
+		conn: &conn{
+			queueKind: queueKindQuorum, deferred: make(map[string]time.Duration),
+			management: fakeManagement(func(w http.ResponseWriter, r *http.Request) {
+				calls[r.URL.EscapedPath()]++
+				replies(w, r)
+			}),
+		},
 		exchangeExistsHook: func(_ context.Context, spec driver.ExchangeSpec) (bool, error) {
-			exchangeCalls[spec.Name]++
+			calls["exchange "+spec.Name]++
 			return true, nil
 		},
 		queueExistsHook: func(_ context.Context, name string, _ bool, _ amqp.Table) (bool, error) {
-			queueCalls[name]++
+			calls["queue "+name]++
 			return true, nil
 		},
 	}
-	diff, err := adm.verifyTopology(t.Context(), driver.TopologySpec{
+	diff, err := a.verifyTopology(t.Context(), driver.TopologySpec{
 		Policy:       driver.TopologyVerify,
 		Exchanges:    []driver.ExchangeSpec{{Name: "orders.ex", Kind: "fanout", Durable: true}, {Name: "orders.ex", Kind: "invalid-ignored-duplicate", Durable: true}},
 		Destinations: []driver.DestinationSpec{{Name: "orders", Durable: true, Delay: 5 * time.Second}, {Name: "orders", Durable: true, Delay: 5 * time.Second}},
@@ -641,8 +531,10 @@ func TestVerifyTopologyDeduplicatesExchangesAndDestinations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if exchangeCalls["orders.ex"] != 1 || queueCalls["orders"] != 1 || queueCalls["orders.park"] != 1 || mgmtCalls["/api/queues/%2F/orders"] != 1 || mgmtCalls["/api/queues/%2F/orders.park"] != 1 {
-		t.Fatalf("duplicate calls: ex=%v q=%v mgmt=%v", exchangeCalls, queueCalls, mgmtCalls)
+	for _, lookup := range []string{"exchange orders.ex", "queue orders", "queue orders.park", "/api/queues/%2F/orders", "/api/queues/%2F/orders.park"} {
+		if calls[lookup] != 1 {
+			t.Errorf("%s looked up %d times, want once", lookup, calls[lookup])
+		}
 	}
 	if len(diff.ExistingExchanges) != 1 || len(diff.ExistingDestinations) != 2 || len(diff.ExistingBindings) != 1 {
 		t.Fatalf("unexpected diff: %+v", diff)
@@ -657,179 +549,60 @@ func TestVerifyTopologyDeduplicatesExchangesAndDestinations(t *testing.T) {
 	}
 }
 
-func TestPruneExchangeIfUnusedAndIncomingE2EAndRefresh(t *testing.T) {
-	t.Run("incoming e2e binding refused", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.EscapedPath() {
-			case "/api/queues/%2F":
-				_, _ = io.WriteString(w, `[]`)
-			case "/api/exchanges/%2F":
-				_, _ = io.WriteString(w, `[{"name":"src.ex"},{"name":"dst.ex"}]`)
-			case "/api/bindings/%2F":
-				_, _ = io.WriteString(w, `[{"source":"src.ex","destination":"dst.ex","destination_type":"exchange","routing_key":""}]`)
-			case "/api/exchanges/%2F/dst.ex":
-				t.Errorf("unexpected DELETE on bound exchange %s", r.URL.String())
-				w.WriteHeader(http.StatusNoContent)
-			default:
-				http.NotFound(w, r)
+func TestPruneExchanges(t *testing.T) {
+	pruner := func(handler http.HandlerFunc) *admin {
+		return &admin{conn: &conn{amqp: &amqp.Connection{}, management: fakeManagement(handler)}}
+	}
+	t.Run("one with an incoming binding is refused", func(t *testing.T) {
+		replies := managementReplies(map[string]string{
+			"GET /queues/%2F":    `[]`,
+			"GET /exchanges/%2F": `[{"name":"src.ex"},{"name":"dst.ex"}]`,
+			"GET /bindings/%2F":  `[{"source":"src.ex","destination":"dst.ex","destination_type":"exchange","routing_key":""}]`,
+		})
+		a := pruner(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete {
+				t.Errorf("unexpected DELETE of a bound exchange: %s", r.URL)
 			}
-		}))
-		defer server.Close()
-		adm := &admin{conn: &conn{amqp: &amqp.Connection{}, management: &managementClient{baseURL: server.URL, vhost: "/", client: *server.Client()}}}
-		res, err := adm.Prune(t.Context(), []string{"dst.ex"})
-		want := `exchange "dst.ex" has incoming binding from exchange "src.ex"`
+			replies(w, r)
+		})
+		res, err := a.Prune(t.Context(), []string{"dst.ex"})
+		const want = `exchange "dst.ex" has incoming binding from exchange "src.ex"`
 		if err != nil || len(res) != 1 || res[0].Deleted || res[0].Reason != want {
 			t.Fatalf("Prune = (%+v, %v), want reason %q", res, err, want)
 		}
 	})
-
-	t.Run("HTTP 400 if-unused race returns non-deleted result", func(t *testing.T) {
-		var sawIfUnused bool
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch {
-			case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/queues/%2F":
-				_, _ = io.WriteString(w, `[]`)
-			case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/exchanges/%2F":
-				_, _ = io.WriteString(w, `[{"name":"race.ex"}]`)
-			case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/bindings/%2F":
-				_, _ = io.WriteString(w, `[]`)
-			case r.Method == http.MethodDelete && r.URL.EscapedPath() == "/api/exchanges/%2F/race.ex":
-				sawIfUnused = r.URL.Query().Get("if-unused") == "true"
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = io.WriteString(w, `{"error":"bad_request","reason":"in use"}`)
-			default:
-				http.NotFound(w, r)
+	t.Run("one bound since the check is refused by the broker", func(t *testing.T) {
+		replies := managementReplies(map[string]string{"GET /queues/%2F": `[]`, "GET /exchanges/%2F": `[{"name":"race.ex"}]`, "GET /bindings/%2F": `[]`})
+		a := pruner(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete && r.URL.EscapedPath() == "/api/exchanges/%2F/race.ex" && r.URL.Query().Get("if-unused") == "true" {
+				http.Error(w, `{"error":"bad_request","reason":"in use"}`, http.StatusBadRequest)
+				return
 			}
-		}))
-		defer server.Close()
-		adm := &admin{conn: &conn{amqp: &amqp.Connection{}, management: &managementClient{baseURL: server.URL, vhost: "/", client: *server.Client()}}}
-		res, err := adm.Prune(t.Context(), []string{"race.ex"})
-		if err != nil || !sawIfUnused || len(res) != 1 || res[0].Deleted || res[0].Reason != "exchange is in use" {
-			t.Fatalf("Prune = (%+v, %v) sawIfUnused=%t, want reason %q", res, err, sawIfUnused, "exchange is in use")
+			replies(w, r)
+		})
+		res, err := a.Prune(t.Context(), []string{"race.ex"})
+		if err != nil || len(res) != 1 || res[0].Deleted || res[0].Reason != "exchange is in use" {
+			t.Fatalf("Prune = (%+v, %v), want reason %q", res, err, "exchange is in use")
 		}
 	})
-
-	t.Run("refreshes bindings per exchange", func(t *testing.T) {
+	t.Run("bindings are read again for each exchange", func(t *testing.T) {
+		replies := managementReplies(map[string]string{
+			"GET /queues/%2F": `[]`, "GET /exchanges/%2F": `[{"name":"ex1"},{"name":"ex2"}]`, "GET /bindings/%2F": `[]`,
+			"DELETE /exchanges/%2F/ex1": "", "DELETE /exchanges/%2F/ex2": "",
+		})
 		bindingCalls := 0
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch {
-			case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/queues/%2F":
-				_, _ = io.WriteString(w, `[]`)
-			case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/exchanges/%2F":
-				_, _ = io.WriteString(w, `[{"name":"ex1"},{"name":"ex2"}]`)
-			case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/bindings/%2F":
-				bindingCalls++
-				if bindingCalls == 1 {
+		a := pruner(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.EscapedPath() == "/api/bindings/%2F" {
+				if bindingCalls++; bindingCalls == 1 {
 					_, _ = io.WriteString(w, `[{"source":"ex2","destination":"q","destination_type":"queue","routing_key":""}]`)
 					return
 				}
-				_, _ = io.WriteString(w, `[]`)
-			case r.Method == http.MethodDelete && r.URL.Query().Get("if-unused") == "true":
-				w.WriteHeader(http.StatusNoContent)
-			default:
-				http.NotFound(w, r)
 			}
-		}))
-		defer server.Close()
-		adm := &admin{conn: &conn{amqp: &amqp.Connection{}, management: &managementClient{baseURL: server.URL, vhost: "/", client: *server.Client()}}}
-		res, err := adm.Prune(t.Context(), []string{"ex1", "ex2"})
+			replies(w, r)
+		})
+		res, err := a.Prune(t.Context(), []string{"ex1", "ex2"})
 		if err != nil || bindingCalls != 2 || len(res) != 2 || !res[0].Deleted || !res[1].Deleted {
 			t.Fatalf("Prune = (%+v, %v) bindingCalls=%d, want 2 calls and both deleted", res, err, bindingCalls)
-		}
-	})
-}
-
-func TestSingleActiveConsumerQueueArgumentsAndTracking(t *testing.T) {
-	args := queueArguments(driver.DestinationSpec{Name: "orders", SingleActiveConsumer: true}, queueKindQuorum, 0)
-	if args["x-single-active-consumer"] != true {
-		t.Fatalf("queueArguments = %v, want x-single-active-consumer=true", args)
-	}
-	nonSAC := queueArguments(driver.DestinationSpec{Name: "orders", SingleActiveConsumer: false}, queueKindQuorum, 0)
-	if _, present := nonSAC["x-single-active-consumer"]; present {
-		t.Fatalf("queueArguments(non-SAC) = %v, want x-single-active-consumer omitted", nonSAC)
-	}
-
-	t.Run("TopologyVerify records SAC when present and clears when drifted", func(t *testing.T) {
-		present := true
-		c := &conn{
-			queueKind: queueKindQuorum,
-			deferred:  make(map[string]time.Duration),
-			management: &managementClient{baseURL: "http://localhost:15672", vhost: "/", client: http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-				if present {
-					return jsonResponse(http.StatusOK, `{"name":"orders","arguments":{"x-queue-type":"quorum","x-single-active-consumer":true}}`), nil
-				}
-				return jsonResponse(http.StatusOK, `{"name":"orders","arguments":{"x-queue-type":"quorum"}}`), nil
-			})}},
-		}
-		adm := &admin{conn: c, queueExistsHook: func(context.Context, string, bool, amqp.Table) (bool, error) { return true, nil }}
-		spec := driver.TopologySpec{
-			Policy:       driver.TopologyVerify,
-			Destinations: []driver.DestinationSpec{{Name: "orders", Durable: true, SingleActiveConsumer: true}},
-		}
-		diff, err := adm.verifyTopology(t.Context(), spec)
-		if err != nil || len(diff.Drifted) != 0 || !c.isSingleActiveConsumer("orders") {
-			t.Fatalf("verify present: diff=%+v err=%v sac=%t", diff, err, c.isSingleActiveConsumer("orders"))
-		}
-		present = false
-		diff, err = adm.verifyTopology(t.Context(), spec)
-		if err != nil || len(diff.Drifted) != 1 || diff.Drifted[0].Argument != "x-single-active-consumer" || c.isSingleActiveConsumer("orders") {
-			t.Fatalf("verify drifted: diff=%+v err=%v sac=%t", diff, err, c.isSingleActiveConsumer("orders"))
-		}
-	})
-
-	t.Run("TopologyDeclare records SAC on create and checks existing queue", func(t *testing.T) {
-		c := &conn{
-			queueKind: queueKindQuorum,
-			deferred:  make(map[string]time.Duration),
-			management: &managementClient{baseURL: "http://localhost:15672", vhost: "/", client: http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-				return jsonResponse(http.StatusOK, `{"name":"existing","arguments":{"x-queue-type":"quorum"}}`), nil
-			})}},
-		}
-		adm := &admin{
-			conn: c,
-			queueExistsHook: func(_ context.Context, name string, _ bool, _ amqp.Table) (bool, error) {
-				return name == "existing", nil
-			},
-			declareQueueHook: func(context.Context, string, bool, amqp.Table) error { return nil },
-		}
-		spec := driver.TopologySpec{
-			Policy: driver.TopologyDeclare,
-			Destinations: []driver.DestinationSpec{
-				{Name: "fresh", Durable: true, SingleActiveConsumer: true},
-				{Name: "existing", Durable: true, SingleActiveConsumer: true},
-			},
-		}
-		if _, err := adm.ensureTopology(t.Context(), spec); err != nil {
-			t.Fatal(err)
-		}
-		if !c.isSingleActiveConsumer("fresh") {
-			t.Fatal("fresh SAC queue should be recorded as single-active")
-		}
-		if c.isSingleActiveConsumer("existing") {
-			t.Fatal("existing non-SAC queue should not be recorded as single-active")
-		}
-	})
-
-	t.Run("TopologyNone keeps isSingleActiveConsumer false for safe exclusive fallback", func(t *testing.T) {
-		c := &conn{
-			queueKind:    queueKindQuorum,
-			deferred:     make(map[string]time.Duration),
-			singleActive: map[string]struct{}{"previously-sac": {}},
-		}
-		adm := &admin{conn: c}
-		spec := driver.TopologySpec{
-			Policy: driver.TopologyNone,
-			Destinations: []driver.DestinationSpec{
-				{Name: "previously-sac", Durable: true, SingleActiveConsumer: true},
-				{Name: "unverified", Durable: true, SingleActiveConsumer: true},
-			},
-		}
-		if _, err := adm.ensureTopology(t.Context(), spec); err != nil {
-			t.Fatal(err)
-		}
-		if c.isSingleActiveConsumer("previously-sac") || c.isSingleActiveConsumer("unverified") {
-			t.Fatalf("TopologyNone must not mark destinations as single-active: previously-sac=%t unverified=%t",
-				c.isSingleActiveConsumer("previously-sac"), c.isSingleActiveConsumer("unverified"))
 		}
 	})
 }
@@ -842,4 +615,69 @@ func TestPruneDeletesNothingAfterCancellation(t *testing.T) {
 	if _, err := a.deleteQueue(ctx, ch, map[string]struct{}{"orders": {}}, "orders", false); !errors.Is(err, context.Canceled) {
 		t.Fatalf("deleteQueue = %v, want context.Canceled", err)
 	}
+}
+
+// The driver consumes without the exclusive flag only where it knows the queue has a single active
+// consumer, so a queue may be recorded as one only on evidence from the broker.
+func TestSingleActiveConsumerTracking(t *testing.T) {
+	for _, single := range []bool{true, false} {
+		args := queueArguments(driver.DestinationSpec{Name: "orders", SingleActiveConsumer: single}, queueKindQuorum, 0)
+		if value, present := args["x-single-active-consumer"]; present != single || single && value != true {
+			t.Fatalf("queueArguments(single active = %t) = %v", single, args)
+		}
+	}
+	const (
+		withFlag    = `{"arguments":{"x-queue-type":"quorum","x-single-active-consumer":true}}`
+		withoutFlag = `{"arguments":{"x-queue-type":"quorum"}}`
+	)
+	newAdmin := func(queue *string) *admin {
+		return &admin{
+			conn: &conn{
+				queueKind: queueKindQuorum, deferred: make(map[string]time.Duration),
+				management: fakeManagement(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, *queue) }),
+			},
+			queueExistsHook:  func(_ context.Context, name string, _ bool, _ amqp.Table) (bool, error) { return name != "fresh", nil },
+			declareQueueHook: func(context.Context, string, bool, amqp.Table) error { return nil },
+		}
+	}
+	spec := func(policy driver.TopologyPolicy, names ...string) driver.TopologySpec {
+		s := driver.TopologySpec{Policy: policy}
+		for _, name := range names {
+			s.Destinations = append(s.Destinations, driver.DestinationSpec{Name: name, Durable: true, SingleActiveConsumer: true})
+		}
+		return s
+	}
+	t.Run("verify follows the queue's argument", func(t *testing.T) {
+		queue := withFlag
+		a := newAdmin(&queue)
+		diff, err := a.verifyTopology(t.Context(), spec(driver.TopologyVerify, "orders"))
+		if err != nil || len(diff.Drifted) != 0 || !a.conn.isSingleActiveConsumer("orders") {
+			t.Fatalf("with the argument: diff=%+v err=%v recorded=%t", diff, err, a.conn.isSingleActiveConsumer("orders"))
+		}
+		queue = withoutFlag
+		diff, err = a.verifyTopology(t.Context(), spec(driver.TopologyVerify, "orders"))
+		if err != nil || len(diff.Drifted) != 1 || diff.Drifted[0].Argument != "x-single-active-consumer" || a.conn.isSingleActiveConsumer("orders") {
+			t.Fatalf("without the argument: diff=%+v err=%v recorded=%t", diff, err, a.conn.isSingleActiveConsumer("orders"))
+		}
+	})
+	t.Run("declare trusts a queue it created and checks an existing one", func(t *testing.T) {
+		queue := withoutFlag
+		a := newAdmin(&queue)
+		if _, err := a.ensureTopology(t.Context(), spec(driver.TopologyDeclare, "fresh", "existing")); err != nil {
+			t.Fatal(err)
+		}
+		if !a.conn.isSingleActiveConsumer("fresh") || a.conn.isSingleActiveConsumer("existing") {
+			t.Fatalf("recorded %v, want only the fresh queue", a.conn.singleActive)
+		}
+	})
+	t.Run("none records nothing", func(t *testing.T) {
+		a := newAdmin(nil)
+		a.conn.singleActive = map[string]struct{}{"recorded before": {}}
+		if _, err := a.ensureTopology(t.Context(), spec(driver.TopologyNone, "recorded before", "unverified")); err != nil {
+			t.Fatal(err)
+		}
+		if a.conn.isSingleActiveConsumer("recorded before") || a.conn.isSingleActiveConsumer("unverified") {
+			t.Fatalf("recorded %v, want none", a.conn.singleActive)
+		}
+	})
 }

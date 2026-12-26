@@ -4,499 +4,293 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"maps"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/bktrung/brokerkit/driver"
-	//nolint:depguard // backlog panic test drives deliveries through the in-memory driver.
-	"github.com/bktrung/brokerkit/drivers/inmem"
 	"github.com/bktrung/brokerkit/internal/clock"
 	"github.com/bktrung/brokerkit/internal/testhook"
 )
 
-type backlogConsumer struct {
-	*stubConsumer
-	mu           sync.Mutex
-	lagMap       map[string]int64
-	lagErr       error
-	backlogMap   map[string]driver.BacklogSample
-	backlogCalls int
+const backlogTestDestination = "brokerkit.test.orders.created.medium"
+
+// backlogRun runs one subscription that polls its backlog every second of the fake clock. Use it in
+// a synctest bubble.
+type backlogRun struct {
+	fake       *clock.Fake
+	driver     driver.Driver
+	sub        Subscription
+	interval   time.Duration
+	unobserved bool
+
+	client *Client
+	runner *Runner
+	obs    stubObserver
+	logs   logSink
+	done   chan error
 }
 
-func newBacklogConsumer(lagMap map[string]int64) *backlogConsumer {
-	c := &backlogConsumer{stubConsumer: newStubConsumer(), lagMap: lagMap}
-	c.onLag = func(context.Context) (map[string]int64, error) {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.lagErr != nil {
-			return nil, c.lagErr
-		}
-		return maps.Clone(c.lagMap), nil
-	}
-	return c
-}
-
-type backlogReaderConsumer struct{ *backlogConsumer }
-
-func (c *backlogReaderConsumer) Backlog(context.Context) (map[string]driver.BacklogSample, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.backlogCalls++
-	return maps.Clone(c.backlogMap), nil
-}
-
-type panicLagConsumer struct{ driver.Consumer }
-
-func (*panicLagConsumer) Lag(context.Context) (map[string]int64, error) {
-	panic("backlog poll test panic")
-}
-
-func backlogTestSubscription() Subscription {
-	return Subscription{
-		Name: "orders", Topics: []string{"orders.created"}, Concurrency: 1, Prefetch: 4,
-		Priorities: []Priority{PriorityMedium}, Retry: RetryConfig{MaxAttempts: 1}, HandlerTimeout: 50 * time.Millisecond,
-		Handlers: map[string]Handler{"orders.created": HandlerFunc(func(context.Context, *Event) error { return nil })},
-	}
-}
-
-func newBacklogClient(t *testing.T, fake *clock.Fake, observer Observer, interval time.Duration, consumer driver.Consumer) *Client {
-	t.Helper()
-	conn := &stubConn{
-		onProducer: func(context.Context, driver.ProducerConfig) (driver.Producer, error) {
-			return nil, errors.New("backlog probe has no producer")
+func newBacklogRun(consumer driver.Consumer) *backlogRun {
+	return &backlogRun{
+		fake:     clock.NewFake(time.Unix(1000, 0)),
+		interval: time.Second,
+		driver: &stubDriver{conn: &stubConn{onConsume: func(context.Context, driver.ConsumerConfig) (driver.Consumer, error) {
+			return consumer, nil
+		}}},
+		sub: Subscription{
+			Name: "orders", Topics: []string{"orders.created"}, Concurrency: 1, Prefetch: 12,
+			Priorities: []Priority{PriorityMedium}, Retry: RetryConfig{MaxAttempts: 1}, HandlerTimeout: 50 * time.Millisecond,
+			Handlers: map[string]Handler{"orders.created": HandlerFunc(func(context.Context, *Event) error { return nil })},
 		},
-		onConsume: func(context.Context, driver.ConsumerConfig) (driver.Consumer, error) { return consumer, nil },
 	}
-	opts := []Option{WithDriver(&stubDriver{name: "inmem", conn: conn}), withClock(fake), WithBacklogPollInterval(interval)}
-	if observer != nil {
-		opts = append(opts, WithObserver(observer))
-	}
-	client, err := New(context.Background(), testClientConfig(t), opts...)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	return client
 }
 
-func startBacklogRunnerSub(t *testing.T, client *Client, sub Subscription) (*Runner, context.CancelFunc, chan error) {
+func (r *backlogRun) start(t *testing.T) {
 	t.Helper()
-	runner, err := client.Subscribe(context.Background(), sub)
+	opts := []Option{
+		WithDriver(r.driver), withClock(r.fake), WithBacklogPollInterval(r.interval),
+		WithPublishTopics("orders.created"), WithLogger(slog.New(slog.NewTextHandler(&r.logs, nil))),
+	}
+	if !r.unobserved {
+		opts = append(opts, WithObserver(&r.obs))
+	}
+	var err error
+	r.client, err = New(context.Background(), testClientConfig(t), opts...)
+	require.NoError(t, err)
+	r.runner, err = r.client.Subscribe(context.Background(), r.sub)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
-	runDone := make(chan error, 1)
-	go func() { runDone <- runner.Run(ctx) }()
+	r.done = make(chan error, 1)
+	go func() { r.done <- r.runner.Run(ctx); close(r.done) }()
 	t.Cleanup(func() {
 		cancel()
-		select {
-		case <-runDone:
-		case <-time.After(5 * time.Second):
+		<-r.done
+		_ = r.client.Close(context.Background())
+	})
+	synctest.Wait()
+}
+
+func (r *backlogRun) tick() {
+	r.fake.Advance(time.Second)
+	synctest.Wait()
+}
+
+func (r *backlogRun) samples() []PointEvent { return r.obs.pointsOf(ObserverBacklogSampled) }
+
+func lagConsumer(onLag func(context.Context) (map[string]int64, error)) *stubConsumer {
+	consumer := newStubConsumer()
+	consumer.onLag = onLag
+	return consumer
+}
+
+type backlogReaderConsumer struct {
+	*stubConsumer
+	backlog map[string]driver.BacklogSample
+}
+
+func (c *backlogReaderConsumer) Backlog(context.Context) (map[string]driver.BacklogSample, error) {
+	return c.backlog, nil
+}
+
+func TestBacklogPollReportsEachConsumeDestination(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		run := newBacklogRun(lagConsumer(func(context.Context) (map[string]int64, error) {
+			return map[string]int64{
+				"brokerkit.test.orders.created.high": 7, "brokerkit.test.orders.created.medium": 8,
+				"brokerkit.test.orders.updated.high": 9, "brokerkit.test.orders.updated.medium": 11,
+				"brokerkit.test.orders.created.orders.medium.retry.1": 99, "unknown": 5,
+			}, nil
+		}))
+		run.sub.Topics = []string{"orders.created", "orders.updated"}
+		run.sub.Priorities = []Priority{PriorityHigh, PriorityMedium}
+		run.sub.Retry = RetryConfig{MaxAttempts: 2, Tiers: []time.Duration{time.Second}}
+		run.start(t)
+		run.tick()
+		sample := func(topic string, priority Priority, backlog int64) PointEvent {
+			return PointEvent{Kind: ObserverBacklogSampled, At: time.Unix(1001, 0), Topic: topic, Subscription: "orders", Priority: priority, Backlog: backlog}
 		}
-	})
-	waitOwnerReady(t, runner)
-	return runner, cancel, runDone
-}
-
-func newInmemBacklogClient(t *testing.T, fake *clock.Fake, interval time.Duration) (*Client, *stubObserver) {
-	t.Helper()
-	obs := &stubObserver{}
-	client, err := New(context.Background(), testClientConfig(t),
-		WithDriver(testhook.Driver(fake)), WithObserver(obs),
-		WithPublishTopics("orders.created"), WithBacklogPollInterval(interval), withClock(fake))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	return client, obs
-}
-
-func TestBacklogPollOneTick(t *testing.T) {
-	fake := clock.NewFake(time.Unix(0, 0))
-	obs := &stubObserver{}
-	consumer := newBacklogConsumer(nil)
-	client := newBacklogClient(t, fake, obs, time.Second, consumer)
-	lagMap := map[string]int64{}
-	type want struct {
-		topic    string
-		priority Priority
-		backlog  int64
-	}
-	wants := map[string]want{}
-	backlogs := []int64{7, 8, 9, 11}
-	i := 0
-	for _, tp := range []string{"orders.created", "orders.updated"} {
-		for _, pr := range []Priority{PriorityHigh, PriorityMedium} {
-			dest := consumeDestination(client.effective, client.source, tp, pr, "orders")
-			lagMap[dest], wants[dest] = backlogs[i], want{tp, pr, backlogs[i]}
-			i++
-		}
-	}
-	lagMap[retryDestinationFor(client.source, "orders.created", PriorityMedium, 1, "orders")] = 99
-	lagMap["unknown-dest"] = 5
-	consumer.lagMap = lagMap
-	sub := Subscription{
-		Name: "orders", Topics: []string{"orders.created", "orders.updated"}, Concurrency: 1, Prefetch: 12,
-		Priorities: []Priority{PriorityHigh, PriorityMedium}, Retry: RetryConfig{MaxAttempts: 1}, HandlerTimeout: 50 * time.Millisecond,
-		Handlers: map[string]Handler{
-			"orders.created": HandlerFunc(func(context.Context, *Event) error { return nil }),
-			"orders.updated": HandlerFunc(func(context.Context, *Event) error { return nil }),
-		},
-	}
-	startBacklogRunnerSub(t, client, sub)
-	waitForFakeTimer(t, fake)
-	wantAt := fake.Now().Add(time.Second)
-	fake.Advance(time.Second)
-	obs.waitFor(t, 5*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
-		return len(obs.pointsOf(ObserverBacklogSampled)) >= 4
-	})
-	points := obs.pointsOf(ObserverBacklogSampled)
-	require.Len(t, points, 4)
-	seen := map[string]bool{}
-	for _, p := range points {
-		var matched bool
-		for dest, w := range wants {
-			if !seen[dest] && p.Topic == w.topic && p.Priority == w.priority {
-				require.Equal(t, "orders", p.Subscription)
-				require.Equal(t, w.backlog, p.Backlog)
-				require.False(t, p.HeadAgeKnown)
-				require.Zero(t, p.HeadAge)
-				require.True(t, p.At.Equal(wantAt))
-				seen[dest], matched = true, true
-				break
-			}
-		}
-		require.True(t, matched, "unexpected sample %+v", p)
-	}
-}
-
-func TestBacklogPollInmemHeadAgeAndEmpty(t *testing.T) {
-	t.Run("head age", func(t *testing.T) {
-		fake := clock.NewFake(time.Unix(1000, 0))
-		client, obs := newInmemBacklogClient(t, fake, 5*time.Second)
-		runner, _, _ := startBacklogRunnerSub(t, client, backlogTestSubscription())
-		waitForFakeTimer(t, fake)
-		runner.mu.Lock()
-		consumer := runner.consumer
-		runner.mu.Unlock()
-		require.NoError(t, consumer.(driver.Pauser).Pause())
-		_, err := client.Publisher().Publish(context.Background(), "orders.created", map[string]string{"id": "first"})
-		require.NoError(t, err)
-		fake.Advance(time.Second)
-		_, err = client.Publisher().Publish(context.Background(), "orders.created", map[string]string{"id": "second"})
-		require.NoError(t, err)
-		fake.Advance(4 * time.Second)
-		obs.waitFor(t, 5*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
-			return len(obs.pointsOf(ObserverBacklogSampled)) >= 1
-		})
-		p := obs.pointsOf(ObserverBacklogSampled)[0]
-		require.Equal(t, int64(2), p.Backlog)
-		require.True(t, p.HeadAgeKnown)
-		require.Equal(t, 5*time.Second, p.HeadAge)
-		require.Equal(t, EnqueuedAtBroker, p.EnqueuedAtSource)
-	})
-	t.Run("empty unknown", func(t *testing.T) {
-		fake := clock.NewFake(time.Unix(1100, 0))
-		client, obs := newInmemBacklogClient(t, fake, time.Second)
-		startBacklogRunnerSub(t, client, backlogTestSubscription())
-		waitForFakeTimer(t, fake)
-		fake.Advance(time.Second)
-		obs.waitFor(t, 5*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
-			return len(obs.pointsOf(ObserverBacklogSampled)) >= 1
-		})
-		p := obs.pointsOf(ObserverBacklogSampled)[0]
-		require.Zero(t, p.Backlog)
-		require.False(t, p.HeadAgeKnown)
-		require.Zero(t, p.HeadAge)
-		require.Equal(t, EnqueuedAtUnknown, p.EnqueuedAtSource)
+		require.Equal(t, []PointEvent{
+			sample("orders.created", PriorityHigh, 7), sample("orders.created", PriorityMedium, 8),
+			sample("orders.updated", PriorityHigh, 9), sample("orders.updated", PriorityMedium, 11),
+		}, run.samples())
 	})
 }
 
-func TestBacklogPollBacklogReaderAndFutureClamp(t *testing.T) {
+func TestBacklogPollPrefersBacklogReaderForHeadAge(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
-		offset     time.Duration
+		enqueuedAt time.Time
 		source     driver.EnqueueSource
 		wantAge    time.Duration
 		wantSource EnqueuedAtSource
-		wantLag    int64
 	}{
-		{"backlog reader preferred", -2 * time.Second, driver.EnqueueSourceProducer, 3 * time.Second, EnqueuedAtProducer, 9},
-		{"future head clamps age", 2 * time.Second, driver.EnqueueSourceBroker, 0, EnqueuedAtBroker, 1},
+		{"stamped by the producer", time.Unix(998, 0), driver.EnqueueSourceProducer, 3 * time.Second, EnqueuedAtProducer},
+		{"a clock ahead of ours", time.Unix(1005, 0), driver.EnqueueSourceBroker, 0, EnqueuedAtBroker},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fake := clock.NewFake(time.Unix(1200, 0))
-			obs := &stubObserver{}
-			consumer := &backlogReaderConsumer{backlogConsumer: newBacklogConsumer(nil)}
-			client := newBacklogClient(t, fake, obs, time.Second, consumer)
-			dest := consumeDestination(client.effective, client.source, "orders.created", PriorityMedium, "orders")
-			consumer.backlogMap = map[string]driver.BacklogSample{dest: {Lag: tc.wantLag, HeadEnqueuedAt: fake.Now().Add(tc.offset), HeadSource: tc.source}}
-			startBacklogRunnerSub(t, client, backlogTestSubscription())
-			waitForFakeTimer(t, fake)
-			fake.Advance(time.Second)
-			obs.waitFor(t, 5*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
-				return len(obs.pointsOf(ObserverBacklogSampled)) >= 1
+			synctest.Test(t, func(t *testing.T) {
+				consumer := &backlogReaderConsumer{newStubConsumer(), map[string]driver.BacklogSample{
+					backlogTestDestination: {Lag: 9, HeadEnqueuedAt: tc.enqueuedAt, HeadSource: tc.source},
+				}}
+				run := newBacklogRun(consumer)
+				run.start(t)
+				run.tick()
+				require.Zero(t, consumer.lags())
+				require.Equal(t, []PointEvent{{
+					Kind: ObserverBacklogSampled, At: time.Unix(1001, 0), Topic: "orders.created", Subscription: "orders", Priority: PriorityMedium,
+					Backlog: 9, HeadAgeKnown: true, HeadAge: tc.wantAge, EnqueuedAtSource: tc.wantSource,
+				}}, run.samples())
 			})
-			require.Equal(t, 1, consumer.backlogCalls)
-			require.Zero(t, consumer.lags())
-			p := obs.pointsOf(ObserverBacklogSampled)[0]
-			require.Equal(t, tc.wantLag, p.Backlog)
-			require.True(t, p.HeadAgeKnown)
-			require.Equal(t, tc.wantAge, p.HeadAge)
-			require.Equal(t, tc.wantSource, p.EnqueuedAtSource)
 		})
 	}
 }
 
-func TestBacklogPollInactiveModes(t *testing.T) {
-	// Control verifies polling fires with observer and positive interval.
-	fake := clock.NewFake(time.Unix(0, 0))
-	controlConsumer := newBacklogConsumer(nil)
-	controlClient := newBacklogClient(t, fake, &stubObserver{}, time.Second, controlConsumer)
-	mainDest := consumeDestination(controlClient.effective, controlClient.source, "orders.created", PriorityMedium, "orders")
-	controlConsumer.lagMap = map[string]int64{mainDest: 3}
-	_, controlCancel, _ := startBacklogRunnerSub(t, controlClient, backlogTestSubscription())
-	waitForFakeTimer(t, fake)
-	fake.Advance(time.Second)
-	waitUntil(t, 5*time.Second, func() bool { return controlConsumer.lags() >= 1 })
-	controlCancel()
-
-	for _, tc := range []struct {
-		name     string
-		obs      Observer
-		interval time.Duration
-	}{
-		{"no observer", nil, time.Second},
-		{"disabled interval", &stubObserver{}, -1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := clock.NewFake(time.Unix(0, 0))
-			c := newBacklogConsumer(map[string]int64{mainDest: 3})
-			client := newBacklogClient(t, f, tc.obs, tc.interval, c)
-			_, cancel, _ := startBacklogRunnerSub(t, client, backlogTestSubscription())
-			defer cancel()
-			for range 3 {
-				f.Advance(time.Second)
-			}
-			time.Sleep(100 * time.Millisecond)
-			require.Zero(t, c.lags())
-			if s, ok := tc.obs.(*stubObserver); ok {
-				require.Empty(t, s.pointsOf(ObserverBacklogSampled))
-			}
-		})
-	}
-}
-
-func TestBacklogPollLagErrorSkipsTickAndRecovers(t *testing.T) {
-	fake := clock.NewFake(time.Unix(0, 0))
-	obs := &stubObserver{}
-	consumer := newBacklogConsumer(nil)
-	client := newBacklogClient(t, fake, obs, time.Second, consumer)
-	consumer.lagMap = map[string]int64{consumeDestination(client.effective, client.source, "orders.created", PriorityMedium, "orders"): 11}
-	consumer.lagErr = errors.New("lag boom")
-	startBacklogRunnerSub(t, client, backlogTestSubscription())
-	waitForFakeTimer(t, fake)
-	fake.Advance(time.Second)
-	waitUntil(t, 5*time.Second, func() bool { return consumer.lags() >= 1 })
-	time.Sleep(50 * time.Millisecond)
-	require.Empty(t, obs.pointsOf(ObserverBacklogSampled))
-	consumer.mu.Lock()
-	consumer.lagErr = nil
-	consumer.mu.Unlock()
-	fake.Advance(time.Second)
-	obs.waitFor(t, 5*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
-		return len(obs.pointsOf(ObserverBacklogSampled)) >= 1
-	})
-	require.Equal(t, int64(11), obs.pointsOf(ObserverBacklogSampled)[0].Backlog)
-}
-
-func TestBacklogPollStopsAndJoinsOnDrain(t *testing.T) {
-	t.Run("stops after drain", func(t *testing.T) {
-		fake := clock.NewFake(time.Unix(0, 0))
-		obs := &stubObserver{}
-		consumer := newBacklogConsumer(nil)
-		client := newBacklogClient(t, fake, obs, time.Second, consumer)
-		consumer.lagMap = map[string]int64{consumeDestination(client.effective, client.source, "orders.created", PriorityMedium, "orders"): 4}
-		runner, cancel, runDone := startBacklogRunnerSub(t, client, backlogTestSubscription())
-		defer cancel()
-		waitForFakeTimer(t, fake)
-		fake.Advance(time.Second)
-		obs.waitFor(t, 5*time.Second, func([]StartEvent, []FinishEvent, []PointEvent) bool {
-			return len(obs.pointsOf(ObserverBacklogSampled)) >= 1
-		})
-		require.NoError(t, runner.Drain(context.Background()))
-		_ = waitCh(t, runDone, 5*time.Second, "Run after Drain")
-		runDone <- nil
-		callsAfter := consumer.lags()
-		for range 3 {
-			fake.Advance(time.Second)
+func TestBacklogPollInMemoryDriver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		run := newBacklogRun(nil)
+		run.driver = testhook.Driver(run.fake)
+		run.start(t)
+		run.tick() // empty
+		run.runner.mu.Lock()
+		consumer := run.runner.consumer
+		run.runner.mu.Unlock()
+		require.NoError(t, consumer.(driver.Pauser).Pause())
+		for range 2 {
+			_, err := run.client.Publisher().Publish(context.Background(), "orders.created", "payload")
+			require.NoError(t, err)
+			run.tick()
 		}
-		time.Sleep(100 * time.Millisecond)
-		require.Equal(t, callsAfter, consumer.lags())
-	})
-	t.Run("join waits for in-flight Lag", func(t *testing.T) {
-		fake := clock.NewFake(time.Unix(0, 0))
-		obs := &stubObserver{}
-		consumer := newBacklogConsumer(nil)
-		gate := make(chan struct{})
-		var gateOnce sync.Once
-		openGate := func() { gateOnce.Do(func() { close(gate) }) }
-		t.Cleanup(openGate)
-		var entered atomic.Bool
-		consumer.onLag = func(ctx context.Context) (map[string]int64, error) {
-			entered.Store(true)
-			<-ctx.Done()
-			<-gate
-			return maps.Clone(consumer.lagMap), nil
+		type head struct {
+			backlog int64
+			known   bool
+			age     time.Duration
+			source  EnqueuedAtSource
 		}
-		client := newBacklogClient(t, fake, obs, time.Second, consumer)
-		consumer.lagMap = map[string]int64{consumeDestination(client.effective, client.source, "orders.created", PriorityMedium, "orders"): 4}
-		runner, cancel, runDone := startBacklogRunnerSub(t, client, backlogTestSubscription())
-		defer cancel()
-		waitForFakeTimer(t, fake)
-		fake.Advance(time.Second)
-		waitUntil(t, 5*time.Second, entered.Load)
-		drainDone := make(chan error, 1)
-		go func() { drainDone <- runner.Drain(context.Background()) }()
-		select {
-		case err := <-runDone:
-			t.Fatalf("Run returned while gate shut: %v", err)
-		case err := <-drainDone:
-			t.Fatalf("Drain returned while gate shut: %v", err)
-		case <-time.After(100 * time.Millisecond):
+		var got []head
+		for _, sample := range run.samples() {
+			got = append(got, head{sample.Backlog, sample.HeadAgeKnown, sample.HeadAge, sample.EnqueuedAtSource})
 		}
-		openGate()
-		require.NoError(t, waitCh(t, runDone, 5*time.Second, "Run"))
-		runDone <- nil
-		require.NoError(t, waitCh(t, drainDone, 5*time.Second, "Drain"))
+		require.Equal(t, []head{{0, false, 0, EnqueuedAtUnknown}, {1, true, time.Second, EnqueuedAtBroker}, {2, true, 2 * time.Second, EnqueuedAtBroker}}, got)
 	})
 }
 
-func TestBacklogPollLagPanicKeepsGoing(t *testing.T) {
-	fake := clock.NewFake(time.Unix(0, 0))
-	var logs logSink
-	innerDrv := inmem.New()
-	drv := &stubDriver{name: innerDrv.Name(), caps: innerDrv.Capabilities(), onOpen: func(ctx context.Context, cfg driver.Config) (driver.Conn, error) {
-		conn, err := innerDrv.Open(ctx, cfg)
-		if err != nil {
-			return nil, err
-		}
-		return &panicLagConn{Conn: conn}, nil
-	}}
-	client, err := New(context.Background(), testClientConfig(t),
-		WithDriver(drv), WithObserver(&stubObserver{}), WithLogger(slog.New(slog.NewTextHandler(&logs, nil))),
-		withClock(fake), WithBacklogPollInterval(time.Second), WithPublishTopics("orders.created"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	handled := make(chan struct{})
-	var handledOnce sync.Once
-	sub := backlogTestSubscription()
-	sub.Handlers = map[string]Handler{"orders.created": HandlerFunc(func(context.Context, *Event) error {
-		handledOnce.Do(func() { close(handled) })
-		return nil
-	})}
-	runner, _, runDone := startBacklogRunnerSub(t, client, sub)
-	waitForFakeTimer(t, fake)
-	fake.Advance(time.Second)
-	waitUntil(t, 5*time.Second, func() bool { return strings.Count(logs.String(), "backlog poll panicked") >= 1 })
-	fake.Advance(time.Second)
-	fake.Advance(time.Second)
-	time.Sleep(100 * time.Millisecond)
-	require.Equal(t, 1, strings.Count(logs.String(), "backlog poll panicked"))
-	publishConsumeOne(t, client, context.Background(), map[string]string{"id": "after-panic"})
-	waitSignal(t, handled, 5*time.Second, "handler after panic")
-	require.NoError(t, runner.Drain(context.Background()))
-	require.NoError(t, waitCh(t, runDone, 5*time.Second, "Run after Drain"))
-	runDone <- nil
-}
-
-type panicLagConn struct{ driver.Conn }
-
-func (c *panicLagConn) Consumer(ctx context.Context, cfg driver.ConsumerConfig) (driver.Consumer, error) {
-	consumer, err := c.Conn.Consumer(ctx, cfg)
-	if err != nil {
-		return nil, err
-	}
-	return &panicLagConsumer{Consumer: consumer}, nil
-}
-
-func TestBacklogPollTransitionLogging(t *testing.T) {
-	t.Run("logs one warn on failure transition and info on recovery", func(t *testing.T) {
-		fake := clock.NewFake(time.Unix(0, 0))
-		var logs logSink
-		consumer := newBacklogConsumer(nil)
-		conn := &stubConn{
-			onConsume: func(context.Context, driver.ConsumerConfig) (driver.Consumer, error) { return consumer, nil },
-		}
-		client, err := New(context.Background(), testClientConfig(t),
-			WithDriver(&stubDriver{name: "inmem", conn: conn}),
-			WithObserver(&stubObserver{}),
-			WithLogger(slog.New(slog.NewTextHandler(&logs, nil))),
-			withClock(fake),
-			WithBacklogPollInterval(time.Second),
-		)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = client.Close(context.Background()) })
-		dest := consumeDestination(client.effective, client.source, "orders.created", PriorityMedium, "orders")
-		consumer.lagMap = map[string]int64{dest: 5}
-		consumer.lagErr = errors.New("mgmt auth failed")
-
-		startBacklogRunnerSub(t, client, backlogTestSubscription())
-		waitForFakeTimer(t, fake)
-		fake.Advance(time.Second)
-		waitUntil(t, 2*time.Second, func() bool { return consumer.lags() >= 1 })
-		waitUntil(t, 2*time.Second, func() bool { return strings.Count(logs.String(), "backlog poll failed") == 1 })
-		fake.Advance(time.Second)
-		waitUntil(t, 2*time.Second, func() bool { return consumer.lags() >= 2 })
-		time.Sleep(30 * time.Millisecond)
-		require.Equal(t, 1, strings.Count(logs.String(), "backlog poll failed"))
-
-		consumer.mu.Lock()
-		consumer.lagErr = nil
-		consumer.mu.Unlock()
-		fake.Advance(time.Second)
-		waitUntil(t, 2*time.Second, func() bool { return strings.Count(logs.String(), "backlog poll recovered") == 1 })
-	})
-
-	t.Run("ignores ErrUnsupported and context cancellation", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			err  error
-		}{
-			{"unsupported", driver.ErrUnsupported},
-			{"canceled", context.Canceled},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				fake := clock.NewFake(time.Unix(0, 0))
-				var logs logSink
-				consumer := newBacklogConsumer(nil)
-				consumer.lagErr = tc.err
-				conn := &stubConn{
-					onConsume: func(context.Context, driver.ConsumerConfig) (driver.Consumer, error) { return consumer, nil },
-				}
-				client, err := New(context.Background(), testClientConfig(t),
-					WithDriver(&stubDriver{name: "inmem", conn: conn}),
-					WithObserver(&stubObserver{}),
-					WithLogger(slog.New(slog.NewTextHandler(&logs, nil))),
-					withClock(fake),
-					WithBacklogPollInterval(time.Second),
-				)
-				require.NoError(t, err)
-				t.Cleanup(func() { _ = client.Close(context.Background()) })
-				if tc.name == "canceled" {
-					ctx, cancel := context.WithCancel(context.Background())
-					cancel()
-					pollBacklog(&Runner{client: client, subscription: backlogTestSubscription()}, ctx, consumer)
+func TestBacklogPollIsOffWithoutObserverOrInterval(t *testing.T) {
+	for _, off := range []string{"observer", "interval"} {
+		t.Run(off, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				consumer := newStubConsumer()
+				run := newBacklogRun(consumer)
+				if off == "observer" {
+					run.unobserved = true
 				} else {
-					startBacklogRunnerSub(t, client, backlogTestSubscription())
-					waitForFakeTimer(t, fake)
-					fake.Advance(time.Second)
-					waitUntil(t, 2*time.Second, func() bool { return consumer.lags() >= 1 })
-					time.Sleep(30 * time.Millisecond)
+					run.interval = -1
 				}
-				require.NotContains(t, logs.String(), "backlog poll failed")
+				run.start(t)
+				for range 3 {
+					run.tick()
+				}
+				require.Zero(t, consumer.lags())
 			})
+		})
+	}
+}
+
+// TestBacklogPollErrorsSkipTheTick pins that a failing broker is logged once when it starts to fail
+// and once when it recovers, not on every tick. A driver that cannot tell its backlog is not failing.
+func TestBacklogPollErrorsSkipTheTick(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		logs int
+	}{{errors.New("lag boom"), 1}, {driver.ErrUnsupported, 0}} {
+		t.Run(tc.err.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				lagErr := tc.err
+				consumer := lagConsumer(func(context.Context) (map[string]int64, error) {
+					return map[string]int64{backlogTestDestination: 11}, lagErr
+				})
+				run := newBacklogRun(consumer)
+				run.start(t)
+				for range 2 {
+					run.tick()
+				}
+				require.Equal(t, 2, consumer.lags())
+				require.Empty(t, run.samples())
+				require.Equal(t, tc.logs, strings.Count(run.logs.String(), "backlog poll failed"))
+				lagErr = nil
+				run.tick()
+				require.Equal(t, tc.logs, strings.Count(run.logs.String(), "backlog poll recovered"))
+				require.Len(t, run.samples(), 1)
+				require.Equal(t, int64(11), run.samples()[0].Backlog)
+			})
+		})
+	}
+}
+
+// TestBacklogPollEndsWithTheRunner pins that Drain and Run wait for a broker call in flight, that
+// nothing polls the consumer after them, and that the call they cut off is not a failure to log.
+func TestBacklogPollEndsWithTheRunner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		consumer := lagConsumer(func(ctx context.Context) (map[string]int64, error) {
+			<-ctx.Done()
+			<-release
+			return nil, errors.New("connection closed")
+		})
+		run := newBacklogRun(consumer)
+		run.start(t)
+		run.tick()
+		drained := make(chan error, 1)
+		go func() { drained <- run.runner.Drain(context.Background()) }()
+		synctest.Wait()
+		require.Empty(t, run.done, "Run returned during a broker call")
+		require.Empty(t, drained, "Drain returned during a broker call")
+		close(release)
+		require.NoError(t, <-run.done)
+		require.NoError(t, <-drained)
+		for range 3 {
+			run.tick()
+		}
+		require.Equal(t, 1, consumer.lags())
+		require.NotContains(t, run.logs.String(), "backlog poll failed")
+	})
+}
+
+func TestBacklogPollPanicDoesNotStopConsuming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		consumer := lagConsumer(func(context.Context) (map[string]int64, error) { panic("backlog poll test panic") })
+		run := newBacklogRun(consumer)
+		run.start(t)
+		for range 3 {
+			run.tick()
+		}
+		require.Equal(t, 1, strings.Count(run.logs.String(), "backlog poll panicked"))
+		settler := &stubDelivery{}
+		consumer.messages <- retryBridgeMessage(t, Envelope{SpecVersion: "1.0", ID: "after-panic", Source: "/test/orders", Type: "orders.created", Priority: PriorityMedium, Attempt: 1}, settler)
+		synctest.Wait()
+		require.Equal(t, 1, settler.acks())
+		require.NoError(t, run.runner.Drain(context.Background()))
+		require.NoError(t, <-run.done)
+	})
+}
+
+// A broker call that never answers must end with its tick. Otherwise it would stop the backlog
+// reports until the consumer is replaced.
+func TestBacklogPollGivesUpOnAStuckBrokerCall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		consumer := lagConsumer(func(ctx context.Context) (map[string]int64, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		run := newBacklogRun(consumer)
+		run.start(t)
+		for want := 1; want <= 2; want++ {
+			run.fake.Advance(time.Second)
+			synctest.Sleep(time.Second + time.Millisecond)
+			require.Equal(t, want, consumer.lags())
 		}
 	})
 }

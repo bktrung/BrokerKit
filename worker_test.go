@@ -3,11 +3,14 @@ package brokerkit
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -19,79 +22,76 @@ import (
 	"github.com/bktrung/brokerkit/internal/sched"
 )
 
-func TestUnknownLaneDoesNotWedgeRun(t *testing.T) {
-	consumer := newDispatchConsumer()
-	client, err := New(context.Background(), testClientConfig(t), WithDriver(&dispatchDriver{conn: &dispatchConn{
-		producer: &dispatchProducer{}, consumer: consumer, admin: &dispatchAdmin{},
-	}}))
-	require.NoError(t, err)
-	client.config.Lifecycle.DrainTimeout = 10 * time.Millisecond
-	defer func() { _ = client.Close(context.Background()) }()
-
-	settled := make(chan struct{})
-	runner := &Runner{client: client, subscription: pipelineTestSubscription(func(context.Context, *Event) error { return nil })}
-	consumer.messages <- retryBridgeMessage(t, Envelope{
-		SpecVersion: "1.0", ID: "evt-unknown-priority", Source: "/test/orders", Type: "orders.created", Priority: PriorityHigh, Attempt: 1,
-	}, &dispatchSettler{onSettle: func() { close(settled) }})
-
-	runDone := make(chan error, 1)
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() { runDone <- runner.Run(ctx) }()
-	select {
-	case err := <-runDone:
-		t.Fatalf("Run returned before unknown-lane message settled: %v", err)
-	case <-settled:
-		cancel()
-	case <-time.After(time.Second):
-		cancel()
-		t.Fatal("unknown-lane message was not processed")
-	}
-	require.NoError(t, waitCh(t, runDone, time.Second, "runner.Run"))
-}
-
 func TestPipelineErrorCancelsTheGeneration(t *testing.T) {
-	consumer := newDispatchConsumer()
-	conn := &dispatchConn{producer: &dispatchProducer{}, consumer: consumer, admin: &dispatchAdmin{}}
-	client, err := New(context.Background(), testClientConfig(t), WithDriver(&dispatchDriver{conn: conn}))
-	require.NoError(t, err)
-	defer func() { _ = client.Close(context.Background()) }()
-
-	runner := &Runner{client: client, subscription: Subscription{Name: "orders"}}
-	runDone := make(chan error, 1)
-	go func() { runDone <- runner.Run(context.Background()) }()
-	require.ErrorContains(t, waitCh(t, runDone, time.Second, "runner.Run"), "sched: at least one lane is required")
-	conn.mu.Lock()
-	genCtx := conn.generationCtx
-	conn.mu.Unlock()
-	require.NotNil(t, genCtx)
-	require.Error(t, genCtx.Err())
-	consumer.mu.Lock()
-	drained := consumer.drained
-	consumer.mu.Unlock()
-	require.True(t, drained)
+	synctest.Test(t, func(t *testing.T) {
+		d, client := newReconnectTest(t, 0)
+		var generation context.Context
+		d.consumerOpenHook = func(ctx context.Context, _ string) error { generation = ctx; return nil }
+		done, _ := goRun(t, &Runner{client: client, subscription: Subscription{Name: "orders"}})
+		require.ErrorContains(t, <-done, "sched: at least one lane is required")
+		require.Error(t, generation.Err())
+		require.Equal(t, int32(1), (<-d.created).drainCalls.Load())
+	})
 }
 
 func TestUnknownLaneRoutesToTheFallbackLane(t *testing.T) {
-	var output logSink
-	client, runner := newRetryBridgeRunner(t, &dispatchProducer{}, "orders.created", WithLogger(slog.New(slog.NewTextHandler(&output, nil))))
-	defer func() { _ = client.Close(context.Background()) }()
-	runner.subscription.Concurrency = 1
-	runner.subscription.Prefetch = 1
-	runner.subscription.Handlers = map[string]Handler{"orders.created": HandlerFunc(func(context.Context, *Event) error { return nil })}
-	settler := &dispatchSettler{}
-	msg := retryBridgeMessage(t, Envelope{SpecVersion: "1.0", ID: "evt-fallback-lane", Source: "/test/orders", Type: "orders.created", Priority: PriorityMedium, Attempt: 1}, settler)
-	deliveries := make(chan delivery, 1)
-	deliveries <- acceptDelivery(runner, msg)
-	close(deliveries)
+	synctest.Test(t, func(t *testing.T) {
+		var output logSink
+		d, client := newReconnectTest(t, 0, WithLogger(slog.New(slog.NewTextHandler(&output, nil))))
+		var handled atomic.Int32
+		runner := reconnectSub(t, client, "orders", func(context.Context, *Event) error { handled.Add(1); return nil },
+			func(s *Subscription) { s.Priorities = []Priority{PriorityHigh} })
+		consumer, done, cancel := startConsuming(t, d, runner)
+		requireHandles(t, consumer, &handled) // a message of medium priority
+		require.Equal(t, 1, strings.Count(output.String(), "brokerkit unknown delivery lane; routing to fallback lane"))
+		require.Contains(t, output.String(), "lane=orders.created.medium.main")
+		cancel()
+		require.NoError(t, <-done)
+	})
+}
 
-	done := make(chan error, 1)
-	go func() {
-		done <- runDispatchPipeline(runner, context.Background(), deliveries, runner.subscription.Prefetch)
-	}()
-	require.NoError(t, waitCh(t, done, time.Second, "runDispatchPipeline"))
-	require.True(t, settler.acked)
-	require.Equal(t, 1, strings.Count(output.String(), "brokerkit unknown delivery lane; routing to fallback lane"))
-	require.Contains(t, output.String(), "lane=orders.created.medium.main")
+// lostSettler belongs to a delivery that moved to another consumer.
+type lostSettler struct{ stubDelivery }
+
+func (*lostSettler) Start() error { return driver.ErrDeliveryLost }
+
+func TestLostDeliveryFreesItsWorkerLaneAndKey(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		observer := &stubObserver{}
+		_, runner, _ := newSettlementOrderingRunner(t)
+		runner.client.observer = observer
+		runner.subscription.Mode, runner.subscription.Concurrency = OrderedByKey, 1
+		runner.subscription.Fairness.PrefetchFactor = 1
+		var handled []string
+		runner.subscription.Handlers = map[string]Handler{"orders.created.v1": HandlerFunc(func(_ context.Context, event *Event) error {
+			handled = append(handled, event.ID())
+			return nil
+		})}
+
+		// More lost deliveries than the lane or the pipeline holds, all with the key of the last one.
+		lost, kept := make([]lostSettler, 20), &stubDelivery{}
+		deliveries := make(chan delivery, len(lost)+1)
+		send := func(id string, settler driver.Settler) {
+			message := retryBridgeMessage(t, settleEnv(id), settler)
+			message.Key = []byte("k")
+			deliveries <- acceptDelivery(runner, message)
+		}
+		for i := range lost {
+			send("lost", &lost[i])
+		}
+		send("kept", kept)
+		close(deliveries)
+		require.NoError(t, runDispatchPipeline(runner, context.Background(), deliveries, 1))
+		require.Equal(t, []string{"kept"}, handled)
+		require.Equal(t, 1, kept.acks())
+		for i := range lost {
+			require.Zero(t, lost[i].acks()+len(lost[i].nacks()), "a lost delivery must not be settled")
+		}
+		require.Zero(t, runner.inflight.Len())
+		points := observer.pointsOf(ObserverDeliveryLost)
+		require.Len(t, points, len(lost))
+		require.Equal(t, "lost", points[0].MessageID)
+	})
 }
 
 func TestLaneFullStillAppliesBackpressure(t *testing.T) {
@@ -145,18 +145,16 @@ func TestTruncateErrorBoundaries(t *testing.T) {
 type levelRecorder struct {
 	mu      sync.Mutex
 	records []slog.Record
-	waited  chan string
 }
 
-func newLevelRecorder() *levelRecorder                          { return &levelRecorder{waited: make(chan string, 32)} }
+func newLevelRecorder() *levelRecorder                          { return &levelRecorder{} }
 func (*levelRecorder) Enabled(context.Context, slog.Level) bool { return true }
 func (h *levelRecorder) WithAttrs([]slog.Attr) slog.Handler     { return h }
 func (h *levelRecorder) WithGroup(string) slog.Handler          { return h }
 func (h *levelRecorder) Handle(_ context.Context, record slog.Record) error {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.records = append(h.records, record.Clone())
-	h.mu.Unlock()
-	h.waited <- record.Message
 	return nil
 }
 
@@ -164,22 +162,6 @@ func (h *levelRecorder) snapshot() []slog.Record {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return append([]slog.Record(nil), h.records...)
-}
-
-// waitFor skips other messages, because client construction logs through the same handler.
-func (h *levelRecorder) waitFor(t *testing.T, msg string) {
-	t.Helper()
-	deadline := time.After(time.Second)
-	for {
-		select {
-		case got := <-h.waited:
-			if got == msg {
-				return
-			}
-		case <-deadline:
-			t.Fatalf("no %q log record; records = %v", msg, h.snapshot())
-		}
-	}
 }
 
 func recordsWithMessage(records []slog.Record, msg string) []slog.Record {
@@ -219,41 +201,38 @@ func TestFatalConsumerErrorQueuedBehindOthersFailsSubscription(t *testing.T) {
 }
 
 func TestConsumerNotificationAndErrorLogLevels(t *testing.T) {
-	t.Run("notification_logs_at_info", func(t *testing.T) {
-		rec := newLevelRecorder()
-		client, runner, consumer := newLoggerConsumerRunner(t, slog.New(rec), nil)
-		t.Cleanup(func() { _ = client.Close(context.Background()) })
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		done := make(chan error, 1)
-		go func() { done <- consumeRunnerErrors(runner, ctx) }()
-		consumer.errs <- &driver.Error{Driver: "inmem", Op: "consumer", K: driver.KindNotification, Err: errors.New("kafka partitions assigned")}
-		rec.waitFor(t, "brokerkit consumer notification")
-		cancel()
-		require.NoError(t, waitCh(t, done, time.Second, "consumeRunnerErrors"))
-		records := rec.snapshot()
-		notes := recordsWithMessage(records, "brokerkit consumer notification")
-		require.Len(t, notes, 1)
-		require.Equal(t, slog.LevelInfo, notes[0].Level)
-		for _, r := range records {
-			require.Less(t, r.Level, slog.LevelError)
-		}
-	})
-	for name, err := range map[string]error{
-		"transient":    &driver.Error{Driver: "inmem", Op: "consumer", K: driver.KindTransient, Err: errors.New("connection lost")},
-		"unclassified": errors.New("connection lost"),
+	const notification, failure = "brokerkit consumer notification", "brokerkit consumer error"
+	for _, tc := range []struct {
+		name       string
+		err        error
+		want, none string
+		level      slog.Level
+	}{
+		{"notification", &driver.Error{Driver: "inmem", Op: "consumer", K: driver.KindNotification, Err: errors.New("partitions assigned")}, notification, failure, slog.LevelInfo},
+		{"transient", &driver.Error{Driver: "inmem", Op: "consumer", K: driver.KindTransient, Err: errors.New("connection lost")}, failure, notification, slog.LevelError},
+		{"unclassified", errors.New("connection lost"), failure, notification, slog.LevelError},
 	} {
-		t.Run("error_"+name, func(t *testing.T) {
-			rec := newLevelRecorder()
-			client, runner, consumer := newLoggerConsumerRunner(t, slog.New(rec), nil)
-			t.Cleanup(func() { _ = client.Close(context.Background()) })
-			consumer.errs <- err
-			require.NoError(t, consumeRunnerErrors(runner, context.Background()))
-			records := rec.snapshot()
-			failures := recordsWithMessage(records, "brokerkit consumer error")
-			require.Len(t, failures, 1)
-			require.Equal(t, slog.LevelError, failures[0].Level)
-			require.Empty(t, recordsWithMessage(records, "brokerkit consumer notification"))
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rec := newLevelRecorder()
+				client, runner, consumer := newLoggerConsumerRunner(t, slog.New(rec), nil)
+				t.Cleanup(func() { _ = client.Close(context.Background()) })
+				ctx, cancel := context.WithCancel(context.Background())
+				done := make(chan error, 1)
+				go func() { done <- consumeRunnerErrors(runner, ctx) }()
+				consumer.errs <- tc.err
+				synctest.Wait()
+				cancel()
+				require.NoError(t, <-done)
+				records := rec.snapshot()
+				logged := recordsWithMessage(records, tc.want)
+				require.Len(t, logged, 1)
+				require.Equal(t, tc.level, logged[0].Level)
+				require.Empty(t, recordsWithMessage(records, tc.none))
+				for _, r := range records {
+					require.LessOrEqual(t, r.Level, tc.level)
+				}
+			})
 		})
 	}
 }
@@ -270,37 +249,25 @@ func pipelineTestSubscription(handler func(context.Context, *Event) error) Subsc
 	}
 }
 
-// TestFetchRunnerDrainsWhenCancelledDuringHandOver cancels while the fetch loop is blocked inside
-// enqueueDelivery. Returning from there without the drain would leave handed-over messages
-// unsettled and make Stop fail.
+// The cancellation comes while the fetch loop is blocked inside enqueueDelivery. Returning from there
+// without the drain would leave handed-over messages unsettled and make Stop fail.
 func TestFetchRunnerDrainsWhenCancelledDuringHandOver(t *testing.T) {
-	_, runner, consumer := newSettlementOrderingRunner(t)
-	settler := &scriptedNackSettler{}
-	env := Envelope{SpecVersion: "1.0", ID: "refused-hand-over", Source: "/test/orders", Type: "orders.created", Attempt: 1}
-	headers, err := env.EncodeHeaders(CoreMaxHeaderBytes)
-	require.NoError(t, err)
-	consumer.messages <- driver.InboundMessage{Destination: "brokerkit.test.orders.created.medium", Headers: headerSlice(headers), Body: []byte(`{}`), Settle: settler}
-
-	// Never read, so the hand-over blocks.
-	dispatchCh := make(chan delivery)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- fetchRunner(runner, ctx, dispatchCh) }()
-	// The in-flight entry is added just before the blocked send. Cancelling earlier would test the
-	// loop's own cancel case instead.
-	waitUntil(t, time.Second, func() bool { return runner.inflight.Len() == 1 })
-	cancel()
-	require.NoError(t, waitCh(t, done, time.Second, "fetchRunner"))
-	consumer.mu.Lock()
-	drained := consumer.drained
-	consumer.mu.Unlock()
-	require.True(t, drained)
-	nacks, acks, outstanding := settler.state()
-	require.Equal(t, 1, nacks)
-	require.Zero(t, acks)
-	require.False(t, outstanding)
-	require.Zero(t, runner.inflight.Len())
+	synctest.Test(t, func(t *testing.T) {
+		_, runner, consumer := newSettlementOrderingRunner(t)
+		settler := &stubDelivery{}
+		consumer.messages <- ordersMessage(t, "refused-hand-over", settler)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- fetchRunner(runner, ctx, make(chan delivery)) }() // nothing takes the delivery
+		synctest.Wait()
+		require.Equal(t, 1, runner.inflight.Len())
+		cancel()
+		require.NoError(t, <-done)
+		require.True(t, consumer.drained)
+		require.Len(t, settler.nacks(), 1)
+		require.Zero(t, settler.acks())
+		require.Zero(t, runner.inflight.Len())
+	})
 }
 
 // TestRetryAndDeadLetterCopiesBothUnencodableDropOnce uses a header cap the original just fits. The
@@ -359,388 +326,242 @@ func TestRetryAndDeadLetterCopiesBothUnencodableDropOnce(t *testing.T) {
 	require.NoError(t, client.Health(context.Background()))
 }
 
-type leftoverRunnerFixture struct {
+// leftoverFixture is a consuming runner whose handlers or callbacks outlive their time. Such leftover
+// work still occupies the runner, which fails once there is as much of it as Concurrency allows.
+type leftoverFixture struct {
+	driver   *reconnectTestDriver
 	client   *Client
 	runner   *Runner
-	driver   *laneRepairDriver
-	clock    *recordingClock
-	consumer *laneRepairConsumer
-	done     chan error
+	consumer *reconnectTestConsumer
+	done     <-chan error
+	timeout  time.Duration // of a handler
 }
 
-func newLeftoverRunnerFixture(t *testing.T, sub Subscription) *leftoverRunnerFixture {
+// A callback gets one second, the least it can have.
+const leftoverCallbackTimeout = time.Second
+
+func newLeftoverFixture(t *testing.T, concurrency int, handler HandlerFunc, modify ...func(*Subscription)) *leftoverFixture {
 	t.Helper()
-	recorded := &recordingClock{Fake: clock.NewFake(time.Unix(0, 0)), timerStarted: make(chan time.Duration, 128)}
-	d := &laneRepairDriver{created: make(chan *laneRepairConsumer, 16)}
-	client, err := New(context.Background(), testClientConfig(t), WithDriver(d), withClock(recorded))
-	require.NoError(t, err)
-	runner, err := client.Subscribe(context.Background(), sub)
-	if err != nil {
-		_ = client.Close(context.Background())
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	fixture := &leftoverRunnerFixture{client: client, runner: runner, driver: d, clock: recorded, done: make(chan error, 1)}
-	finished := make(chan struct{})
-	go func() { fixture.done <- runner.Run(ctx); close(finished) }()
-	t.Cleanup(func() {
-		cancel()
-		waitSignal(t, finished, time.Second, "Run did not finish during cleanup")
-		_ = client.Close(context.Background())
-	})
-	fixture.consumer = waitLaneConsumer(t, d, sub.Name)
-	return fixture
+	d, client := newReconnectTest(t, 0)
+	modify = append(modify, func(s *Subscription) { s.Concurrency, s.Prefetch = concurrency, concurrency })
+	runner := reconnectSub(t, client, "orders", handler, modify...)
+	consumer, done, _ := startConsuming(t, d, runner)
+	return &leftoverFixture{driver: d, client: client, runner: runner, consumer: consumer, done: done, timeout: runner.subscription.HandlerTimeout}
 }
 
-func waitLeftoverTimer(t *testing.T, recorded *recordingClock, duration time.Duration) {
+func (f *leftoverFixture) send(t *testing.T, id string) *stubDelivery {
 	t.Helper()
-	deadline := time.After(time.Second)
-	for {
-		select {
-		case got := <-recorded.timerStarted:
-			if got == duration {
-				return
-			}
-		case <-deadline:
-			t.Fatalf("timer %v was not registered", duration)
-		}
-	}
+	settler := &stubDelivery{}
+	f.consumer.send(ordersMessage(t, id, settler))
+	synctest.Wait()
+	return settler
 }
 
-func abandonLeftoverHandler(t *testing.T, f *leftoverRunnerFixture) {
+// leaveHandler sends a message whose handler hangs, and waits until the runner gives it back.
+func (f *leftoverFixture) leaveHandler(t *testing.T, id string) {
 	t.Helper()
-	phase := f.runner.subscription.HandlerTimeout * stuckPhaseMultiplier
-	waitLeftoverTimer(t, f.clock, phase)
-	f.clock.Advance(phase)
-	waitLeftoverTimer(t, f.clock, phase)
-	f.clock.Advance(phase)
+	settler := f.send(t, id)
+	synctest.Sleep(stuckAbortMultiplier*f.timeout - time.Nanosecond)
+	require.Empty(t, settler.nacks())
+	synctest.Sleep(time.Nanosecond)
+	require.Equal(t, []driver.NackOptions{{Requeue: true}}, settler.nacks())
+	require.Zero(t, settler.acks())
 }
 
-func assertLeftoverFailure(t *testing.T, f *leftoverRunnerFixture) {
+func (f *leftoverFixture) requireRunning(t *testing.T) {
 	t.Helper()
-	err := waitCh(t, f.done, time.Second, "Run leftover failure")
-	kind, classified := driver.Classify(err)
-	require.True(t, classified)
-	require.Equal(t, driver.KindFatal, kind)
-	require.ErrorContains(t, err, f.runner.subscription.Name)
-	require.ErrorContains(t, f.client.Health(context.Background()), f.runner.subscription.Name)
-	select {
-	case _, open := <-f.consumer.Messages():
-		require.False(t, open)
-	default:
-		t.Fatal("failed consumer intake was not stopped")
-	}
+	require.Empty(t, f.done)
+	require.NoError(t, f.client.Health(context.Background()))
 }
 
-func leftoverMessage(t *testing.T, id string, settler driver.Settler) driver.InboundMessage {
+func (f *leftoverFixture) requireFailed(t *testing.T) {
 	t.Helper()
-	msg := laneRepairMessage(t, id, "orders.created")
-	msg.Settle = settler
-	return msg
+	require.Len(t, f.done, 1, "Run did not return")
+	err := <-f.done
+	requireFatal(t, err)
+	require.ErrorContains(t, err, "subscription orders leftover goroutine budget exhausted")
+	require.ErrorContains(t, f.client.Health(context.Background()), "subscription orders")
+	require.True(t, f.consumer.closed.Load())
 }
 
 func TestRunnerFailsAtLeftoverHandlerBudget(t *testing.T) {
-	started, release := make(chan struct{}, 3), make(chan struct{})
-	sub := pipelineTestSubscription(func(context.Context, *Event) error { started <- struct{}{}; <-release; return nil })
-	sub.Concurrency, sub.Prefetch, sub.HandlerTimeout = 2, 2, 10*time.Millisecond
-	f := newLeftoverRunnerFixture(t, sub)
-	t.Cleanup(func() { close(release) })
+	synctest.Test(t, func(t *testing.T) {
+		hang, started := newHoldGate(t), 0
+		f := newLeftoverFixture(t, 2, func(context.Context, *Event) error { started++; hang.pass(); return nil })
+		f.leaveHandler(t, "always-hangs")
+		f.requireRunning(t)
+		f.leaveHandler(t, "always-hangs")
+		f.requireFailed(t)
+		require.Equal(t, 2, started)
 
-	firstSettled := make(chan struct{})
-	first := &dispatchSettler{onSettle: func() { close(firstSettled) }}
-	f.consumer.send(leftoverMessage(t, "always-hangs", first))
-	waitSignal(t, started, time.Second, "first hanging handler")
-	abandonLeftoverHandler(t, f)
-	waitSignal(t, firstSettled, time.Second, "first abandoned delivery requeue")
-	first.mu.Lock()
-	require.True(t, first.nacked && !first.acked)
-	first.mu.Unlock()
-	require.NoError(t, f.client.Health(context.Background()))
-
-	f.consumer.send(leftoverMessage(t, "always-hangs", &dispatchSettler{}))
-	waitSignal(t, started, time.Second, "redelivered hanging handler")
-	abandonLeftoverHandler(t, f)
-	assertLeftoverFailure(t, f)
-	requireNoSignal(t, started, 0, "a third handler started after budget failure")
-
-	shutdown := make(chan struct{})
-	go func() {
+		start := time.Now()
 		_ = f.runner.Drain(context.Background())
 		_ = f.client.Close(context.Background())
-		close(shutdown)
-	}()
-	waitSignal(t, shutdown, time.Second, "bounded Drain and Close with both handlers blocked")
+		require.Zero(t, time.Since(start), "Drain or Close waited for a leftover handler")
+	})
 }
 
-func TestDiscardedCallbackSharesLeftoverBudget(t *testing.T) {
-	for _, terminal := range []string{"discarded", "dead-letter"} {
-		t.Run(terminal, func(t *testing.T) {
-			handlerStarted := make(chan struct{}, 1)
-			callbackStarted, callbackExpired := make(chan struct{}), make(chan struct{})
-			callbackContexts := make(chan context.Context, 1)
-			release := make(chan struct{})
-			sub := pipelineTestSubscription(func(_ context.Context, ev *Event) error {
-				if ev.ID() == "handler-leftover" {
-					handlerStarted <- struct{}{}
-					<-release
-					return nil
-				}
-				if terminal == "dead-letter" {
-					return Terminal(errors.New("dead-letter this delivery"))
-				}
-				return Drop(errors.New("discard this delivery"))
-			})
-			sub.Concurrency, sub.Prefetch, sub.HandlerTimeout = 2, 2, 10*time.Millisecond
-			cb := func(ctx context.Context) {
-				callbackContexts <- ctx
-				close(callbackStarted)
-				<-ctx.Done()
-				close(callbackExpired)
-				<-release
-			}
-			if terminal == "dead-letter" {
-				sub.OnDeadLetter = func(ctx context.Context, _ DeadLettered) { cb(ctx) }
-			} else {
-				sub.OnDiscarded = func(ctx context.Context, _ Discarded) { cb(ctx) }
-			}
-			f := newLeftoverRunnerFixture(t, sub)
-			t.Cleanup(func() { close(release) })
-			requeued := make(chan struct{})
-			f.consumer.send(leftoverMessage(t, "handler-leftover", &dispatchSettler{onSettle: func() { close(requeued) }}))
-			waitSignal(t, handlerStarted, time.Second, "hanging handler")
-			abandonLeftoverHandler(t, f)
-			waitSignal(t, requeued, time.Second, "handler requeue")
+func TestTerminalCallbackSharesLeftoverBudget(t *testing.T) {
+	for _, deadLetter := range []bool{false, true} {
+		name := "discarded"
+		if deadLetter {
+			name = "dead-letter"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				hang := newHoldGate(t)
+				var callback context.Context
+				hangCallback := func(ctx context.Context) { callback = ctx; hang.pass() }
+				f := newLeftoverFixture(t, 2, func(_ context.Context, ev *Event) error {
+					switch {
+					case ev.ID() == "leftover":
+						hang.pass()
+						return nil
+					case deadLetter:
+						return Terminal(errors.New("dead-letter this delivery"))
+					}
+					return Drop(errors.New("discard this delivery"))
+				}, func(s *Subscription) {
+					s.OnDeadLetter = func(ctx context.Context, _ DeadLettered) { hangCallback(ctx) }
+					s.OnDiscarded = func(ctx context.Context, _ Discarded) { hangCallback(ctx) }
+				})
+				f.leaveHandler(t, "leftover")
 
-			settled := make(chan struct{})
-			publishedBeforeAck := make(chan bool, 1)
-			settler := &dispatchSettler{onSettle: func() {
-				f.driver.mu.Lock()
-				publishedBeforeAck <- f.driver.publishCalls > 0
-				f.driver.mu.Unlock()
-				close(settled)
-			}}
-			f.consumer.send(leftoverMessage(t, "terminal-callback", settler))
-			waitSignal(t, settled, time.Second, "terminal delivery Ack")
-			settler.mu.Lock()
-			require.True(t, settler.acked && !settler.nacked)
-			settler.mu.Unlock()
-			if got := <-publishedBeforeAck; terminal == "dead-letter" {
-				require.True(t, got)
-			}
-			waitSignal(t, callbackStarted, time.Second, "terminal callback")
-			waitLeftoverTimer(t, f.clock, time.Second)
-			cbCtx := <-callbackContexts
-			deadline, ok := cbCtx.Deadline()
-			require.True(t, ok && deadline.Equal(f.clock.Now().Add(time.Second)))
-			f.clock.Advance(time.Second - time.Nanosecond)
-			requireNoSignal(t, callbackExpired, 0, "callback expired early")
-			require.NoError(t, f.client.Health(context.Background()))
-			f.clock.Advance(time.Nanosecond)
-			waitSignal(t, callbackExpired, time.Second, "callback expiry")
-			require.ErrorIs(t, cbCtx.Err(), context.DeadlineExceeded)
-			assertLeftoverFailure(t, f)
+				var publishedBeforeAck int32
+				settler := &stubDelivery{onAck: func(context.Context) error {
+					publishedBeforeAck = f.driver.connAt(0).publishes.Load()
+					return nil
+				}}
+				f.consumer.send(ordersMessage(t, "terminal", settler))
+				synctest.Wait()
+				require.Equal(t, 1, settler.acks())
+				require.Empty(t, settler.nacks())
+				require.Equal(t, deadLetter, publishedBeforeAck == 1)
+				deadline, ok := callback.Deadline()
+				require.True(t, ok)
+				require.Equal(t, leftoverCallbackTimeout, time.Until(deadline))
+				synctest.Sleep(leftoverCallbackTimeout - time.Nanosecond)
+				require.NoError(t, callback.Err())
+				f.requireRunning(t)
+				synctest.Sleep(time.Nanosecond)
+				require.ErrorIs(t, callback.Err(), context.DeadlineExceeded)
+				f.requireFailed(t)
+			})
 		})
 	}
 }
 
 func TestCallbackBurstStopsNewUserWorkAtThreshold(t *testing.T) {
-	callbackStarted, callbackExpired, callbackReturned, handlerStarted := make(chan struct{}, 3), make(chan struct{}, 3), make(chan struct{}, 3), make(chan struct{}, 3)
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	sub := pipelineTestSubscription(func(context.Context, *Event) error { handlerStarted <- struct{}{}; return Drop(errors.New("discard")) })
-	sub.HandlerTimeout = 10 * time.Millisecond
-	sub.OnDiscarded = func(ctx context.Context, _ Discarded) {
-		callbackStarted <- struct{}{}
-		select {
-		case <-release:
-			return
-		case <-ctx.Done():
+	synctest.Test(t, func(t *testing.T) {
+		hang := newHoldGate(t)
+		var handlers, callbacks, returned atomic.Int32
+		f := newLeftoverFixture(t, 1, func(context.Context, *Event) error { handlers.Add(1); return Drop(errors.New("discard")) },
+			func(s *Subscription) {
+				s.OnDiscarded = func(context.Context, Discarded) { callbacks.Add(1); hang.pass(); returned.Add(1) }
+			})
+		for _, id := range []string{"a", "b"} {
+			require.Equal(t, 1, f.send(t, id).acks())
 		}
-		callbackExpired <- struct{}{}
-		<-release
-		callbackReturned <- struct{}{}
-	}
-	f := newLeftoverRunnerFixture(t, sub)
-	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
-	for _, id := range []string{"burst-a", "burst-b"} {
-		settled := make(chan struct{})
-		f.consumer.send(leftoverMessage(t, id, &dispatchSettler{onSettle: func() { close(settled) }}))
-		waitSignal(t, settled, time.Second, "burst delivery Ack")
-		waitSignal(t, handlerStarted, time.Second, "burst handler")
-		waitSignal(t, callbackStarted, time.Second, "callback admission")
-		waitLeftoverTimer(t, f.clock, time.Second)
-	}
-	f.clock.Advance(time.Second)
-	waitSignal(t, callbackExpired, time.Second, "first callback expiry")
-	waitSignal(t, callbackExpired, time.Second, "second callback expiry")
-	assertLeftoverFailure(t, f)
-	releaseOnce.Do(func() { close(release) })
-	waitSignal(t, callbackReturned, time.Second, "first callback return")
-	waitSignal(t, callbackReturned, time.Second, "second callback return")
+		require.Equal(t, int32(2), callbacks.Load())
+		synctest.Sleep(leftoverCallbackTimeout)
+		f.requireFailed(t)
+		hang.open()
+		synctest.Wait()
+		require.Equal(t, int32(2), returned.Load())
 
-	// Leftovers that return must not reopen admission, even on a live parent context.
-	runnerNotifyDiscarded(f.runner, context.Background(), Discarded{})
-	dispatchMessage(f.runner, context.Background(), leftoverMessage(t, "after-threshold", &dispatchSettler{}), &Envelope{}, new(bool), &deliveryState{})
-	joined := make(chan struct{})
-	go func() { f.runner.asyncGroup.Wait(); close(joined) }()
-	waitSignal(t, joined, time.Second, "late user work completion")
-	requireNoSignal(t, callbackStarted, 0, "callback resumed")
-	requireNoSignal(t, handlerStarted, 0, "handler resumed")
-	require.Error(t, f.client.Health(context.Background()))
+		// Leftovers that return must not reopen admission, even on a live parent context.
+		runnerNotifyDiscarded(f.runner, context.Background(), Discarded{})
+		dispatchMessage(f.runner, context.Background(), ordersMessage(t, "after-threshold", &stubDelivery{}), &Envelope{}, new(bool), &deliveryState{})
+		f.runner.asyncGroup.Wait()
+		require.Equal(t, [2]int32{2, 2}, [2]int32{handlers.Load(), callbacks.Load()}, "[handlers, callbacks]")
+		require.Error(t, f.client.Health(context.Background()))
+	})
 }
 
 func TestLeftoversSurviveConsumerGenerationRebuild(t *testing.T) {
-	handlerStarted := make(chan struct{}, 1)
-	callbackStarted, callbackExpired, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	sub := pipelineTestSubscription(func(_ context.Context, ev *Event) error {
-		if ev.ID() == "old-generation-leftover" {
-			handlerStarted <- struct{}{}
-			<-release
-			return nil
-		}
-		return Drop(errors.New("new generation callback"))
+	synctest.Test(t, func(t *testing.T) {
+		hang := newHoldGate(t)
+		f := newLeftoverFixture(t, 2, func(_ context.Context, ev *Event) error {
+			if ev.ID() == "leftover" {
+				hang.pass()
+			}
+			return Drop(errors.New("discard"))
+		}, func(s *Subscription) { s.OnDiscarded = func(context.Context, Discarded) { hang.pass() } })
+		f.leaveHandler(t, "leftover")
+		f.repair(t)
+		require.Equal(t, 1, f.send(t, "new-generation").acks())
+		synctest.Sleep(leftoverCallbackTimeout - time.Nanosecond)
+		f.requireRunning(t)
+		synctest.Sleep(time.Nanosecond)
+		f.requireFailed(t)
 	})
-	sub.Concurrency, sub.Prefetch, sub.HandlerTimeout = 2, 2, 10*time.Millisecond
-	sub.OnDiscarded = func(ctx context.Context, _ Discarded) {
-		close(callbackStarted)
-		<-ctx.Done()
-		close(callbackExpired)
-		<-release
+}
+
+func (f *leftoverFixture) repair(t *testing.T) {
+	t.Helper()
+	failed := f.consumer
+	failed.sendError(consumerTransient(f.driver, "lane closed"))
+	f.consumer = <-f.driver.created
+	requireTeardowns(t, failed, 0, 1)
+	require.Equal(t, 1, f.driver.OpenCount())
+	synctest.Wait()
+}
+
+// A callback that a repair cancels is leftover only if it is still running when its deadline passes.
+func TestCallbackCancelledByRepairCountsAtItsDeadline(t *testing.T) {
+	for _, returns := range []bool{false, true} {
+		t.Run(fmt.Sprintf("returns %v", returns), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				callback := newHoldGate(t)
+				var callbackCtx context.Context
+				f := newLeftoverFixture(t, 1, func(_ context.Context, ev *Event) error {
+					if ev.ID() == "after" {
+						return nil
+					}
+					return Drop(errors.New("discard"))
+				}, func(s *Subscription) {
+					s.OnDiscarded = func(ctx context.Context, _ Discarded) { callbackCtx = ctx; callback.pass() }
+				})
+				start := time.Now()
+				require.Equal(t, 1, f.send(t, "cancelled").acks())
+				f.repair(t)
+				require.ErrorIs(t, callbackCtx.Err(), context.Canceled)
+				require.Equal(t, 1, f.send(t, "after").acks())
+				if returns {
+					callback.open()
+				}
+				synctest.Sleep(time.Until(start.Add(leftoverCallbackTimeout)) - time.Nanosecond)
+				f.requireRunning(t)
+				synctest.Sleep(time.Nanosecond)
+				if returns {
+					f.requireRunning(t)
+				} else {
+					f.requireFailed(t)
+				}
+			})
+		})
 	}
-	f := newLeftoverRunnerFixture(t, sub)
-	t.Cleanup(func() { close(release) })
-	requeued := make(chan struct{})
-	f.consumer.send(leftoverMessage(t, "old-generation-leftover", &dispatchSettler{onSettle: func() { close(requeued) }}))
-	waitSignal(t, handlerStarted, time.Second, "old generation handler")
-	abandonLeftoverHandler(t, f)
-	waitSignal(t, requeued, time.Second, "old generation requeue")
-	f.consumer.sendError(transientLaneError(f.driver))
-	replacement := waitLaneConsumer(t, f.driver, sub.Name)
-	require.NotSame(t, f.consumer, replacement)
-	require.True(t, f.consumer.released.Load())
-	require.Equal(t, 1, f.driver.openCount())
-	f.consumer = replacement
-	settled := make(chan struct{})
-	replacement.send(leftoverMessage(t, "new-generation-callback", &dispatchSettler{onSettle: func() { close(settled) }}))
-	waitSignal(t, settled, time.Second, "new generation Ack")
-	waitSignal(t, callbackStarted, time.Second, "new generation callback")
-	waitLeftoverTimer(t, f.clock, time.Second)
-	f.clock.Advance(time.Second)
-	waitSignal(t, callbackExpired, time.Second, "new generation callback expiry")
-	assertLeftoverFailure(t, f)
 }
 
-// TestCallbackCancelledByRepairIsNotCounted pins that only a callback still running at its own
-// deadline is a leftover.
-func TestCallbackCancelledByRepairIsNotCounted(t *testing.T) {
-	callbackStarted, callbackCancelled, release := make(chan struct{}, 2), make(chan struct{}, 2), make(chan struct{})
-	sub := pipelineTestSubscription(func(context.Context, *Event) error { return Drop(errors.New("discard")) })
-	sub.HandlerTimeout = 10 * time.Millisecond
-	sub.OnDiscarded = func(ctx context.Context, _ Discarded) {
-		callbackStarted <- struct{}{}
-		<-ctx.Done()
-		callbackCancelled <- struct{}{}
-		<-release
-	}
-	f := newLeftoverRunnerFixture(t, sub)
-	t.Cleanup(func() { close(release) })
-	settled := make(chan struct{})
-	f.consumer.send(leftoverMessage(t, "cancelled-before-deadline", &dispatchSettler{onSettle: func() { close(settled) }}))
-	waitSignal(t, settled, time.Second, "pre-repair Ack")
-	waitSignal(t, callbackStarted, time.Second, "callback admission")
-	f.consumer.sendError(transientLaneError(f.driver))
-	replacement := waitLaneConsumer(t, f.driver, sub.Name)
-	require.NotSame(t, f.consumer, replacement)
-	require.True(t, f.consumer.released.Load())
-	waitSignal(t, callbackCancelled, time.Second, "callback cancellation")
-	f.consumer = replacement
-	settled = make(chan struct{})
-	replacement.send(leftoverMessage(t, "after-cancellation", &dispatchSettler{onSettle: func() { close(settled) }}))
-	waitSignal(t, settled, time.Second, "post-repair Ack")
-	select {
-	case err := <-f.done:
-		t.Fatalf("Run() = %v, want running after repair", err)
-	default:
-	}
-	require.NoError(t, f.client.Health(context.Background()))
-}
-
-// TestCallbackOutlivingItsDeadlineAfterCancellationIsCounted pins that a callback is counted when
-// its deadline passes and not when it is cancelled.
-func TestCallbackOutlivingItsDeadlineAfterCancellationIsCounted(t *testing.T) {
-	callbackStarted, release := make(chan struct{}, 2), make(chan struct{})
-	sub := pipelineTestSubscription(func(context.Context, *Event) error { return Drop(errors.New("discard")) })
-	sub.HandlerTimeout = 10 * time.Millisecond
-	sub.OnDiscarded = func(context.Context, Discarded) { callbackStarted <- struct{}{}; <-release }
-	f := newLeftoverRunnerFixture(t, sub)
-	t.Cleanup(func() { close(release) })
-	settled := make(chan struct{})
-	f.consumer.send(leftoverMessage(t, "blocking-callback", &dispatchSettler{onSettle: func() { close(settled) }}))
-	waitSignal(t, settled, time.Second, "blocking delivery Ack")
-	waitSignal(t, callbackStarted, time.Second, "blocking callback admission")
-	waitLeftoverTimer(t, f.clock, time.Second)
-	f.consumer.sendError(transientLaneError(f.driver))
-	replacement := waitLaneConsumer(t, f.driver, sub.Name)
-	require.NotSame(t, f.consumer, replacement)
-	f.consumer = replacement
-	settled = make(chan struct{})
-	replacement.send(leftoverMessage(t, "after-cancellation", &dispatchSettler{onSettle: func() { close(settled) }}))
-	waitSignal(t, settled, time.Second, "post-repair Ack")
-	require.NoError(t, f.client.Health(context.Background()))
-	f.clock.Advance(time.Second)
-	assertLeftoverFailure(t, f)
-}
-
-// blockingStopConsumer holds the end-of-run drain open while the test advances the clock.
-type blockingStopConsumer struct {
-	*laneRepairConsumer
-	stopStarted chan struct{}
-	stopRelease chan struct{}
-	stopOnce    sync.Once
-}
-
-func (c *blockingStopConsumer) Stop(ctx context.Context) error {
-	c.stopOnce.Do(func() { close(c.stopStarted) })
-	select {
-	case <-c.stopRelease:
-	case <-ctx.Done():
-	}
-	return c.laneRepairConsumer.Stop(ctx)
-}
-
-// TestRunnerOwnDrainDoesNotCountCallbackAtItsDeadline covers the drain at the end of a run. That
-// drain sets only the owner's flag, so the lifecycle state is the only sign the runner is ending.
+// The drain at the end of a run sets only the owner's flag, so the lifecycle state is the only sign
+// that the runner is ending.
 func TestRunnerOwnDrainDoesNotCountCallbackAtItsDeadline(t *testing.T) {
-	callbackStarted, release := make(chan struct{}, 2), make(chan struct{})
-	sub := pipelineTestSubscription(func(context.Context, *Event) error { return Drop(errors.New("discard")) })
-	sub.HandlerTimeout = 10 * time.Second
-	sub.OnDiscarded = func(context.Context, Discarded) { callbackStarted <- struct{}{}; <-release }
-	f := newLeftoverRunnerFixture(t, sub)
-	t.Cleanup(func() { close(release) })
-	settled := make(chan struct{})
-	f.consumer.send(leftoverMessage(t, "callback-at-own-drain", &dispatchSettler{onSettle: func() { close(settled) }}))
-	waitSignal(t, settled, time.Second, "delivery Ack")
-	waitSignal(t, callbackStarted, time.Second, "callback admission")
-	waitLeftoverTimer(t, f.clock, time.Second)
-
-	blocking := &blockingStopConsumer{laneRepairConsumer: f.consumer, stopStarted: make(chan struct{}), stopRelease: make(chan struct{})}
-	f.runner.mu.Lock()
-	f.runner.consumer = blocking
-	f.runner.mu.Unlock()
-	releaseStop := sync.OnceFunc(func() { close(blocking.stopRelease) })
-	t.Cleanup(releaseStop)
-	f.consumer.close()
-	waitSignal(t, blocking.stopStarted, time.Second, "own drain stopping consumer")
-	waitUntil(t, time.Second, func() bool { return f.runner.lifecycle.State() == lifecycle.Draining })
-	f.clock.Advance(time.Second)
-	select {
-	case err := <-f.done:
-		t.Fatalf("Run() = %v, want held open by consumer stop", err)
-	default:
-	}
-	releaseStop()
-	require.NoError(t, waitCh(t, f.done, time.Second, "Run finish"))
-	require.NoError(t, f.client.Health(context.Background()))
+	synctest.Test(t, func(t *testing.T) {
+		hang, stop := newHoldGate(t), newHoldGate(t)
+		f := newLeftoverFixture(t, 1, func(context.Context, *Event) error { return Drop(errors.New("discard")) },
+			func(s *Subscription) { s.OnDiscarded = func(context.Context, Discarded) { hang.pass() } })
+		f.client.config.Lifecycle.DrainTimeout, f.client.config.Lifecycle.CloseTimeout = time.Hour, time.Hour
+		f.consumer.onStop = stop.hold
+		require.Equal(t, 1, f.send(t, "callback-at-own-drain").acks())
+		f.consumer.close()
+		<-stop.entered
+		require.Equal(t, lifecycle.Draining, runnerState(f.runner))
+		synctest.Sleep(leftoverCallbackTimeout)
+		f.requireRunning(t)
+		stop.open()
+		require.NoError(t, <-f.done)
+		require.NoError(t, f.client.Health(context.Background()))
+	})
 }
 
 func TestSettlementMarksAttemptAfterCallReturns(t *testing.T) {
@@ -776,14 +597,18 @@ func openRunnerConsumerForTest(runner *Runner, ctx context.Context) (driver.Cons
 	return consumer, err
 }
 
-func TestOpenRunnerConsumerPropagatesOrderingAsExclusive(t *testing.T) {
+func TestOpenRunnerConsumerPropagatesOrdering(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		mode Mode
-		want bool
-	}{{"ordered", OrderedByKey, true}, {"unordered", Unordered, false}} {
+		want driver.Ordering
+	}{
+		{"ordered by key", OrderedByKey, driver.OrderingKey},
+		{"ordered by partition", OrderedByPartition, driver.OrderingPartition},
+		{"unordered", Unordered, driver.OrderingNone},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			conn := &stubConn{caps: driver.Capabilities{OrderedByKey: true}}
+			conn := &stubConn{caps: driver.Capabilities{OrderedByKey: true, OrderedByPartition: true, ConsumerScaling: driver.ScalingPartitionBound}}
 			client, err := New(context.Background(), testClientConfig(t), WithDriver(&stubDriver{name: "ordering-recording", caps: conn.caps, conn: conn}), WithTopology(TopologyNone))
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = client.Close(context.Background()) })
@@ -794,7 +619,7 @@ func TestOpenRunnerConsumerPropagatesOrderingAsExclusive(t *testing.T) {
 			require.NoError(t, consumer.Stop(context.Background()))
 			cfgs := conn.consumers()
 			require.Len(t, cfgs, 1)
-			require.Equal(t, tc.want, cfgs[0].Exclusive)
+			require.Equal(t, tc.want, cfgs[0].Ordering)
 		})
 	}
 }
@@ -875,21 +700,24 @@ func TestTerminalCallbackBodies(t *testing.T) {
 		{"copied not aliased", "orders.runaway", &Envelope{SpecVersion: "1.0", ID: "r", Source: "/test/orders", Type: "orders.runaway.v1", Priority: PriorityHigh, Attempt: 15}, nil, []byte("original-payload"), nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			client, runner := newRetryBridgeRunner(t, &dispatchProducer{}, tc.topic)
+			clk := clock.NewFake(time.Unix(100, 0))
+			client, runner := newRetryBridgeRunner(t, &dispatchProducer{}, tc.topic, withClock(clk))
 			defer func() { _ = client.Close(context.Background()) }()
 			if tc.handler != nil {
 				runner.subscription.Handlers = map[string]Handler{tc.topic + ".v1": tc.handler}
 			}
 			var got []byte
+			var deadline time.Time
 			done := make(chan struct{})
 			if tc.deadLetter {
-				runner.subscription.OnDeadLetter = func(_ context.Context, d DeadLettered) { got = d.Body; close(done) }
+				runner.subscription.OnDeadLetter = func(ctx context.Context, d DeadLettered) { got = d.Body; deadline, _ = ctx.Deadline(); close(done) }
 			} else {
-				runner.subscription.OnDiscarded = func(_ context.Context, d Discarded) { got = d.Body; close(done) }
+				runner.subscription.OnDiscarded = func(ctx context.Context, d Discarded) { got = d.Body; deadline, _ = ctx.Deadline(); close(done) }
 			}
 			want := append([]byte(nil), tc.body...)
 			require.True(t, dispatchMessage(runner, context.Background(), terminalBodyMessage(t, tc.env, tc.headers, tc.body, &dispatchSettler{}), &Envelope{}, new(bool), &deliveryState{}))
 			waitSignal(t, done, time.Second, tc.name+" callback")
+			require.Equal(t, clk.Now().Add(terminalNotificationTimeout), deadline)
 			// A driver may recycle the buffer once the delivery is settled, so the callback must
 			// hold a copy.
 			for i := range tc.body {
@@ -900,43 +728,93 @@ func TestTerminalCallbackBodies(t *testing.T) {
 	}
 }
 
-// TestDispatchSettlesHandlerAfterParentCancellationDuringDrain pins that a parent cancelled during
-// a drain does not turn a running handler into a stuck delivery.
-func TestDispatchSettlesHandlerAfterParentCancellationDuringDrain(t *testing.T) {
-	client, err := New(context.Background(), testClientConfig(t), WithDriver(&stubDriver{}))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
-	started, release, settled := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	var releaseOnce sync.Once
-	releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
-	t.Cleanup(releaseHandler)
-	settler := &dispatchSettler{onSettle: func() { close(settled) }}
-	runner := &Runner{
-		client: client,
-		subscription: Subscription{
-			Name: "orders", Topics: []string{"orders.created"}, Priorities: []Priority{PriorityMedium},
-			Retry: RetryConfig{MaxAttempts: 1}, HandlerTimeout: time.Second,
-			Handlers: map[string]Handler{"orders.created": HandlerFunc(func(context.Context, *Event) error { close(started); <-release; return nil })},
-		},
+// A generation is cancelled while its runner drains. The drain owns the running handler then, so its
+// result still counts, and only a stuck handler has its message given back.
+func TestDrainIgnoresParentCancellationUntilTheHandlerIsStuck(t *testing.T) {
+	const timeout = 10 * time.Millisecond
+	for _, tc := range []struct {
+		name     string
+		cancelAt time.Duration
+		returns  bool
+	}{
+		{"handler returns after a cancellation in the first phase", 0, true},
+		{"handler returns after a cancellation in the second phase", stuckPhaseMultiplier * timeout, true},
+		{"handler is stuck after a cancellation in the first phase", 0, false},
+		{"handler is stuck after a cancellation in the second phase", stuckPhaseMultiplier * timeout, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				handler, settler, producer := newHoldGate(t), &stubDelivery{}, &stubProducer{}
+				client, err := New(context.Background(), testClientConfig(t), WithDriver(&stubDriver{conn: &stubConn{producer: producer}}))
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = client.Close(context.Background()) })
+				subscription := pipelineTestSubscription(func(context.Context, *Event) error { handler.pass(); return nil })
+				subscription.HandlerTimeout = timeout
+				runner := &Runner{client: client, subscription: subscription, settleCtx: context.Background()}
+				parent, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				done := make(chan struct{})
+				go func() {
+					processDelivery(runner, parent, acceptDelivery(runner, ordersMessage(t, "drained", settler)))
+					close(done)
+				}()
+				synctest.Sleep(tc.cancelAt)
+				runner.mu.Lock()
+				runner.draining = true
+				runner.mu.Unlock()
+				cancel()
+				synctest.Sleep(stuckAbortMultiplier*timeout - tc.cancelAt - time.Nanosecond)
+				require.Zero(t, settler.acks()+len(settler.nacks()))
+				if tc.returns {
+					handler.open()
+				}
+				<-done
+				if tc.returns {
+					require.Equal(t, 1, settler.acks())
+					require.Empty(t, settler.nacks())
+				} else {
+					require.Zero(t, settler.acks())
+					require.Equal(t, []driver.NackOptions{{Requeue: true}}, settler.nacks())
+				}
+				require.Empty(t, producer.published())
+			})
+		})
 	}
-	env := Envelope{SpecVersion: "1.0", ID: "drain-parent-cancel", Source: "/test/orders", Type: "orders.created", Attempt: 1}
-	headers, err := env.EncodeHeaders(CoreMaxHeaderBytes)
-	require.NoError(t, err)
-	parent, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan bool, 1)
-	go func() {
-		done <- dispatchMessage(runner, parent, driver.InboundMessage{Destination: "brokerkit.test.orders.created.medium", Headers: headerSlice(headers), Body: []byte(`{}`), Settle: settler}, &Envelope{}, new(bool), &deliveryState{})
-	}()
-	waitSignal(t, started, time.Second, "handler start")
-	runner.mu.Lock()
-	runner.draining = true
-	runner.mu.Unlock()
-	cancel()
-	releaseHandler()
-	require.True(t, waitCh(t, done, time.Second, "dispatch finish"))
-	waitSignal(t, settled, time.Second, "settlement")
-	settler.mu.Lock()
-	require.True(t, settler.acked && !settler.nacked)
-	settler.mu.Unlock()
+}
+
+// panicTimerClock panics on one timer, which stands for a defect in the delivery path.
+type panicTimerClock struct {
+	clock.Clock
+	panicNext atomic.Bool
+}
+
+func (c *panicTimerClock) Timer(d time.Duration) clock.Timer {
+	if c.panicNext.CompareAndSwap(true, false) {
+		panic("timer panic")
+	}
+	return c.Clock.Timer(d)
+}
+
+func TestProcessDeliveryRecoversDispatchPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk, handler := &panicTimerClock{Clock: clock.NewReal()}, newHoldGate(t)
+		observer, producer, settler := &stubObserver{}, &stubProducer{}, &stubDelivery{}
+		client, err := New(context.Background(), testClientConfig(t),
+			WithDriver(&stubDriver{conn: &stubConn{producer: producer}}), WithObserver(observer), withClock(clk))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = client.Close(context.Background()) })
+		runner := &Runner{client: client, subscription: pipelineTestSubscription(func(context.Context, *Event) error { handler.pass(); return nil })}
+		clk.panicNext.Store(true)
+		processDelivery(runner, context.Background(), acceptDelivery(runner, ordersMessage(t, "panic-dispatch", settler)))
+
+		require.Len(t, producer.published(), 1)
+		copied := producer.published()[0][0]
+		require.Equal(t, "brokerkit.test.orders.created.dlq.orders", copied.Destination)
+		require.Equal(t, ReasonPanic.String(), headerValue(copied.Headers, "brokerkitdeathreason"))
+		require.Equal(t, 1, settler.acks())
+		require.Empty(t, settler.nacks())
+		points := observer.pointsOf(ObserverDeadLetterPublished)
+		require.Len(t, points, 1)
+		require.Equal(t, ReasonPanic, points[0].Reason)
+	})
 }

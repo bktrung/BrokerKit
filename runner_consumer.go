@@ -56,13 +56,8 @@ func openRunnerConsumerWith(r *Runner, waitCtx, genCtx context.Context, prefetch
 		r.client.mu.Unlock()
 		break
 	}
-	if r.subscription.Mode == OrderedByKey && !effective.OrderedByKey {
-		return nil, 0, &driver.Error{
-			Driver: r.client.driverName,
-			Op:     "consume",
-			K:      driver.KindFatal,
-			Err:    fmt.Errorf("brokerkit: subscription %s requests ordered_by_key, but feature is unavailable", r.subscription.Name),
-		}
+	if err := requireMode(r.subscription.Name, r.subscription.Mode, effective); err != nil {
+		return nil, 0, &driver.Error{Driver: r.client.driverName, Op: "consume", K: driver.KindFatal, Err: err}
 	}
 	policy := r.client.config.Topology.Policy
 	if conn == nil {
@@ -103,7 +98,7 @@ func openRunnerConsumerWith(r *Runner, waitCtx, genCtx context.Context, prefetch
 		Prefetch:       prefetch,
 		PerDestination: perDestination,
 		Delays:         destinationDelays(topology),
-		Exclusive:      r.subscription.Mode == OrderedByKey,
+		Ordering:       driverOrdering(r.subscription.Mode),
 		Effective:      &effective,
 		StartAt:        driver.StartEarliest,
 	})
@@ -114,6 +109,17 @@ func openRunnerConsumerWith(r *Runner, waitCtx, genCtx context.Context, prefetch
 		return nil, 0, errors.New("brokerkit: driver returned a nil consumer")
 	}
 	return consumer, epoch, nil
+}
+
+func driverOrdering(mode Mode) driver.Ordering {
+	switch mode {
+	case OrderedByKey:
+		return driver.OrderingKey
+	case OrderedByPartition:
+		return driver.OrderingPartition
+	default:
+		return driver.OrderingNone
+	}
 }
 
 func isFatalConsumerError(err error) bool {

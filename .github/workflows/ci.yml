@@ -17,55 +17,51 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Each job keeps its own Go build cache. With one shared key, the first job to finish would save the
+# cache for all of them, and that is the job that compiled the least. The key changes on every run
+# so that the cache follows the code, and restore-keys picks the latest one.
 jobs:
-  gates:
-    name: ${{ matrix.run }}
+  static:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        run:
-          - make build
-          - go vet ./...
-          - test -z "$(gofmt -l .)"
-          - make format-check
-          - make lint
-          - make vulncheck
-          - make verify-agnostic
-          - make verify-self-contained
-          - make check-doc-source-links
-          - make check-observer-events
-          - make check-api-diff
-          - make otlp-boundary
-          - make test-fast
-          - make test
     steps:
       - uses: actions/checkout@v7
       - id: go
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      # The linter, formatter and API tools are built into .tools by the
-      # Makefile; the linter's own analysis cache lives in .cache.
+          cache: false
       - uses: actions/cache@v6
         with:
           path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
             .tools
             .cache/golangci-lint
-          key: tools-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('Makefile', 'tools/**/go.sum') }}
-      - run: ${{ matrix.run }}
-      - if: matrix.run == 'make test-fast'
-        uses: actions/upload-artifact@v7
-        with:
-          name: coverage
-          path: coverage.out
-          retention-days: 7
+          key: static-${{ steps.go.outputs.go-version }}-${{ hashFiles('Makefile', '**/go.sum') }}-${{ github.run_id }}
+          restore-keys: static-${{ steps.go.outputs.go-version }}-${{ hashFiles('Makefile', '**/go.sum') }}-
+      # A failed gate does not hide the result of the next one.
+      - run: make build
+      - if: ${{ !cancelled() }}
+        run: make format-check
+      # Includes go vet and the import boundaries of verify-agnostic.
+      - if: ${{ !cancelled() }}
+        run: make lint
+      - if: ${{ !cancelled() }}
+        run: make verify-self-contained
+      - if: ${{ !cancelled() }}
+        run: make check-doc-source-links
+      - if: ${{ !cancelled() }}
+        run: make check-observer-events
+      - if: ${{ !cancelled() }}
+        run: make check-api-diff
+      - if: ${{ !cancelled() }}
+        run: make vulncheck
 
   # Fixtures come from docker/docker-compose.yml, as they do locally. On a hosted
   # runner the published ports land on localhost, which is the only plaintext
   # host the drivers accept.
-  brokers:
+  tests:
     name: make ${{ matrix.target }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -73,19 +69,35 @@ jobs:
       fail-fast: false
       matrix:
         target:
+          - test-fast
+          - test-tools
           - test-kafka
-          - test-rabbitmq-driver
-          - test-rabbitmq-conformance
+          - test-rabbitmq
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - id: go
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ matrix.target }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}
+          restore-keys: ${{ matrix.target }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('**/go.sum') }}-
       # kafka-up does not wait for the broker, so wait on the compose
-      # healthcheck here. The RabbitMQ targets wait through broker-smoke.
+      # healthcheck here. The RabbitMQ target waits through broker-smoke.
       - if: matrix.target == 'test-kafka'
         run: docker compose --project-name docker -f docker/docker-compose.yml up -d --wait kafka
       - run: make ${{ matrix.target }}
+      - if: matrix.target == 'test-fast'
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: coverage.out
+          retention-days: 7
 
   # New `// TENTATIVE` markers must include an issue link.
   tentative-check:

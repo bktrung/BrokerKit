@@ -85,25 +85,15 @@ publishing, subscriptions, workers, routing, settlement, retries, topology,
 reconnection, and shutdown. They should test through exported objects whenever
 the behavior is visible to an application.
 
-Useful entry points include:
+A test file is named after the production file it covers: `publisher_test.go` covers `publisher.go`.
+Add a test to that file instead of creating a new one. The exceptions cover several production files:
 
-- [`publish_test.go`](https://github.com/bktrung/brokerkit/blob/main/publish_test.go) and
-  [`publisher_topology_test.go`](https://github.com/bktrung/brokerkit/blob/main/publisher_topology_test.go) for publish
-  admission, routing, topology, and durable publication behavior;
-- [`subscribe_test.go`](https://github.com/bktrung/brokerkit/blob/main/subscribe_test.go),
-  [`worker_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_test.go), and
-  [`dispatch_test.go`](https://github.com/bktrung/brokerkit/blob/main/dispatch_test.go) for subscription and dispatch
-  behavior;
-- [`worker_retry_bridge_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_retry_bridge_test.go) and
-  [`worker_successor_family_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_successor_family_test.go)
-  for retry and dead-letter successor boundaries;
-- [`settle_order_test.go`](https://github.com/bktrung/brokerkit/blob/main/settle_order_test.go) and
-  [`worker_settlement_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_settlement_test.go) for
-  settlement and settle-last ordering; and
-- [`topology_test.go`](https://github.com/bktrung/brokerkit/blob/main/topology_test.go),
-  [`topology_policy_test.go`](https://github.com/bktrung/brokerkit/blob/main/topology_policy_test.go), and
-  [`worker_scheduling_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_scheduling_test.go) for topology and
-  ordered delivery behavior.
+- [`client_close_test.go`](https://github.com/bktrung/brokerkit/blob/main/client_close_test.go) for the order of a client shutdown;
+- [`behavior_test.go`](https://github.com/bktrung/brokerkit/blob/main/behavior_test.go) for whole flows through the public API, such as settle-last ordering;
+- [`scheduling_test.go`](https://github.com/bktrung/brokerkit/blob/main/scheduling_test.go) for priorities, fairness, and ordered keys through a running client;
+- [`observer_contract_test.go`](https://github.com/bktrung/brokerkit/blob/main/observer_contract_test.go) for the events an observer receives; and
+- [`test_harness_test.go`](https://github.com/bktrung/brokerkit/blob/main/test_harness_test.go) for the shared stubs and wait helpers. Look there before writing
+  another one.
 
 Root tests may use the in-memory driver as a transport, but the assertion should
 be about BrokerKit behavior rather than an in-memory implementation detail. If the
@@ -181,8 +171,7 @@ publishes to a topic that no subscription in the test consumes, pass that topic
 to `brokerkit.WithPublishTopics` in `NewClient`. Otherwise the publish fails with the
 driver's not-found error after that second, and `Published` does not show it.
 
-For the intended test shape, read the package's own tests: `testkit_test.go` for
-the basics, `fanout_test.go` for fanout, and `ordered_test.go` for ordered keys.
+For the intended test shape, read the package's own tests in `testkit_test.go`.
 
 When testing a retry path, wait until the retry publication is observable
 before advancing the fake clock. The helper's capture signal and explicit
@@ -245,6 +234,21 @@ delegate to both, as
 [`observer_contract_test.go`](https://github.com/bktrung/brokerkit/blob/main/observer_contract_test.go)
 shows. A hand-rolled observer that only stores calls is reimplementing the
 recorder's locking and copying.
+
+## Kafka stress test
+
+Run `make kafka-stress` when a change touches the Kafka consumer, its commits, or how the core
+settles a delivery. It needs no broker and takes about a minute.
+
+[`tools/kafkastress`](https://github.com/bktrung/brokerkit/tree/main/tools/kafkastress) runs the driver
+through its port against an in-process fake broker while members join, leave, and crash, handlers hang,
+and commits fail. A ledger kept apart from the driver records what handlers finished, and judges every
+offset commit as the broker receives it. The run fails on a lost record, a commit past unfinished work,
+a commit by a member that does not own the partition, broken ordering, or a stored offset that never
+catches up. A second test runs members that misuse the port, to prove that the ledger notices.
+
+`BROKERKIT_RATE=1 make kafka-stress` also measures throughput through the public API. Use an idle
+machine, and compare only with runs from the same one.
 
 ## OTLP metric export boundary tests
 
@@ -411,7 +415,7 @@ default gate and they stay runnable with nothing listening.
 
 `make test-infra` compiles the integration half, `go test -count=1 -p 1 -tags integration
 -timeout 20m ./...`, with Kafka and RabbitMQ started first. An unreachable fixture fails the run.
-It includes Kafka conformance, which runs under the integration tag and takes about 7 minutes.
+It includes Kafka conformance, which runs under the integration tag and takes about 2 minutes.
 It leaves the driver flip, gated by `BROKERKIT_DRIVER_FLIP`, out; run it with `make test-driver-flip`. Packages run one at a time because the broker-backed suites share both
 fixtures and the machine.
 
@@ -466,9 +470,9 @@ The shared fault contract is implemented in
 [`driver/conformance/failure.go`](https://github.com/bktrung/brokerkit/blob/main/driver/conformance/failure.go). Coverage
 splits by layer:
 
-- **Core reconnect and lane repair:** [`reconnection_test.go`](https://github.com/bktrung/brokerkit/blob/main/reconnection_test.go)
-  and [`lane_repair_test.go`](https://github.com/bktrung/brokerkit/blob/main/lane_repair_test.go).
-- **Provider-specific recovery:** [`drivers/rabbitmq/reconnect_integration_test.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/reconnect_integration_test.go),
+- **Core reconnect and lane repair:** [`reconnect_test.go`](https://github.com/bktrung/brokerkit/blob/main/reconnect_test.go)
+  and [`runner_consumer_test.go`](https://github.com/bktrung/brokerkit/blob/main/runner_consumer_test.go).
+- **Provider-specific recovery:** [`drivers/rabbitmq/rabbitmq_integration_test.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/rabbitmq_integration_test.go),
   the RabbitMQ fault injector, and the matching Kafka or in-memory tests.
 
 Delivery is at least once. Duplicate delivery, uncertain acknowledgement, and
@@ -491,15 +495,8 @@ returns. Assert the public lifecycle result:
 - release abandons outstanding deliveries for redelivery; and
 - successful stop closes the driver message channel at the documented point.
 
-Core lifecycle coverage starts with:
-
-- [`client_close_sequencing_test.go`](https://github.com/bktrung/brokerkit/blob/main/client_close_sequencing_test.go)
-- [`client_drain_budget_test.go`](https://github.com/bktrung/brokerkit/blob/main/client_drain_budget_test.go)
-- [`client_producer_admission_test.go`](https://github.com/bktrung/brokerkit/blob/main/client_producer_admission_test.go)
-- [`client_publish_quiescence_test.go`](https://github.com/bktrung/brokerkit/blob/main/client_publish_quiescence_test.go)
-- [`worker_abort_teardown_test.go`](https://github.com/bktrung/brokerkit/blob/main/worker_abort_teardown_test.go)
-
-plus the settlement tests linked in the root-package section. Driver-level
+Core lifecycle coverage starts with [`client_close_test.go`](https://github.com/bktrung/brokerkit/blob/main/client_close_test.go), [`runner_test.go`](https://github.com/bktrung/brokerkit/blob/main/runner_test.go), and
+[`settlement_test.go`](https://github.com/bktrung/brokerkit/blob/main/settlement_test.go). Driver-level
 drain, stop, release, and reconnect behavior is covered by the adapter suites
 and the conformance drain group.
 
@@ -507,23 +504,41 @@ Do not make shutdown tests pass by adding a longer sleep. Arrange an explicit
 settlement signal, use the lifecycle API under test, and assert the resulting
 state or error.
 
-## Fake clocks and deterministic timing
+## Fake time
 
-Use [`internal/clock`](https://github.com/bktrung/brokerkit/tree/main/internal/clock) and its fake implementation when
-time is part of the behavior: retry delays, deferred delivery, acknowledgement
-deadlines, drain budgets, backoff, or deadline promotion. `testkit.Client.Advance`
-advances the same fake clock used by the core and in-memory driver, so a test
-can release due work without waiting for wall time.
+A unit test never waits in real time. `make lint` rejects `time.Sleep` in every test file that does not
+need a broker. Take the first row that matches:
 
-Use explicit synchronization for non-time events. Channels, runner completion,
-publication capture signals, and broker readiness checks make the test explain
-what it is waiting for. A context deadline is appropriate as a failure bound
-around external I/O; it is not a substitute for synchronization.
+| The test | Use |
+| --- | --- |
+| Talks to a broker, a TCP listener, or an `httptest` server | Real time, and a bounded wait for a condition |
+| Tests a handler through `testkit` | `testkit.Client.Advance` |
+| Calls time-dependent code directly, without goroutines | `clock.Fake` from [`internal/clock`](https://github.com/bktrung/brokerkit/tree/main/internal/clock) |
+| Checks which timers the code asked for, or jumps past several deadlines at once | `clock.Fake` |
+| Is a benchmark | `clock.Fake`, because `synctest.Test` needs a `*testing.T` |
+| Has goroutines, timeouts, backoff, or must show that nothing happens | [`testing/synctest`](https://pkg.go.dev/testing/synctest), with the client on its default clock |
 
-Avoid `time.Sleep` and polling loops when a fake clock, condition channel,
-settlement signal, or test helper can express the event directly. If a real
-clock is unavoidable, keep the timeout bounded and document the external
-condition that makes it necessary.
+`clock.Fake` moves only code that asks it for the time. The handler timeout, the settlement window, the
+dispatch drain, and the backlog call use `context.WithTimeout`, which it does not move. Inside
+`synctest.Test` all of them run on fake time.
+
+To show that nothing happens, call `synctest.Wait` and then assert. It returns once every goroutine of
+the test is blocked, so there is no window to guess. `synctest.Sleep` moves time forward and then does the
+same.
+
+Rules for a test inside `synctest.Test`:
+
+- Keep `t.Run` and `t.Parallel` outside it, with one `synctest.Test` per subtest.
+- Create the client and its channels inside it, and close the client before it ends.
+- Only one goroutine may call `synctest.Sleep` or `synctest.Wait` at a time. A handler that simulates work
+  waits on `<-time.After(d)` instead.
+- A goroutine that waits for a mutex does not count as blocked, so fake time stops until it gets the mutex.
+- With `clock.Fake` in the same test, the two clocks move separately. While the code waits for
+  `clock.Fake`, the standard clock jumps to its next deadline, so a handler timeout can pass first.
+
+Use channels, runner completion, and publication capture signals for events that are not about time. In a
+broker test, a deadline only limits how long a broken test runs. Make it long enough for a busy machine,
+and keep it apart from a deadline that the test expects to pass.
 
 ## Public behavior versus internal mocking
 

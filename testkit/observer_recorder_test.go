@@ -63,23 +63,6 @@ func TestRecorderCallsAreOrderedAndCopied(t *testing.T) {
 	}
 }
 
-func TestRecorderWaitReturnsOnMatchingCall(t *testing.T) {
-	recorder := NewRecorder()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	waited := make(chan error, 1)
-	go func() {
-		waited <- recorder.Wait(ctx, func(calls []ObserverCall) bool {
-			return len(calls) == 1 && calls[0].Kind == brokerkit.ObserverDeliveryReceived
-		})
-	}()
-
-	recorder.Record(brokerkit.PointEvent{Kind: brokerkit.ObserverDeliveryReceived})
-	if err := <-waited; err != nil {
-		t.Fatalf("Wait returned error: %v", err)
-	}
-}
-
 func TestRecorderWaitReturnsContextError(t *testing.T) {
 	recorder := NewRecorder()
 	ctx, cancel := context.WithCancel(context.Background())

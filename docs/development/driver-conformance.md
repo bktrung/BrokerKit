@@ -63,9 +63,11 @@ profile name. The run remembers every destination name it hands to a check and
 deletes those destinations when the profile ends, whether it passed or failed.
 
 The runner performs a broker-state self-check before the behavior groups: it
-publishes two messages, or one when the driver declares
-`ScalingPartitionBound` (Kafka), receives them, settles them, and asks the
-inspector to confirm the expected ready and unsettled deltas. This catches an
+publishes two messages with the same key, receives them, settles the second and
+then the first, and asks the inspector to confirm the expected ready and
+unsettled deltas after each step. On Kafka the second message is finished while
+the stored position still points at the first, and the inspector must not report
+it as ready. This catches an
 inspector that reports plausible values but does not describe the same state
 transitions as the driver.
 
@@ -84,7 +86,7 @@ the port alone:
   deadline fixture.
 - `drivers/rabbitmq/conformance_integration_test.go` adapts RabbitMQ queue and parked
   message inspection and uses the RabbitMQ fault injector from
-  [`drivers/rabbitmq/fault_injector_test.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/fault_injector_test.go).
+  [`drivers/rabbitmq/rabbitmq_test.go`](https://github.com/bktrung/brokerkit/blob/main/drivers/rabbitmq/rabbitmq_test.go).
 - `drivers/kafka/conformance_integration_test.go` adapts Kafka offsets, consumer-group
   state, deferred records, and the Kafka fault injector. Its `TestConformance`
   runs under the integration tag, like RabbitMQ's.
@@ -280,7 +282,9 @@ When a new adapter is ready to implement the port, use this sequence:
    the shared failure contract. Register a deadline fixture only when the
    provider needs adapter-specific clock or acknowledgement-deadline control.
    Set `Suite.StabilityWindow` below its 250 ms default only for a driver that
-   dispatches without a network round trip.
+   dispatches without a network round trip. Set `Suite.OnePerPartition` only for
+   a driver that never has more than one message of a partition outstanding: it
+   skips the checks that need several.
 5. Make provider cleanup safe for failed groups. The harness releases a consumer
    that refuses to stop and deletes destinations through `driver.Maintenance`
    when the driver implements it, but the adapter must still tolerate the cleanup
@@ -340,9 +344,9 @@ dedicated `make test-kafka-conformance` target reruns only `TestConformance`
 with verbose output.
 
 When changing a port contract or adapter lifecycle, run the shared harness,
-the in-memory conformance, and the affected broker-backed suite. In CI, Kafka
-conformance runs inside the `test-kafka` job, and RabbitMQ conformance has a job
-of its own. Both are defined in
+the in-memory conformance, and the affected broker-backed suite. In CI, each
+broker's conformance runs with the rest of its driver tests, in the `test-kafka`
+and `test-rabbitmq` jobs. Both are defined in
 [`.github/workflows/ci.yml`](https://github.com/bktrung/brokerkit/blob/main/.github/workflows/ci.yml).
 
 ## Maintainer reading order

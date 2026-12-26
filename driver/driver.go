@@ -107,12 +107,15 @@ type Consumer interface {
 	Drain(ctx context.Context) error
 
 	// Stop performs final settlement and then closes Messages. It refuses while
-	// any delivered message is still unsettled. Stop must flush
-	// committed positions before returning; if ctx expires first, it returns
-	// ErrDrainTimeout. A Stop refused because messages are still unsettled
-	// wraps ErrResourcesOutstanding. After any Stop error the core calls
-	// Release, which must then give back the unsettled messages. Stop after
-	// Release returns nil.
+	// any delivered message is still unsettled, except one this consumer has lost;
+	// see [Starter]. A nil error means the broker has
+	// stored every acknowledgement it can represent. A broker that keeps one
+	// position per partition cannot store an acknowledgement that follows a
+	// message nobody handled, and delivers that message and the ones after it
+	// again. If ctx expires first, Stop returns ErrDrainTimeout. A Stop refused
+	// because messages are still unsettled wraps ErrResourcesOutstanding. After
+	// any Stop error the core calls Release, which must then give back the
+	// unsettled messages. Stop after Release returns nil.
 	Stop(ctx context.Context) error
 
 	// Release abandons outstanding deliveries without settling them and then
@@ -250,8 +253,8 @@ type ConsumerConfig struct {
 	// ignore them.
 	Delays map[string]time.Duration
 
-	Exclusive bool          // Exclusive requests single-active-consumer semantics.
-	StartAt   StartPosition // StartAt selects the start position for a new group.
+	Ordering Ordering      // Ordering selects the delivery order this consumer needs.
+	StartAt  StartPosition // StartAt selects the start position for a new group.
 
 	// Effective is the capability set selected by the core. A nil pointer is the
 	// unset sentinel: a driver resolves capabilities it also learns from the
@@ -284,6 +287,29 @@ func (c ConsumerConfig) DestinationPrefetch(index int) int {
 	}
 	return 1
 }
+
+// Ordering is the delivery order a consumer asks for. A driver refuses an order
+// its capabilities do not offer with a fatal error that wraps [ErrUnsupported].
+type Ordering int
+
+const (
+	// OrderingNone asks for no order, so a driver may have any number of a
+	// destination's messages outstanding, up to the prefetch limits.
+	OrderingNone Ordering = iota
+	// OrderingKey asks for messages with the same key and destination to be
+	// delivered in publish order. At any time, one consumer of the group receives
+	// a given key; a driver may give it the whole destination. Several messages of
+	// a key may be outstanding at once, so the caller still runs them one by one.
+	// Messages without a key count as one key. A driver refuses a second consumer
+	// of the same group and destination on one connection when either asks for
+	// this order.
+	OrderingKey
+	// OrderingPartition asks for the messages of a broker partition in the order
+	// the broker stores them, with one outstanding at a time across the whole
+	// group, except while a handler outlives an orderly handover. A destination
+	// without partitions counts as one.
+	OrderingPartition
+)
 
 // StartPosition controls where a new consumer group begins. It never
 // affects an existing group.
