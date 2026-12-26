@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-26
+
 ### Added
 
 - BrokerKit is licensed under the Apache License 2.0. Earlier versions were published without a license
@@ -562,7 +564,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A dead-letter or discarded callback that ignores its context keeps its goroutine and the event until it returns; the number of such goroutines is not capped.
 - RabbitMQ `Purge` and `DescribeTopology` cover only the current parking queues; copies parked under an earlier retry step or delay shape return to the destination when their delay ends.
 
-[Unreleased]: https://github.com/bktrung/brokerkit/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/bktrung/brokerkit/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/bktrung/brokerkit/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/bktrung/brokerkit/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/bktrung/edm_sdk/compare/v0.1.0...v0.3.0
 [0.1.0]: https://github.com/bktrung/edm_sdk/tree/v0.1.0
