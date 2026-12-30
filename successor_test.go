@@ -209,6 +209,24 @@ func TestTerminalErrorReachesOnDeadLetterUntouched(t *testing.T) {
 	require.ErrorIs(t, waitCh(t, reported, time.Second, "OnDeadLetter").LastErr, cause)
 }
 
+// Kafka reads a null value as a delete marker on a compacted topic, so copying an
+// empty body must not turn it into a missing one.
+func TestRetryAndDeadLetterCopiesKeepAnEmptyBody(t *testing.T) {
+	for name, handlerErr := range map[string]error{"retry": errors.New("again"), "dead letter": Terminal(errors.New("stop"))} {
+		t.Run(name, func(t *testing.T) {
+			client, runner, producer := newCodecSelectionRunner(t, testClientConfig(t))
+			defer func() { _ = client.Close(context.Background()) }()
+			runner.subscription.Handlers = map[string]Handler{"orders.created.v1": HandlerFunc(func(context.Context, *Event) error { return handlerErr })}
+			message := codecSelectionMessage(t, "application/json", []byte{}, &dispatchSettler{})
+			require.True(t, dispatchMessage(runner, context.Background(), message, &Envelope{}, new(bool), &deliveryState{}))
+			require.Len(t, producer.messages, 1)
+			require.NotNil(t, producer.messages[0].Body)
+			require.Empty(t, producer.messages[0].Body)
+			require.Equal(t, "application/json", headerValue(producer.messages[0].Headers, "datacontenttype"))
+		})
+	}
+}
+
 // The lower of the subscription's attempts and those of the event decides when a message dies.
 func TestDispatchRetryCapsAndDetails(t *testing.T) {
 	plain := errors.New("tmp")

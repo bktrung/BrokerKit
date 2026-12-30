@@ -10,6 +10,7 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/bktrung/brokerkit/driver"
 )
@@ -63,7 +64,7 @@ func TestPublishPartialFailureNamesInputIndex(t *testing.T) {
 		driver.OutboundMessage{Destination: validTopic, Body: []byte("ok")},
 		driver.OutboundMessage{Destination: validTopic, Body: []byte("too-large")},
 		driver.OutboundMessage{Destination: missingTopic, Body: []byte("ok")},
-		driver.OutboundMessage{Destination: validTopic, Body: []byte("go")},
+		driver.OutboundMessage{Destination: validTopic, Body: []byte{}},
 	)
 	var pubErr *driver.PublishError
 	if !errors.As(err, &pubErr) || len(pubErr.Failed) != 2 {
@@ -75,6 +76,24 @@ func TestPublishPartialFailureNamesInputIndex(t *testing.T) {
 		t.Fatalf("failed[2] = %v, want ErrDestinationMissing and UnknownTopicOrPartition", pubErr.Failed[2])
 	}
 	assertKafkaTopicDepth(t, admin, ctx, validTopic, 2)
+
+	// Kafka must store the empty body as an empty value. A null value would delete
+	// the key on a compacted topic.
+	reader, err := kgo.NewClient(kgo.SeedBrokers(kafkaEndpoint), kgo.ConsumeTopics(validTopic))
+	if err != nil {
+		t.Fatalf("kgo.NewClient: %v", err)
+	}
+	defer reader.Close()
+	var records []*kgo.Record
+	for len(records) < 2 && ctx.Err() == nil {
+		records = append(records, reader.PollFetches(ctx).Records()...)
+	}
+	if len(records) != 2 {
+		t.Fatalf("read %d records, want 2: %v", len(records), ctx.Err())
+	}
+	if first, second := records[0].Value, records[1].Value; string(first) != "ok" || second == nil || len(second) != 0 {
+		t.Fatalf("stored values = %#v and %#v, want \"ok\" and an empty, non-nil value", first, second)
+	}
 }
 
 func TestPublishOversizeRejected(t *testing.T) {

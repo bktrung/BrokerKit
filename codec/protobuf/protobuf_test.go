@@ -32,13 +32,9 @@ func TestCodec_DefaultMessageEncodesToEmptyNonNilBody(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, encoded)
 	require.Empty(t, encoded)
-
-	decoded := wrapperspb.String("replaced")
-	require.NoError(t, protobuf.Codec{}.Decode(nil, decoded))
-	require.Empty(t, decoded.GetValue())
 }
 
-func TestCodec_RejectsValuesThatAreNotMessages(t *testing.T) {
+func TestCodec_RejectsOtherValuesAndMalformedBodies(t *testing.T) {
 	t.Parallel()
 
 	var c protobuf.Codec
@@ -57,6 +53,7 @@ func TestCodec_RejectsValuesThatAreNotMessages(t *testing.T) {
 		require.ErrorContains(t, err, "protobuf codec: cannot encode", name)
 		require.ErrorContains(t, c.Decode([]byte{}, value), "protobuf codec: cannot decode", name)
 	}
+	require.Error(t, c.Decode([]byte{0xff}, &wrapperspb.StringValue{}))
 }
 
 // brokerkit.Typed passes a pointer to its type parameter, which for a generated
@@ -72,12 +69,6 @@ func TestCodec_DecodesIntoAPointerToAMessagePointer(t *testing.T) {
 	require.NoError(t, protobuf.Codec{}.Decode(nil, &decoded))
 	require.Same(t, existing, decoded)
 	require.Empty(t, decoded.GetValue())
-}
-
-func TestCodec_RejectsMalformedBody(t *testing.T) {
-	t.Parallel()
-
-	require.Error(t, protobuf.Codec{}.Decode([]byte{0xff}, &wrapperspb.StringValue{}))
 }
 
 func TestJSONCodecRefusesGeneratedMessages(t *testing.T) {

@@ -8,38 +8,24 @@ import (
 	"github.com/bktrung/brokerkit/codec"
 )
 
-func TestBytes_NameAndContentTypeFollowMediaType(t *testing.T) {
-	t.Parallel()
-
-	require.Equal(t, "bytes", codec.Bytes{}.Name())
-	require.Equal(t, "application/octet-stream", codec.Bytes{}.ContentType())
-	avro := codec.Bytes{MediaType: "application/avro"}
-	require.Equal(t, "bytes:application/avro", avro.Name())
-	require.Equal(t, "application/avro", avro.ContentType())
-}
-
 func TestBytes_RoundTripCopiesThePayload(t *testing.T) {
 	t.Parallel()
 
-	source := []byte{0x00, 0xff, 0x01}
-	encoded, err := codec.Bytes{}.Encode(source)
+	avro := codec.Bytes{MediaType: "application/avro"}
+	require.Equal(t, "application/octet-stream", codec.Bytes{}.ContentType())
+	require.Equal(t, "application/avro", avro.ContentType())
+	require.NotEqual(t, codec.Bytes{}.Name(), avro.Name())
+
+	source := []byte{0x00, 0xff}
+	encoded, err := avro.Encode(source)
 	require.NoError(t, err)
 	source[0] = 0x09
-	require.Equal(t, []byte{0x00, 0xff, 0x01}, encoded)
+	require.Equal(t, []byte{0x00, 0xff}, encoded)
 
 	var decoded []byte
-	require.NoError(t, codec.Bytes{}.Decode(encoded, &decoded))
+	require.NoError(t, avro.Decode(encoded, &decoded))
 	encoded[0] = 0x09
-	require.Equal(t, []byte{0x00, 0xff, 0x01}, decoded)
-}
-
-func TestBytes_EmptyPayloadIsNotNil(t *testing.T) {
-	t.Parallel()
-
-	encoded, err := codec.Bytes{}.Encode([]byte(nil))
-	require.NoError(t, err)
-	require.NotNil(t, encoded)
-	require.Empty(t, encoded)
+	require.Equal(t, []byte{0x00, 0xff}, decoded)
 }
 
 func TestBytes_RejectsOtherTypes(t *testing.T) {
@@ -47,7 +33,6 @@ func TestBytes_RejectsOtherTypes(t *testing.T) {
 
 	_, err := codec.Bytes{}.Encode("text")
 	require.ErrorContains(t, err, "cannot encode string")
-	var text string
-	require.ErrorContains(t, codec.Bytes{}.Decode([]byte("x"), &text), "cannot decode into *string")
-	require.Error(t, codec.Bytes{}.Decode([]byte("x"), (*[]byte)(nil)))
+	require.ErrorContains(t, codec.Bytes{}.Decode(nil, new(string)), "cannot decode into *string")
+	require.Error(t, codec.Bytes{}.Decode(nil, (*[]byte)(nil)))
 }

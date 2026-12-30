@@ -78,19 +78,14 @@ func FuzzJSONDecode(f *testing.F) {
 	})
 }
 
-type protoShaped struct{}
-
-func (*protoShaped) ProtoMessage() {}
-
-func TestJSON_EncodeRefusesPayloadsMeantForAnotherCodec(t *testing.T) {
+// codec/protobuf tests the refusal of a generated message, because this package
+// cannot import the Protocol Buffers runtime.
+func TestJSON_EncodeRefusesBytesButNotRawMessage(t *testing.T) {
 	t.Parallel()
 
-	_, err := codec.JSON{}.Encode([]byte(`{"id":"evt-1"}`))
+	_, err := codec.JSON{}.Encode([]byte(`{}`))
 	require.ErrorContains(t, err, "codec.Bytes")
-	_, err = codec.JSON{}.Encode(&protoShaped{})
-	require.ErrorContains(t, err, "codec/protobuf")
-
-	raw, err := codec.JSON{}.Encode(json.RawMessage(`{"id":"evt-1"}`))
+	raw, err := codec.JSON{}.Encode(json.RawMessage(`{}`))
 	require.NoError(t, err)
-	require.JSONEq(t, `{"id":"evt-1"}`, string(raw))
+	require.Equal(t, `{}`, string(raw))
 }
