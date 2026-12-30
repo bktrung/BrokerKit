@@ -78,10 +78,6 @@ func dispatchMessage(r *Runner, ctx context.Context, message driver.InboundMessa
 	if envelope.Attempt < 1 {
 		envelope.Attempt = 1
 	}
-	eventCodec, err := r.client.codecForContentType(envelope.DataContentType)
-	if err != nil {
-		return deadLetterAndSettle(r, ctx, message, envelope, ReasonDecode, err, state)
-	}
 	maxAttempts := effectiveMaxAttempts(envelope.MaxAttempts, r.subscription.Retry.MaxAttempts)
 	*envelopeOut = envelope
 	if retry.CounterRunaway(envelope.Attempt, maxAttempts) {
@@ -99,6 +95,12 @@ func dispatchMessage(r *Runner, ctx context.Context, message driver.InboundMessa
 			return deadLetterAndSettle(r, ctx, message, envelope, ReasonUnmatched, errors.New("no handler matched event type"), state)
 		}
 		return discardAndSettle(r, runnerSettlementContext(r, ctx), message, Discarded{Envelope: envelope, Reason: DiscardUnmatched}, state)
+	}
+	// The codec comes after the handler match, so a subscription needs codecs only
+	// for the events it handles.
+	eventCodec, err := r.client.codecForContentType(envelope.DataContentType)
+	if err != nil {
+		return deadLetterAndSettle(r, ctx, message, envelope, ReasonDecode, err, state)
 	}
 	eventEnvelope := envelope
 	eventEnvelope.MaxAttempts = maxAttempts

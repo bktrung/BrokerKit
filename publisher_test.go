@@ -813,3 +813,32 @@ func TestPublishNeverSendsANilBody(t *testing.T) {
 	require.NotNil(t, producer.messages[0].Body)
 	require.Empty(t, producer.messages[0].Body)
 }
+
+// A subscription that does not handle an event needs no codec for it.
+func TestUnhandledEventNeedsNoCodec(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		policy     UnmatchedPolicy
+		wantReason string
+	}{
+		{"ignore", Ignore, ""},
+		{"dead-letter", DeadLetter, ReasonUnmatched.String()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, runner, producer := newCodecSelectionRunner(t, testClientConfig(t))
+			defer func() { _ = client.Close(context.Background()) }()
+			runner.subscription.UnmatchedPolicy = tc.policy
+			runner.subscription.Handlers = map[string]Handler{"orders.other.v1": HandlerFunc(func(context.Context, *Event) error { return nil })}
+			settler := &dispatchSettler{}
+			message := codecSelectionMessage(t, "application/unknown", []byte{0x01}, settler)
+			require.True(t, dispatchMessage(runner, context.Background(), message, &Envelope{}, new(bool), &deliveryState{}))
+			require.True(t, settler.acked)
+			if tc.wantReason == "" {
+				require.Empty(t, producer.messages)
+				return
+			}
+			require.Len(t, producer.messages, 1)
+			require.Equal(t, tc.wantReason, headerValue(producer.messages[0].Headers, wire.DeathReason))
+		})
+	}
+}
