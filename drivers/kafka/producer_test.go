@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -71,4 +72,14 @@ func TestPublishReportsEveryOversizedMessage(t *testing.T) {
 	for _, err := range failure.Failed {
 		requireKind(t, driver.KindTooLarge, err)
 	}
+}
+
+// Kafka reads a null value as a delete marker on a compacted topic, so an empty
+// body has to stay distinct from a missing one in both directions.
+func TestEmptyBodyIsNotATombstone(t *testing.T) {
+	now := time.Unix(1, 0)
+	require.NotNil(t, recordForMessage(driver.OutboundMessage{Body: []byte{}}, now).Value)
+	require.Nil(t, recordForMessage(driver.OutboundMessage{}, now).Value)
+	require.NotNil(t, inboundMessage(&kgo.Record{Value: []byte{}}, nil, now).Body)
+	require.Nil(t, inboundMessage(&kgo.Record{}, nil, now).Body)
 }

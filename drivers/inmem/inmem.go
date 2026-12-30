@@ -1098,7 +1098,7 @@ func deliveryCount(caps driver.Capabilities, count int) int {
 	return count
 }
 
-func cloneBytes(v []byte) []byte { return append([]byte(nil), v...) }
+func cloneBytes(v []byte) []byte { return slices.Clone(v) }
 
 func cloneHeaders(v []driver.Header) []driver.Header {
 	out := make([]driver.Header, len(v))

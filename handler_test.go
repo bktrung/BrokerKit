@@ -504,3 +504,8 @@ func TestRetiredCloseFailuresUseLastResortLogger(t *testing.T) {
 		}
 	}
 }
+
+func TestEventRawKeepsAnEmptyBodyDistinctFromAMissingOne(t *testing.T) {
+	require.NotNil(t, (&Event{raw: []byte{}}).Raw())
+	require.Nil(t, (&Event{}).Raw())
+}

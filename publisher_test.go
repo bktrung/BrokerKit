@@ -799,3 +799,87 @@ func TestFirstCodecPublishesAndAllDecode(t *testing.T) {
 	require.Equal(t, "second", dispatchedValue(t, runner, second.ContentType(), `{"value":"second"}`))
 	require.Equal(t, int32(1), second.decodeCalls.Load())
 }
+
+func TestWithContentTypeSelectsTheCodecPerMessage(t *testing.T) {
+	second := &registryTestCodec{name: "second", contentType: "application/second"}
+	client, _, producer := newCodecSelectionRunner(t, testClientConfig(t), WithCodec(codec.JSON{}, second, codec.Bytes{MediaType: "application/avro"}))
+	defer func() { _ = client.Close(context.Background()) }()
+	value := map[string]string{"value": "published"}
+	result, err := client.Publisher().PublishBatch(context.Background(), []Message{
+		{EventType: "orders.created.v1", Payload: value},
+		{EventType: "orders.created.v1", Payload: value, Opts: []PublishOption{WithContentType("application/second")}},
+		{EventType: "orders.created.v1", Payload: []byte{0x00, 0xff}, Opts: []PublishOption{WithContentType("application/avro")}},
+		{EventType: "orders.created.v1", Payload: value, Opts: []PublishOption{WithContentType("")}},
+	})
+	require.NoError(t, err)
+	require.Len(t, producer.messages, 4)
+	for i, want := range []string{"application/json", "application/second", "application/avro", "application/json"} {
+		require.NoError(t, result.Results[i].Err)
+		require.Equal(t, want, headerValue(producer.messages[i].Headers, "datacontenttype"))
+	}
+	require.Equal(t, []byte{0x00, 0xff}, producer.messages[2].Body)
+}
+
+func TestWithContentTypeRefusesTheBatchBeforeSending(t *testing.T) {
+	for _, tc := range []struct {
+		name, contentType, wantErr string
+	}{
+		{"not registered", "application/unknown", `brokerkit: message 1: WithContentType: no codec registered for "application/unknown"`},
+		{"wrong payload type", "application/avro", "brokerkit: message 1: encode payload: bytes codec: cannot encode map[string]string, want []byte"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, _, producer := newCodecSelectionRunner(t, testClientConfig(t), WithCodec(codec.JSON{}, codec.Bytes{MediaType: "application/avro"}))
+			defer func() { _ = client.Close(context.Background()) }()
+			value := map[string]string{"value": "published"}
+			_, err := client.Publisher().PublishBatch(context.Background(), []Message{
+				{EventType: "orders.created.v1", Payload: value},
+				{EventType: "orders.created.v1", Payload: value, Opts: []PublishOption{WithContentType(tc.contentType)}},
+			})
+			require.EqualError(t, err, tc.wantErr)
+			require.Empty(t, producer.messages)
+		})
+	}
+}
+
+type nilBodyCodec struct{ codec.JSON }
+
+func (nilBodyCodec) Encode(any) ([]byte, error) { return nil, nil }
+
+func TestPublishNeverSendsANilBody(t *testing.T) {
+	client, _, producer := newCodecSelectionRunner(t, testClientConfig(t), WithCodec(nilBodyCodec{}))
+	defer func() { _ = client.Close(context.Background()) }()
+	_, err := client.Publisher().Publish(context.Background(), "orders.created.v1", nil)
+	require.NoError(t, err)
+	require.Len(t, producer.messages, 1)
+	require.NotNil(t, producer.messages[0].Body)
+	require.Empty(t, producer.messages[0].Body)
+}
+
+// A subscription that does not handle an event needs no codec for it.
+func TestUnhandledEventNeedsNoCodec(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		policy     UnmatchedPolicy
+		wantReason string
+	}{
+		{"ignore", Ignore, ""},
+		{"dead-letter", DeadLetter, ReasonUnmatched.String()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, runner, producer := newCodecSelectionRunner(t, testClientConfig(t))
+			defer func() { _ = client.Close(context.Background()) }()
+			runner.subscription.UnmatchedPolicy = tc.policy
+			runner.subscription.Handlers = map[string]Handler{"orders.other.v1": HandlerFunc(func(context.Context, *Event) error { return nil })}
+			settler := &dispatchSettler{}
+			message := codecSelectionMessage(t, "application/unknown", []byte{0x01}, settler)
+			require.True(t, dispatchMessage(runner, context.Background(), message, &Envelope{}, new(bool), &deliveryState{}))
+			require.True(t, settler.acked)
+			if tc.wantReason == "" {
+				require.Empty(t, producer.messages)
+				return
+			}
+			require.Len(t, producer.messages, 1)
+			require.Equal(t, tc.wantReason, headerValue(producer.messages[0].Headers, wire.DeathReason))
+		})
+	}
+}

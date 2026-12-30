@@ -74,6 +74,17 @@ linters:
             - pkg: go.opentelemetry.io/
               desc: "OpenTelemetry imports belong in otelkit"
 
+        # Protocol Buffers support is optional: only a program that imports
+        # codec/protobuf compiles it.
+        protobuf:
+          files:
+            - "**/*.go"
+            - "!**/codec/protobuf/**"
+            - "!**/examples/**"
+          deny:
+            - pkg: google.golang.org/protobuf
+              desc: "Protocol Buffers imports belong in codec/protobuf"
+
         driver-port:
           files:
             - "**/driver/**"

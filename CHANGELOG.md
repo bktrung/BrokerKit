@@ -7,8 +7,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `codec/protobuf` publishes and reads Protocol Buffers messages as `application/protobuf`. Handlers built
+  with `Typed` can take the generated pointer type, such as `*pb.Order`.
+- `codec.Bytes` sends an already encoded payload unchanged, with a content type you choose.
+- `WithContentType` selects the codec for one message, so one client can publish several formats.
+  Before you publish with a new codec, register it in every service that handles the event. A service that
+  has a handler but not the codec dead-letters the message.
+
+### Fixed
+
+- An event with an empty body reaches Kafka as an empty value instead of a null one. On a compacted
+  topic, Kafka reads a null value as a request to delete the key. The publisher never sends a null
+  value now, even when a codec returns nil.
+
 ### Changed
 
+- **Breaking:** the JSON codec refuses to publish a `[]byte` or a Protocol Buffers message. It used to send
+  them as a base64 string and as JSON. Use `codec.Bytes`, `json.RawMessage` or `codec/protobuf`.
+- **Breaking:** an event that no handler matches follows `UnmatchedPolicy` even when its content type has no
+  codec. By default it is acknowledged and no copy is kept. It used to be dead-lettered with the reason
+  `decode`. An expired or poison message whose content type has no codec now gets the reason `expired` or
+  `poison` instead of `decode`.
 - The documentation is published at <https://bktrung.github.io/BrokerKit/>, and the README opens with an animated overview.
 - The module download is about 1 MB instead of 5 MB. It no longer contains a slide deck and the documentation.
 

@@ -228,8 +228,8 @@ expecting the SDK to cover them.
 - Global ordering across partitions/queues. Per-key ordering only.
 - Cross-region replication and DR topology. Owned by the platform team.
 - Request/reply over messaging. Use gRPC.
-- Schema registry integration. BrokerKit uses JSON plus a versioned envelope; the codec port has hooks
-  for Avro/Protobuf, but no registry client ships with it.
+- Schema registry integration. BrokerKit ships JSON, Protocol Buffers and raw-bytes codecs, but no
+  registry client.
 - NATS JetStream / Pulsar drivers. The port is designed to accommodate them; neither is present.
 - Per-message acknowledgement and delivery counts done by Kafka itself, and scaling independent of the
   partition count. The adapter consumes with consumer groups, commits offsets, and uses BrokerKit's own

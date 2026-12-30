@@ -10,7 +10,7 @@ type Codec interface {
 	// ContentType returns the media type emitted by the codec.
 	ContentType() string
 	// Encode serializes v into the codec's wire representation and returns an
-	// error if v cannot be encoded.
+	// error if v cannot be encoded. A nil result is published as an empty body.
 	Encode(v any) ([]byte, error)
 	// Decode deserializes data into v and returns an error if it cannot be
 	// decoded.

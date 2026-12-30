@@ -568,7 +568,7 @@ the result through the same boundary a caller uses.
 Tests protect runtime behavior, but repository gates protect the surfaces that
 make those tests meaningful:
 
-- API-diff checks compare the current root, driver, codec, `testkit`, and `otelkit`
+- API-diff checks compare the current root, driver, codec, `codec/protobuf`, `testkit`, and `otelkit`
   surfaces with their committed baselines in
   [`testdata/api-diff/`](https://github.com/bktrung/brokerkit/tree/main/testdata/api-diff); the
   `otelkit` baseline is

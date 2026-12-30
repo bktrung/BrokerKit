@@ -19,7 +19,9 @@ type OutboundMessage struct {
 	Key []byte
 	// Headers are metadata sent with the message.
 	Headers []Header
-	// Body contains the message payload bytes.
+	// Body contains the message payload bytes. A driver whose broker tells a
+	// missing payload from an empty one sends nil as missing and a non-nil empty
+	// slice as empty.
 	Body []byte
 }
 

@@ -235,6 +235,7 @@ check-api-diff: $(APIDIFF) $(APIDIFF_NORMALIZE)
 		"brokerkit:$(MODULE):brokerkit.export" \
 		"driver:$(MODULE)/driver:driver.export" \
 		"codec:$(MODULE)/codec:codec.export" \
+		"codec/protobuf:$(MODULE)/codec/protobuf:codec-protobuf.export" \
 		"testkit:$(MODULE)/testkit:testkit.export" \
 		"otelkit:$(MODULE)/otelkit:otelkit.export"; do \
 		package=$${spec%%:*}; rest=$${spec#*:}; import_path=$${rest%%:*}; baseline=$${rest#*:}; \
@@ -273,6 +274,7 @@ record-api-diff-baseline: $(APIDIFF) $(APIDIFF_NORMALIZE)
 	@if [ -f "$(API_DIFF_BASELINE_DIR)/brokerkit.export" ] && \
 		[ -f "$(API_DIFF_BASELINE_DIR)/driver.export" ] && \
 		[ -f "$(API_DIFF_BASELINE_DIR)/codec.export" ] && \
+		[ -f "$(API_DIFF_BASELINE_DIR)/codec-protobuf.export" ] && \
 		[ -f "$(API_DIFF_BASELINE_DIR)/testkit.export" ] && \
 		[ -f "$(API_DIFF_BASELINE_DIR)/otelkit.export" ]; then \
 		if [ "$(API_DIFF_BREAKING_CHANGE)" = "1" ]; then \
@@ -292,6 +294,7 @@ record-api-diff-baseline: $(APIDIFF) $(APIDIFF_NORMALIZE)
 		"$(MODULE):brokerkit.export" \
 		"$(MODULE)/driver:driver.export" \
 		"$(MODULE)/codec:codec.export" \
+		"$(MODULE)/codec/protobuf:codec-protobuf.export" \
 		"$(MODULE)/testkit:testkit.export" \
 		"$(MODULE)/otelkit:otelkit.export"; do \
 		import_path=$${spec%%:*}; baseline=$${spec#*:}; \

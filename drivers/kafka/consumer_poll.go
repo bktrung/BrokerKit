@@ -245,7 +245,7 @@ func inboundMessage(record *kgo.Record, s *settler, receivedAt time.Time) driver
 		Destination:      record.Topic,
 		Key:              append([]byte(nil), record.Key...),
 		Headers:          headers,
-		Body:             append([]byte(nil), record.Value...),
+		Body:             slices.Clone(record.Value),
 		DeliveryCount:    -1,
 		ReceivedAt:       receivedAt,
 		EnqueuedAt:       enqueuedAt,

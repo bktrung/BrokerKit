@@ -45,7 +45,8 @@ code never needs to construct either driver type.
 
 `Publisher.Publish` takes an event type, a payload, and optional message
 metadata. The payload is encoded by the client's configured codec; a new client
-uses JSON by default.
+uses JSON by default. [Payload formats](#payload-formats) covers Protocol Buffers and
+raw bytes.
 
 ```go
 type OrderPlaced struct {
@@ -87,7 +88,9 @@ The most common metadata options are:
 - `WithHeader` - adds a user-defined extension header (see the size note below); the
   publish fails when the key is one BrokerKit or the broker reserves, such as one
   starting with `brokerkit`, `ce_`, or `ce-`;
-- `WithCorrelationID` and `WithCausedBy` - connect events in one workflow; and
+- `WithCorrelationID` and `WithCausedBy` - connect events in one workflow;
+- `WithContentType` - selects the codec for this message; see
+  [Payload formats](#payload-formats); and
 - `WithExpiry` and `WithMaxAttempts` - constrain delivery lifetime and retry
   attempts.
 
@@ -165,13 +168,9 @@ payload that matches the event contract instead of making handlers depend on
 raw transport bytes. `Event.Raw()` is available when an application genuinely
 needs the undecoded body, and returns an independent copy.
 
-JSON is the default [codec](/learn/glossary#codec). To use another format,
-implement `codec.Codec` (a name, a content type, `Encode`, and `Decode`) and pass
-it to `brokerkit.WithCodec` when creating the client. The first codec given is used for
-publishing; on consume, BrokerKit picks the codec whose content type matches the
-event's `datacontenttype`, and uses the `codec.default` codec when the event has
-none. A delivery whose content type has no registered codec is dead-lettered
-with the reason `decode`.
+On consume, BrokerKit picks the [codec](/learn/glossary#codec) whose content type
+matches the event's `datacontenttype`, and uses the `codec.default` codec when the
+event has none. See [Payload formats](#payload-formats).
 
 The event type is the handler-routing key. Register the same versioned type
 that the publisher emits:
@@ -190,6 +189,74 @@ BrokerKit derives the [topic](/learn/glossary#logical-topic) `orders.placed` fro
 `orders.placed.v1` by removing the trailing `.v1` segment. Use
 `brokerkit.WithTopic` when publishing only if the application intentionally uses a
 different topic.
+
+## Payload formats
+
+| Codec | Content type | Payload |
+| --- | --- | --- |
+| `codec.JSON{}` | `application/json` | Any value `encoding/json` accepts, except a `[]byte` or a Protocol Buffers message. Always registered. |
+| `protobuf.Codec{}` from `codec/protobuf` | `application/protobuf` | A generated Protocol Buffers message. |
+| `codec.Bytes{MediaType: "application/avro"}` | The `MediaType`, or `application/octet-stream` when empty | A `[]byte` that is already encoded. It is sent unchanged. |
+
+The JSON codec checks only the payload itself, and only for the exact type `[]byte`. It
+still sends a named byte-slice type as base64, except `json.RawMessage`, and still sends a
+Protocol Buffers message inside a struct as JSON. `codec.Bytes` accepts only `[]byte`, so convert a
+named type first.
+
+Register the formats a client publishes or reads, and choose one per message:
+
+```go
+client, err := brokerkit.New(ctx, cfg,
+	brokerkit.WithDriver(kafka.Driver{}),
+	brokerkit.WithCodec(codec.JSON{}, protobuf.Codec{}),
+)
+
+id, err := client.Publisher().Publish(ctx, "orders.placed.v2", orderPB,
+	brokerkit.WithContentType("application/protobuf"))
+```
+
+To read the event, use the generated pointer type in the handler:
+
+```go
+brokerkit.Typed(func(ctx context.Context, event *brokerkit.Event, order *pb.Order) error {
+	return save(ctx, order)
+})
+```
+
+The first codec given to `WithCodec` publishes every message that has no
+`WithContentType`. Keep `codec.JSON{}` first to keep JSON as the default. If you then
+forget the option, a Protocol Buffers message or a `[]byte` fails to publish instead of
+being sent as JSON.
+
+`WithContentType` fails the publish when no codec is registered for the value. In a
+batch, that stops every message before any is sent.
+
+The Protocol Buffers format does not record the message type, and decoding into the
+wrong type can succeed with wrong values. Use one message type for each event type, and
+publish a different message under a new event type.
+
+For any other format, implement `codec.Codec` (a name, a content type, `Encode`, and
+`Decode`).
+
+### Move an event to another format
+
+A delivery that has a handler but no registered codec is dead-lettered with the reason
+`decode`, without a retry. A delivery with no handler needs no codec: it follows
+`UnmatchedPolicy`, which by default acknowledges and discards it. Change consumers first:
+
+1. In every service that handles the event, register the new codec and add a handler for
+   the new event type, such as `orders.placed.v2`. Deploy all of these services. Services
+   that do not handle the event need no change, unless they set `UnmatchedPolicy` to
+   `DeadLetter`.
+   Do not publish before this step is complete. A service that handles only the old event
+   type acknowledges the new one by default and keeps no copy, so it loses those events. A
+   handler for `orders.*` also matches the new type, so that service needs the codec too.
+2. Publish the new format under the new event type.
+3. Remove the old handler when no old messages remain, including in retry topics and
+   the dead-letter queue.
+
+A codec does not let BrokerKit read messages from other tools. Every message needs the
+[envelope](#metadata-and-the-envelope) headers, whatever its payload format.
 
 ## Metadata and the envelope
 
@@ -293,8 +360,8 @@ a retry, reconnect, or process restart. Design handlers around stable identity:
 If the application needs to retain a dead-lettered message, use the
 subscription's `OnDeadLetter` callback. Its `brokerkit.DeadLettered` value contains a
 copy of the envelope and body plus the failure reason and last error. A message
-that is dropped or unmatched is not dead-lettered; `OnDiscarded` receives its
-copy instead.
+that is dropped, or unmatched under the default `Ignore` policy, is not dead-lettered;
+`OnDiscarded` receives its copy instead.
 
 ## Go further
 

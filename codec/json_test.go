@@ -1,6 +1,7 @@
 package codec_test
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -75,4 +76,16 @@ func FuzzJSONDecode(f *testing.F) {
 		}
 		_ = (codec.JSON{}).Decode(data, &decodedStruct)
 	})
+}
+
+// codec/protobuf tests the refusal of a generated message, because this package
+// cannot import the Protocol Buffers runtime.
+func TestJSON_EncodeRefusesBytesButNotRawMessage(t *testing.T) {
+	t.Parallel()
+
+	_, err := codec.JSON{}.Encode([]byte(`{}`))
+	require.ErrorContains(t, err, "codec.Bytes")
+	raw, err := codec.JSON{}.Encode(json.RawMessage(`{}`))
+	require.NoError(t, err)
+	require.Equal(t, `{}`, string(raw))
 }

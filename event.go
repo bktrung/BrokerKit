@@ -3,6 +3,7 @@ package brokerkit
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/bktrung/brokerkit/codec"
@@ -86,7 +87,7 @@ func (e *Event) Header(key string) (string, bool) {
 
 // Raw returns a copy of the undecoded payload.
 func (e *Event) Raw() []byte {
-	return append([]byte(nil), e.view().raw...)
+	return slices.Clone(e.view().raw)
 }
 
 // Decode unmarshals the payload using the codec selected for this event.

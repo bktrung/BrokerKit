@@ -62,7 +62,8 @@ func WithDriver(d driver.Driver) Option {
 }
 
 // WithCodec registers codecs for inbound decoding. The first codec is used for
-// publishing; reads select a codec by content type. New rejects an empty list,
+// publishing unless WithContentType selects another for one message; reads
+// select a codec by content type. New rejects an empty list,
 // a nil codec, and two codecs in the list that share a content type or a name,
 // since publishing would use the first and reading the last. A codec may
 // replace the built-in JSON codec by using its content type.
