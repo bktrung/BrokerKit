@@ -122,6 +122,10 @@ must be honored as supplied.
 Drivers transport the body, headers, and key. Priority is already part of the
 physical destination, because the core schedules priority lanes itself.
 
+When the broker distinguishes a missing payload from an empty one, send a nil `Body` as
+missing and a non-nil empty `Body` as empty. Keep the same difference in
+`InboundMessage`.
+
 A message carries no due time of its own. A message sent to a destination that
 declares a `Delay` is owed delivery at its publish instant plus that delay, and
 never earlier; within one partition of a destination, delayed messages are

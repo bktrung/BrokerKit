@@ -120,7 +120,7 @@ requeue a delivery by accident.
 | Retryable error with attempts remaining | Build retry successor with next attempt and due time | Ack after successor publication |
 | Retryable error at maximum attempts | Build DLQ successor | Ack after successor publication |
 | Terminal error or panic | Build DLQ successor | Ack after successor publication |
-| Decode, invalid codec, poison, or expired message | Build DLQ successor when possible | Ack after successor publication |
+| Decode, no codec for a handled event, poison, or expired message | Build DLQ successor when possible | Ack after successor publication |
 | Dead-letter copy can never be published (cannot be encoded, too large, or poison with no dead-letter destination) | Report the drop | Ack without successor |
 | Successor publication fails, but may succeed later | Hold the subscription and publish again | Ack after successor publication; requeue if the subscription drains, reconnects, or replaces its consumer first |
 | Handler or settlement remains incomplete during shutdown | Preserve broker ownership where possible | Requeue, release, unknown, or abandoned outcome |

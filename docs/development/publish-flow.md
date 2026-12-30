@@ -12,7 +12,7 @@ flowchart TB
     BATCH --> ADMIT[Client admission]
     ADMIT --> BUILD[buildOutbound per message]
     BUILD --> VALIDATE[Validate event and options]
-    VALIDATE --> CODEC[Configured codec.Encode]
+    VALIDATE --> CODEC[Selected codec.Encode]
     CODEC --> ENVELOPE[Build Envelope]
     ENVELOPE --> HEADERS[Envelope.EncodeHeaders]
     HEADERS --> ROUTE[Resolve topic and entry point]

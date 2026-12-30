@@ -216,9 +216,9 @@ brokerkit: no codec registered for datacontenttype %q
 brokerkit: codec.default %q is not registered
 ```
 
-**Why** An inbound delivery has a content type with no registered codec, or has an empty content type and the configured default codec is not registered.
+**Why** The first error means that an event matched a handler, but no codec is registered for its content type. The second comes from `brokerkit.New`: `codec.default` names a codec that is not registered.
 
-**Fix** Register the codec for the published content type, or register the configured default codec for an empty content type. BrokerKit dead-letters the delivery with a copy carrying death reason `decode`; the handler never runs. See [Metadata and the envelope](/basics/message#metadata-and-the-envelope).
+**Fix** Register the codec with `WithCodec`, or correct `codec.default`. In the first case BrokerKit has dead-lettered the delivery with the reason `decode`, and the handler did not run. See [Payload formats](/basics/message#payload-formats).
 
 
 ### No handler route exists

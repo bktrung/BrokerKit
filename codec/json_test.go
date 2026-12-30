@@ -1,6 +1,7 @@
 package codec_test
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -75,4 +76,21 @@ func FuzzJSONDecode(f *testing.F) {
 		}
 		_ = (codec.JSON{}).Decode(data, &decodedStruct)
 	})
+}
+
+type protoShaped struct{}
+
+func (*protoShaped) ProtoMessage() {}
+
+func TestJSON_EncodeRefusesPayloadsMeantForAnotherCodec(t *testing.T) {
+	t.Parallel()
+
+	_, err := codec.JSON{}.Encode([]byte(`{"id":"evt-1"}`))
+	require.ErrorContains(t, err, "codec.Bytes")
+	_, err = codec.JSON{}.Encode(&protoShaped{})
+	require.ErrorContains(t, err, "codec/protobuf")
+
+	raw, err := codec.JSON{}.Encode(json.RawMessage(`{"id":"evt-1"}`))
+	require.NoError(t, err)
+	require.JSONEq(t, `{"id":"evt-1"}`, string(raw))
 }

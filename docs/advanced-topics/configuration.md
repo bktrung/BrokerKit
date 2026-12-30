@@ -161,7 +161,7 @@ capabilities](/advanced-topics/topology-and-capabilities).
 
 | Key | Default | Accepts | Notes |
 | --- | --- | --- | --- |
-| `codec.default` | `json` | A registered codec name | Reads a message that carries no content type. Publishing uses the first `WithCodec` codec, or JSON. |
+| `codec.default` | `json` | A registered codec name | Reads a message that carries no content type. Publishing uses the first `WithCodec` codec, or JSON, unless the message sets `WithContentType`. |
 | `codec.maxHeaderBytes` | `8192` | Positive integer | Capped at 8192 and at the driver's own limit. |
 | `codec.maxBodyBytes` | `1048576` (1 MiB) | Positive integer | A larger publish fails. A larger delivery is dead-lettered with reason `decode`. |
 
@@ -269,7 +269,7 @@ Some settings have no YAML key.
 | Option | What it sets |
 | --- | --- |
 | `WithDriver` | The broker driver to open. |
-| `WithCodec` | Extra codecs. The first one is used to publish. |
+| `WithCodec` | Extra codecs. The first one is used to publish, unless a message sets `WithContentType`. |
 | `WithLogger` | The `slog` logger. |
 | `WithPublishTopics` | Topics this client may publish. They are also set up at startup. |
 | `WithTopology` | Topology policy, overriding `topology.policy`. |

@@ -7,6 +7,7 @@ BrokerKit's compatibility promise covers the exported API in these packages:
 - `brokerkit`
 - `driver`
 - `codec`
+- `codec/protobuf`
 - `testkit`
 - `otelkit`
 
@@ -39,7 +40,7 @@ draft-API decision.
 ## Enforcement
 
 The `check-api-diff` target
-compares `brokerkit`, `driver`, `codec`, `testkit`, and `otelkit` with recorded
+compares `brokerkit`, `driver`, `codec`, `codec/protobuf`, `testkit`, and `otelkit` with recorded
 API-diff baselines. See [API and repository boundary checks](./testing.md#api-and-repository-boundary-checks) for
 the commands and their failure rules.
 

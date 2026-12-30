@@ -34,6 +34,7 @@ type publishOptions struct {
 	headers        map[string]string
 	expiry         *time.Time
 	maxAttempts    int
+	contentType    string
 }
 
 // PublishOption configures one Publish or PublishBatch call. Construct options
@@ -130,6 +131,14 @@ func WithMaxAttempts(attempts int) PublishOption {
 		options.maxAttempts = attempts
 		return nil
 	})
+}
+
+// WithContentType encodes this message with the codec registered for
+// contentType through WithCodec, instead of the client's publishing codec. The
+// value must equal the codec's ContentType exactly. Publishing fails when no
+// codec is registered for it, and an empty value keeps the client's codec.
+func WithContentType(contentType string) PublishOption {
+	return publishOption(func(options *publishOptions) error { options.contentType = contentType; return nil })
 }
 
 func publishOption(apply func(*publishOptions) error) PublishOption {
@@ -385,7 +394,15 @@ func (c *Client) buildOutbound(ctx, observeCtx context.Context, effective driver
 	if err != nil {
 		return driver.OutboundMessage{}, "", err
 	}
-	body, err := options.codec.Encode(message.Payload)
+	payloadCodec := options.codec
+	if publish.contentType != "" {
+		selected, ok := options.codecsByContentType[publish.contentType]
+		if !ok {
+			return driver.OutboundMessage{}, "", fmt.Errorf("WithContentType: no codec registered for %q", publish.contentType)
+		}
+		payloadCodec = selected
+	}
+	body, err := payloadCodec.Encode(message.Payload)
 	if err != nil {
 		return driver.OutboundMessage{}, "", fmt.Errorf("encode payload: %w", err)
 	}
@@ -407,7 +424,7 @@ func (c *Client) buildOutbound(ctx, observeCtx context.Context, effective driver
 		Source:          c.source,
 		Type:            message.EventType,
 		Time:            now,
-		DataContentType: options.codec.ContentType(),
+		DataContentType: payloadCodec.ContentType(),
 		Subject:         publish.subject,
 		IdempotencyKey:  cmp.Or(publish.idempotencyKey, id),
 		Priority:        publish.priority,
