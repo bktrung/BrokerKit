@@ -184,7 +184,7 @@ func publishObservedSuccessor(r *Runner, ctx context.Context, message driver.Inb
 			Destination: spec.destination,
 			Key:         append([]byte(nil), message.Key...),
 			Headers:     headers.driverHeaders(),
-			Body:        append([]byte(nil), message.Body...),
+			Body:        slices.Clone(message.Body),
 		})
 	}
 	guard.finishErr(err)
@@ -288,7 +288,7 @@ func deadLetter(r *Runner, ctx context.Context, message driver.InboundMessage, e
 	observeDeadLetter(r, ObserverDeadLetterPublished, message, envelope, reason, topic, nil)
 	runnerNotifyDeadLetter(r, runnerSettlementContext(r, ctx), DeadLettered{
 		Envelope:    death,
-		Body:        append([]byte(nil), message.Body...),
+		Body:        slices.Clone(message.Body),
 		Reason:      reason,
 		Attempt:     notifyAttempt,
 		LastErr:     lastErr,

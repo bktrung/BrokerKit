@@ -3,6 +3,7 @@ package brokerkit
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/bktrung/brokerkit/driver"
@@ -90,7 +91,7 @@ func retryDeliverySettlement(r *Runner, ctx context.Context, message driver.Inbo
 
 func discardAndSettle(r *Runner, ctx context.Context, message driver.InboundMessage, payload Discarded, state *deliveryState) bool {
 	if r.subscription.OnDiscarded != nil {
-		payload.Body = append([]byte(nil), message.Body...)
+		payload.Body = slices.Clone(message.Body)
 		state.discard = payload
 		state.discardPending = true
 	}

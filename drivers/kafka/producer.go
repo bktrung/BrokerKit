@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -147,7 +148,7 @@ func recordForMessage(msg driver.OutboundMessage, now time.Time) *kgo.Record {
 	record := &kgo.Record{
 		Topic:     msg.Destination,
 		Key:       append([]byte(nil), msg.Key...),
-		Value:     append([]byte(nil), msg.Body...),
+		Value:     slices.Clone(msg.Body),
 		Timestamp: now,
 		Headers:   make([]kgo.RecordHeader, 0, len(msg.Headers)),
 	}

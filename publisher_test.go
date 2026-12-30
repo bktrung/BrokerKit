@@ -799,3 +799,17 @@ func TestFirstCodecPublishesAndAllDecode(t *testing.T) {
 	require.Equal(t, "second", dispatchedValue(t, runner, second.ContentType(), `{"value":"second"}`))
 	require.Equal(t, int32(1), second.decodeCalls.Load())
 }
+
+type nilBodyCodec struct{ codec.JSON }
+
+func (nilBodyCodec) Encode(any) ([]byte, error) { return nil, nil }
+
+func TestPublishNeverSendsANilBody(t *testing.T) {
+	client, _, producer := newCodecSelectionRunner(t, testClientConfig(t), WithCodec(nilBodyCodec{}))
+	defer func() { _ = client.Close(context.Background()) }()
+	_, err := client.Publisher().Publish(context.Background(), "orders.created.v1", nil)
+	require.NoError(t, err)
+	require.Len(t, producer.messages, 1)
+	require.NotNil(t, producer.messages[0].Body)
+	require.Empty(t, producer.messages[0].Body)
+}

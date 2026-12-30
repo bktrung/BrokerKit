@@ -389,6 +389,11 @@ func (c *Client) buildOutbound(ctx, observeCtx context.Context, effective driver
 	if err != nil {
 		return driver.OutboundMessage{}, "", fmt.Errorf("encode payload: %w", err)
 	}
+	if body == nil {
+		// Kafka stores a nil body as a null value, which deletes the key on a
+		// compacted topic. An event is never a delete, whatever the codec returned.
+		body = []byte{}
+	}
 	topicInput := cmp.Or(publish.topic, message.EventType)
 	topic := topicFor(topicInput)
 	if err := validatePublishTopic(options, topic, topicInput); err != nil {

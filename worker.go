@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -101,7 +102,7 @@ func dispatchMessage(r *Runner, ctx context.Context, message driver.InboundMessa
 	}
 	eventEnvelope := envelope
 	eventEnvelope.MaxAttempts = maxAttempts
-	event := &Event{envelope: eventEnvelope, raw: append([]byte(nil), message.Body...), codec: eventCodec, headers: headers}
+	event := &Event{envelope: eventEnvelope, raw: slices.Clone(message.Body), codec: eventCodec, headers: headers}
 	result := invokeHandlerMessage(r, ctx, handler, event, message)
 
 	if result.processCtx != nil {
@@ -221,7 +222,7 @@ func eventFromDelivery(r *Runner, message driver.InboundMessage, envelope Envelo
 	eventCodec, _ := r.client.codecForContentType(envelope.DataContentType)
 	eventEnvelope := envelope
 	eventEnvelope.MaxAttempts = effectiveMaxAttempts(envelope.MaxAttempts, r.subscription.Retry.MaxAttempts)
-	return &Event{envelope: eventEnvelope, raw: append([]byte(nil), message.Body...), codec: eventCodec, headers: headers}
+	return &Event{envelope: eventEnvelope, raw: slices.Clone(message.Body), codec: eventCodec, headers: headers}
 }
 
 // resolveDeliveryTopic returns the topic family the delivery came from. A

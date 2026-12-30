@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -354,7 +355,7 @@ func captureMessage(message driver.OutboundMessage) Captured {
 			eventType = value
 		}
 	}
-	return Captured{EventType: eventType, Payload: append([]byte(nil), message.Body...), Headers: headers}
+	return Captured{EventType: eventType, Payload: slices.Clone(message.Body), Headers: headers}
 }
 
 type captureDriver struct {
